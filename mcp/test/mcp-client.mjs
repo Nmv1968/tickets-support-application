@@ -31,11 +31,14 @@ export async function startMcp(env) {
     get stderr() {
       return stderr;
     },
-    /** Calls a tool. `text` is what the assistant reads; `json()` parses it. */
+    /** Calls a tool. `text` is what the assistant reads, `content` every block (images too); `json()` parses `text`. */
     async call(name, args = {}) {
       const result = await client.callTool({ name, arguments: args });
-      const text = result.content.map((part) => part.text).join('\n');
-      return { isError: result.isError === true, text, json: () => JSON.parse(text) };
+      const text = result.content
+        .filter((part) => part.type === 'text')
+        .map((part) => part.text)
+        .join('\n');
+      return { isError: result.isError === true, text, content: result.content, json: () => JSON.parse(text) };
     },
     close: () => client.close(),
   };

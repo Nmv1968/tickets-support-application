@@ -6,7 +6,7 @@ description: Registrar, consultar, dar seguimiento y cerrar casos de soporte té
 # Casos de soporte
 
 El sistema de casos se maneja con las herramientas del servidor MCP `soporte`
-(`leer_guia`, `listar_catalogos`, `buscar_casos`, `ver_caso`, `crear_caso`, `actualizar_caso`,
+(`leer_guia`, `listar_catalogos`, `buscar_casos`, `ver_caso`, `ver_adjuntos`, `crear_caso`, `actualizar_caso`,
 `agregar_observacion`, `adjuntar_archivos`, `cerrar_caso`, `crear_empresa`, `crear_responsable`,
 `crear_modulo`, `crear_tipo_soporte`).
 
@@ -23,6 +23,7 @@ Recordatorios que la guía desarrolla:
   crea el caso. Si la imagen es un archivo en disco, pasa su ruta en `imagenes` para adjuntarla.
 - Cerrar un caso: identifica el caso, redacta la respuesta para el cliente con la guía de
   estilo, llama a `cerrar_caso` y devuelve el mensaje completo en un bloque listo para copiar.
+- Para ver las capturas que tiene un caso, usa `ver_adjuntos`: `ver_caso` solo da sus nombres.
 - Empresa y solución no se suponen: si faltan, pregunta.
 - Si la persona nombra una empresa, un responsable, un módulo o un tipo de soporte que no
   existe, no lo crees ni elijas otro por tu cuenta: pregúntale si lo agregas (`crear_empresa`,

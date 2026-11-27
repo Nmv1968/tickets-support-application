@@ -19,6 +19,9 @@ function key(text) {
 
 const byActiveThenName = (a, b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name, 'es');
 
+/** A real PNG of one pixel: what the seed case keeps as its screenshot. */
+export const PNG_PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==', 'base64');
+
 /** The catalogs and cases every test starts from. Invented names only. */
 export function seed() {
   const modules = [
@@ -54,6 +57,8 @@ export function seed() {
     modules: modules.map((m) => ({ ...m, fullName: m.parentId ? `${modules.find((p) => p.id === m.parentId).name} > ${m.name}` : m.name })),
     tickets: [],
     nextId: 21,
+    // The content of each attachment, by its id: what GET attachments/:id answers.
+    files: new Map([[1, { mime: 'image/png', bytes: PNG_PIXEL }]]),
   };
   data.tickets.push(
     ticket(data, {
@@ -76,7 +81,7 @@ export function seed() {
         { id: 2, text: 'Se revisó el log del servidor.', authorName: 'Ana Torres', createdAt: '2026-11-11T10:00:00.000Z' },
         { id: 1, text: 'El error aparece al guardar.', authorName: 'Ana Torres', createdAt: '2026-11-10T09:20:00.000Z' },
       ],
-      attachments: [{ id: 1, filename: 'captura.png', mime: 'image/png', size: 2048, createdAt: '2026-11-10T09:20:00.000Z' }],
+      attachments: [{ id: 1, filename: 'captura.png', mime: 'image/png', size: PNG_PIXEL.length, createdAt: '2026-11-10T09:20:00.000Z' }],
     }),
     ticket(data, {
       id: 12,
@@ -310,7 +315,14 @@ export async function startFakeApi() {
         const current = findTicket(segments[1]);
         if (!body?.files?.length) throw new HttpError(400, 'No se recibió ningún archivo');
         const added = body.files.map((file, index) => ({ id: 300 + index, filename: file.name, mime: file.type, size: file.size, createdAt: new Date().toISOString() }));
+        body.files.forEach((file, index) => data.files.set(300 + index, { mime: file.type, bytes: Buffer.from(file.text, 'utf8') }));
         return [201, replace(ticket(data, { ...fieldsOf(current), attachments: [...current.attachments, ...added] }))];
+      }
+      case 'GET attachments/:id': {
+        // The file itself, with the type it was stored with (AttachmentsController.download).
+        const file = data.files.get(Number(segments[1]));
+        if (!file) throw new HttpError(404, 'El adjunto no existe');
+        return [200, file.bytes, file.mime];
       }
       default:
         // The API's 404 for a method and path without a route (api/src/common/route-errors.filter.ts).
@@ -333,6 +345,7 @@ export async function startFakeApi() {
 
     let status;
     let answer;
+    let fileType;
     const override = overrides.find((o) => o.method === req.method && o.path === path);
     if (override) {
       overrides = overrides.filter((o) => o !== override);
@@ -340,13 +353,15 @@ export async function startFakeApi() {
       answer = override.body;
     } else {
       try {
-        [status, answer] = await route(req.method, path, record.query, body, req);
+        [status, answer, fileType] = await route(req.method, path, record.query, body, req);
       } catch (error) {
         status = error instanceof HttpError ? error.status : 500;
         answer = error instanceof HttpError ? error.body : nestError(500, 'Internal server error');
       }
     }
-    if (typeof answer === 'string') {
+    if (Buffer.isBuffer(answer)) {
+      res.writeHead(status, { 'Content-Type': fileType }).end(answer);
+    } else if (typeof answer === 'string') {
       res.writeHead(status, { 'Content-Type': 'text/html' }).end(answer);
     } else if (answer === undefined || answer === null) {
       res.writeHead(status).end();
@@ -371,6 +386,14 @@ export async function startFakeApi() {
       requests.length = 0;
       overrides = [];
       state.rejectLogin = false;
+    },
+    /** Adds to case `ticketId` an attachment with this content, as if someone had uploaded it from the web. */
+    addAttachment(ticketId, filename, mime, bytes) {
+      const current = findTicket(ticketId);
+      const id = Math.max(0, ...data.files.keys()) + 1;
+      data.files.set(id, { mime, bytes });
+      const attachment = { id, filename, mime, size: bytes.length, createdAt: new Date().toISOString() };
+      replace(ticket(data, { ...fieldsOf(current), attachments: [...current.attachments, attachment] }));
     },
     /** Every token stops being valid, as when the API restarts with a new secret. */
     expireTokens() {

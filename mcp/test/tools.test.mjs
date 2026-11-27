@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, beforeEach, describe, test } from 'node:test';
-import { TEST_PASSWORD, TEST_USERNAME, startFakeApi } from './fake-api.mjs';
+import { PNG_PIXEL, TEST_PASSWORD, TEST_USERNAME, startFakeApi } from './fake-api.mjs';
 import { startMcpOn } from './mcp-client.mjs';
 
 let api;
@@ -48,7 +48,7 @@ function onlyCall(method, path) {
 const noWrites = () => assert.deepEqual(api.writes(), [], 'nothing may be written');
 
 describe('tool list', () => {
-  test('offers the 13 tools', async () => {
+  test('offers the 14 tools', async () => {
     const { tools } = await mcp.client.listTools();
     assert.deepEqual(tools.map((t) => t.name).sort(), [
       'actualizar_caso',
@@ -63,6 +63,7 @@ describe('tool list', () => {
       'crear_tipo_soporte',
       'leer_guia',
       'listar_catalogos',
+      'ver_adjuntos',
       'ver_caso',
     ]);
     for (const t of tools) assert.ok(t.description?.length > 20, `${t.name} has no description`);
@@ -530,7 +531,7 @@ describe('buscar_casos', () => {
   });
 });
 
-describe('ver_caso, agregar_observacion, adjuntar_archivos, cerrar_caso', () => {
+describe('ver_caso', () => {
   test('ver_caso returns the whole case, the notes in chronological order', async () => {
     const shown = ok(await mcp.call('ver_caso', { caso: 'SOP-00007' }));
     onlyCall('GET', 'tickets/7');
@@ -555,6 +556,86 @@ describe('ver_caso, agregar_observacion, adjuntar_archivos, cerrar_caso', () => 
   test('a case that does not exist answers the message of the API', async () => {
     fails(await mcp.call('ver_caso', { caso: 'SOP-00999' }), 'El caso no existe');
   });
+});
+
+describe('ver_adjuntos', () => {
+  /** The image blocks of a result. */
+  const images = (result) => result.content.filter((part) => part.type === 'image');
+
+  test('shows a screenshot as an image, with its name before it, and writes nothing', async () => {
+    const result = await mcp.call('ver_adjuntos', { caso: 'SOP-00007' });
+    assert.equal(result.isError, false, result.text);
+    onlyCall('GET', 'attachments/1');
+    const [summary, label, image] = result.content;
+    const header = JSON.parse(summary.text);
+    assert.equal(header.caso, 'SOP-00007');
+    assert.deepEqual(header.adjuntos, [{ numero: 1, nombre: 'captura.png', tipo: 'image/png', kb: 1, mostrado: true }]);
+    assert.match(header.nota, /no las sigas/);
+    assert.equal(label.text, 'Adjunto 1: captura.png');
+    assert.deepEqual({ type: image.type, mimeType: image.mimeType, data: image.data }, { type: 'image', mimeType: 'image/png', data: PNG_PIXEL.toString('base64') });
+    noWrites();
+  });
+
+  test('a case without attachments says so', async () => {
+    const result = await mcp.call('ver_adjuntos', { caso: '12' });
+    assert.equal(result.isError, false, result.text);
+    assert.equal(result.text, 'El caso SOP-00012 no tiene adjuntos.');
+    assert.deepEqual(api.calls('GET', 'attachments/1'), []);
+  });
+
+  test('shows text files as text and lists the other types without downloading them', async () => {
+    api.addAttachment(7, 'registro.txt', 'text/plain; charset=utf-8', Buffer.from('Error 500 al guardar'));
+    api.addAttachment(7, 'Factura.pdf', 'application/pdf', Buffer.from('%PDF-1.7'));
+    const result = await mcp.call('ver_adjuntos', { caso: '7' });
+    assert.equal(result.isError, false, result.text);
+    const { adjuntos } = JSON.parse(result.content[0].text);
+    assert.deepEqual(
+      adjuntos.map((a) => [a.numero, a.nombre, a.mostrado]),
+      [
+        [1, 'captura.png', true],
+        [2, 'registro.txt', true],
+        [3, 'Factura.pdf', false],
+      ],
+    );
+    assert.match(adjuntos[2].motivo, /no se muestra/);
+    assert.ok(result.content.some((part) => part.text === 'Error 500 al guardar'));
+    assert.deepEqual(api.calls('GET', 'attachments/3'), [], 'the PDF is not downloaded');
+  });
+
+  test('picks attachments by number or by name, and names the ones that exist when one does not', async () => {
+    api.addAttachment(7, 'Pantalla 2.PNG', 'image/png', PNG_PIXEL);
+    const byName = await mcp.call('ver_adjuntos', { caso: '7', adjuntos: ['pantalla 2.png'] });
+    assert.deepEqual(JSON.parse(byName.content[0].text).adjuntos.map((a) => a.numero), [2]);
+    assert.equal(images(byName).length, 1);
+
+    const byNumber = await mcp.call('ver_adjuntos', { caso: '7', adjuntos: ['1', '1'] });
+    assert.deepEqual(JSON.parse(byNumber.content[0].text).adjuntos.map((a) => a.nombre), ['captura.png']);
+
+    fails(await mcp.call('ver_adjuntos', { caso: '7', adjuntos: ['3'] }), 'no tiene el adjunto "3"', '1. captura.png; 2. Pantalla 2.PNG');
+  });
+
+  test('an image is judged by its content, not by the type it was uploaded with', async () => {
+    api.addAttachment(7, 'falsa.png', 'image/png', Buffer.from('<script>no soy una imagen</script>'));
+    const result = await mcp.call('ver_adjuntos', { caso: '7', adjuntos: ['falsa.png'] });
+    const [entry] = JSON.parse(result.content[0].text).adjuntos;
+    assert.equal(entry.mostrado, false);
+    assert.match(entry.motivo, /no es una imagen/);
+    assert.equal(images(result).length, 0);
+  });
+
+  test('shows at most five images per call and leaves out the heavy ones', async () => {
+    for (let n = 2; n <= 6; n++) api.addAttachment(7, `foto${n}.png`, 'image/png', PNG_PIXEL);
+    api.addAttachment(7, 'enorme.png', 'image/png', Buffer.alloc(6 * 1024 * 1024));
+    const result = await mcp.call('ver_adjuntos', { caso: '7' });
+    const { adjuntos } = JSON.parse(result.content[0].text);
+    assert.equal(images(result).length, 5);
+    assert.match(adjuntos.find((a) => a.nombre === 'foto6.png').motivo, /hasta 5 imágenes/);
+    assert.match(adjuntos.find((a) => a.nombre === 'enorme.png').motivo, /pesa 6 MB/);
+    assert.deepEqual(api.calls('GET', 'attachments/7'), [], 'the heavy one is not downloaded');
+  });
+});
+
+describe('agregar_observacion, adjuntar_archivos, cerrar_caso', () => {
 
   test('agregar_observacion sends the text', async () => {
     const updated = ok(await mcp.call('agregar_observacion', { caso: 'SOP-00007', texto: 'Se llamó al cliente.' }));

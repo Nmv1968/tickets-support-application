@@ -661,6 +661,9 @@ Cómo se comporta el asistente:
 - Un caso puede tener varios responsables: el asistente los recibe y los devuelve como una lista
   (`responsables`), igual que los tipos de soporte (`tipos_soporte`). Si le nombras uno solo,
   también lo entiende.
+- Ve el contenido de los adjuntos de un caso (`ver_adjuntos`): las capturas como imágenes, hasta
+  cinco por vez y de hasta 5 MB cada una, y los archivos de texto como texto. Los PDF y los demás
+  tipos solo los lista.
 - Adjunta a un caso archivos del disco de la máquina donde corre (`adjuntar_archivos`, o
   `imagenes` al registrar): solo imágenes PNG, JPG, WEBP o GIF, PDF y texto `.txt` de hasta 15 MB,
   con su ruta completa. Nunca un archivo oculto o de una carpeta oculta (`.env`, `.ssh`...), ni
