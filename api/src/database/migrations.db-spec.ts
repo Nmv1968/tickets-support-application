@@ -1,0 +1,220 @@
+import { createHash } from 'node:crypto';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { PrismaClient } from '@prisma/client';
+import { ticketCode } from '../common/labels';
+import { MIGRATIONS, SCHEMA, createTestDatabase, describeDatabase, pgRestore, prismaCli, withClient } from './testing';
+import type { CommandRun, TestDatabase } from './testing';
+
+// The migrations as an installation runs them: `prisma migrate deploy` when the API container starts
+// (api/Dockerfile). Once over an empty database, as a new installation; once over the backup of a
+// v1 installation (e2e/fixtures/v1, made by `npm run fixture:v1` in e2e/), as an update. The CI also
+// compares the migrations with schema.prisma over an empty database (migrate diff, ci.yml); what
+// only this spec sees is that they apply over the data and the history of an installation in use,
+// and that no row of it, nor what it says, is lost or changed on the way. Run with `npm run test:db`
+// (see database/testing.ts).
+
+/** The backup of a v1 installation, and what fixture.json says is in it. */
+const FIXTURE_DIR = join(__dirname, '..', '..', '..', 'e2e', 'fixtures', 'v1');
+
+/**
+ * What an update must keep of the data of a v1, as one JSON document: the SQL the suite "upgrade"
+ * of e2e reads before and after an update (see the file). A phase that changes a table or a column
+ * of v1 changes that file in its pull request, so that it reads the v1 value from both schemas.
+ */
+const INVARIANTS_SQL = join(__dirname, '..', '..', '..', 'e2e', 'scripts', 'upgrade-invariants.sql');
+
+/** What this spec reads of fixture.json. The secrets and passwords in it change on each regeneration: none is written here. */
+interface Fixture {
+  postgres: { image: string };
+  dump: { file: string; sha256: string };
+  /** The migrations of v1, all applied in the dump. */
+  migrations: string[];
+  /** Rows of each table of the dump, `_prisma_migrations` included. */
+  counts: Record<string, number>;
+  /** `last_value` of each sequence of the dump. */
+  sequences: Record<string, number>;
+  tickets: { codes: string[]; nextCode: string };
+}
+
+/** A first run, of the database itself, can pull the image of pg_restore and replay every migration. */
+const SLOW_MS = 300_000;
+const COMMAND_MS = 120_000;
+
+/** The migrations of this checkout, oldest first: the folders of prisma/migrations. */
+const writtenMigrations = (): string[] =>
+  readdirSync(MIGRATIONS, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+
+/** What INVARIANTS_SQL answers. Only the parts this spec looks at on their own are named; it compares all of them. */
+interface Invariants {
+  migrations: string[];
+  cases: { code: string; contentMd5: string }[];
+  [part: string]: unknown;
+}
+
+/** What INVARIANTS_SQL answers on the database of `db`: one value of type `json`, which Prisma gives parsed. */
+async function readInvariants(db: PrismaClient): Promise<Invariants> {
+  // eslint-disable-next-line no-restricted-properties -- the SQL is a file of the repository and takes no value (see eslint.config.mjs)
+  const [row] = await db.$queryRawUnsafe<Record<string, Invariants>[]>(readFileSync(INVARIANTS_SQL, 'utf8'));
+  return Object.values(row)[0];
+}
+
+/** The migrations the database has applied, oldest first. A failed or rolled back one is not. */
+const appliedMigrations = async (db: PrismaClient): Promise<string[]> =>
+  (
+    await db.$queryRaw<{ name: string }[]>`
+      SELECT migration_name AS name FROM _prisma_migrations
+      WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
+      ORDER BY migration_name`
+  ).map((row) => row.name);
+
+/**
+ * The command ended with exit code 0, after printing something that matches `printed` if given.
+ * Checked as one text, exit code first, so that a failure shows all the command printed: a diff of
+ * objects would leave out an output that expect.any(String) accepted.
+ */
+function expectSucceeded(run: CommandRun, printed?: RegExp): void {
+  expect(`exit code ${run.status}\n${run.output}`).toMatch(new RegExp(`^exit code 0\\n[\\s\\S]*${printed?.source ?? ''}`));
+}
+
+/** `migrate deploy` with the schema of this checkout. */
+const deploy = (db: TestDatabase): CommandRun => prismaCli(['migrate', 'deploy', '--schema', SCHEMA], db.url);
+
+/**
+ * Prisma finds no migration left to apply, and the database it looked at is `db`: a DATABASE_URL
+ * of an api/.env winning over the one given would show here.
+ */
+function expectUpToDate(db: TestDatabase): void {
+  expectSucceeded(prismaCli(['migrate', 'status', '--schema', SCHEMA], db.url), new RegExp(`database "${db.name}"[\\s\\S]*Database schema is up to date!`));
+}
+
+/** The database has exactly the tables, columns, indexes and keys of schema.prisma: an empty migration from it to the schema (exit code 2 otherwise). */
+function expectSameAsSchema(db: TestDatabase): void {
+  expectSucceeded(prismaCli(['migrate', 'diff', '--from-schema-datasource', SCHEMA, '--to-schema-datamodel', SCHEMA, '--exit-code'], db.url));
+}
+
+const sha256 = (file: string): string => createHash('sha256').update(readFileSync(file)).digest('hex');
+
+/** The entries of `record` for `keys`, missing ones as undefined, so that a missing one shows in the comparison. */
+const pick = <T>(record: Record<string, T>, keys: string[]): Record<string, T | undefined> => Object.fromEntries(keys.map((key) => [key, record[key]]));
+
+describeDatabase(__filename, 'the migrations', () => {
+  describe('over an empty database, as a new installation', () => {
+    let db: TestDatabase | undefined;
+    let deployed: CommandRun;
+
+    beforeAll(async () => {
+      db = await createTestDatabase('empty');
+      deployed = deploy(db);
+    }, SLOW_MS);
+
+    afterAll(async () => {
+      await db?.drop();
+    }, COMMAND_MS);
+
+    it('apply, every one of them', async () => {
+      expectSucceeded(deployed);
+      expect(await withClient(db!.url, appliedMigrations)).toEqual(writtenMigrations());
+    });
+
+    it(
+      'leave it up to date and the same as schema.prisma',
+      () => {
+        expectUpToDate(db!);
+        expectSameAsSchema(db!);
+      },
+      COMMAND_MS,
+    );
+  });
+
+  describe('over the backup of a v1 installation, as an update', () => {
+    let fixture: Fixture;
+    let db: TestDatabase | undefined;
+    let client: PrismaClient | undefined;
+    let before: string[];
+    let invariantsBefore: Invariants;
+    let deployed: CommandRun;
+
+    beforeAll(async () => {
+      fixture = JSON.parse(readFileSync(join(FIXTURE_DIR, 'fixture.json'), 'utf8')) as Fixture;
+      db = await createTestDatabase('v1');
+      const restored = pgRestore(join(FIXTURE_DIR, fixture.dump.file), db, fixture.postgres.image);
+      if (restored.status !== 0) throw new Error(`pg_restore no pudo restaurar el respaldo de la v1 (código de salida ${restored.status}):\n${restored.output}`);
+      client = new PrismaClient({ datasourceUrl: db.url });
+      before = await appliedMigrations(client);
+      invariantsBefore = await readInvariants(client);
+      deployed = deploy(db);
+    }, SLOW_MS);
+
+    afterAll(async () => {
+      await client?.$disconnect();
+      await db?.drop();
+    }, COMMAND_MS);
+
+    // A dump changed by Git (line endings) or replaced by hand would fail later and further from
+    // the cause; .gitattributes keeps e2e/fixtures/** byte for byte.
+    it('starts from the backup fixture.json describes, with every migration of v1 applied', () => {
+      expect(sha256(join(FIXTURE_DIR, fixture.dump.file))).toBe(fixture.dump.sha256);
+      expect(before).toEqual(fixture.migrations);
+    });
+
+    it(
+      'apply the ones written after v1, and leave it up to date and the same as schema.prisma',
+      async () => {
+        expectSucceeded(deployed);
+        expect(await appliedMigrations(client!)).toEqual(writtenMigrations());
+        expectUpToDate(db!);
+        expectSameAsSchema(db!);
+      },
+      COMMAND_MS,
+    );
+
+    // The tables of v1, each with the rows it had. A table added after v1 is not in fixture.json
+    // and is not looked at; one renamed or dropped shows as undefined.
+    it('keep every row of v1', async () => {
+      const rows = await client!.$queryRaw<{ table: string; rows: number }[]>`
+        SELECT c.relname AS "table",
+               (xpath('/row/n/text()', query_to_xml(format('SELECT count(*) AS n FROM public.%I', c.relname), false, true, '')))[1]::text::int AS "rows"
+        FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
+        WHERE ns.nspname = 'public' AND c.relkind IN ('r', 'p')`;
+      const counts = Object.fromEntries(rows.map((row) => [row.table, row.rows]));
+      const { _prisma_migrations: migrationsOfV1, ...tables } = fixture.counts;
+
+      expect(pick(counts, Object.keys(tables))).toEqual(tables);
+      expect(migrationsOfV1).toBe(fixture.migrations.length);
+      expect(counts._prisma_migrations).toBe(writtenMigrations().length);
+    });
+
+    // The code of a case is its id (ticketCode). The deleted ones leave gaps that must stay, and the
+    // sequence must not go back: a new case after the update takes the next code, never a deleted one.
+    it('keep the codes of the cases, with their gaps, and the code of the next one', async () => {
+      const tickets = await client!.ticket.findMany({ select: { id: true }, orderBy: { id: 'asc' } });
+      const sequences = await client!.$queryRaw<{ name: string; last: bigint | null }[]>`
+        SELECT sequencename AS name, last_value AS last FROM pg_sequences WHERE schemaname = 'public'`;
+      const lastValues = Object.fromEntries(sequences.map((row) => [row.name, row.last === null ? null : Number(row.last)]));
+
+      expect(tickets.map((ticket) => ticketCode(ticket.id))).toEqual(fixture.tickets.codes);
+      expect(pick(lastValues, Object.keys(fixture.sequences))).toEqual(fixture.sequences);
+      expect(ticketCode(Number(lastValues.Ticket_id_seq) + 1)).toBe(fixture.tickets.nextCode);
+    });
+
+    // Equal counts and codes would not see a description emptied or a date moved one day by the
+    // copy of a table: the fingerprint of each case (INVARIANTS_SQL) hashes what it says, its notes
+    // and its history. No API starts between the two reads, so nothing of it may change but the
+    // migrations applied.
+    it('keep what each case says, with its notes and its history, and the rest of the invariants of the upgrade', async () => {
+      const { migrations: appliedBefore, ...kept } = invariantsBefore;
+      const { migrations: appliedAfter, ...after } = await readInvariants(client!);
+
+      // Every case of v1, each with the hash of what it says.
+      expect(kept.cases.map((item) => item.code)).toEqual(fixture.tickets.codes);
+      expect(kept.cases.filter((item) => !/^[0-9a-f]{32}$/.test(item.contentMd5))).toEqual([]);
+      expect(after).toEqual(kept);
+      expect(appliedBefore).toEqual(fixture.migrations);
+      expect(appliedAfter).toEqual(writtenMigrations());
+    });
+  });
+});

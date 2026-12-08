@@ -1,17 +1,43 @@
-# Laid over the docker-compose.yml of the repository for the throwaway stack of the end-to-end
-# tests. Used only by scripts/stack.mjs, always with its own project name (support-e2e).
+# Laid over the docker-compose.yml of the repository for the throwaway stacks of the end-to-end
+# tests. Used only by scripts/stack.mjs, always with a project name of its own (support-e2e, or
+# the one of E2E_PROJECT).
+
+# On every container and named volume of these stacks: what shows that scripts/stack.mjs made a
+# project, the day its .stack.<project>.env is gone. Without that file, `down` refuses a project
+# with a container or volume that lacks this label: another application, an installation.
+x-e2e-labels: &e2e-labels
+  soporte.e2e: "true"
+
 services:
   # Nothing of this stack comes back by itself after a restart of Docker: it lives for a test run.
   db:
     restart: "no"
+    labels: *e2e-labels
   api:
     restart: "no"
+    labels: *e2e-labels
   web:
     restart: "no"
+    labels: *e2e-labels
     # Reachable from this machine only: its admin password sits in a plain file next to the tests.
     ports: !override
       - "127.0.0.1:${WEB_PORT}:80"
-  # Never part of this stack, not even by mistake: it writes into the backups folder of the real
-  # installation (BACKUP_DIR). A profile nobody enables keeps `up` from starting it.
+  # Started only by `stack.mjs backup-check`, once (`backup.sh once`): a profile nobody enables keeps
+  # `up` from starting it. Its folder is e2e/.backup-check-<project> (E2E_BACKUP_CHECK_DIR, set by
+  # stack.mjs), which that command empties and removes, in place of BACKUP_DIR: run from the checkout
+  # of a real installation, BACKUP_DIR (or its default, ./backups) is the folder of that
+  # installation's own backups. Relative to the folder of the first Compose file, the root of the
+  # repository, as every path of these files.
   backup:
     profiles: ["never"]
+    restart: "no"
+    labels: *e2e-labels
+    volumes: !override
+      - uploads:/data/uploads:ro
+      - ${E2E_BACKUP_CHECK_DIR:-./e2e/.backup-check}:/backups
+
+volumes:
+  pgdata:
+    labels: *e2e-labels
+  uploads:
+    labels: *e2e-labels

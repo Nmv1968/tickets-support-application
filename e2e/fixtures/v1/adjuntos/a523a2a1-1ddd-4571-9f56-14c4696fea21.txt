@@ -1,0 +1,2 @@
+Detalle del error, inventado para el fixture de la v1.
+Línea 2: acentuación, eñe y un símbolo ✓.

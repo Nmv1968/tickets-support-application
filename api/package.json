@@ -17,6 +17,7 @@
     "test:watch": "jest --watch",
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
+    "test:db": "jest --testRegex \".*\\.db-spec\\.ts$\" --runInBand",
     "db:migrate": "prisma migrate deploy",
     "postinstall": "prisma generate"
   },
@@ -28,14 +29,14 @@
     "@nestjs/jwt": "^12.0.4",
     "@nestjs/platform-express": "^11.0.1",
     "@nestjs/throttler": "^6.7.1",
-    "@prisma/client": "^6.19.3",
+    "@prisma/client": "~6.19.3",
     "bcryptjs": "^3.0.3",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.15.1",
     "exceljs": "^4.4.0",
     "multer": "^2.5.0",
     "pdfmake": "^0.2.23",
-    "prisma": "^6.19.3",
+    "prisma": "~6.19.3",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1"
   },
@@ -64,6 +65,11 @@
     "tsconfig-paths": "^4.2.0",
     "typescript": "^5.7.3",
     "typescript-eslint": "^8.20.0"
+  },
+  "overrides": {
+    "deepmerge-ts": "^8.0.2",
+    "effect": "^3.22.6",
+    "unzipper": "^0.12.5"
   },
   "jest": {
     "moduleFileExtensions": [

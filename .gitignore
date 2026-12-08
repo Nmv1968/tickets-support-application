@@ -18,3 +18,13 @@ e2e/.stack.env
 e2e/.auth/
 e2e/test-results/
 e2e/playwright-report/
+# The same, one per Docker Compose project (E2E_PROJECT): .stack.<project>.env and .auth-<project>/.
+e2e/.stack.*.env
+e2e/.auth-*/
+# The upgrade suite: the snapshot taken before the upgrade, and the check of a restored backup
+# (.backup-check-<project>/, one per project; .backup-check/ is where it went before).
+e2e/.upgrade-*.json
+e2e/.backup-check*/
+# The APP_SECRET of a copy of a real installation (stack.mjs upgrade --app-secret-file): its place is
+# outside the repository; one left in here by mistake is never committed.
+.app-secret*
