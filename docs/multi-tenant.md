@@ -1,0 +1,1422 @@
+# Soporte multiespacio (multitenant): plan por fases
+
+**Base revisada:** rama `develop`, commit `984d0b6`, igual a `main`. Las citas `archivo:línea` se refieren a ese commit, salvo las de `.github/workflows/ci.yml` y `CONTRIBUTING.md`, que se citan con los cambios del mismo commit que agrega este documento (la CI en `develop` y la sección "Ramas y versiones").
+
+**Estado del repositorio:**
+- La CI (`.github/workflows/ci.yml`) corre en `main` y en `develop`, y `CONTRIBUTING.md` explica las ramas en "Ramas y versiones". Los dos cambios entran con el mismo commit que este documento; en `984d0b6` la CI solo corre en `main`.
+- No hay tags. El dueño etiqueta `v1.0.0` en la fase 0.
+- Dependencias: Prisma `^6.19.3` y PostgreSQL 17 (`docker-compose.yml:5`).
+- Hoy el API se conecta como `support`, que es `POSTGRES_USER` y superusuario (`docker-compose.yml:8,29`).
+- `api/Dockerfile:47` corre `prisma migrate deploy && exec node dist/main.js`.
+
+**Convenciones:**
+- "Espacio" es el tenant.
+- Los tamaños se expresan como S, M o L, sin fechas.
+- Las preguntas se citan como (Qn) y están en la sección 9. Cada pregunta abierta trae un default con el que el trabajo puede avanzar; las ya resueltas están marcadas "(decidido)".
+
+---
+
+## 1. Resumen del diseño acordado
+
+- **Producto.** "Soporte" tiene licencia MIT y se instala en servidor propio. Sus partes son `web/` (Angular 20), `api/` (NestJS 11, Prisma 6 y PostgreSQL 17), `mcp/server.mjs`, Docker Compose, las pruebas `e2e/` con Playwright y GitHub Actions. Hoy es de un solo inquilino.
+- **Tenant = "Espacio".** Pasan a ser por espacio Company, Assignee, SupportType, SystemModule, SlaPolicy, Setting (que guarda la marca y el logo), UserPreference, AiProviderConfig y todas las tablas de casos. En total son **14 tablas de inquilino**, más dos nuevas: SpaceRole y Membership.
+- **Aislamiento.** Las tablas son compartidas, con `spaceId` en cada fila del inquilino. El API resuelve el espacio activo en cada petición y lo guarda en AsyncLocalStorage (ALS). Una extensión del cliente Prisma aplica el filtro y ejecuta `set_config('app.space_id', …, true)` dentro de una transacción. Row-Level Security (RLS) de PostgreSQL es la defensa en profundidad.
+- **Usuarios y sesión.** Los usuarios son globales y el acceso va por membresías `(usuario, espacio, rol)`. Con una sola membresía, el usuario entra directo; con varias, elige en un selector. El espacio activo viaja en el token y, desde el segundo espacio, también en la URL (`/o/<slug>/casos`).
+- **Superadmin.** El admin del `.env` es el superadmin inicial; la consola puede otorgar ese rol a otros usuarios. Solo un superadmin entra a cualquier espacio sin restricciones y tiene una consola para crear, suspender o eliminar espacios y para asignar usuarios. Los administradores de cada espacio gestionan sus propios usuarios y roles.
+  - **Después del login** (Q16): si hay exactamente un espacio no eliminado (activo o suspendido) y el superadmin es miembro de él, entra directo, sin selector ni banner, y abre la consola desde el menú de su cuenta.
+  - En cualquier otro caso ve el selector de espacios, que siempre tiene el botón "Consola de superadmin"; sin espacios, muestra el estado vacío "Todavía no hay espacios", que lleva a ese botón. Dentro de un espacio ve el banner "Estás en <nombre> como superadmin".
+- **Roles.**
+  - "Administrador" y "Agente" son roles de sistema: se siembran en cada espacio y no se pueden editar ni borrar.
+  - Los roles personalizados son conjuntos de 11 permisos fijos: `casos.ver`, `casos.editar`, `casos.cerrar`, `casos.archivar`, `catalogos.editar`, `usuarios.gestionar`, `config.sla`, `config.ia`, `importar`, `exportar` y `dashboard.ver`.
+  - Los permisos se modelan desde la fase 1, aunque la interfaz de roles llegue después.
+  - El usuario asistente del MCP tiene el rol Agente.
+- **Auditoría.** Una tabla AuditLog nueva, inmutable en la base de datos. Cada admin de espacio ve la auditoría de su espacio; el superadmin ve todo. TicketHistory sigue siendo el historial de cada caso.
+- **Códigos de caso.** El formato es `SOP-<número por espacio>` y los códigos existentes se conservan.
+- **Otros alcances por espacio.** Los eventos SSE se filtran por espacio, los adjuntos se guardan por espacio y cada espacio tiene su agente MCP.
+- **Migración.**
+  1. Una migración automática convierte una base v1 en "Espacio 1".
+  2. Una herramienta de la consola importa otra instalación como un espacio nuevo.
+- **Espacio único implícito (obligatorio).** Quien instala para un solo equipo no debe notar ninguna diferencia. La única excepción posible, pendiente de aprobación del dueño, es la de Q5.
+- **Ramas.** `develop` es la rama de desarrollo y `main` la de versiones validadas; la CI corre en ambas. La v2.0.0 se publica con CI en verde, la migración probada sobre una copia de una base real y el OK del dueño. Los hotfixes van a `main` y luego se fusionan en `develop`.
+
+---
+
+## 2. Modelo de datos
+
+**Notas:**
+- **Alcance "espacio"** significa `spaceId Int NOT NULL`, FK a `Space` con `ON DELETE RESTRICT`, y las políticas RLS de la sección 3.5.
+- **Default de `spaceId`:**
+  - En 1B es `DEFAULT 1`.
+  - Desde 1C es `@default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))`. Sin contexto da NULL, así que la escritura falla cerrada.
+  - El texto exacto lo fija el spike S3.
+- **Tablas de inquilino actuales:** Assignee, TicketAssignee, Company, SupportType, TicketSupportType, SystemModule, SlaPolicy, Ticket, TicketNote, Attachment, TicketHistory, Setting, UserPreference y AiProviderConfig.
+
+| Modelo | Alcance | Columnas nuevas o cambiadas | Claves | Notas |
+|---|---|---|---|---|
+| **Space** (nuevo) | global, sin RLS | `id`, `slug`, `name`, `status SpaceStatus` (ACTIVE, SUSPENDED; IMPORTING llega en la fase 6), `lastTicketNumber Int?`, `logoHash String?`, `createdAt`, `suspendedAt?`, `deletedAt?` | `slug @unique`, `@@index([logoHash])` | Si `lastTicketNumber` es NULL, el espacio numera por id (sección 3.9). La migración inserta `(1,'espacio-1','Espacio 1')` con NULL. `logoHash` permite servir el logo público sin `allSpaces`. |
+| **InstanceSetting** (nuevo) | global, sin RLS | `key`, `value Json` | `@id key` | La clave `defaultSpaceId` define el espacio por defecto (1B), del que dependen el seed y las rutas públicas. El logo de instancia se agrega aquí si Q13 lo pide. |
+| **User** | global, con RLS desde 1F | se quita `role`; se agregan `isSuperadmin`, `isAssistant` (1D) y `mustChangePassword` (fase 3), todos `Bool @default(false)` | `username @unique` (global) | `tokenVersion` sigue siendo global. Un trigger solo deja cambiar `isSuperadmin` e `isAssistant` en contexto de consola o de seed (sección 3.5). |
+| **SpaceRole** (nuevo) | espacio | `name`, `nameKey`, `systemKey SystemRole?` (ADMIN, AGENT), `permissions Permission[]` | `@@unique([spaceId,nameKey])`, `@@unique([spaceId,systemKey])`, `@@unique([id,spaceId])` | Se llama SpaceRole y no Role para no chocar con `enum Role`, que importan 6 archivos (5 de código y `app.http.spec.ts`). Los permisos de los roles de sistema salen de código (`SYSTEM_PERMISSIONS`). Un trigger bloquea el UPDATE de las filas con `systemKey` y permite su DELETE solo si el Space padre tiene `deletedAt`. La migración de la fase 6 que agrega `SpaceStatus.IMPORTING` reemplaza el trigger para aceptar también ese estado. |
+| **Membership** (nuevo) | espacio (ver la política en 3.5) | `userId`, `roleId`, `active`, `removedAt?`, `createdAt` | `@@id([userId,spaceId])`; FK `(roleId,spaceId)` a `SpaceRole(id,spaceId)` | La FK compuesta impide asignar un rol de otro espacio. "Quitar del espacio" es una baja lógica (`removedAt`): el usuario sale de las listas, pero su nombre sigue visible como autor. |
+| **AuditLog** (nuevo) | mixto | `id BigInt autoincrement`, `createdAt`, `spaceId Int?`, `spaceSlug`, `actorUserId Int?`, `actorUsername`, `asSuperadmin`, `action`, `targetType`, `targetId`, `details Json?`, `ip`, `userAgent`, `dedupeKey String?` | `@@index([spaceId,createdAt])`, `@@index([createdAt])`, `dedupeKey @unique` | No tiene FKs: SET NULL o CASCADE serían updates o deletes. Los triggers de inmutabilidad usan `ENABLE ALWAYS`. Las filas globales (`spaceId` NULL) solo entran por una función SECURITY DEFINER. |
+| **Ticket** | espacio | `spaceId`, `number Int` | `@@unique([spaceId,number])`, `@@unique([id,spaceId])`; índices `(spaceId,status)`, `(spaceId,date)`, `(spaceId,dueAt)`, `(spaceId,lastActivityAt)`, `(spaceId,promisedDate)`, `(spaceId,archivedAt)` | `id` sigue siendo la clave global de rutas, FKs y `nextval`. |
+| TicketNote, TicketHistory, Attachment, TicketAssignee, TicketSupportType | espacio | `spaceId` | PKs sin cambio; `Attachment.storedName` sigue siendo un UUID único global | FKs compuestas a `Ticket(id,spaceId)`, según S2. Si S2 falla, se usan triggers de restricción (sección 3.7). |
+| Company | espacio | `spaceId` | `@@unique([spaceId,sortKey])` reemplaza `sortKey @unique`; `@@unique([id,spaceId])` | |
+| Assignee, SupportType | espacio | `spaceId` | `@@unique([spaceId,nameKey])`; `@@unique([id,spaceId])` | |
+| SystemModule | espacio | `spaceId` | `(spaceId,parentId,nameKey)` con NULLS NOT DISTINCT, escrito en SQL como en `20261114120000_unique_catalog_names/migration.sql:164` | `parentId` pasa de SetNull a Restrict (los módulos no se borran), según S2. |
+| SlaPolicy | espacio | `spaceId` | `@@id([spaceId,priority])` | |
+| Setting | espacio | `spaceId` | `@@id([spaceId,key])` | Las filas `logo` y de recordatorios pasan al espacio 1. |
+| UserPreference | espacio | `spaceId` | `@@id([userId,spaceId,key])` | |
+| AiProviderConfig | espacio | `spaceId` | `@@id([spaceId,provider])` | Sin índice único parcial: PSL no lo expresa y `migrate diff` marcaría deriva. "Un solo proveedor activo" se garantiza con un `updateMany` acotado al espacio (`ai.service.ts:145`). |
+| enums | – | `Permission` (11 valores, con `@map("casos.ver")`…), `SystemRole`, `SpaceStatus`; se elimina el viejo `Role` | | |
+
+---
+
+## 3. Capas de aislamiento
+
+### 3.1 Contexto de la petición (ALS)
+
+- **Middleware global.** Se registra en `configureApp` (`app.setup.ts`) después de los parsers del cuerpo y de `bodyErrorsInSpanish` (`:16-18`), y ejecuta `als.run(store, next)`.
+  - `JwtGuard` (`common/auth.ts:63`) llena el store con `spaceId`, `userId`, `superadmin`, `permissions` e `ip`.
+  - También guarda el store en `req` para poder volver a entrar al contexto.
+  - No se usa `enterWith`.
+- **Rutas multipart.** multer ejecuta sus callbacks fuera del contexto. Por eso las 4 rutas usan un decorador compuesto `@Uploads(...)`: el interceptor de multer, seguido de `SpaceContextInterceptor`, que vuelve a entrar con `als.run(req[STORE], …)` después de multer. Las rutas son:
+  - `attachments.controller.ts:22`
+  - `transfer.controller.ts:39`
+  - `branding.controller.ts:62`
+  - `ai.controller.ts:115`
+
+  El spike S5 lo valida.
+- **Rutas públicas.** Salen de `JwtGuard` antes de que se resuelva el espacio (`common/auth.ts:72`). Solo dos leen datos de inquilino, y las dos resuelven su espacio de forma explícita y en solo lectura:
+  - `GET /branding` usa `withSpace(defaultSpaceId)`. Las reglas de la fase 2 y de Q13 aplican cuando hay más de un espacio.
+  - `GET /branding/logo?v=<hash>` busca `Space.logoHash` y luego usa `withSpace(space.id)`.
+
+  Login y health no tocan tablas de inquilino. Un test de inventario comprueba que ninguna otra ruta `@Public` lo haga.
+- **Código fuera de una petición.** El seed, el mover de adjuntos, el heartbeat de SSE, la consola y el importador usan `withSpace(id, fn)`, `allSpaces(fn)` (solo lectura), `forUser(id, fn)` o `asConsole(fn)` de forma explícita.
+- **Flujo SSE.** Captura `spaceId`, `userId` y los permisos al abrirse. Nunca lee ALS dentro del pipe de RxJS.
+
+### 3.2 Extensión de Prisma
+
+Hay dos clientes extendidos, que comparten el pool del cliente raíz.
+
+- **`TenantPrisma` (inyectable).**
+  - En modelos de inquilino, lanza un error si no hay contexto.
+  - Agrega `AND spaceId` al `where` de read, update, delete, count, aggregate, groupBy y upsert.
+  - Pone `data.spaceId` en create, en upsert-create y en cada fila de `createMany` y `createManyAndReturn`.
+  - Fuera de una transacción ejecuta `root.$transaction([set_config('app.space_id',id,true), query(args)])`.
+  - **Dentro de `tenantTransaction`** (el store tiene `tx`) redirige la operación a `store.tx[model][operation](args)`. Una llamada hecha por un servicio con el cliente inyectado (por ejemplo `SettingsService` o `TicketsService.get` dentro de la subida de adjuntos) corre así en la misma conexión y la misma transacción, y no en otra conexión del pool sin `set_config` (prisma#20678).
+- **`scopedTx(rawTx)`.** Solo aplica filtros. Es el `tx` que recibe `fn`, y sus llamadas van directo a la conexión de la transacción, sin redirección ni recursión.
+- **Trabajo diferido.** El trabajo que se lanza dentro de `fn` y termina después del commit falla con un error explícito (transacción cerrada). Está prohibido lanzar promesas sin esperar dentro de `tenantTransaction`.
+- **Modelos globales.** `User`, `Space` e `InstanceSetting` pasan sin filtro de espacio; `User` queda cubierto por RLS (3.5). Los `update*` y `delete*` sobre AuditLog se rechazan.
+
+### 3.3 Transacciones y SQL crudo
+
+- **`tenantTransaction(fn, opts)`** abre una transacción interactiva en el cliente raíz, ejecuta `set_config` una vez y llama a `als.run({...store, tx: scopedTx(rawTx)}, () => fn(tx))`. El tipo del cliente acotado omite `$transaction`.
+- **Transacciones a convertir:** `tickets.service.ts:39,152,177`, `attachments.service.ts:41`, `sla.service.ts:30`, `named-catalog.ts:192`, `ai.service.ts:124`, `users.service.ts:107` y `sheet-import.ts:403`.
+- **Funciones que reciben el cliente por parámetro.** Pasan a tiparse con `ScopedClient` o `ScopedTx`:
+  - `named-catalog.ts:114` (`namedTable(table: Prisma.TransactionClient[...])`), `:121` (`rules.table(db: Prisma.TransactionClient)`) y `:139` (`renameWrites(db: PrismaService)`)
+  - `sheet-import.ts:163` (`storeCases(tx)`) y `:210` (`importSheet(prisma)`)
+  - `export-cases.ts:23`
+  - `xlsx-export.ts:14` (`xlsxExport(prisma)`)
+  - `import-template.ts:297` (`templateFile(prisma)`)
+  - `common/exports.ts:43`
+  - `pdf-export.ts:24,97`
+  - `companies.service.ts:67`
+- **SQL crudo.**
+  - `companies.service.ts:48` y `preferences.service.ts:60` llevan `spaceId` explícito y corren dentro de `tenantTransaction`.
+  - `users.service.ts:108` usa un candado por espacio, `pg_advisory_xact_lock(7310, spaceId)`.
+  - `sheet-import.ts:164` (`nextval`) y `health.service.ts:20` no cambian.
+- **Guarda de tipos.** Un test o regla de lint falla si `PrismaService`, `PrismaClient` o `Prisma.TransactionClient` aparecen fuera de los archivos permitidos.
+
+### 3.4 Defaults que fallan cerrados
+
+El default de la columna basado en el GUC cubre los creates anidados (`tickets.service.ts:127-141`, `ticket-update.ts:114,128`), `createMany` y el SQL crudo. Sin contexto, el valor es NULL y la restricción NOT NULL rechaza la fila.
+
+### 3.5 RLS
+
+**Funciones.** Todas son `LANGUAGE sql STABLE PARALLEL SAFE`, para que el planificador las pueda inlinear y usar los índices `(spaceId, …)`:
+
+| Función | Valor |
+|---|---|
+| `app_space_id()` | `NULLIF(current_setting('app.space_id',true),'')::int` |
+| `app_all_spaces()` | verdadero si `app.all_spaces = 'on'` |
+| `app_user_id()` | el valor de `app.user_id` |
+| `app_console()` | verdadero si `app.console = 'on'` |
+
+Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, que cuenta las membresías del usuario en otros espacios. Se usa en la política de UPDATE de User, porque la RLS de Membership oculta esas filas.
+
+**Políticas por comando:**
+
+| Tabla | SELECT | INSERT | UPDATE | DELETE |
+|---|---|---|---|---|
+| 14 tablas de inquilino y SpaceRole | `spaceId = app_space_id() OR app_all_spaces()` | `spaceId = app_space_id()` | `spaceId = app_space_id()` | `spaceId = app_space_id()` |
+| SpaceRole (rama extra) | `OR EXISTS` sobre las membresías del usuario `app_user_id()` | – | – | – |
+| Membership | `spaceId = app_space_id() OR app_all_spaces() OR "userId" = app_user_id()` | espacio activo | espacio activo | espacio activo |
+| User | `id = app_user_id() OR app_all_spaces() OR app_console() OR "isSuperadmin" OR EXISTS` (una membresía, en cualquier estado, en `app_space_id()`) | `true` (ver la regla de User más abajo: el alta reserva el id con `nextval` e inserta sin RETURNING) | `id = app_user_id() OR app_console() OR` (miembro del espacio activo `AND NOT "isSuperadmin" AND app_user_other_spaces(id, app_space_id()) = 0`) | `app_console()` |
+| AuditLog | `spaceId = app_space_id() OR app_all_spaces()` | `spaceId = app_space_id()` | sin política | sin política |
+
+**Reglas:**
+- Todas las tablas usan `ENABLE` y `FORCE ROW LEVEL SECURITY`.
+- `allSpaces()` es de **solo lectura** por construcción: solo las políticas de SELECT lo reconocen. Bajo `allSpaces`, un INSERT, UPDATE o DELETE en una tabla de espacio falla.
+- La purga, la importación, el provisioner y el seed escriben con `withSpace(id)`, un espacio por transacción. Solo el DELETE final de `Space` usa el cliente raíz.
+- Las ramas `userId` y `EXISTS` de Membership y SpaceRole existen **solo en SELECT**. Bajo `forUser`, nadie puede modificar membresías ni roles de otros espacios.
+- **User.**
+  - Un `findMany` sin filtro devuelve solo al propio usuario, a los miembros del espacio activo y a los superadmins (que aparecen como autores).
+  - Un admin de espacio no puede modificar en la base a un superadmin ni a un usuario que también pertenece a otros espacios (pendiente de aprobación del dueño, Q5). Si Q5 se rechaza, la política UPDATE de User pierde la condición `NOT "isSuperadmin"`, y la regla de 1D se limita a los usuarios con membresías en otros espacios.
+  - Como Prisma hace `INSERT … RETURNING` y un usuario nuevo todavía no es visible, el alta reserva el id con `nextval`, inserta con `createMany` (sin RETURNING) y agrega la Membership en la misma transacción (1D).
+- Las filas globales de AuditLog (`spaceId` NULL) entran solo por `audit_insert_global(...)`, que es SECURITY DEFINER.
+- **Llamadores permitidos**, controlados por un test:
+
+  | Helper | Quién lo puede usar |
+  |---|---|
+  | `allSpaces` | auth (la búsqueda del usuario y de sus membresías en el login, antes de conocer al usuario), lecturas de la consola, exportador, mover de adjuntos (lectura) y auditoría del superadmin |
+  | `asConsole` | servicios de la consola, seed e importador |
+  | `forUser` | auth y JwtGuard |
+
+### 3.6 Roles de base de datos
+
+**Roles:**
+- `support`: superusuario y dueño, que es `POSTGRES_USER`. Aplica las migraciones mediante `directUrl = env("DIRECT_DATABASE_URL")` y hace los respaldos.
+- `support_app`: es el rol con el que se conecta la aplicación. Tiene LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEDB y NOCREATEROLE, y no es dueño de nada.
+
+**Arranque** (`api/docker-entrypoint.sh`, nuevo, reemplaza el CMD de `api/Dockerfile:47`):
+1. Si falta `DIRECT_DATABASE_URL`, toma el valor de `DATABASE_URL`, lo que evita el error P1012 en despliegues propios.
+2. Corre `npx prisma migrate deploy`.
+3. Corre `node dist/db-roles.js` (`ensureDbRoles`), un script aparte que no forma parte de `main.ts`.
+4. Si `DATABASE_URL` no viene definido, lo arma para `support_app` con la contraseña de Q15.
+5. Termina con `exec env DIRECT_DATABASE_URL="$DATABASE_URL" node dist/main.js`. La URL del dueño nunca llega al entorno del proceso Node.
+
+**Permisos** (`ensureDbRoles`, idempotente, se ejecuta en cada arranque; así cubre restauraciones y migraciones futuras):
+- `GRANT USAGE ON SCHEMA public`. Es necesario porque el `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` del README ("Restaurar un respaldo anterior a una actualización", README.md:581) deja el esquema sin permisos.
+- `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES`, y `REVOKE TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES`. TRUNCATE no pasa por RLS.
+- `GRANT USAGE, SELECT ON ALL SEQUENCES`.
+- `REVOKE UPDATE, DELETE, TRUNCATE ON "AuditLog"` (1E) y `REVOKE ALL ON "_prisma_migrations"`.
+- `GRANT EXECUTE` sobre las funciones `app_*` y `audit_insert_global`.
+- `ALTER DEFAULT PRIVILEGES FOR ROLE support IN SCHEMA public …` con los mismos permisos.
+- `ALTER ROLE support_app PASSWORD …` en cada arranque.
+
+**Otras reglas:**
+- Los roles no se crean en las migraciones: son del clúster, y la base sombra de `migrate diff` los duplicaría.
+- `health.service.ts` avisa si `current_user` tiene `rolsuper` o `rolbypassrls`. Desde la fase 2, con más de un espacio, el API no arranca en esa situación, y la consola no deja crear un segundo espacio mientras dure.
+
+### 3.7 Integridad referencial entre espacios
+
+- **Capa obligatoria.** PostgreSQL no aplica RLS a la comprobación de las FKs. Las validaciones existentes corren con el cliente acotado y responden el mismo 400 o MISSING_ENTRY que ante una fila inexistente, junto con el `WITH CHECK` de RLS:
+  - las búsquedas de `tickets.service.ts:237-251`;
+  - la resolución de nombres de `sheet-import`;
+  - el control del padre en `modules.service.ts:119`.
+- **FKs compuestas** `(xId, spaceId)` a `(id, spaceId)`: se usan si S2 demuestra que Prisma 6.19 las valida, que los tipos Unchecked siguen funcionando y que `migrate diff` queda limpio.
+- **Si S2 falla**, no queda para después: la misma migración de 1B crea triggers de restricción `BEFORE INSERT OR UPDATE OF <fk>`, generados para cada FK hacia una tabla de espacio. Cada trigger exige que la fila referida tenga el mismo `spaceId`, y tiene su db-spec.
+
+### 3.8 Estado fuera de la base de datos
+
+- **Adjuntos.**
+  - Se guardan en `UPLOAD_DIR/<spaceId>/<storedName>`; `.incoming` queda en la raíz.
+  - `spaceUploadDir` valida `storedName` con `^[0-9a-f-]{36}(\.[a-z0-9]*)?$`, que acepta todo lo que genera `storedName()` (`attachment-files.ts:26-28`; la extensión no tiene tope y puede quedar en un solo "."), y comprueba que `resolve()` quede dentro de la carpeta del espacio. Si se quiere un tope de largo, se aplica también en `storedName()`, y los nombres de la v1 se siguen aceptando. Lo aplican `find()` y `unlink` (`attachments.service.ts:62-72`) y `tickets.service.ts:170`.
+  - Un mover al arrancar reubica los archivos planos de la v1, y la lectura vuelve a la ruta plana si no encuentra el archivo.
+- **Cachés en memoria** con clave por espacio: `settings.service.ts:25` y `branding.service.ts:47`.
+- **SSE.** Los eventos llevan `spaceId` y se filtran por flujo. Ante un cambio de rol o de membresía, el servidor cierra los flujos del usuario afectado.
+- **Web.**
+  - Guarda un token por slug (`st.space.<slug>`) más el token de identidad `st.token`.
+  - Envía el header `X-Space`; si no coincide con el token, el API responde 409.
+  - Cambiar de espacio recarga el documento completo, para que los singletons raíz (Catalogs, Reminders, Live, Branding) no arrastren datos. `UserPreference` no es un singleton (se crea en cada componente), pero su copia local (`st.<key>.<userId>`, `user-preference.ts:47`) sobrevive a la recarga: su clave pasa a incluir el espacio (`st.<key>.<spaceId>.<userId>`, fase 2).
+- **Logo público.** Se sirve por hash (`Space.logoHash`); no se pueden enumerar slugs y no hace falta `allSpaces`.
+- **Ids de otro espacio.** Responden exactamente igual que un id inexistente (404 o 400 MISSING_ENTRY), nunca 403.
+- **Restauración equivocada.** Si al arrancar `UPLOAD_DIR` tiene carpetas de espacios que no existen en la base (por ejemplo, tras restaurar un respaldo v1 sobre una instancia con varios espacios), el API no arranca y explica la causa (fase 2).
+
+### 3.9 Numeración de casos
+
+- **Modo por id** (`Space.lastTicketNumber` NULL):
+  - Se usa `number := id`, con ids reservados por `nextval`, como ya hace `sheet-import.ts:164`.
+  - Solo es posible mientras la instalación tiene un único espacio. Espacio 1, sea migrado o nuevo, empieza así.
+  - Garantiza que `id = number` aunque haya altas concurrentes (web y MCP) o una importación en curso. Un servidor MCP v1, que usa los dígitos del código como id, sigue operando sobre el caso correcto.
+- **Modo contador** (valor no nulo):
+  - `allocateTicketNumbers(tx, spaceId, n)` ejecuta `UPDATE "Space" SET "lastTicketNumber" = "lastTicketNumber" + n WHERE id = $1 RETURNING`.
+  - En el alta de un caso corre dentro de la misma transacción del INSERT.
+  - La importación reserva su bloque en una transacción corta antes de la larga (`sheet-import.ts:403`, que dura hasta 120 s), para no bloquear la fila de Space.
+  - Los huecos en la numeración se aceptan.
+- **Cambio de modo.** Ocurre al crear el segundo espacio (fase 2, bajo candado consultivo): `lastTicketNumber = GREATEST(MAX(number), pg_sequence_last_value(...))`. No hay vuelta atrás. En modo contador, el API rechaza a los MCP v1 (fase 2).
+
+---
+
+## 4. Matriz de permisos
+
+**Reglas generales:**
+- **Roles de sistema.** Administrador tiene los 11 permisos. Agente tiene `casos.ver`, `casos.editar`, `casos.cerrar`, `casos.archivar`, `catalogos.editar`, `importar`, `exportar` y `dashboard.ver`, que es exactamente lo que hoy puede hacer AGENT. El MCP necesita `catalogos.editar` y `casos.cerrar` para las herramientas `crear_*` y `cerrar_caso`.
+- **Superadmin.** Tiene los 11 permisos en cualquier espacio no eliminado, incluidos los suspendidos.
+- **Implicaciones.** `casos.editar`, `casos.cerrar`, `casos.archivar` e `importar` implican `casos.ver`, porque las rutas de escritura devuelven el detalle del caso. El editor de roles agrega `casos.ver` solo, y el API rechaza con 400 un conjunto que no cumpla la regla. `PermissionsGuard` evalúa el conjunto ya normalizado.
+- **Denegar por defecto.** `PermissionsGuard` rechaza toda ruta sin metadatos. Un test de inventario, que amplía `common/auth.spec.ts:109-177`, lista cada ruta con sus metadatos.
+
+| Grupo | Rutas (archivo:línea) | Requisito |
+|---|---|---|
+| Públicas | `POST /auth/login` (auth.controller.ts:26), `GET /health` (health.controller.ts:16), `GET /branding` (branding.controller.ts:34; espacio por defecto, o Q13 con varios), `GET /branding/logo?v=<hash>` (:45; vía `Space.logoHash`) | `@Public` |
+| Sesión sin espacio | `GET /auth/me` (:33), `POST /auth/password` (:39), `GET /auth/spaces` y `POST /auth/space` (nuevas) | `@NoSpace` |
+| Lecturas del espacio | `GET` de /companies, /assignees, /support-types, /modules, /sla, /settings/reminders, /ai/status, /roles; `GET` y `PUT /preferences/:key`; `GET /branding/space` (nueva, fase 2); `GET /events` (SSE; los eventos de casos solo llegan a quien tiene `casos.ver`) | `@Member` |
+| Lista de usuarios | `GET /users` (users.controller.ts:16) | `@Member` recibe `{id,name}`; con `usuarios.gestionar`, el DTO completo |
+| Usuarios y roles | `POST` y `PATCH /users` (:22, :28), `DELETE /users/:id/membership`, `POST`, `PATCH` y `DELETE /roles` | `usuarios.gestionar`, más estas reglas sobre el usuario objetivo (pendiente de aprobación del dueño, Q5): la contraseña, el nombre y el `active` global solo se editan si el objetivo no es superadmin y su única membresía es la de este espacio; rol, estado y baja de la membresía de un superadmin, solo si quien actúa es superadmin. Los nombres de usuario del `.env` (`ADMIN_USERNAME`, `MCP_USERNAME`) no se pueden crear desde un espacio y reciben el mismo 409 genérico. Asignar a un usuario `isAssistant` un rol distinto de Agente responde 409, aquí y en la consola. |
+| Lectura de casos | `GET /tickets` (tickets.controller.ts:23), `/tickets/reminders` (:29), `/tickets/:id` (:34), `/tickets/by-code/:code` (nueva), `GET /attachments/:id` (attachments.controller.ts:27) | `casos.ver` |
+| Escritura de casos | `POST /tickets` (:39); notas `POST` y `DELETE` (:59, :68); temporizador start y stop (:76, :81); `POST /tickets/:id/attachments`; `DELETE /attachments/:id` (:38); `POST /ai/analyze` (ai.controller.ts:113) | `casos.editar`. Al crear, el estado RESOLVED exige además `casos.cerrar`, y `archived=true` exige `casos.archivar`. |
+| Actualizar un caso | `PATCH /tickets/:id` (:44) | `AnyPermission(casos.editar, casos.cerrar, casos.archivar)`, y luego `requiredTicketPermissions(before,dto)` junto a `planTicketUpdate` (ticket-update.ts:53). Entrar a RESOLVED o salir de él exige `casos.cerrar`, que puede venir con `customerReply` (el `cerrar_caso` del MCP). Cambiar `archived` exige `casos.archivar`; archivar sin otros cambios no pide nada más. Cualquier otro cambio exige `casos.editar`. |
+| Respuesta con IA | `POST /ai/reply/:ticketId` (:106) | `AnyPermission(casos.editar, casos.cerrar)` (Q3): quien solo cierra también redacta la respuesta al cliente |
+| Borrar un caso | `DELETE /tickets/:id` (:53) | `casos.archivar` (Q3) |
+| Escritura de catálogos | `POST`, `PATCH` y `DELETE` de companies, assignees y support-types (controladores :17/:22-23/:28-29); `POST` y `PATCH /modules` (catalog.controller.ts:22, :27) | `catalogos.editar` |
+| SLA y recordatorios | `PUT /sla` (catalog.controller.ts:38); `PUT /settings/reminders` (settings.controller.ts:25) | `config.sla` (para recordatorios, Q3) |
+| Configuración de IA | `GET /ai/config` (:79), `PUT /ai/config/:provider` (:85), `POST /ai/models` (:92), `POST /ai/test/:provider` (:99) | `config.ia`; el control de SSRF va en la fase 2 |
+| Logo | `PUT` y `DELETE /branding/logo` (:61, :69) | rol de sistema Administrador o superadmin (Q3) |
+| Importar | `POST /import` (transfer.controller.ts:37); `GET /import/template` (:53) | El POST pide `importar` y `casos.editar`, más `catalogos.editar` cuando `createMissing=1` y no es dryRun. Las filas que ya vienen RESOLVED exigen además `casos.cerrar`, y las archivadas `casos.archivar` (Q3). La plantilla pide `importar`. |
+| Exportar | `GET /export/xlsx` (:60), `/export/pdf` (:66) | `casos.ver` y `exportar` |
+| Tablero | `GET /dashboard` (dashboard.controller.ts:12, solo agregados); `/dashboard/export/xlsx` (:21); `/dashboard/export/pdf` (:33) | El GET pide `dashboard.ver`. El xlsx pide `dashboard.ver`, `exportar` y **`casos.ver`**, porque contiene todas las filas con descripción y autor (`dashboard.report.ts:42-49`). El PDF pide `dashboard.ver` y `exportar` (solo números). |
+| Auditoría del espacio | `GET /audit` (nueva) | rol de sistema Administrador (Q3) |
+| Consola | `/admin/spaces*`, `/admin/users*`, `/admin/audit`, `/admin/import*`, `/admin/export*`, `/admin/default-space` | `@Superadmin` |
+
+**Aplicación en 1D:**
+- Se aplican 1:1 los requisitos por ruta de la matriz. Las reglas por campo (RESOLVED o archivado al crear, `requiredTicketPermissions` en el PATCH y en las filas importadas, y `createMissing` en la importación) llegan en la fase 4. Las rutas que hoy son `@AdminOnly` pasan a permisos que solo tiene Administrador (`usuarios.gestionar`, `config.sla`, `config.ia`), y el logo queda reservado al rol de sistema Administrador o al superadmin; el resto, a permisos que tienen ambos roles.
+- Las reglas sobre el usuario objetivo y las implicaciones entran en 1D.
+- El texto del 403 sigue siendo "Solo un administrador puede hacer esto." para quien tiene un rol de sistema, también después de la fase 4, que solo agrega textos para los roles personalizados. `mcp/GUIA.md:14` y `e2e/tests/roles.spec.ts:23` lo citan.
+
+---
+
+## 5. Eventos de auditoría
+
+**Cómo se escriben:**
+- Las escrituras dentro de una transacción llaman a `AuditService.record(tx, …)`: la fila de auditoría se confirma o se deshace junto con el cambio.
+- Los caminos del login llaman a `recordDetached(…)`, que no se espera y sigue el mismo camino exista o no el usuario. Así se conserva la protección de tiempos de `DUMMY_HASH` (`auth.service.ts:21,63`).
+- **Logins fallidos de usuarios inexistentes:** el usuario intentado no se guarda en texto plano, solo su hash y su longitud. Un tope por minuto agrupa el exceso en una sola fila de resumen.
+- Los detalles nunca contienen contraseñas, claves de IA, `keyHint` ni los bytes del logo.
+
+| Categoría | Acciones | Espacio |
+|---|---|---|
+| Autenticación | `auth.login_succeeded`; `auth.login_failed` {usuario intentado, motivo, ip}; `auth.username_locked` (una vez por bloqueo; `LoginFailures.fail`, `login-failures.ts:48`, que hoy devuelve `void`, pasa a devolver `'locked'` cuando aplica el bloqueo); `auth.address_blocked` (una vez por ventana; `address-failures.ts:53`); `auth.password_changed`; `auth.password_change_failed` | Global (NULL). Q4 decide si los fallos de un usuario existente se copian también en cada uno de sus espacios. |
+| Entradas a un espacio | `auth.space_entered` {viaSuperadmin}: al emitir un token ligado a un espacio y, para un superadmin con un token sin `sid`, cuando `JwtGuard` resuelve el espacio implícito (una vez por token, fase 2) | El espacio al que se entra |
+| Usuarios globales (consola) | `user.created`, `user.password_reset` (sin el valor), `user.deactivated`, `user.reactivated`, `superadmin.granted`, `superadmin.revoked` | Global. Un reseteo de contraseña hecho por el superadmin se copia además en cada espacio del usuario (fase 3). |
+| Usuarios y membresías del espacio | `users.created`, `users.updated` (campos cambiados; `password_reset` sin el valor), `users.create_conflict` (el 409 de "el usuario ya existe", fase 2), `memberships.added`, `.role_changed`, `.deactivated`, `.reactivated`, `.removed` (también desde la consola, con `asSuperadmin`; fase 2) | Espacio |
+| Roles | `roles.created`, `roles.updated` (diferencia de permisos), `roles.deleted` | Espacio |
+| Espacios | `space.created` (incluye la siembra de valores por defecto), `.suspended` y `.reactivated` (fase 2), `space.renamed`, `space.default_changed`, `.deleted` o `.purged` (fase 3), `space.import_started`, `.import_completed`, `.import_failed`, `space.exported` (con lo que incluyó el paquete) | Global, con una copia en el espacio mientras exista |
+| Catálogos | `catalog.company`, `catalog.assignee`, `catalog.supportType` y `catalog.module`, cada uno con `.created`, `.updated` (antes y después; renombrar una empresa registra también cuántos casos se reindexaron) y `.deleted` | Espacio |
+| Configuración | `config.sla.updated`, `config.reminders.updated`, `config.branding.logo_changed`, `config.branding.logo_removed` (solo versiones), `config.ai.updated` (proveedor, modelo, baseUrl, activo, clave puesta, quitada o sin cambio; la desactivación implícita del proveedor anterior) | Espacio |
+| Datos | `import.completed` {archivo, filas, creadas, rechazadas, duplicadas, nombres de catálogo creados} (solo importaciones reales, dentro de su transacción); `export.cases` {formato, filtros, cantidad}; `export.dashboard_report` {formato, período, archivados, cantidad} (después de generar el archivo) | Espacio |
+| Casos | `ticket.deleted` {código} (default de Q3: `DELETE /tickets/:id` se audita porque su TicketHistory se borra en cascada) | Espacio |
+| Sistema | `seed.superadmin_restored`, `seed.assistant_reset` (actor `system`) | Global |
+| Sin auditar | Respuestas 429, lecturas, importaciones en dryRun, la plantilla de importación, preferencias, `/ai/models`, `/ai/test` y SSE | – |
+
+---
+
+## 6. Migración
+
+### 6.1 Migración automática (de v1 a "Espacio 1")
+
+La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ticket_assignees`, que llegan en 1B a 1F. La fase 3 agrega `User.mustChangePassword` y la fase 6 agrega `SpaceStatus.IMPORTING`. Quien instala por su cuenta las recibe todas juntas en v2.0.0; los estados intermedios solo existen en bases de `develop`. Cada archivo corre como una transacción implícita (sin `CONCURRENTLY`) y ninguno crea roles ni GRANTs.
+
+1. **`*_spaces` (1B).**
+   - `CREATE TYPE "SpaceStatus"` y las tablas `Space` e `InstanceSetting`.
+   - Inserta Espacio 1 con `lastTicketNumber = NULL` (modo por id) e `InstanceSetting.defaultSpaceId = 1`, y luego hace `setval` del serial de Space.
+   - Para cada tabla de inquilino: `ADD COLUMN "spaceId" INTEGER NOT NULL DEFAULT 1` (solo metadatos en PG11+) y la FK RESTRICT a `Space`.
+   - `Ticket.number`: agrega la columna, `UPDATE … SET "number" = "id"`, NOT NULL e índice único.
+   - Hace DROP y ADD de las PKs de Setting, SlaPolicy, AiProviderConfig y UserPreference, y DROP y CREATE de los 4 únicos de catálogos (con NULLS NOT DISTINCT en módulos) y de los 6 índices de Ticket. Los nombres siguen la convención de Prisma (por ejemplo `Company_spaceId_sortKey_key`).
+   - Agrega las FKs compuestas si S2 pasó, o los triggers de restricción si falló.
+   - `Space.logoHash` se completa al arrancar (BrandingService), no en SQL.
+2. **`*_space_guc_defaults` (1C).** `ALTER COLUMN "spaceId" SET DEFAULT NULLIF(current_setting('app.space_id', true), '')::integer` en cada tabla de inquilino.
+3. **`*_roles_memberships` (1D).**
+   - Crea `Permission` (11 literales) y `SystemRole`, y renombra `"Role"` a `"LegacyRole"`.
+   - Crea `SpaceRole` y `Membership`, e inserta Administrador y Agente para el espacio 1.
+   - `INSERT INTO "Membership" SELECT u.id, 1, r.id … JOIN … ON r."systemKey"::text = u."role"::text`. Los dos lados se convierten a `text`, porque `"SystemRole" = text` no tiene operador y la migración fallaría con P3009. Incluye a los usuarios inactivos (membresía `active=false`) y al usuario del MCP.
+   - Agrega `User.isSuperadmin` e `User.isAssistant` (default false; el seed los fija desde el `.env`, porque la migración no lee variables). Elimina `User.role` y `LegacyRole`. Crea el trigger de roles de sistema.
+   - No sube `tokenVersion`: las sesiones abiertas siguen funcionando.
+4. **`*_audit_log` (1E).** La tabla, los índices, `audit_log_immutable()`, los triggers `BEFORE UPDATE OR DELETE FOR EACH ROW` y `BEFORE TRUNCATE FOR EACH STATEMENT` con `ENABLE ALWAYS`, y `audit_insert_global(...)` SECURITY DEFINER.
+5. **`*_row_level_security` (1F).** Las funciones, las políticas, el trigger de banderas de User y `app_user_other_spaces` (sección 3.5).
+
+**Código que corre al arrancar, después de las migraciones:**
+- **Entrypoint y `ensureDbRoles()`** (sección 3.6).
+- **`seedSuperadmin`** (el `seedAdmin` de la v1, `seed.service.ts:100-123`, con `WORKING_SUPERADMIN` en lugar de `WORKING_ADMIN`). Nunca da por hecho el id 1 y nunca tumba el arranque.
+  - **Instalación nueva** (sin usuarios; la migración `*_spaces` ya insertó Espacio 1 como espacio por defecto): crea `ADMIN_USERNAME` como superadmin y Administrador de Espacio 1 (Q1).
+  - **Ningún superadmin puede entrar** (siempre en la primera actualización, porque la migración no marca a nadie; después, si se perdió el acceso): hace lo mismo que el `seedAdmin` de la v1, según el estado de `ADMIN_USERNAME`:
+
+    | Estado de `ADMIN_USERNAME` | Qué hace el seed |
+    |---|---|
+    | No existe | Lo crea con `ADMIN_PASSWORD` como superadmin y Administrador del espacio por defecto |
+    | Es un Administrador activo, con contraseña, del espacio por defecto | Lo marca superadmin, sin cerrar sus sesiones |
+    | Otro estado (desactivado, agente o sin contraseña) y el espacio por defecto **todavía tiene** un Administrador activo | No lo toca: nunca reactiva una cuenta que un administrador cerró. Registra un aviso: la instalación sigue igual para el equipo, pero queda sin superadmin hasta que el operador ponga en `ADMIN_USERNAME` un Administrador activo y reinicie |
+    | Otro estado y **no queda** ningún Administrador activo | Como la v1 (`seed.service.ts:101-116`): lo marca superadmin y lo reactiva conservando su contraseña (si no tiene, toma `ADMIN_PASSWORD`), con su membresía del espacio por defecto activa como Administrador, y aplica `END_SESSIONS` |
+
+  - Cada vez que marca a alguien superadmin audita `seed.superadmin_restored`.
+  - `ADMIN_PASSWORD` solo hace falta para crear el usuario o darle una contraseña. Si falta en esos casos, registra un aviso y no toca nada, como la v1. Marcar superadmin a un Administrador activo con contraseña no la necesita.
+  - Solo adopta un usuario existente si ya es superadmin o si todas sus membresías son del espacio por defecto; en otro caso registra un error y no lo toca.
+  - La sección "Actualizar" del README lo explica.
+- **`seedAssistantUser`.**
+  - Adopta `MCP_USERNAME` solo si ya es `isAssistant` o si no tiene membresías fuera del espacio por defecto. En otro caso registra un error y no lo toca.
+  - Fija `isAssistant` y toma la contraseña del `.env`.
+  - En cada arranque fija en Agente su membresía del espacio por defecto: la crea si falta y, si alguien le cambió el rol, lo devuelve a Agente con `END_SESSIONS` y audita `seed.assistant_reset`, como hace la v1 (`seed.service.ts:70-93`). Nunca lo hace superadmin.
+  - Si no hay espacio por defecto, avisa y sigue.
+- **El mover de adjuntos** reubica los archivos planos en `UPLOAD_DIR/<defaultSpaceId>/`.
+- **`SpaceProvisioner`** recorre los espacios existentes con `withSpace` y completa las filas de SLA y, desde 1D, los roles de sistema que falten. Los 19 módulos de `seed.service.ts:12-32` se siembran en el espacio por defecto solo en el caso Instalación nueva del seed (sin usuarios al arrancar), como en la v1 (`seed.service.ts:65-67`); ningún otro arranque siembra módulos, y los espacios creados desde la consola siguen Q10. Tolera que no haya ningún espacio.
+
+**Invariantes** (`e2e/scripts/upgrade-invariants.sql` y `tests/upgrade/*.spec.ts`):
+- [ ] Hay exactamente un Space activo, `espacio-1`. Es el espacio por defecto, está en modo por id, y no hay `spaceId` NULL en ninguna tabla.
+- [ ] Los conteos por tabla no cambian.
+- [ ] `number = id`, así que los códigos SOP son idénticos. El caso siguiente recibe `SOP-(último valor de la secuencia + 1)`.
+- [ ] Cada usuario tiene una Membership: ADMIN pasa a Administrador y AGENT a Agente. Los inactivos siguen inactivos.
+- [ ] Un admin del `.env` que en la v1 estaba desactivado o era agente sigue igual si queda otro Administrador activo (no hay superadmin y el log lo avisa). Si no queda ninguno, pasa a superadmin, activo, con su contraseña, como Administrador del espacio por defecto, con sus sesiones terminadas y la fila `seed.superadmin_restored`.
+- [ ] Sin `ADMIN_PASSWORD`, un admin del `.env` que era un ADMIN activo con contraseña igual pasa a superadmin.
+- [ ] El admin del `.env`, si era un ADMIN activo, es superadmin y entra directo, sin selector ni banner. El usuario del MCP es Agente.
+- [ ] Se conservan el SLA, los recordatorios, los módulos (con NULLS NOT DISTINCT), las preferencias, el logo (con `logoHash` completado) y la configuración de IA. La clave de IA se descifra con el mismo `APP_SECRET`.
+- [ ] Los adjuntos viejos se descargan con los mismos bytes.
+- [ ] RLS está habilitado y forzado, con políticas en cada tabla de inquilino y en User. Los triggers de AuditLog existen con `ENABLE ALWAYS`.
+- [ ] `_prisma_migrations` no tiene filas fallidas, y reiniciar no cambia nada.
+
+### 6.2 Importar otra instalación (fase 6)
+
+**Entradas (Q9).** La consola acepta dos entradas: un paquete de espacio v2 y el respaldo de una instalación v1 (`.dump` más `adjuntos/`), que el importador convierte por su cuenta. El importador lee el `.dump` (formato custom, `backup/backup.sh:27`) con `pg_restore --data-only --file=-` (la imagen del api agrega `postgresql17-client`; hoy solo instala openssl, `api/Dockerfile:27-31`) y convierte los bloques COPY de las tablas v1 en filas del espacio nuevo, sin restaurarlo en otra base: `support_app` no tiene CREATEDB y el proceso no tiene la URL del dueño (3.6).
+
+**El paquete de espacio** es un ZIP64 con:
+- `manifest.json`: versión del formato y de la app, última migración, espacio de origen, contador, conteos por tabla, sha256 por archivo y qué datos sensibles incluye.
+- `data/*.jsonl`, un archivo por tabla.
+- `attachments/<storedName>`.
+
+**Origen del paquete.** Lo genera un exportador v2, desde la consola o por CLI. Un origen v1 no necesita paquete: la consola importa su respaldo directamente. Restaurarlo en una pila desechable (`e2e/scripts/stack.mjs upgrade --dump …` o los pasos de Docker documentados), migrarlo a Espacio 1 al arrancar la v2 y exportarlo queda solo como procedimiento de respaldo.
+
+**Archivos grandes** (por encima de los 151 MB y 180 s de nginx): también desde la consola, con una subida por partes reanudable o eligiendo un archivo ya copiado a una carpeta del servidor. La CLI es una alternativa, no la única vía.
+
+**El importador:**
+- Crea el espacio en estado IMPORTING, invisible para sus miembros mientras dura la importación.
+- Inserta por lotes bajo `withSpace(nuevoId)`, una transacción por lote, y remapea cada id con tablas de viejo a nuevo, porque los ids SERIAL son globales.
+- Conserva `number` (los códigos SOP de origen) y deja el espacio en modo contador con el contador de origen.
+- **Usuarios.**
+  - Fuerza `isSuperadmin=false`, ignora `tokenVersion` y `active` del paquete, y crea membresías solo en el espacio nuevo.
+  - Marca `isAssistant` solo en el asistente que crea para el espacio nuevo, al que se mapea el usuario MCP de origen.
+  - Las colisiones de nombre de usuario se resuelven con un mapeo explícito en la vista previa, nunca por fusión automática.
+- **Contraseñas.** Por defecto, el paquete no las incluye, y las de un respaldo v1 se descartan: los usuarios importados quedan sin contraseña y con `mustChangePassword`. Incluirlas solo es posible en un paquete cifrado con frase de paso (Q9).
+- **Claves de IA.** Nunca se exportan: `apiKeyEnc` se excluye (y se descarta la de un respaldo v1), y el proveedor se importa inactivo, con aviso.
+- **Adjuntos.**
+  - El `storedName` se **regenera siempre** (UUID nuevo) y se mapea por id de adjunto.
+  - Del ZIP solo se extraen las entradas cuyo nombre coincide exactamente con uno esperado por el manifiesto: sin `..`, sin rutas absolutas y sin symlinks.
+  - Se verifica el sha256 y se escribe con la validación de `spaceUploadDir`.
+- No copia la auditoría de origen.
+- Audita el inicio, el fin y el fallo, con lo que se incluyó. Ante un fallo, purga el espacio nuevo y su carpeta; el estado IMPORTING le permite al trigger de SpaceRole aceptar el borrado.
+
+### 6.3 Respaldo, restauración y reversión
+
+- **No hay down-migrations.** Revertir es restaurar el respaldo previo a la actualización (base y adjuntos) y hacer `git checkout v1.0.0`. Lo creado después de actualizar se pierde.
+- **Antes de revertir, exportar el AuditLog** a CSV. El `DROP SCHEMA` del procedimiento lo borra.
+- **Si una migración falla**, Prisma reporta P3009 y el API no arranca. Quien administra la instalación restaura el respaldo, **no** corre `prisma migrate resolve` y reporta el problema con logs que no contengan datos de clientes.
+- **Una restauración afecta a toda la instancia**, a todos los espacios. Está **prohibido** restaurar un dump v1 sobre una instancia con más de un espacio: el arranque lo detecta (sección 3.8) y se niega a seguir. Como respaldo por espacio se recomienda el paquete de la fase 6.
+- **Día de la actualización.**
+  - `docker compose stop backup` antes del `up -d --build`, y volver a encenderlo cuando el api esté healthy. Si no, el respaldo al arrancar toma ACCESS SHARE y bloquea los ALTER de la migración.
+  - Además, `backup.sh` espera a `http://api:3000/api/health` antes de su primer respaldo.
+  - Las copias planas de `backups/adjuntos/` pasan a `adjuntos/1/` con hardlinks (`cp -l`, en el mismo sistema de archivos), sin duplicar disco y sin romper la reversión.
+- En la fase 0, el dueño etiqueta el `main` actual como `v1.0.0`, el ancla de reversión (Q14).
+
+### 6.4 Prueba contra una copia de una base real
+
+- **CI.** Desde la fase 0, la suite e2e `upgrade` restaura `e2e/fixtures/v1` (datos inventados, generados desde el tag v1.0.0) en cada PR y comprueba los invariantes. Una variante sintética grande mide la duración.
+- **Compuerta de publicación (solo local).**
+  1. Correr `e2e/scripts/stack.mjs upgrade --dump <copia> --uploads <dir> --app-secret-file <archivo>`. El archivo va fuera del repo; si alguien lo deja dentro, `.gitignore` lo excluye (fase 0). Sin él no se puede probar el descifrado de las claves de IA.
+  2. Correr el SQL de invariantes.
+  3. Comparar los códigos SOP antes y después.
+  4. Comparar el descifrado de la configuración de IA antes y después.
+  5. Medir la duración frente al healthcheck (`docker-compose.yml:66`: `start_period 120s` más 6×5 s).
+  6. Borrar la copia.
+- Sin trazas ni capturas de Playwright. Nada de la copia entra nunca al repo ni a los artefactos de CI.
+
+---
+
+## 7. Ramas y publicación
+
+**Flujo:**
+- `develop` es la rama de integración y todo PR de desarrollo apunta a ella. `main` solo recibe publicaciones y hotfixes; los hotfixes salen de `main`, se fusionan en `main` y luego en `develop`.
+- La CI corre en push y en PR de ambas ramas (`ci.yml:1-10`, que cambia en el mismo commit que este documento). `README.md:341` todavía dice solo "a `main`": la fase 0 lo cambia a "a `main` o a `develop`".
+- Checks obligatorios en ambas ramas, que el dueño configura en GitHub: api, web, mcp y e2e (main, fresh y upgrade).
+- Cada PR de fase actualiza en el mismo PR la documentación que toca (regla nueva; hoy `CONTRIBUTING.md:434-436` solo la exige para el MCP, en "Asistentes") y agrega una línea al `CHANGELOG.md` bajo "Sin publicar" (el archivo lo crea la fase 0).
+
+**Checklist de publicación de v2.0.0:**
+1. [ ] El HEAD de `develop` está en verde, con las suites fresh y upgrade.
+2. [ ] Tag anotado `v1.0.0` sobre el `main` anterior (hecho en la fase 0).
+3. [ ] La prueba con copia real de 6.4 pasa y su tiempo cabe en el healthcheck.
+4. [ ] La sección "Sin publicar" del CHANGELOG pasa a 2.0.0; `api/package.json` y `web/package.json` en 2.0.0; sección de actualización del README; capturas regeneradas.
+5. [ ] PR de `develop` a `main` con CI en verde y el OK del dueño, fusionado con **merge commit** (no squash, para que los merges de hotfix queden limpios).
+6. [ ] `git tag -a v2.0.0` sobre ese commit de `main`, push del tag y GitHub Release con la sección del CHANGELOG y las notas de actualización.
+7. [ ] Fusionar `main` de vuelta en `develop`.
+
+**Hotfixes:** salen de `main`, se etiquetan `v2.0.x` y se fusionan en `develop`.
+
+---
+
+## 8. Fases
+
+### Resumen
+
+| # | Fase | Depende de | Tamaño |
+|---|---|---|---|
+| 0 | Rama, CI, arnés de pruebas, spikes | – | M |
+| 1A | Roles de base de datos, entrypoint, permisos | 0 | M |
+| 1B | Space e InstanceSetting, `spaceId`, claves compuestas, numeración, códigos en el MCP | 1A | L |
+| 1C | Contexto del inquilino, extensión de Prisma, transacciones, rutas públicas y multipart | 1B | L |
+| 1D | Roles, membresías, permisos 1:1 y protección de cuentas globales | 1C | L |
+| 1E | AuditLog (escritura) | 1C (1D para el rol del actor) | M |
+| 1F | Row-Level Security, incluida User | 1C, 1D, 1E | M |
+| 2 | Sesión multiespacio, selector, filtro SSE, API mínima de espacios, SSRF, guarda del MCP v1 | 1F | L |
+| 3 | Consola de superadmin (ciclo de vida, usuarios globales, espacio por defecto, asistentes, AAD) | 2 | L |
+| 4 | Permisos por campo, roles personalizados, UI por permisos | 2 (3 para membresías) | L |
+| 5 | Visor de auditoría | 1E, 3 (en paralelo con 4) | S/M |
+| 6 | Paquete de exportación e importación de instalaciones | 3 | L |
+| 7 | MCP por espacio | 2, 3 (en paralelo con 4 a 6) | M |
+| 8 | Documentación, endurecimiento, publicación v2.0.0 | todas | M |
+
+### Por qué este orden
+
+El orden busca tres cosas: que la base quede aislada antes de que cambie algo visible, que todo lo que podría filtrar datos entre espacios llegue antes de que pueda existir un segundo espacio, y que las pruebas de actualización existan antes del primer cambio de esquema.
+
+1. **La numeración y los consumidores de códigos van en 1B.** El modo por id mantiene `id = number` mientras haya un solo espacio, así que un MCP v1 no puede tocar el caso equivocado. `findCase` y `GET /tickets/by-code/:code` llegan en el mismo PR. La guarda que rechaza al MCP v1 se activa en la fase 2, junto con el modo contador.
+2. **Los permisos por ruta van en 1D.** Quitar `User.role` obliga a reescribir `RolesGuard`. En la misma fase entra la protección de las cuentas globales (pendiente de aprobación del dueño, Q5): el superadmin y los usuarios de varios espacios no pueden ser editados desde un espacio. Los controles por campo y la interfaz de roles quedan en la fase 4.
+3. **La resolución del espacio en rutas públicas y en multipart va en 1C**, junto con la extensión. Sin ella, `/branding` falla en cuanto se activa el contexto obligatorio.
+4. **Todo lo que filtra datos en cuanto existe un segundo espacio cae en la fase 2 o antes:**
+   - el filtro y el cierre de SSE;
+   - los tokens por slug y `X-Space`;
+   - el logo por hash y las cachés por espacio;
+   - `GET /users` con `{id,name}` y `createdByName` en la lista;
+   - el control de SSRF de la IA (Q12);
+   - la guarda del MCP v1;
+   - el bloqueo de login por (usuario, IP);
+   - la detección de restauraciones equivocadas.
+5. **El arnés de actualización va en la fase 0**, para que el primer PR de migración se pruebe desde el día uno.
+6. **El visor de auditoría (5) y el MCP por espacio (7) son independientes** y pueden correr en paralelo con la fase 4.
+
+---
+
+### Fase 0: rama, CI, arnés de pruebas y spikes (M)
+
+**Objetivo.** Que `develop` sea la rama de integración, protegida por la CI, con el arnés de base de datos, el fixture de actualización y los spikes listos antes de cualquier cambio de esquema.
+
+**Alcance**
+
+- **CI y ramas**
+  - El dueño etiqueta el `main` actual como `v1.0.0` (tag anotado), antes de generar el fixture: lo necesitan la reversión y el fixture (Q14).
+  - Los cambios de `.github/workflows/ci.yml` (líneas 1-3, 8 y 10) y `CONTRIBUTING.md` ("Ramas y versiones") ya entran con este documento. Se edita `README.md:341` ("a `main` o a `develop`").
+  - Crear `CHANGELOG.md` con una sección "Sin publicar", donde cada fase agrega sus líneas.
+  - Agregar `workflow_dispatch`; sin `paths-ignore`.
+  - Agregar el servicio `postgres-test` (puerto 5433, base `support_test`) junto al servicio `postgres` (base `shadow`, ci.yml:30-44), que `migrate diff` borra.
+  - Job api: después de `npm test` (ci.yml:59), correr `npx prisma migrate deploy` y `npm run test:db`, con `DATABASE_URL` y `DIRECT_DATABASE_URL`.
+  - Job e2e (ci.yml:118-155): matriz `suite: [main, fresh, upgrade]`, `fail-fast: false`, `E2E_PROJECT=support-e2e-${suite}` y artefacto `playwright-report-${suite}` (`upload-artifact@v7` rechaza nombres duplicados).
+- **API**
+  - `api/package.json`: `"test:db": "jest --testRegex '.*\\.db-spec\\.ts$' --runInBand"`. `npm test` sigue sin necesitar base de datos.
+  - Primer `*.db-spec.ts`: las migraciones se aplican sobre una base vacía y sobre el fixture v1.
+  - Fijar `prisma` y `@prisma/client` en `~6.19.3`. Prisma 7 saca `directUrl` del esquema; se revisa después de la v2.
+- **E2E**
+  - **Fixture** `e2e/fixtures/v1/`: `soporte-v1.dump` (formato custom), `adjuntos/` y `fixture.json` (APP_SECRET de prueba, admin, conteos esperados). Lo genera `npm run fixture:v1` desde el tag `v1.0.0`, solo con datos inventados. Debe contener:
+    - casos con huecos en la numeración, con el último caso borrado;
+    - usuarios ADMIN, AGENT e inactivos, el usuario del MCP, y el admin del `.env` desactivado en una variante;
+    - entradas de catálogo inactivas, y submódulos con el mismo nombre bajo padres distintos;
+    - SLA y recordatorios modificados, preferencias, un logo y una configuración de IA cifrada;
+    - notas, historial, un temporizador en marcha, varios responsables y tipos, y adjuntos.
+  - **`e2e/scripts/stack.mjs`** gana tres comandos, además de `up`, `down` y `logs` (stack.mjs:208-211):
+    - `upgrade`, con los parámetros `--dump`, `--uploads` y `--app-secret-file`: restaura el dump, guarda un snapshot en `.upgrade-before.json`, copia los adjuntos con `chown node` y levanta `api` y `web`;
+    - `psql`;
+    - `backup-check`.
+
+    Los archivos `.stack.<p>.env` y `.auth-<p>` llevan sufijo por proyecto (stack.mjs:18, `support/env.ts:14`).
+  - `e2e/scripts/upgrade-invariants.sql`, versión v1: conteos y códigos sin cambio.
+  - `playwright.config.ts:13,32`: reemplazar `globalSetup` por un proyecto `setup` del que solo depende `chromium`, y agregar los proyectos `fresh` y `upgrade`.
+  - `.gitignore`: `e2e/.stack.*.env`, `e2e/.auth-*/`, `e2e/.upgrade-*.json`, `e2e/.backup-check/` y el archivo del `--app-secret-file`. `.gitattributes`: `e2e/fixtures/** -text` y `*.sql text eol=lf`.
+- **Spikes** (rama desechable; los resultados van en las descripciones de los PRs de 1A a 1C, con un go/no-go):
+  - **S1.** La extensión, `tenantTransaction` y la redirección a `store.tx` en Prisma 6.19 (prisma#20678). Comprobar que una llamada con el cliente inyectado dentro de la transacción ve las escrituras aún sin commit, y que los creates anidados toman `spaceId` del default del GUC.
+  - **S2.** FKs compuestas con `spaceId` solapado: si `prisma validate` pasa, si los tipos Unchecked siguen funcionando, si `migrate diff` queda limpio y qué pasa con `Ticket.moduleId` y `SystemModule.parentId` (SetNull). La alternativa son triggers de restricción generados.
+  - **S3.** El texto exacto de `dbgenerated` que mantiene limpio `migrate diff --exit-code` (ci.yml:62-68).
+  - **S4.** El costo de ida y vuelta de `[set_config, query]` y el tamaño del pool (`connection_limit`, `pool_timeout`).
+  - **S5.** El contexto ALS en las 4 rutas multipart (multer), con y sin el `SpaceContextInterceptor`.
+  - **S6.** `migrate deploy` con `directUrl` y la variable ausente (P1012); el cliente en tiempo de ejecución con `DIRECT_DATABASE_URL` igual a la URL de la app; y el entrypoint completo.
+- **Documentación.** CONTRIBUTING: `test:db`, los proyectos de Playwright, la regeneración del fixture solo con datos inventados y la regla de no guardar nunca copias de bases reales.
+
+**Criterios de aceptación**
+- [ ] Un push a `develop` corre todos los jobs, y la matriz e2e de 3 suites queda en verde.
+- [ ] La suite `upgrade` restaura el fixture v1 sobre el `develop` actual y sus invariantes pasan.
+- [ ] `test:db` aplica todas las migraciones sobre `postgres-test`.
+- [ ] S1 a S6 tienen un resultado escrito y un go/no-go.
+- [ ] El tag `v1.0.0` existe y `CHANGELOG.md` tiene la sección "Sin publicar".
+
+**Riesgos.**
+- El fixture puede desviarse de la v1: se regenera desde el tag con un script.
+- La CI tarda más: los jobs de la matriz corren en paralelo.
+- S2 puede fallar: se usan triggers de restricción en 1B, no se deja para después.
+
+---
+
+### Fase 1: base, sin cambios visibles
+
+Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos entregan el esquema v2, el aislamiento, el modelo de permisos y la auditoría. Las URLs, pantallas, mensajes y el MCP se comportan como en la v1, salvo la excepción de seguridad, pendiente de aprobación del dueño (Q5), que se indica al final de la fase.
+
+#### 1A: roles de base de datos, entrypoint y permisos (M)
+
+- **Base de datos.** `schema.prisma:6` agrega `directUrl = env("DIRECT_DATABASE_URL")`. No hay migración.
+- **Arranque.**
+  - `api/docker-entrypoint.sh` y `api/src/db-roles.ts` (`ensureDbRoles`), según la sección 3.6.
+  - `api/Dockerfile:47` pasa a usar el entrypoint.
+  - El modo de desarrollo corre `db-roles` antes de arrancar (`devdb/start.mjs` y el script `prestart:dev`).
+- **Infraestructura.**
+  - `docker-compose.yml:29` reemplaza `DATABASE_URL` por `DIRECT_DATABASE_URL=postgresql://support:${POSTGRES_PASSWORD}@db…` y agrega `APP_DB_PASSWORD: ${APP_DB_PASSWORD:-}` (Q15). El entrypoint arma `DATABASE_URL`.
+  - `api/.env.example:5`, `devdb/start.mjs`, `ci.yml` y `e2e/scripts/stack.mjs` reciben las dos URLs, así el desarrollo también corre bajo RLS.
+  - `backup/backup.sh:27` ya usa `--no-owner`; se agrega `--no-privileges`, porque el arranque vuelve a conceder los permisos.
+- **API**
+  - `health.service.ts`: aviso si `rolsuper` o `rolbypassrls`.
+  - `prisma-exception.filter.ts:48`: `@Catch` también captura `PrismaClientUnknownRequestError`, y en P2010 (SQL crudo) se lee el SQLSTATE. El código 42501 se responde como un 404 y se registra como error.
+- **Pruebas** (db-spec):
+  - `ensureDbRoles` es idempotente en dos arranques seguidos.
+  - Después de `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` más `pg_restore`, `support_app` lee y escribe (USAGE).
+  - `has_table_privilege` confirma que no hay TRUNCATE, REFERENCES ni TRIGGER.
+  - `current_user` no es superusuario.
+  - Un 42501 real (sobre `_prisma_migrations`) responde 404.
+  - El entrypoint funciona con y sin `DIRECT_DATABASE_URL`.
+  - Todas las pruebas e2e existentes pasan.
+- **Documentación.** README:
+  - "Pasar a Docker": `--disable-triggers` necesita un superusuario.
+  - Configuración del pool.
+  - Restaurar: un paso de verificación (el API queda healthy y el log muestra los permisos aplicados).
+  - Variables `DIRECT_DATABASE_URL` y `APP_DB_PASSWORD`.
+
+**Criterios de aceptación**
+- [ ] En la pila e2e, el API reporta `current_user=support_app, rolsuper=false`, y el proceso Node no tiene la URL del dueño en su entorno.
+- [ ] Reiniciar es idempotente, y una restauración con `DROP SCHEMA` vuelve a arrancar sin pasos manuales.
+- [ ] Todas las pruebas e2e y la suite upgrade están en verde.
+
+**Riesgos.**
+- Un despliegue propio que solo define `DATABASE_URL` con el dueño sigue funcionando, pero sin RLS efectivo. Health lo avisa, el README lo explica y desde la fase 2 eso impide tener más de un espacio.
+- Los errores de GRANT al restaurar dumps viejos se evitan con `--no-privileges` más el re-grant del arranque.
+
+#### 1B: Space, `spaceId`, claves compuestas y numeración (L)
+
+**Objetivo.** Dejar el esquema en su forma v2, con un único espacio por defecto, generar los códigos desde `number` y hacer que el MCP resuelva códigos, todo sin cambios visibles.
+
+- **Base de datos.** Migración `*_spaces` (6.1, paso 1).
+- **API**
+  - `currentSpaceId()` es un stub que devuelve `InstanceSetting.defaultSpaceId`; 1C lo reemplaza.
+  - **Llamadas con claves compuestas:**
+    - `settings.service.ts:55,63`
+    - `branding.service.ts:53,66,72`
+    - `sla.service.ts:30-38` (upserts sobre `spaceId_priority`)
+    - `tickets.service.ts:246`
+    - `ai.service.ts:125,146,290`
+    - `preferences.service.ts:38` y `:60` (INSERT crudo con `spaceId` y `ON CONFLICT ("userId","spaceId","key")`)
+    - `named-catalog.ts:220`: hoy es un `findUnique` por la clave del nombre y pasa a `findFirst` (o a la única compuesta `spaceId_<clave>`); con él cambia la firma de `NamedTable.findUnique` (:101)
+    - `modules.service.ts:102-110`
+  - **Cachés por espacio:** `settings.service.ts:25` y `branding.service.ts:47`.
+  - **Numeración** (sección 3.9):
+    - `allocateTicketNumbers` con modo por id y modo contador.
+    - `tickets.service.ts:118` asigna el número dentro de la transacción del INSERT.
+    - `sheet-import.ts:164` usa `number = id` en modo por id, y en modo contador reserva el bloque en una transacción corta antes de la de `:403`.
+  - **`ticketCode(number)`** en `labels.ts:75`, con sus llamadores:
+    - `ticket-mappers.ts:60` (el DTO gana `number`)
+    - `pdf-export.ts:55`
+    - `xlsx-export.ts:55`
+    - `dashboard.report.ts:230` (con `number` en `reportSelect`, :42)
+    - `ai.service.ts:236`
+    - `export-cases.ts:24` no llama a `ticketCode`: usa `include`, así que `number` llega sin cambios.
+  - **Búsqueda y orden por `number`.** `ticket-filters.ts:169-170` busca por `{number}`. `ticketOrder` (:183-190), `dashboard.service.ts:86` y `tickets.service.ts:72` ordenan por `number`.
+  - **`GET /tickets/by-code/:code`**, declarada después de `reminders` (tickets.controller.ts:29) y antes de `:id` (:34).
+  - **`SpaceProvisioner.provision(spaceId)`** toma la siembra de SLA y módulos de `seed.service.ts:53-67`. Los 19 módulos se siembran en el espacio por defecto solo en el caso Instalación nueva del seed (sin usuarios al arrancar), como en la v1; ningún otro arranque siembra módulos, y los espacios creados desde la consola siguen Q10. Al arrancar, SpaceProvisioner completa además las filas de SLA y, desde 1D, los roles de sistema que falten en los espacios existentes, sin fijar el id 1.
+  - **Adjuntos.** `spaceUploadDir(spaceId)` con validación de nombre y contención (3.8). La usan `attachments.service.ts:37,62-72` y `tickets.service.ts:170`, con la ruta plana como respaldo. Un mover idempotente reubica los archivos al arrancar.
+  - **Logo.** `Space.logoHash` se completa al arrancar, y BrandingService resuelve el logo por hash.
+  - **Eventos.** `ChangeEvent.spaceId` se emite (`events.service.ts:6`; interceptor :38,50,57), pero todavía no se filtra.
+- **MCP**
+  - `server.mjs`: `caseId` sigue siendo un parser. Un `findCase()` nuevo llama a la ruta by-code y verifica que el código devuelto coincida. Se usa en:
+    - `ver_caso` (:770)
+    - `ver_adjuntos` (:789)
+    - `actualizar_caso` (:892, reutilizando el detalle en lugar del segundo GET)
+    - `agregar_observacion` (:923)
+    - `adjuntar_archivos` (:931, que resuelve el caso antes de leer los archivos)
+    - `cerrar_caso` (:944)
+  - Todas las peticiones envían el header `X-Soporte-Client: mcp/2`. Desde la fase 2, la guarda lo exige a los usuarios asistentes solo en los espacios en modo contador; con un solo espacio (modo por id), un MCP v1 sigue funcionando sin cambios.
+  - `test/fake-api.mjs`: un contador de números que se separa del id (:26,119,206,258).
+  - `test/contract.test.mjs:73-82`: normaliza los nombres de los parámetros de ruta; el DTO gana `number`.
+- **Respaldos** (`backup.sh:45,53`):
+  - Copia de forma recursiva a `adjuntos/<spaceId>/` y excluye `.incoming`.
+  - Las copias planas existentes se enlazan en `adjuntos/1/` con `cp -l` y se conservan para la reversión.
+  - Antes del primer respaldo de cada arranque, espera a que `api/health` responda.
+- **Pruebas**
+  - **Actualizar:**
+    - `tickets.service.spec.ts` (la guarda de índices de 629-727 debe entender los índices que empiezan por `spaceId`, más los códigos y `orderBy`)
+    - `ticket-filters.spec.ts:133-145`
+    - `dashboard.controller.spec.ts:241`
+    - `dashboard.report.spec.ts:360,382`
+    - los specs de xlsx, pdf, sheet-import e import-template
+    - `named-catalog.spec.ts:81`
+    - los specs de settings, branding, preferences e IA
+    - `attachments.controller.spec.ts` (`onDisk`)
+    - `labels.spec.ts`
+    - en el MCP: `tools.test.mjs`, `files.test.mjs` y `contract.test.mjs`
+  - **Nuevas:**
+    - la búsqueda por código produce `{number}`;
+    - en modo por id, altas concurrentes (web y MCP) durante una importación mantienen `number = id` (db-spec);
+    - en modo contador, la asignación concurrente da números únicos;
+    - un número no se reutiliza al borrar el último caso;
+    - se rechaza un `storedName` con `..` o con una ruta absoluta;
+    - los invariantes de actualización;
+    - `stack:backup-check` (sin duplicar disco).
+- **Documentación.** Las secciones de respaldo y restauración del README: carpetas por espacio y reubicación de las copias planas.
+
+**Criterios de aceptación**
+- [ ] La suite upgrade está en verde y todas las pruebas e2e existentes pasan sin cambios.
+- [ ] Las pruebas del MCP pasan con id y número distintos.
+- [ ] `q=SOP-00012` encuentra el `number` 12.
+- [ ] `migrate diff --exit-code` queda limpio.
+
+**Riesgos.**
+- La duración de la migración con candados ACCESS EXCLUSIVE sobre Ticket: se mide con el fixture sintético y se sube `start_period` si hace falta. El respaldo se detiene durante la actualización.
+- La reutilización de códigos: el contador sale de la secuencia, con un invariante que lo comprueba.
+- Un MCP v1 es seguro mientras el espacio numera por id. En modo contador lo frena la guarda de la fase 2.
+
+**Tamaño.** L: 14 modelos, unas 45 llamadas y unos 25 specs.
+
+#### 1C: contexto del inquilino, extensión de Prisma y transacciones (L)
+
+- **Base de datos.** Migración `*_space_guc_defaults`.
+- **API**
+  - `prisma.module.ts:9` provee `PrismaService` (raíz), `SpaceContext` (ALS) y `TenantPrisma`.
+  - **Middleware** en `app.setup.ts`, después de los parsers (3.1). `JwtGuard` llena el store con el espacio implícito (el espacio por defecto) y lo guarda en `req`.
+  - **`@Uploads()`** con `SpaceContextInterceptor` en las 4 rutas multipart.
+  - **Rutas públicas.** `/branding` y `/branding/logo` resuelven su espacio como dice la sección 3.1.
+  - **Helpers:** `withSpace`, `allSpaces`, `forUser`, `asConsole`, `currentSpaceId` y `tenantTransaction`, este último con redirección (3.2).
+  - **Conversiones:** las 9 transacciones, el SQL crudo y las firmas por parámetro de la sección 3.3.
+  - **`Promise.all` agrupados**, uno por `tenantTransaction`:
+    - `tickets.service.ts:68-89` y `:241-247`
+    - `import-template.ts:299-304`
+    - `pdf-export.ts:99-110`
+    - `sheet-import.ts:232-243`
+  - **Cliente acotado inyectado** en:
+    - `companies.service.ts:67`
+    - `assignees.service.ts:61`
+    - `support-types.service.ts:73`
+    - `transfer.service.ts:24`
+    - el servicio del tablero
+    - `common/exports.ts:43`
+    - `export-cases`
+    - los exportadores de xlsx y pdf
+  - `named-catalog.ts:98-139` recibe tipos explícitos `ScopedClient` y `ScopedTx`.
+  - `ai.service.ts:145`: el `updateMany` lleva también `where: {spaceId}` explícito.
+  - **Fuera de una petición:** el seed usa `withSpace(default)`, el mover lee con `allSpaces` y el heartbeat de SSE usa `withSpace`.
+- **Pruebas**
+  - `prisma-extension.spec`:
+    - inyección de filtros por operación;
+    - lanza un error sin contexto;
+    - dentro de `tenantTransaction`, una llamada con el cliente inyectado va por `tx`;
+    - el trabajo diferido después del commit falla;
+    - nunca anida `$transaction`.
+  - Un helper en `common/testing.ts` para correr specs dentro de un espacio; `app.module.spec.ts` (middleware).
+  - e2e de las 4 rutas multipart, que comprueba el `spaceId` correcto en la escritura (S5).
+  - `security-headers.spec.ts:98` sigue respondiendo 200 sin sesión.
+  - db-spec:
+    - los creates anidados toman `spaceId`;
+    - `set_config` es local y no se filtra por las conexiones del pool;
+    - el candado consultivo y la importación no se bloquean entre sí.
+  - Test o lint de las firmas: `PrismaService`, `PrismaClient` y `Prisma.TransactionClient` solo aparecen en los archivos permitidos.
+
+**Criterios de aceptación**
+- [ ] Las pruebas unitarias y e2e (2 workers) están en verde.
+- [ ] Una consulta de inquilino sin contexto lanza un error.
+- [ ] El pool no se agota durante la corrida e2e.
+- [ ] La pantalla de login carga la marca sin sesión.
+
+**Riesgos.**
+- Agotamiento del pool: se mide en S4, con `connection_limit` y lecturas agrupadas.
+- Pérdida del contexto ALS: el re-ingreso después de multer y el contexto explícito en los temporizadores.
+- Fricción de tipos: los tipos acotados de arriba.
+
+**Tamaño.** L: 124 llamadas a Prisma en 22 archivos, 9 transacciones, 5 sentencias SQL crudas y unos 30 specs cuyos mocks cambian.
+
+#### 1D: roles, membresías, permisos 1:1 y protección de cuentas globales (L)
+
+- **Base de datos.** Migración `*_roles_memberships` (6.1, paso 3, con el cast a `text`).
+- **API**
+  - **`AuthUser`** (`common/auth.ts:17-27`, la interfaz y `authUser()`) pasa a ser `{id, username, name, superadmin, space, role, spaceRole, permissions, viaSuperadmin}`.
+    - **Compatibilidad:** `role` queda como campo derivado (`systemKey`: `ADMIN`, `AGENT`, o `null` en un rol personalizado) en el login, en `/auth/me` y en `GET /users`, y se acepta como alias de entrada.
+    - El objeto completo viaja en `spaceRole {id,name,systemKey}`.
+  - **`JwtGuard`** carga el usuario, su membresía con el rol y el espacio en una sola consulta, bajo `forUser`. El espacio implícito es la única membresía usable del usuario. Si no tiene ninguna, responde 401, como ante una sesión terminada. Un superadmin sin membresía entra al espacio por defecto con todos los permisos y `viaSuperadmin`.
+  - **`PermissionsGuard`** reemplaza a `RolesGuard` (:95-106) y deniega por defecto. Los decoradores son `Public`, `NoSpace`, `Member`, `Permission`, `AnyPermission` y `Superadmin`.
+  - Se anotan las ~60 rutas según la sección 4, con las implicaciones entre permisos. El texto del 403 sigue siendo el de la v1.
+  - `session-token.ts`: se quita el claim `role`, y se siguen aceptando los tokens viejos que lo traen.
+  - `users/admins.ts:9`: `workingSpaceAdmin(spaceId)` y `WORKING_SUPERADMIN`.
+  - **`users.service.ts`**
+    - Lista a través de Membership con `removedAt` nulo (:64).
+    - El alta (:69) reserva el id con `nextval`, crea el User con `createMany` (sin RETURNING) y la Membership, todo en una `tenantTransaction`.
+    - Los cambios de rol y de estado actúan sobre la membresía (:81-118), bajo `pg_advisory_xact_lock(7310, spaceId)`. Desactivar o cambiar de rol sigue aplicando `END_SESSIONS`, como en la v1, hasta la fase 2.
+    - `roleOf` pasa a ser `membershipOf`.
+    - Asignar a un usuario `isAssistant` un rol distinto de Agente responde 409.
+    - Los DTOs aceptan `roleId` y el alias `role`.
+    - `GET /roles` de solo lectura (`@Member`).
+  - **Protección de cuentas globales** (sección 4; pendiente de aprobación del dueño, Q5):
+    - `PATCH /users/:id` responde 403 si intenta editar la contraseña, el nombre o el `active` global de un superadmin o de un usuario con membresías en otros espacios, o el rol o el estado de la membresía de un superadmin, salvo que quien actúa sea superadmin.
+    - Los nombres de usuario reservados del `.env` reciben el 409 genérico.
+    - Esta regla de Q5 deja de esperar a la fase 4.
+  - **Login** (`auth.service.ts:61-73`):
+    - Una sola consulta trae el usuario y sus membresías antes de bcrypt.
+    - `usable = user.active && passwordHash && (isSuperadmin || al menos una membresía usable)`.
+    - En cualquier otro caso responde el mismo 401, con el mismo trabajo de bcrypt (`DUMMY_HASH`, :21).
+    - `User.active` es un bloqueo global; "Desactivar" en un espacio actúa sobre la membresía.
+  - `GET /users` responde `{id,name}` a quien no tiene `usuarios.gestionar`. `pdf-export.ts:109` resuelve `createdBy` solo entre los miembros del espacio.
+  - **`seed.service.ts`**: `seedAdmin` (:100), que pasa a ser `seedSuperadmin`, y `seedAssistantUser` (:77) según la sección 6.1, con espacio por defecto, reglas de adopción y sin tumbar el arranque.
+  - `env-check.ts:69-77`: el comentario y el mensaje dicen "superadministrador".
+- **Web**
+  - `core/api.ts`: los tipos `Permission`, `AuthUser` con `permissions` y `spaceRole`, y `User.spaceRole` (la fila de la lista de usuarios, `User extends AuthUser`, api.ts:22).
+  - `core/auth.ts:41`: `isAdmin` pasa a ser `can(p)`.
+  - **Llamadas:**
+    - `settings.ts:105-118`: cada pestaña declara su permiso, así Administrador y Agente ven las mismas pestañas que hoy;
+    - `reminders-panel.ts:137`;
+    - `ticket-filters.ts:253`;
+    - `ticket-reply.ts:79,85`.
+  - `users-tab.ts` mantiene "Hacer agente/administrador", ahora asociado a los ids de los roles de sistema. Con un solo espacio, la fila del superadmin conserva la etiqueta de su rol en el espacio (Administrador, como hoy en `users-tab.ts:109` con `core/ui.ts:28-31`); "Superadmin" se muestra solo cuando hay más de un espacio. Quitarle las acciones para quien no es superadmin está pendiente de aprobación del dueño (Q5).
+- **Pruebas**
+  - Reescribir `common/auth.spec.ts`: la guarda, más la tabla completa del inventario.
+  - **Actualizar** los specs que dependen de `role` o de `RolesGuard`:
+    - API: `session-token.spec`, `users.controller.spec`, `auth/auth.controller.spec.ts:33-39,86-106,156,175,240,264,442-490` (el fake, el claim `role` del token y los `AuthUser`), `app.module.spec.ts:57-65` (orden de guardas con `PermissionsGuard`), `seed.service.spec:9-238`, `app.http.spec:39-51,142-191`, `env-check.spec` (por el texto del mensaje, no por `role`), `common/throttle.spec.ts:40-41,235`, `events/events.controller.spec.ts:55` y `preferences/preferences.controller.spec.ts:11-12`.
+    - Web: `core/auth`, `catalogs`, `reminders`, `unsaved-changes`, `layout/reminders-panel`, `layout/shell`, `settings/named-catalog-tab`, `settings`, `users-tab`, `tickets/ticket-filters`, `tickets/ticket-reply` y `tickets` (`*.spec.ts`).
+    - Una fábrica compartida de usuario de prueba con membresía y permisos (`common/testing.ts` y `web/src/app/testing`).
+  - **Nuevas:**
+    - un admin de espacio no puede resetear, renombrar, desactivar ni degradar al superadmin (unitaria y e2e; pendiente de aprobación del dueño, Q5);
+    - un usuario sin membresías usables recibe el 401 idéntico (amplía `auth.controller.spec.ts:118-130`);
+    - sin ningún superadmin que pueda entrar, el seed vuelve superadmin al admin del `.env` desactivado, conserva su contraseña y termina sus sesiones; con un superadmin que puede entrar, no toca nada; sin `ADMIN_PASSWORD`, solo avisa (las filas `seed.*` de auditoría llegan con 1E);
+    - el seed devuelve a Agente al asistente al que le cambiaron el rol; el API responde 409 a otro rol para un `isAssistant`;
+    - el seed rechaza adoptar a un usuario con membresías en otro espacio (db-spec con un segundo Space insertado a mano);
+    - la migración corre sobre el fixture v1;
+    - los invariantes de membresías.
+  - Las pruebas e2e `roles.spec`, `sessions.spec` y `login.spec`, junto con `e2e/support/api.ts`, pasan **sin cambios** gracias al campo `role` derivado. Su migración a la forma nueva va en la fase 4.
+- **Documentación.** README "Actualizar": qué hace el seed cuando ningún superadmin puede entrar.
+
+**Criterios de aceptación**
+- [ ] El test de inventario pasa y cada ruta tiene metadatos.
+- [ ] Todas las pruebas e2e existentes pasan sin cambios.
+- [ ] Un token emitido por la v1 sigue funcionando.
+- [ ] Después de actualizar, cada usuario v1 tiene el rol equivalente.
+- [ ] Un Administrador del espacio no puede tomar la cuenta del superadmin (pendiente de aprobación del dueño, Q5).
+
+**Riesgos.**
+- El choque de nombres entre el enum y el modelo: el modelo se llama SpaceRole y la migración usa el truco del renombre.
+- La invariante de "último administrador" pasa a ser por espacio.
+- Reactivar en la actualización al admin del `.env` que un administrador había cerrado: solo ocurre si no queda ningún Administrador activo, que es la regla de recuperación de la v1; termina sus sesiones, queda auditado (`seed.superadmin_restored`) y la sección "Actualizar" del README lo avisa. Si queda otro Administrador, la cuenta no se toca y la instalación queda sin superadmin hasta que el operador cambie `ADMIN_USERNAME`. Adoptar a un usuario de otro espacio: lo impiden las reglas de adopción y su db-spec.
+
+**Tamaño.** L: 6 archivos importan `Role` (5 de código y un spec), unas 60 rutas, el seed, users, unas 8 llamadas en la web y unos 30 specs.
+
+#### 1E: AuditLog, escritura (M)
+
+- **Base de datos.** Migración `*_audit_log` (6.1, paso 4). `ensureDbRoles` revoca UPDATE, DELETE y TRUNCATE sobre la tabla.
+- **API**
+  - `AuditModule`, con `AuditService.record(tx, …)` y `recordDetached(…)`. El actor sale del store de ALS. Los detalles se sanean.
+  - Las filas globales van por `audit_insert_global`.
+  - La extensión bloquea las actualizaciones y los borrados de AuditLog.
+  - **Atomicidad:** cada cambio y su fila de auditoría van en la misma `tenantTransaction`. Estos puntos hoy no están en una transacción:
+    - `settings.service.ts:63`. `PUT /settings/reminders`, que hoy hace dos escrituras separadas (`setStaleHours` y `setPromiseSoonDays`), pasa a una sola transacción;
+    - `branding.service.ts:66,72`;
+    - `modules.service.ts:71,81`;
+    - `named-catalog.ts:179,189,205`;
+    - `users.service.ts:74,106`;
+    - `tickets.service.ts:162` (`DELETE /tickets/:id`).
+  - Ya están en una transacción y solo suman su fila de auditoría a la misma `tenantTransaction`: `sla.service.ts:30` (hoy un `$transaction` en lote, que pasa a una transacción interactiva) y `ai.service.ts:124-152`.
+  - La importación audita dentro de su transacción. Las exportaciones auditan después de generar el archivo.
+  - **Logins fallidos** (sección 5): el resumen con hash para usuarios inexistentes y el tope por minuto.
+  - **Puntos de escritura:**
+    - auth: `auth.service.ts:61-73,85-98`, `login-failures.ts:48` y `address-failures.ts:53`;
+    - usuarios y membresías;
+    - catálogos, con `audit.entity` en las reglas de `named-catalog.ts`;
+    - configuración;
+    - datos: `transfer.controller.ts:60,66` y `dashboard.controller.ts:21,33`;
+    - `ticket.deleted`;
+    - los eventos del seed.
+- **Pruebas**
+  - db-spec:
+    - UPDATE, DELETE y TRUNCATE se rechazan para `support_app` **y** para el dueño;
+    - con `session_replication_role=replica` siguen bloqueados (`ENABLE ALWAYS`);
+    - `support_app` no puede insertar filas globales fuera de la función.
+  - Unitarias:
+    - una escritura que falla (por ejemplo, un 409) no deja fila de auditoría;
+    - las filas de IA no contienen la clave ni `keyHint`;
+    - un login fallido sigue el mismo camino y no se espera, exista o no el usuario; las copias por espacio de Q4 se escriben en segundo plano y no cambian el tiempo de respuesta;
+    - el usuario intentado inexistente no se guarda en texto plano;
+    - el tope por minuto genera la fila de resumen.
+
+**Criterios de aceptación**
+- [ ] Cada acción listada escribe su fila, más las copias por espacio que indica la sección 5, con su actor y su espacio.
+- [ ] Las pruebas de inmutabilidad pasan.
+- [ ] `PUT /settings/reminders` es atómico.
+
+**Riesgos.**
+- El volumen: el tope de logins fallidos, los 429 sin auditar y los índices por `(spaceId, createdAt)`. No hay retención en la v2.0.0 (Q17).
+- `pg_restore --clean` reemplaza la tabla, y un superusuario puede deshabilitar los triggers: ambos casos se documentan, y una cadena de hashes queda como posible mejora futura.
+
+**Tamaño.** M: unos 22 puntos de escritura.
+
+#### 1F: Row-Level Security (M)
+
+- **Base de datos.** Migración `*_row_level_security` (sección 3.5): las funciones `STABLE`, las políticas por comando, la RLS de User, las ramas extra de Membership y SpaceRole solo en SELECT, `app_user_other_spaces` y el trigger de banderas de User.
+- **API**
+  - Con las políticas, `allSpaces()` pasa a ser de solo lectura en la base, y `forUser` y `asConsole` (creados en 1C) habilitan sus ramas de RLS. El test de llamadores permitidos (3.5) pasa a ser obligatorio.
+  - Verificar que BrandingService siga sin usar `allSpaces`.
+- **Pruebas** (db-spec como `support_app`, generadas desde la lista de tablas):
+  - un control de catálogo: toda tabla con `spaceId`, y también User, tiene `relrowsecurity`, `relforcerowsecurity` y sus políticas;
+  - sin GUC se ven 0 filas y el INSERT falla;
+  - el espacio A no puede leer, actualizar ni borrar filas del espacio B;
+  - `WITH CHECK` rechaza un `spaceId` ajeno;
+  - bajo `allSpaces`, el INSERT, el UPDATE y el DELETE fallan en las tablas de espacio;
+  - bajo `forUser`, no se pueden modificar membresías ni roles de otros espacios;
+  - User: un `findMany` sin filtro solo devuelve al propio usuario, a los miembros del espacio y a los superadmins; un admin de espacio no puede hacer UPDATE de un superadmin (pendiente de aprobación del dueño, Q5) ni de un usuario de otros espacios; el alta sin RETURNING funciona;
+  - un `EXPLAIN` de la lista de casos bajo RLS muestra un Index Scan sobre `(spaceId, …)`;
+  - el mapeo de 42501 con una violación de RLS real;
+  - el alcance de SELECT e INSERT en AuditLog;
+  - los creates anidados y el SQL crudo del renombre de empresas respetan el espacio.
+
+**Criterios de aceptación**
+- [ ] Las suites e2e y upgrade están en verde con RLS activo.
+- [ ] El control de catálogo falla a propósito cuando una migración de prueba agrega una tabla sin proteger.
+- [ ] El `EXPLAIN` confirma el uso de índices.
+
+**Riesgos.**
+- Un contexto olvidado en un camino de producción ahora falla cerrado: lo cubren la cobertura de 1C y las pruebas e2e.
+- El rendimiento: funciones inlineables e índices por `spaceId`.
+
+**Tamaño.** M.
+
+#### Control de salida de la fase 1: "sin cambios visibles"
+
+- [ ] `login.spec`, `short-screens.spec` (paradas de Tab y enlaces exactos), `roles.spec`, `sessions.spec`, `accessibility.spec` y `responsive.spec` están en verde y sin cambios.
+- [ ] Las URLs y los textos no cambian. Las pruebas del MCP pasan sin cambios de configuración.
+- [ ] La suite `fresh` muestra que una instalación nueva crea Espacio 1, con el admin del `.env` como superadmin y miembro, y con los 19 módulos de la v1 (Q1, decidido).
+- [ ] **Excepción pendiente de aprobación del dueño (Q5):** otro administrador ya no puede cambiar la contraseña, el nombre, el estado ni el rol del superadmin. Es la única diferencia visible para un equipo único; si se aprueba, queda documentada en el CHANGELOG.
+
+---
+
+### Fase 2: sesión multiespacio, URL, selector y filtro SSE (L)
+
+**Objetivo.**
+- Un usuario puede pertenecer a varios espacios y trabajar en un espacio por pestaña.
+- Los espacios se crean mediante el API de superadmin.
+- Quien trabaja en una instalación de un solo espacio no nota ninguna diferencia: la web conserva las URLs de la v1 y el espacio viaja solo en el token. El prefijo `/o/<slug>` aparece desde el segundo espacio (Q2).
+
+**API**
+- **Token** (`session-token.ts`):
+  - El payload es `{sub, ver, sid|null}`; `verifiedPayload` acepta `sid` nulo o ausente.
+  - `tokenPayload(user, sid)`.
+  - `POST /auth/space` conserva el `exp` del token presentado.
+- **Resolución del espacio en `JwtGuard`:**
+  - Con `sid`, ese espacio.
+  - Sin `sid`, la única membresía usable del usuario; para un superadmin, solo si además se cumple la condición de entrada directa (exactamente un espacio no eliminado, del que es miembro; Q16). Así siguen funcionando los tokens v1. En otro caso responde 409 `SPACE_REQUIRED` ("Elige un espacio para continuar.").
+  - Un `X-Space` que no coincide con el token responde 409.
+  - `membershipStands` exige la membresía activa y no dada de baja, y el espacio ACTIVE. El superadmin pasa a cualquier espacio no eliminado, incluso suspendido.
+- **Login y sesión** (`auth.controller.ts`):
+  - `LoginDto.space?`. El login devuelve `{token, user, space|null, spaces?}`.
+  - **Reglas del login:**
+
+    | Quién | Membresías o espacios usables | Resultado |
+    |---|---|---|
+    | Miembro | 0 | El mismo 401 genérico, nunca un 403 distinguible |
+    | Miembro | 1 | Token ligado a ese espacio |
+    | Miembro | 2 o más | `sid=null` más la lista |
+    | Superadmin | 0 espacios | Token sin `sid` y selector con el estado vacío |
+    | Superadmin | Exactamente 1 espacio no eliminado (activo o suspendido), del que es miembro | Entra directo, sin selector ni banner |
+    | Superadmin | Cualquier otro caso (2 o más espacios, o no es miembro del único) | Selector |
+
+  - La misma condición de entrada directa del superadmin rige el shell y el banner (Q16).
+  - `GET /auth/spaces` (`@NoSpace`, bajo `forUser`).
+  - `POST /auth/space`: el mismo 404 para un slug desconocido y para falta de acceso.
+  - `GET /auth/me`: `{user, space, role, spaceRole, permissions, viaSuperadmin}`. Esta respuesta y la del login dicen además si hay más de un espacio, para que la web elija las URLs.
+  - `POST /auth/password` conserva `sid`.
+- **Auditoría de entradas.** `auth.space_entered {viaSuperadmin}` se registra:
+  - al emitir un token ligado a un espacio (login directo, `POST /auth/space`, cambio de contraseña);
+  - para un superadmin con un token sin `sid` (por ejemplo, uno de la v1), cuando `JwtGuard` resuelve el espacio implícito, una vez por token (`dedupeKey = userId:spaceId:iat`).
+- **SpacesModule mínimo** (`@Superadmin`):
+  - `GET` y `POST /admin/spaces`.
+    - Crear un espacio corre `SpaceProvisioner` (roles de sistema, SLA por defecto y módulos según Q10) y audita `space.created`.
+    - Bajo candado consultivo, pasa a modo contador los espacios que numeraban por id (3.9).
+    - Responde 409 si el API corre con RLS evadido.
+  - `PATCH /admin/spaces/:id {status}` suspende o reactiva el espacio, emite `spaceClosed` y audita `space.suspended` o `space.reactivated`.
+  - `PUT` y `DELETE /admin/spaces/:id/members/:userId {roleId}`: auditan `memberships.added`, `.role_changed` o `.removed`, con `asSuperadmin`. A un usuario `isAssistant` solo se le asigna Agente (409).
+  - Validación del formato del slug (inmutable según Q7).
+- **SSE**
+  - `events.service.ts`: sobre `{spaceId, event}`, con los subjects `membershipChanged`, `membershipEnded`, `rolesChanged` y `spaceClosed`.
+  - `events.controller.ts:50-82`:
+    - exige un espacio resuelto;
+    - captura ids y permisos al abrirse y filtra por espacio;
+    - envía los eventos de casos solo a quien tiene `casos.ver`;
+    - ante `rolesChanged` o `membershipChanged` del usuario, envía `{type:'session'}` y **cierra el flujo desde el servidor**; el cliente lo reabre y `JwtGuard` vuelve a evaluar;
+    - termina con `sessionsEnded`, `membershipEnded` o `spaceClosed`;
+    - el heartbeat revisa la membresía y el estado del espacio.
+  - `change-events.interceptor.ts:26` lee `spaceId` al entrar la petición. Las rutas del API no llevan prefijo de espacio, así que `nginx.conf:38` no cambia.
+- **Revocación.** Los cambios de membresía y de rol emiten eventos sin `END_SESSIONS`. `tokenVersion` solo sube por un cambio de contraseña, una desactivación global o la revocación de un superadmin.
+- **Marca** (`branding.controller.ts:33,44`):
+  - El `GET /branding` público devuelve la marca del espacio si hay exactamente un espacio activo; si hay más, sigue Q13.
+  - El binario del logo se sirve por hash.
+  - El nuevo `GET /branding/space` (`@Member`) da la marca dentro de un espacio.
+- **SSRF de la IA** (implementa el default de Q12 antes de que pueda existir un segundo espacio). Archivos: `ai/types.ts:34-36,85-127` y `ai.service.ts:159-162,288-310`.
+  - Resuelve el DNS y bloquea loopback, redes privadas (RFC 1918 y ULA), link-local (incluidos los metadatos de la nube), CGNAT y los nombres de servicio de compose.
+  - Se conecta a la IP ya validada y usa `redirect: 'manual'`.
+  - La lista opcional `AI_ALLOWED_HOSTS` del `.env` amplía lo permitido.
+  - Solo devuelve el extracto del cuerpo de los hosts permitidos.
+- **Guarda del MCP v1.** En un espacio en modo contador, toda petición a `/tickets/:id*` o `/attachments/*` de un usuario `isAssistant` sin `X-Soporte-Client: mcp/2` recibe un 409 que pide actualizar el servidor MCP.
+- **Cuentas globales.**
+  - El bloqueo por intentos fallidos (`login-failures.ts`) cuenta por (usuario, IP), con un umbral global por usuario más alto. Así no se puede bloquear al superadmin desde afuera.
+  - El 409 de "el usuario ya existe" se limita por actor y se audita (`users.create_conflict`).
+- **Autores.** La lista de casos agrega `createdByName`, para no depender de la lista de usuarios (`case-row.ts:82`, `tickets.ts:130`).
+- **Arranque.**
+  - No arranca si hay carpetas de espacios inexistentes en `UPLOAD_DIR` (3.8).
+  - No arranca si hay más de un espacio y la app corre como superusuario o con BYPASSRLS.
+
+**Web**
+- **Archivos nuevos:**
+  - `core/space.ts` (`SpaceSession`: `active`, `can(p)`, `slug`, `link(...)`, `enter`, `refresh`).
+  - `core/space-guards.ts` (`spaceGuard`, `permissionGuard`, `superadminGuard`, `homeRedirect`, `legacySpaceRedirect`).
+- **Rutas** (`app.routes.ts:7-34`):
+  - `o/:slug` con los hijos existentes, y `/espacios`.
+  - Mientras exista un solo espacio, la web conserva las URLs de la v1 sin prefijo (`/casos`, `/tablero`, `/dashboard`, `/configuracion`) y el espacio viaja solo en el token (Q2).
+  - Desde el segundo espacio, los enlaces usan `/o/<slug>/…`, y las URLs sin prefijo redirigen al espacio activo y conservan el query string (`?caso=`, `?olvidados=1`, `?promesa=due`).
+  - `''` pasa por `homeRedirect`.
+  - `?caso=` acepta el código (`SOP-00012`) y los enlaces nuevos lo usan; el id numérico se sigue aceptando.
+  - `app.config.ts:19`: `paramsInheritanceStrategy: 'always'`.
+- **Autenticación** (`core/auth.ts:11-147`):
+  - Token de identidad `st.token` y tokens por espacio `st.space.<slug>`.
+  - El interceptor elige el token y agrega `X-Space`.
+  - Ante un 401 con un token de espacio, vuelve a entrar una vez. Ante un 403 después de reingresar, va a `/espacios` con un toast. Ante un 409 `SPACE_REQUIRED`, reingresa en silencio.
+  - El listener de storage solo reacciona a sus propias claves. El logout limpia `st.space.*`, y un cambio de contraseña reingresa.
+  - El cambio de espacio recarga el documento completo, mediante un `OPEN_URL` inyectable.
+- **`layout/shell.ts`:**
+  - Los enlaces son relativos y calculados.
+  - **Con un solo espacio no eliminado** (Q16): un miembro no ve "Cambiar de espacio", ni el selector, ni el nombre del espacio. El superadmin que es miembro de ese espacio tampoco, y no ve el banner.
+  - **En cualquier otro caso:** "Cambiar de espacio" aparece para quien tiene más de una membresía o es superadmin. El banner "Estás en {{nombre}} como superadmin", con "Salir del espacio", aparece siempre que el superadmin está dentro de un espacio.
+  - Los enlaces a la consola ("Ir a la consola" en el banner y "Consola" en el menú de la cuenta) llegan con la fase 3, junto con su interfaz.
+- **`pages/spaces/space-selector.ts`:** la lista con el estado de cada espacio (un miembro no puede entrar a uno suspendido) y los estados vacíos "Todavía no hay espacios" (superadmin; el botón "Consola de superadmin" llega en la fase 3) y "Tu usuario no pertenece a ningún espacio…".
+- **Otros archivos:**
+  - `core/live.ts:7,91,96`: token por espacio, filtro por `spaceId`, reconexión al cerrarse el flujo y el evento `session`.
+  - `core/user-preference.ts:46-47`: la clave pasa a `st.<key>.<spaceId>.<userId>`.
+  - `core/branding.ts:33`: URL por hash y `/branding/space` dentro de un espacio.
+  - `reminders-panel.ts:143,149`: navegación con `link()`.
+  - `login.ts`: `returnUrl`.
+
+**MCP.** Sin cambios de código: un agente con una membresía recibe un token ligado. `contract.test.mjs:131-147` acepta el `space` opcional del login y los campos nuevos de la respuesta.
+
+**Pruebas**
+- **Specs del API:**
+  - `auth.controller`: 0, 1 y 2 o más membresías; superadmin con 0 espacios, con un solo espacio (miembro o no) y con 2 o más; el 401 idéntico; el parámetro `space`; un espacio suspendido; `exp` conservado.
+  - `session-token`.
+  - `events.controller`: cierre del flujo ante un cambio de rol.
+  - `change-events.interceptor`.
+  - `branding`.
+  - SSRF: un proveedor compatible con `http://127.0.0.1:3000`, `http://db:5432`, una IP link-local o una redirección hacia una red privada recibe 400.
+  - La guarda del MCP v1: 409 en modo contador, normal en modo por id.
+  - El bloqueo por (usuario, IP).
+  - La entrada del superadmin auditada por cada camino.
+  - La suspensión, la reactivación y los cambios de membresías desde `/admin/spaces` dejan su fila de auditoría; un rol distinto de Agente para un asistente recibe 409.
+  - La detección de una restauración equivocada.
+  - La negativa a crear un segundo espacio con RLS evadido.
+- **Specs web:** `auth`, `space`, `space-guards`, `live`, `app.routes`, `shell` (espacio único frente a varios), `user-preference` y `space-selector`.
+- **Helpers e2e:**
+  - `support/session.ts`;
+  - `api.ts` (`selectSpace`, `createSpace`, `addMember`);
+  - `fixtures.ts` (`newSpace()`, `pageAs(user, {space})`);
+  - el proyecto `setup` (creado en la fase 0) entra a `espacio-1`; en la suite `main` crea además un segundo espacio antes de cualquier test, así ningún resultado depende del orden.
+- **E2E existentes:** las comprobaciones de un solo espacio (`login.spec` llega a `/casos` sin selector ni banner; `short-screens` sin cambios, también para el superadmin; Q16) corren en las suites `fresh` y `upgrade`, que nunca crean un segundo espacio. En la suite `main`, que crea espacios, `login.spec` verifica la variante con prefijo `/o/<slug>/casos`, y `short-screens` suma una variante para usuarios con varias membresías.
+- **E2E nuevos:**
+  - `space-selector.spec`.
+  - `spaces-isolation.spec`, que recorre: listas, búsqueda, tablero, dashboard, exportaciones, plantilla de importación, catálogos, usuarios, preferencias, logo, SLA, IA y SSE.
+    - Los ids de otro espacio responden 404, adjuntos incluidos.
+    - Cada espacio nuevo empieza en `SOP-00001`.
+    - Dos pestañas en dos espacios no se cruzan.
+    - Altas concurrentes en modo contador dan números únicos.
+  - La verificación del banner.
+- **Accesibilidad y responsive:** `accessibility.spec` y `responsive.spec` cubren el selector y el banner.
+
+**Documentación.**
+- README:
+  - URLs con prefijo desde el segundo espacio y redirección de marcadores;
+  - `AI_ALLOWED_HOSTS`;
+  - el MCP v1 sigue funcionando sin cambios mientras haya un solo espacio; hay que actualizarlo antes de crear el segundo.
+- CONTRIBUTING: el espacio en la URL y la recarga completa al cambiar de espacio.
+
+**Criterios de aceptación**
+- [ ] En una instalación de un solo espacio, un miembro (y el superadmin que es miembro de ese espacio) llega a `/casos`, como en la v1, sin selector, sin nombre de espacio y sin banner. Con dos o más espacios se llega a `/o/<slug>/casos`, y las URLs sin prefijo redirigen al espacio activo.
+- [ ] Un token v1 sigue funcionando.
+- [ ] El spec de aislamiento con dos espacios está en verde, y el flujo SSE del espacio B no recibe nada del espacio A.
+- [ ] Un servidor MCP v1 recibe un error claro en un espacio en modo contador y nunca modifica otro caso.
+- [ ] `POST /ai/models` no llega a la red interna.
+
+**Riesgos.**
+- Pestañas que cruzan espacios: los tokens por slug y `X-Space`.
+- Singletons con datos viejos: la recarga completa.
+- Enumeración de slugs: el logo por hash.
+- Fricción en instalaciones de un solo espacio: no se admite ninguna. Las suites `fresh` y `upgrade`, que nunca crean un segundo espacio, corren `short-screens.spec` y `login.spec` y verifican que las URLs, los textos y las pantallas sean los de la v1.
+- Un MCP v1 en la máquina de un técnico: la guarda del servidor y las notas de actualización.
+
+**Tamaño.** L: unos 16 archivos del API, unos 20 de la web, unos 25 specs y los helpers e2e.
+
+---
+
+### Fase 3: consola de superadmin (L)
+
+**Objetivo.** El ciclo de vida completo de los espacios y la administración global de usuarios desde la interfaz.
+
+**Base de datos.** Migración `*_must_change_password` (`User.mustChangePassword`).
+
+**API** (`@Superadmin`; las escrituras globales van bajo `asConsole`)
+- Renombrar un espacio: cambia el nombre (audita `space.renamed`); el slug sigue Q7.
+- **Espacio por defecto:** `PUT /admin/default-space` (audita `space.default_changed`). El espacio por defecto no se puede eliminar (409) hasta designar otro.
+- **Eliminar un espacio** (Q6):
+  1. Marca `deletedAt`: el espacio desaparece y se emite `spaceClosed`.
+  2. Purga por tabla en lotes, bajo `withSpace(id)`, en un orden explícito: hijos de casos, casos, catálogos, Membership, SpaceRole (el trigger lo permite porque `deletedAt` está marcado), Setting, SLA, IA y preferencias. La purga se reanuda al arrancar si se interrumpe.
+  3. Borra el `Space` con el cliente raíz y luego `UPLOAD_DIR/<id>`.
+  4. Invalida las cachés y audita la acción. AuditLog no se toca.
+- **Usuarios globales:** listar, crear, fijar contraseña, desactivar globalmente (`END_SESSIONS`) y gestionar membresías entre espacios.
+  - Cuando el superadmin fija una contraseña, se marca `mustChangePassword`, se aplica `END_SESSIONS` y el evento se copia en cada espacio del usuario.
+  - Con `mustChangePassword`, el login entrega un token restringido a `/auth/me` y `/auth/password`.
+- Otorgar o revocar superadmin, bajo un candado de último superadmin (7311).
+- **Un usuario asistente por espacio:**
+  - `isAssistant`, con el rol fijo en Agente (el API responde 409 a cualquier otro rol, desde el espacio y desde la consola) y como máximo una membresía.
+  - Una contraseña aleatoria que se muestra una sola vez.
+  - Un `soporte-<slug>.env` descargable (`MCP_USERNAME`, `MCP_PASSWORD`, `MCP_SPACE`).
+- El superadmin queda exento de la regla de "mantener un Administrador".
+- **Cifrado** (`common/crypto.ts`): AES-GCM con AAD `ai-key:<spaceId>:<provider>` y formato `v2.`. La lectura vuelve a los valores v1 sin AAD, y un job idempotente los vuelve a cifrar.
+- El logo de instancia (`InstanceSetting`), si Q13 lo pide.
+
+**Web.** `pages/console/*` con `superadminGuard` y layout propio, sin el shell de espacio:
+- **Espacios:**
+  - crear, con vista previa del slug;
+  - renombrar;
+  - marcar como predeterminado;
+  - suspender o reactivar;
+  - eliminar, con confirmación escribiendo el nombre;
+  - entrar.
+- **Usuarios:**
+  - lista de usuarios globales;
+  - editor de membresías;
+  - interruptor de superadmin;
+  - "Restablecer contraseña", que explica que el usuario deberá cambiarla.
+- **Asistentes MCP por espacio.**
+- Auditoría e Importar quedan ocultos hasta las fases 5 y 6.
+- **Acceso a la consola** (Q16):
+  - el selector siempre muestra al superadmin el botón "Consola de superadmin"; con cero espacios, el estado vacío "Todavía no hay espacios" lleva a ese botón;
+  - el banner de superadmin suma "Ir a la consola";
+  - el menú de la cuenta del superadmin suma "Consola", la vía cuando entra directo a su único espacio.
+
+**Pruebas**
+- **Specs del API:**
+  - purga con los roles de sistema presentes (db-spec);
+  - purga interrumpida y reanudada;
+  - eliminar el espacio por defecto da 409;
+  - designar el espacio 2 como predeterminado, eliminar Espacio 1 y reiniciar: el API arranca, el seed usa el espacio 2 y no siembra módulos;
+  - un reset hecho por el superadmin deja `mustChangePassword`, las copias de auditoría y las sesiones terminadas;
+  - último superadmin;
+  - restricciones del asistente;
+  - AAD: una clave copiada a otro espacio no se descifra, y los valores v1 se descifran y se vuelven a cifrar.
+- **E2E `superadmin-console.spec`:**
+  - crear un espacio;
+  - un slug duplicado recibe un 409 en español;
+  - asignar un miembro;
+  - suspender cierra las sesiones y el flujo SSE;
+  - reactivar;
+  - eliminar conserva las filas de auditoría;
+  - un admin de espacio recibe 403 o 404 en las rutas de la consola;
+  - el superadmin llega a la consola desde el selector (también con cero espacios), desde el banner y desde el menú de su cuenta.
+- **Accesibilidad y responsive:** `accessibility.spec` y `responsive.spec` cubren la consola.
+
+**Documentación.** Sección del README "Espacios y superadmin".
+
+**Criterios de aceptación**
+- [ ] Los flujos listados pasan de punta a punta y cada acción deja su fila de auditoría.
+- [ ] Ninguna eliminación ni reinicio deja el API en un bucle de reinicios.
+
+**Riesgos.**
+- El orden de las FKs RESTRICT en la purga: orden explícito y una db-spec.
+- Borrados accidentales: confirmación escrita, auditoría y respaldos.
+- Fuga de las contraseñas de asistentes: se muestran una sola vez y quedan en un archivo env.
+
+**Tamaño.** L.
+
+---
+
+### Fase 4: permisos por campo, roles personalizados y UI por permisos (L)
+
+**Objetivo.** Roles personalizados por espacio, aplicados campo por campo en el API y reflejados en la interfaz.
+
+**API**
+- **Roles.** `RolesController` y `RolesService`: `GET`, `POST`, `PATCH` y `DELETE /roles` (`usuarios.gestionar`).
+  - Un permiso desconocido recibe 400, y un conjunto que no cumple las implicaciones también.
+  - Los roles de sistema se rechazan (trigger y 409).
+  - Borrar un rol que sigue asignado da 409.
+  - Emite `rolesChanged` y audita.
+- **`requiredTicketPermissions`** se aplica en `tickets.service.ts:105` (alta), en `:147` (actualización) y en la importación de hojas, para filas que ya vienen RESOLVED o archivadas (Q3).
+- **Importación.** En `transfer.controller.ts:48`, `createMissing` exige `catalogos.editar`.
+- **Usuarios:**
+  - cualquier rol del espacio, salvo para un usuario `isAssistant`, que solo puede ser Agente (409, 1D);
+  - `DELETE /users/:id/membership`, como baja lógica con `removedAt` (audita `memberships.removed`);
+  - se retira el alias de entrada `role` (el campo derivado de salida se mantiene).
+- **Textos:**
+  - El 403 conserva "Solo un administrador puede hacer esto." para quien tiene un rol de sistema. Para un rol personalizado pasa a "No tienes permiso para hacer esto en este espacio." cuando hay más de un espacio, y a "No tienes permiso para hacer esto." cuando hay uno solo.
+  - `AiError` (`ai.service.ts:273,276`) conserva "Un administrador debe…" para quien tiene un rol de sistema, y pasa a "Alguien con permiso de configuración de IA debe…" para un rol personalizado.
+- Se resuelven los defaults de Q3.
+
+**Web**
+- `testing/space.ts`: `provideActiveSpace()`, con todos los permisos por defecto.
+- **`can()` en estos puntos:**
+  - `tickets.html:7,11,18,23,372,405`, `tickets.ts:364`;
+  - `new-ticket.ts:69,103`, `ai-draft.ts:134,142`, `import-dialog.ts:235`;
+  - `ticket-panel.ts:122-338`: modo de solo lectura, y `canEdit` para notas, adjuntos, tiempos y respuesta;
+  - `board.ts:93,106,233` (`cdkDropListEnterPredicate`, `cdkDragDisabled`);
+  - `dashboard.ts:146`;
+  - `case-selects.ts:37` (`addTag`) y `:89` (`app-status-select`, con una entrada nueva `canClose`);
+  - `catalogs.ts:91` (`companyCreator`);
+  - `settings.ts:105-118`, incluidas las pestañas de catálogos;
+  - `reminders-panel.ts:137,143,149`;
+  - `ticket-filters.ts:163,253`;
+  - los enlaces del shell y la campana de Avisos.
+- `ui.ts:28,34`: `ROLE_LABEL` y `ROLE_OPTIONS` dejan su lugar a los roles del espacio; se agregan `PERMISSION_LABEL` y `PERMISSION_GROUPS` en español.
+- `permissionGuard` en las rutas de casos, tablero y dashboard.
+- Pestaña nueva `pages/settings/roles-tab.ts`. Al elegir un permiso de escritura marca `casos.ver` sola y lo explica.
+- `users-tab.ts`: el select de rol lista los roles del espacio y aplica las reglas sobre cuentas globales. "Quitar del espacio", y cualquier texto sobre espacios, solo aparece cuando hay más de un espacio; con uno solo, la fila conserva las acciones de la v1 (Desactivar y Activar, `users-tab.ts:151-152`).
+
+**MCP.** `mcp/GUIA.md:11-15` pasa a una regla genérica: "si el sistema dice que no tienes permiso o que el espacio está suspendido, dilo y no reintentes". La prueba de contrato verifica que Agente incluye `casos.ver`, `casos.editar`, `casos.cerrar`, `casos.archivar` y `catalogos.editar`.
+
+**Pruebas**
+- `roles.controller.spec`, incluidas las implicaciones.
+- Un spec de `ticket-update` para cerrar, reabrir, solo archivar, archivar con ediciones, cerrar con `customerReply`, y crear un caso RESOLVED o archivado.
+- Los specs de transfer.
+- Los specs web del mapa de arriba.
+- **E2E:** `roles-permissions.spec` reemplaza a `roles.spec`, y `e2e/support/api.ts` (`Role`, `Session`, `User`) migra a la forma nueva.
+
+**Criterios de aceptación**
+- [ ] Un rol que solo tiene `casos.ver` ve los casos en modo de solo lectura, sin "Nuevo caso", "Importar", "Exportar" ni "Archivar", y el API responde 403 a sus escrituras.
+- [ ] Un rol sin `casos.ver` no recibe datos de casos por ninguna ruta, el xlsx del tablero incluido.
+- [ ] Administrador y Agente se comportan exactamente como en la fase 1.
+
+**Riesgos.**
+- Specs que se rompen en cascada: el default de todos los permisos.
+- Evasión por la importación o por el alta: un solo `requiredTicketPermissions` compartido.
+
+**Tamaño.** L: unos 35 puntos de la web y unos 25 specs.
+
+---
+
+### Fase 5: visor de auditoría (S/M)
+
+**API.**
+- `GET /audit`, acotado al espacio (permiso según Q3), con filtros de rango de fechas, actor y acción, y paginación keyset sobre `id`.
+- `GET /admin/audit` (superadmin): todos los espacios más las filas globales, con filtro por espacio. Devuelve además el tamaño de la tabla (`pg_total_relation_size('"AuditLog"')`), y la sección Auditoría de la consola lo muestra (Q17).
+- No hay rutas que modifiquen: PATCH, PUT y DELETE responden 404.
+
+**Web.** Un `core/audit-table.ts` compartido (solo lectura, con las acciones en español), que usan `pages/settings/audit-tab.ts` y la sección Auditoría de la consola.
+
+**Pruebas.** e2e `audit.spec`:
+- los eventos aparecen (filtrados por `uid`);
+- un admin de espacio solo ve su espacio y el superadmin ve todo;
+- un agente recibe 403;
+- las rutas de edición y borrado responden 404, incluso al superadmin;
+- la sección Auditoría de la consola muestra el tamaño de la tabla.
+
+`accessibility.spec` y `responsive.spec` cubren la pestaña.
+
+**Criterios de aceptación**
+- [ ] Se cumple lo descrito en las pruebas.
+- [ ] En el visor no aparece ningún usuario intentado en texto plano ni ningún secreto.
+
+**Riesgos.**
+- Tablas grandes: la paginación.
+- Datos personales en los detalles: el saneamiento de 1E y Q17.
+
+---
+
+### Fase 6: paquete de exportación e importación de instalaciones (L)
+
+**API**
+- Módulos nuevos `src/spaces/export` y `src/spaces/import` (sección 6.2). Una migración agrega `SpaceStatus.IMPORTING` y reemplaza el trigger de roles de sistema para que acepte también ese estado.
+- Los archivos se escriben a disco en streaming. Las guardas contra zip-bombs se adaptan de `xlsx-size.ts`.
+- **Entradas (Q9):** el paquete de espacio v2 y el respaldo de una instalación v1 (`.dump` más `adjuntos/`), que el importador convierte por su cuenta. El importador lee el `.dump` con `pg_restore --data-only --file=-` (la imagen del api agrega `postgresql17-client`) y convierte los bloques COPY de las tablas v1 en filas del espacio nuevo, sin restaurarlo en otra base: `support_app` no tiene CREATEDB y el proceso no tiene la URL del dueño (6.2).
+- **Archivos grandes** (por encima de los 151 MB y 180 s de nginx; `web/nginx.conf`): también desde la consola, con una subida por partes reanudable o eligiendo un archivo ya copiado a una carpeta del servidor. La CLI `node dist/cli.js space:export|space:import` queda como alternativa.
+- La importación tiene una vista previa y luego la ejecución, y se audita.
+- El exportador audita `space.exported {incluye}`.
+- Por defecto el paquete excluye `passwordHash` y `apiKeyEnc`. Incluir contraseñas exige una frase de paso (Q9).
+- La pila desechable para un origen v1 se documenta solo como procedimiento de respaldo.
+
+**Web.** Secciones de la consola "Importar instalación" (subir por partes o elegir un archivo de la carpeta del servidor, paquete v2 o respaldo v1, vista previa, mapeo de usuarios, confirmar, resumen) y "Exportar espacio".
+
+**Pruebas.**
+- Unitarias del remapeo de ids.
+- db-spec de la lectura del respaldo v1: con `e2e/fixtures/v1/soporte-v1.dump`, `pg_restore --data-only --file=-` (cliente 17) entrega los bloques COPY de todas las tablas v1, y el importador los convierte con los conteos de `fixture.json`, sin crear ninguna base.
+- db-spec de ida y vuelta (exportar y luego importar): conteos, códigos, historial, autores y sha256 de los adjuntos.
+- e2e `space-import.spec` con las dos entradas: el fixture v1 (`soporte-v1.dump` más `adjuntos/`) tal cual, y un paquete v2 que genera el exportador (`node dist/cli.js space:export`) desde ese fixture ya migrado, regenerable con un script nuevo (`npm run fixture:package`).
+- Una subida por partes interrumpida se reanuda, y un archivo de la carpeta del servidor se importa sin pasar por nginx.
+- **Casos de seguridad:**
+  - un paquete con un usuario superadmin se importa como usuario normal;
+  - un `storedName` con `../2/<uuid>.pdf` o con `../../../proc/self/environ`, y una entrada symlink, se rechazan o se ignoran;
+  - zip-bomb rechazada;
+  - las claves de IA no están;
+  - las contraseñas no están, salvo en un paquete cifrado.
+- Limpieza después de un fallo a mitad de la importación, con los roles de sistema presentes.
+
+**Documentación.** README "Importar otra instalación como espacio".
+
+**Criterios de aceptación**
+- [ ] Importar desde la consola el fixture v1 y su paquete v2 crea, en cada caso, un espacio nuevo con los mismos conteos y los mismos códigos SOP, sin tocar `espacio-1`.
+- [ ] Un archivo por encima de los límites de nginx se importa desde la consola.
+- [ ] Ningún archivo del paquete se escribe fuera de `UPLOAD_DIR/<nuevoId>/`.
+- [ ] Ningún usuario importado tiene poderes globales.
+
+**Riesgos.**
+- Memoria y tiempo: streaming, transacciones por lote y el estado IMPORTING.
+- Colisiones de nombres de usuario: la vista previa obliga a mapearlas.
+- Importar el mismo paquete dos veces: el `storedName` siempre se regenera y el slug es único.
+
+**Tamaño.** L.
+
+---
+
+### Fase 7: MCP por espacio (M)
+
+**MCP** (`server.mjs`)
+- `:1`: encabezado.
+- `:47-50`: `SUPPORT_SPACE`, y `MCP_SPACE` leído desde `SUPPORT_ENV_FILE`.
+- `:56`: recuerda el espacio ligado.
+- `:68-85`: **ligado en el login.**
+  - Un token ya ligado se usa tal cual; si no coincide, falla con un mensaje claro.
+  - Un token sin ligar con un solo espacio ofrecido vuelve a hacer login con ese slug.
+  - Con varios espacios, falla con la lista de slugs y una pista sobre `SUPPORT_SPACE`.
+- `:106`: el nuevo login vuelve a ligar el mismo espacio. Un 403 se transmite tal cual y nunca se reintenta.
+- `:609`: versión 2.0.0 e instrucciones.
+- `:631`: `listar_catalogos.espacio`.
+
+**Pruebas y simulador.**
+- `fake-api.mjs` simula varios espacios: un mapa de tokens, datos por espacio, `request.space`, `dataOf`, `suspendSpace` y `removeMembership`.
+- Pruebas según el mapa del MCP. `connection.test.mjs:34-41` queda sin cambios, como guarda del espacio único implícito.
+
+**API.** Ningún cambio.
+
+**Documentación**
+- `mcp/GUIA.md`: trabajar solo dentro de un espacio; los códigos son únicos solo dentro de un espacio; nunca copiar datos entre espacios.
+- `skills/soporte-casos/SKILL.md`: se pueden conectar varios servidores `soporte-*`.
+- Sección MCP del README:
+  - una fila para `SUPPORT_SPACE`;
+  - un ejemplo con dos espacios (`soporte-acme`, `soporte-beta`) y un archivo env por espacio;
+  - la nota de que un MCP v1 sigue funcionando sin cambios con un solo espacio y deja de funcionar en espacios en modo contador, así que se actualiza antes de crear el segundo espacio.
+- `.env.example:31` y `CONTRIBUTING.md:432`.
+- e2e opcional `mcp-space.spec` (definir `MCP_PASSWORD` en `stack.mjs:75-76`).
+
+**Criterios de aceptación**
+- [ ] Una configuración existente funciona sin cambios.
+- [ ] Un usuario con varias membresías y sin `SUPPORT_SPACE` recibe el error con la lista de slugs.
+- [ ] Dos servidores corriendo a la vez quedan aislados.
+
+---
+
+### Fase 8: documentación, endurecimiento y publicación v2.0.0 (M)
+
+**README.** Cada fase ya actualizó lo suyo; aquí se revisa todo junto.
+
+| Sección del README | Cambio |
+|---|---|
+| Contenido y Características | Espacios, roles, auditoría |
+| Instalación | Primer arranque (Q1) |
+| Actualizar | Pasa a "Actualizar a la versión 2.0": respaldar primero; `docker compose stop backup`; `git fetch --tags && git checkout v2.0.0`; `up -d --build`; encender el respaldo cuando el api esté healthy; el primer arranque tarda más; qué cambia; si ningún superadmin puede entrar, `ADMIN_USERNAME` pasa a superadmin (se crea con `ADMIN_PASSWORD`, o se marca si es un Administrador activo; solo se reactiva, con su contraseña y sus sesiones terminadas, si no queda ningún Administrador activo); si queda sin superadmin, poner en `ADMIN_USERNAME` un Administrador activo y reiniciar; el MCP v1 sigue funcionando con un solo espacio y solo hace falta actualizarlo antes de crear el segundo; reversión a `v1.0.0` exportando antes la auditoría; qué hacer ante P3009; no restaurar un dump v1 sobre una instancia con varios espacios |
+| Pruebas (289-346) | Suites `fresh` y `upgrade`, `test:db`, CI en `develop` |
+| Accesibilidad (347-410) | Selector, banner y consola |
+| Cambios en la base de datos (411) | `spaceId`, RLS, control de catálogo |
+| Configuración (448-487) | Tabla de variables: `ADMIN_*` es el superadmin inicial; `MCP_*` es el Agente del espacio por defecto; `DIRECT_DATABASE_URL`, `APP_DB_PASSWORD`, `AI_ALLOWED_HOSTS` |
+| Personalizar (488-512) | Marca por espacio y de instancia (Q13) |
+| Respaldos y Restaurar (514-598) | Un dump cubre todos los espacios; adjuntos por espacio; la restauración afecta a toda la instancia; verificación con RLS; el paquete de espacio como respaldo por espacio |
+| Inteligencia artificial | Guía de estilo (Q11) y SSRF |
+| Asistentes de IA: MCP | Ver la fase 7 |
+| Usuarios y roles (993-1013) | Superadmin, membresías, roles de sistema y personalizados, permisos |
+| Arquitectura | Árbol con `spaces/`, `audit/` y el entrypoint |
+| Seguridad (1070) | Aislamiento, poderes del superadmin, auditoría inmutable y sus límites, límites conocidos (ids globales, nombres de usuario globales) |
+
+**Otros documentos.**
+- `.env.example:22-29`: el texto de ADMIN pasa a describir al superadmin inicial.
+- `mcp/GUIA.md:11-15`.
+- **CONTRIBUTING:**
+  - reglas del inquilino: toda tabla de espacio lleva `spaceId`, política RLS y control de catálogo;
+  - decoradores de permisos;
+  - reglas de `END_SESSIONS`;
+  - prohibición de `allSpaces` para escribir;
+  - `test:db`;
+  - convenciones e2e;
+  - checklist "Publicar una versión".
+
+**Archivos de la publicación.**
+- `CHANGELOG.md` (creado en la fase 0): la sección "Sin publicar" pasa a 2.0.0.
+- `api/package.json` y `web/package.json` en 2.0.0.
+- Capturas de `docs/img` regeneradas con datos inventados.
+- `start_period` de `docker-compose.yml:66` según la medición.
+
+**Compuerta de publicación.** La prueba con copia real (6.4) y el checklist de la sección 7.
+
+**Criterios de aceptación**
+- [ ] Pasan todas las compuertas de la sección 7, y el tag `v2.0.0` está publicado con su Release.
+
+---
+
+## 9. Preguntas para el dueño
+
+Cada pregunta abierta trae el default que asume el plan; el trabajo avanza con él y el default se puede cambiar después. Las marcadas "(decidido)" ya están resueltas y conservan su número para que las referencias sigan valiendo.
+
+1. **Instalaciones nuevas (decidido).** El primer arranque deja "Espacio 1" (lo inserta la migración `*_spaces`), con el admin del `.env` como superadmin y Administrador, y siembra en él los 19 módulos de la v1 (`seed.service.ts:12-32`), igual que la v1. Una instalación nueva de un solo equipo nunca ve selector, banner ni nombre de espacio; el superadmin solo tiene la entrada "Consola" en el menú de su cuenta (fase 3), y el usuario MCP del `.env` tiene membresía. Esto define la suite `fresh` y el texto de instalación.
+2. **URL con un solo espacio (decidido).** Mientras exista un solo espacio, la web conserva las URLs de la v1 sin prefijo (`/casos`, `/tablero`, `/dashboard`, `/configuracion`) y el espacio viaja solo en el token. El prefijo `/o/<slug>/…` se usa desde el segundo espacio, y entonces las URLs sin prefijo redirigen al espacio activo.
+3. **Acciones fuera de los 11 permisos.** La lista de 11 permisos es fija y no se agrega ningún permiso nuevo. Queda abierto cómo se reparten estas acciones; la matriz de la sección 4 usa los mismos valores.
+   - **Única excepción al reparto:** el logo y el visor de auditoría del espacio quedan reservados al rol de sistema Administrador (el logo, también al superadmin). Sigue el diseño acordado ("los administradores de cada espacio ven su auditoría") y el logo de la v1, que solo cambiaba un ADMIN. Un rol personalizado con los 11 permisos no los obtiene.
+   - Pregunta: ¿se mantiene esa excepción o se asignan a `usuarios.gestionar`, que Agente no tiene?
+   - **Default: se mantiene la excepción.**
+
+   | Acción | Default propuesto |
+   |---|---|
+   | Ajustes de recordatorios | `config.sla` |
+   | Logo del espacio | Rol de sistema Administrador y superadmin |
+   | `DELETE /tickets/:id` | `casos.archivar`, auditado (`ticket.deleted`), porque su TicketHistory se borra en cascada |
+   | Reabrir un caso resuelto | `casos.cerrar` |
+   | Respuesta con IA | `casos.editar` o `casos.cerrar` |
+   | Análisis con IA | `casos.editar` |
+   | "Crear empresa" desde el formulario del caso | `catalogos.editar` (Agente lo tiene) |
+   | Importar filas ya resueltas o archivadas | Las resueltas exigen `casos.cerrar` y las archivadas `casos.archivar`, como el alta |
+   | Visor de auditoría del espacio | Rol de sistema Administrador |
+   | xlsx del tablero | `dashboard.ver`, `exportar` y `casos.ver` |
+
+4. **Logins fallidos en la auditoría del espacio.**
+   - Pregunta: ¿se copia el login fallido de un usuario existente en cada espacio donde es miembro?
+   - **Default: sí.** Se escribe sin esperar y por el mismo camino que para usuarios inexistentes, que solo guardan un hash.
+   - Alternativa: solo filas globales.
+5. **Campos globales del usuario.**
+   - Un admin de espacio no edita la contraseña, el nombre ni el estado global de un usuario que es superadmin o que pertenece a otros espacios. **Default: solo el superadmin puede.** 1D lo implementa, pero queda pendiente de aprobación del dueño: es una diferencia visible para un equipo único, porque en la v1 otro administrador sí podía editar al admin del `.env` (`users.service.ts:81-118`). Si se aprueba, se documenta en el CHANGELOG. Si se rechaza, la política UPDATE de User (3.5) pierde la condición `NOT "isSuperadmin"`, y la regla de 1D y la de la matriz (sección 4) se limitan a los usuarios con membresías en otros espacios.
+   - ¿Puede un admin de espacio agregar un nombre de usuario que ya existe? **Default: no.** El 409, limitado por frecuencia y auditado, avisa que el nombre existe, y solo la consola puede vincular al usuario existente.
+6. **Eliminar un espacio.**
+   - Pregunta: ¿purgar de inmediato y sin vuelta atrás, o una baja lógica con `deletedAt` y un período de retención?
+   - **Default: purgar de inmediato**, con `deletedAt` como paso previo y purga reanudable. El espacio por defecto no se puede eliminar.
+   - ¿Se podan sus archivos en `backups/adjuntos`? Hoy nunca se podan, y el espacio también sigue en los dumps durante `BACKUP_KEEP_DAYS`. **Default: no se podan**, como hoy; el espacio sale de los dumps cuando vence `BACKUP_KEEP_DAYS`, y su carpeta `adjuntos/<spaceId>/` se puede borrar a mano.
+7. **Slugs.**
+   - Pregunta: ¿inmutables una vez creados, o renombrables con alias?
+   - **Default: inmutables**; `SUPPORT_SPACE` del MCP y los marcadores dependen de ellos.
+8. **Autenticación del MCP en cada espacio (decidido).** Cada espacio tiene su usuario asistente (`isAssistant`, rol Agente, con contraseña), que reutiliza los límites de login, las versiones de sesión y la auditoría. No hay tokens de API.
+9. **Importar instalaciones.**
+   - ¿Formato? **Default: la consola acepta las dos entradas**: el paquete de espacio v2 y el respaldo de una instalación v1 (`.dump` más `adjuntos/`), que el importador convierte por su cuenta (lee el `.dump` con `pg_restore --data-only`, sin restaurarlo en otra base; 6.2). La pila desechable queda solo como procedimiento de respaldo.
+   - ¿Contraseñas? **Default: el paquete no las incluye**; los usuarios importados quedan sin contraseña y con `mustChangePassword`. Opción: incluirlas solo en un paquete cifrado con frase de paso.
+   - ¿Colisiones de nombres de usuario? **Default: mapeo obligatorio en la vista previa.**
+   - ¿Archivos por encima de los 151 MB / 180 s de nginx? **Default: también desde la consola**, con una subida por partes reanudable o eligiendo en la consola un archivo ya copiado a una carpeta del servidor. La CLI queda como alternativa.
+   - ¿Puede un admin de espacio descargar el paquete de su espacio? **Default: solo el superadmin.**
+10. **Módulos de los espacios nuevos.**
+    - Opciones: sembrar los 19 módulos de `seed.service.ts:12-32`, que están pensados para ERP; empezar vacío; o usar una lista genérica corta.
+    - **Default: empezar vacío.** Solo aplica a los espacios creados desde la consola; el Espacio 1 de una instalación nueva siembra los 19 módulos, como la v1 (Q1).
+11. **Guía de estilo de respuestas** (`api/assets/estilo-respuestas*.md`, que leen `ai.service.ts:320-333` y `mcp/server.mjs:28`).
+    - **Default nuevo:** la guía `.local` (la del equipo anfitrión) solo se usa en el espacio por defecto; los demás espacios usan la guía general.
+    - Alternativa: una guía por espacio en Setting, con lo que `leer_guia` pasaría a llamar al API.
+12. **SSRF del proveedor de IA "compatible".**
+    - **Default, implementado en la fase 2:** bloquear redes privadas, loopback, link-local y los servicios de compose, salvo los hosts de `AI_ALLOWED_HOSTS`.
+    - Pregunta: ¿además, restringir ese proveedor al superadmin? **Default: no**; basta `config.ia` con el control de SSRF.
+13. **Logo de la pantalla de login con varios espacios.**
+    - Opciones: el ícono por defecto del producto, o un logo de instancia que gestiona el superadmin (`InstanceSetting`).
+    - **Default: el ícono por defecto.**
+14. **Mecánica de publicación.**
+    - (decidido) El dueño etiqueta el `main` actual como `v1.0.0` en la fase 0, porque lo necesitan la reversión y el fixture. `api` y `web` pasan a 2.0.0 con la publicación, igual que el tag.
+    - ¿La GitHub Release se crea sola al empujar el tag o a mano? **Default: a mano.**
+15. **Contraseña de `support_app`.**
+    - **Default nuevo:** una contraseña propia. `APP_DB_PASSWORD` es opcional; si está vacía, el entrypoint la deriva de `APP_SECRET` (HMAC). No hay variable nueva obligatoria y la actualización es transparente.
+    - Alternativa descartada: reutilizar `POSTGRES_PASSWORD`, porque ata el rol de la app al superusuario.
+16. **Superadmin después del login (decidido).** Una sola condición rige el login, el shell y el banner: hay exactamente un espacio no eliminado (activo o suspendido) y el superadmin es miembro de él.
+    - Si se cumple, entra directo: sin selector, sin "Cambiar de espacio" y sin banner, y abre la consola desde el menú de su cuenta. Así prevalece el espacio único implícito.
+    - En cualquier otro caso: selector después del login, siempre con el botón "Consola de superadmin"; con cero espacios, el estado vacío "Todavía no hay espacios" lleva a ese botón. El banner "Estás en <nombre> como superadmin" aparece siempre que está dentro de un espacio, sea miembro o no.
+    - El botón y los enlaces a la consola llegan con su interfaz, en la fase 3.
+17. **Retención y datos personales de AuditLog (decidido).** AuditLog es inmutable: nadie edita ni borra filas, ni la app, ni el superadmin, ni una tarea del operador. En la v2.0.0:
+    - no hay retención;
+    - el crecimiento queda acotado por el tope de logins fallidos;
+    - no se guarda texto plano de usuarios inexistentes;
+    - la consola informa el tamaño de la tabla (fase 5).
+18. **Ids globales visibles.** `Ticket.id`, `Attachment.id` y `TicketNote.id` son SERIAL globales. Sus saltos permiten deducir la actividad de otros espacios.
+    - **Default:**
+      - la web usa el código en los enlaces nuevos (`?caso=SOP-…`);
+      - las rutas del API conservan los ids;
+      - la limitación se documenta en Seguridad.
+    - Alternativa: ids opacos (UUID) en las rutas.

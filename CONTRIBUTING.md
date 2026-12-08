@@ -23,7 +23,8 @@ Sigue la sección [Desarrollo en local](README.md#desarrollo-en-local) del READM
 
 ## Enviar cambios
 
-1. Haz un fork y crea una rama a partir de `main`.
+1. Haz un fork y crea una rama a partir de `develop` (`main` guarda solo lo ya validado; ver
+   [Ramas y versiones](#ramas-y-versiones)).
 2. Haz el cambio, con sus pruebas.
 3. Comprueba que todo pasa:
 
@@ -37,10 +38,19 @@ Sigue la sección [Desarrollo en local](README.md#desarrollo-en-local) del READM
    a extremo (ver [Pruebas](README.md#pruebas)): `cd e2e && npm run stack:up && npm test`, y al
    terminar `npm run stack:down`.
 
-4. Abre un pull request que explique qué cambia y por qué. Si cambia algo que se ve, agrega una
-   captura (con datos inventados).
+4. Abre un pull request hacia `develop` que explique qué cambia y por qué. Si cambia algo que se
+   ve, agrega una captura (con datos inventados).
 
 Un pull request pequeño y con un solo propósito se revisa mucho más rápido que uno grande.
+
+### Ramas y versiones
+
+- `develop` recibe el trabajo en curso. La integración continua corre en cada push y pull request.
+- `main` guarda solo lo validado: de ahí salen las versiones y las instalaciones en uso.
+- Para pasar `develop` a `main` hace falta la integración continua en verde, las migraciones nuevas
+  probadas contra una copia de una base real y el visto bueno de quien mantiene el proyecto. Cada
+  versión se marca con una etiqueta (`v2.0.0`).
+- Una corrección urgente sale de `main`, vuelve a `main` y después se fusiona en `develop`.
 
 ## Convenciones del código
 
@@ -490,7 +500,7 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 
 ### Integración continua
 
-Cada push y cada pull request a `main` corre `.github/workflows/ci.yml`: el API (tipos, lint, Jest y que
+Cada push y cada pull request a `main` o `develop` corre `.github/workflows/ci.yml`: el API (tipos, lint, Jest y que
 `schema.prisma` coincida con las migraciones), la web (tipos, lint, Karma y compilación), el servidor MCP y las pruebas de extremo a extremo. Si fallan las de extremo a extremo, descarga el
 artefacto `playwright-report` de la ejecución y ábrelo con `npx playwright show-report` (las
 trazas, con `npx playwright show-trace`).
