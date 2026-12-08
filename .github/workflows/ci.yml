@@ -1,12 +1,13 @@
-# Checks every push and pull request to main: the unit tests of each part, the type checks, the
-# build of the web, and the end-to-end tests against the application built with Docker Compose.
+# Checks every push and pull request to main and develop: the unit tests of each part, the type
+# checks, the build of the web, and the end-to-end tests against the application built with Docker
+# Compose.
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
 
 permissions:
   contents: read
