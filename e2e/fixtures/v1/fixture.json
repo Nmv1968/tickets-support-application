@@ -1,0 +1,334 @@
+{
+  "format": 1,
+  "about": "Respaldo de una instalación v1 con datos inventados, para las pruebas de actualización. Lo genera e2e/scripts/fixture-v1.mjs (npm run fixture:v1); no se edita a mano.",
+  "tag": "v1.0.0",
+  "commit": "984d0b63daddd8d0d97a4faba03192c733f87414",
+  "generatedAt": "2026-12-08T17:24:33.548Z",
+  "postgres": {
+    "image": "postgres:17-alpine",
+    "serverVersion": "17.11",
+    "pgDump": "pg_dump (PostgreSQL) 17.11",
+    "database": "support",
+    "user": "support"
+  },
+  "dump": {
+    "file": "soporte-v1.dump",
+    "options": [
+      "--format=custom",
+      "--no-owner"
+    ],
+    "bytes": 46496,
+    "sha256": "88fbc1c47f0abb5ed73b3030a01ce4416ac06fc0aed671ed641c5966ae734c6d"
+  },
+  "attachmentsDir": "adjuntos",
+  "appSecret": "d216e3258a55dbac65e4ddfec82440d2328e60699845b5864892f54df9f95308",
+  "admin": {
+    "username": "admin",
+    "password": "99ed646150600b055f0df872",
+    "name": "Administrador Fixture"
+  },
+  "mcpUser": {
+    "username": "claude",
+    "password": "0beac7e7b8945a1a68e98968",
+    "name": "Claude"
+  },
+  "env": {
+    "APP_SECRET": "d216e3258a55dbac65e4ddfec82440d2328e60699845b5864892f54df9f95308",
+    "ADMIN_USERNAME": "admin",
+    "ADMIN_PASSWORD": "99ed646150600b055f0df872",
+    "ADMIN_NAME": "Administrador Fixture",
+    "MCP_USERNAME": "claude",
+    "MCP_NAME": "Claude",
+    "MCP_PASSWORD": "0beac7e7b8945a1a68e98968",
+    "TZ": "America/Guayaquil"
+  },
+  "lastMigration": "20261118090000_ticket_assignees",
+  "migrations": [
+    "20261110000000_init",
+    "20261110120000_customer_reply",
+    "20261110150000_settings",
+    "20261110180000_promised_date",
+    "20261111090000_last_activity",
+    "20261112150000_case_time",
+    "20261112180000_assignees",
+    "20261113100000_companies_support_types_archive",
+    "20261114090000_company_sort_key",
+    "20261114100000_user_role",
+    "20261114110000_user_token_version",
+    "20261114120000_unique_catalog_names",
+    "20261114130000_attachment_and_preference_constraints",
+    "20261114140000_ticket_filter_indexes",
+    "20261118090000_ticket_assignees"
+  ],
+  "counts": {
+    "AiProviderConfig": 2,
+    "Assignee": 4,
+    "Attachment": 4,
+    "Company": 6,
+    "Setting": 3,
+    "SlaPolicy": 4,
+    "SupportType": 4,
+    "SystemModule": 23,
+    "Ticket": 9,
+    "TicketAssignee": 12,
+    "TicketHistory": 8,
+    "TicketNote": 6,
+    "TicketSupportType": 11,
+    "User": 8,
+    "UserPreference": 4,
+    "_prisma_migrations": 15
+  },
+  "sequences": {
+    "Assignee_id_seq": 4,
+    "Attachment_id_seq": 6,
+    "Company_id_seq": 6,
+    "SupportType_id_seq": 4,
+    "SystemModule_id_seq": 23,
+    "TicketHistory_id_seq": 8,
+    "TicketNote_id_seq": 7,
+    "Ticket_id_seq": 12,
+    "User_id_seq": 8
+  },
+  "tickets": {
+    "codes": [
+      "SOP-00001",
+      "SOP-00002",
+      "SOP-00004",
+      "SOP-00005",
+      "SOP-00006",
+      "SOP-00008",
+      "SOP-00009",
+      "SOP-00010",
+      "SOP-00011"
+    ],
+    "deletedCodes": [
+      "SOP-00003",
+      "SOP-00007",
+      "SOP-00012"
+    ],
+    "lastSequenceValue": 12,
+    "nextCode": "SOP-00013",
+    "runningTimer": [
+      "SOP-00004"
+    ],
+    "archived": [
+      "SOP-00005",
+      "SOP-00011"
+    ]
+  },
+  "users": [
+    {
+      "id": 1,
+      "username": "claude",
+      "name": "Claude",
+      "role": "AGENT",
+      "active": true,
+      "canLogin": true,
+      "password": "0beac7e7b8945a1a68e98968"
+    },
+    {
+      "id": 2,
+      "username": "admin",
+      "name": "Administrador Fixture",
+      "role": "ADMIN",
+      "active": true,
+      "canLogin": true,
+      "password": "99ed646150600b055f0df872"
+    },
+    {
+      "id": 3,
+      "username": "rosa.prueba",
+      "name": "Rosa Prueba",
+      "role": "ADMIN",
+      "active": true,
+      "canLogin": true,
+      "password": "07764e50e12f519950f06774"
+    },
+    {
+      "id": 4,
+      "username": "tomas.ejemplo",
+      "name": "Tomás Ejemplo",
+      "role": "AGENT",
+      "active": true,
+      "canLogin": true,
+      "password": "9392182375a02ea7980ad5ee"
+    },
+    {
+      "id": 5,
+      "username": "ines.muestra",
+      "name": "Inés Muestra",
+      "role": "AGENT",
+      "active": true,
+      "canLogin": true,
+      "password": "567493fc98c3954f4ebbc559"
+    },
+    {
+      "id": 6,
+      "username": "bruno.demo",
+      "name": "Bruno Demo",
+      "role": "AGENT",
+      "active": false,
+      "canLogin": true,
+      "password": "431ea33c907e613d818ef3a1"
+    },
+    {
+      "id": 7,
+      "username": "olga.antigua",
+      "name": "Olga Antigua",
+      "role": "ADMIN",
+      "active": false,
+      "canLogin": true,
+      "password": "69b269075b3fe9457df4bdd3"
+    },
+    {
+      "id": 8,
+      "username": "sin.clave",
+      "name": "Usuario Sin Clave",
+      "role": "AGENT",
+      "active": true,
+      "canLogin": false,
+      "password": null
+    }
+  ],
+  "inactive": {
+    "users": [
+      "bruno.demo",
+      "olga.antigua"
+    ],
+    "companies": [
+      "Lavandería Demo",
+      "Zapatería Ejemplo"
+    ],
+    "assignees": [
+      "Fabián Supuesto"
+    ],
+    "supportTypes": [
+      "Mejora solicitada"
+    ],
+    "modules": [
+      "Manufactura",
+      "Ventas > Notas de crédito"
+    ]
+  },
+  "sameNameModules": [
+    {
+      "name": "Facturas",
+      "parents": [
+        "Compras",
+        "Ventas"
+      ]
+    },
+    {
+      "name": "Reportes",
+      "parents": [
+        "(principal)",
+        "Inventario"
+      ]
+    }
+  ],
+  "sla": {
+    "LOW": 96,
+    "MEDIUM": 20,
+    "HIGH": 6,
+    "CRITICAL": 2
+  },
+  "reminders": {
+    "staleHours": 36,
+    "promiseSoonDays": 2
+  },
+  "settingKeys": [
+    "reminders.promiseSoonDays",
+    "reminders.staleHours"
+  ],
+  "preferences": [
+    {
+      "username": "admin",
+      "key": "tickets.columns",
+      "value": "{\"visible\":[\"code\",\"date\",\"company\",\"description\",\"status\",\"priority\",\"assignee\",\"module\",\"dueAt\"]}"
+    },
+    {
+      "username": "admin",
+      "key": "tickets.filters-open",
+      "value": "true"
+    },
+    {
+      "username": "ines.muestra",
+      "key": "fixture.orden-claves",
+      "value": "{\"z\":1,\"a\":[3,1,2],\"ñ\":\"acentuación ✓\"}"
+    },
+    {
+      "username": "tomas.ejemplo",
+      "key": "tickets.filters-open",
+      "value": "false"
+    }
+  ],
+  "logo": {
+    "mime": "image/png",
+    "version": "dba50510d0506e6c",
+    "bytes": 106,
+    "sha256": "dba50510d0506e6c6b2bd47c244417706f6ac862aa42a2c2ceeb9aabc4e7ed91"
+  },
+  "ai": [
+    {
+      "provider": "anthropic",
+      "apiKey": "clave-falsa-fixture-v1-anthropic-0001",
+      "baseUrl": null,
+      "model": "modelo-ficticio-1",
+      "active": true
+    },
+    {
+      "provider": "compatible",
+      "apiKey": "clave-falsa-fixture-v1-compatible-0002",
+      "baseUrl": "http://ia-ficticia.invalid/v1",
+      "model": "modelo-local-ficticio",
+      "active": false
+    }
+  ],
+  "attachments": [
+    {
+      "id": 1,
+      "ticketId": 1,
+      "filename": "captura.png",
+      "storedName": "cbaea1aa-2781-40d1-9056-fba53a81b497.png",
+      "mime": "image/png",
+      "size": 87,
+      "code": "SOP-00001",
+      "sha256": "0d56124d64052c4be98758c1e80c6f0013d02d90df003b3dd8acd16d8b73e826"
+    },
+    {
+      "id": 2,
+      "ticketId": 1,
+      "filename": "detalle del error ñ.txt",
+      "storedName": "a523a2a1-1ddd-4571-9f56-14c4696fea21.txt",
+      "mime": "text/plain",
+      "size": 103,
+      "code": "SOP-00001",
+      "sha256": "baaede2fead71f6505b74c7a66f030f665380265a1d9754a215d7d7d541ce9f4"
+    },
+    {
+      "id": 3,
+      "ticketId": 4,
+      "filename": "informe ficticio.pdf",
+      "storedName": "04ea3d99-bfe0-4f10-aa99-c359f9f1325e.pdf",
+      "mime": "application/pdf",
+      "size": 605,
+      "code": "SOP-00004",
+      "sha256": "2ce617e82e17bbd54a3b3e4bc457575ec7f66db09ac9877ec8d417b8b1f89061"
+    },
+    {
+      "id": 5,
+      "ticketId": 10,
+      "filename": "captura.png",
+      "storedName": "8333ecaf-7855-4b49-8e41-7b32fefa2d40.png",
+      "mime": "image/png",
+      "size": 87,
+      "code": "SOP-00010",
+      "sha256": "0e45faacc8b42091280f59bceb2f116951256f801ac58b5dbefefd67caa23780"
+    }
+  ],
+  "variants": {
+    "env-admin-inactive": "-- El admin del .env (\"admin\") desactivado; \"rosa.prueba\" sigue siendo un ADMIN activo con contraseña.\nUPDATE \"User\" SET \"active\" = false WHERE \"username\" = 'admin';",
+    "env-admin-agent": "-- El admin del .env (\"admin\") es AGENT; \"rosa.prueba\" sigue siendo un ADMIN activo con contraseña.\nUPDATE \"User\" SET \"role\" = 'AGENT' WHERE \"username\" = 'admin';",
+    "no-active-admin": "-- Ningún ADMIN activo: todos los administradores, el del .env (\"admin\") incluido, desactivados.\nUPDATE \"User\" SET \"active\" = false WHERE \"role\" = 'ADMIN';"
+  }
+}

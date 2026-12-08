@@ -1,13 +1,13 @@
 # Soporte multiespacio (multitenant): plan por fases
 
-**Base revisada:** rama `develop`, commit `984d0b6`, igual a `main`. Las citas `archivo:línea` se refieren a ese commit, salvo las de `.github/workflows/ci.yml` y `CONTRIBUTING.md`, que se citan con los cambios del mismo commit que agrega este documento (la CI en `develop` y la sección "Ramas y versiones").
+**Base revisada:** rama `develop`, commit `984d0b6`, igual a `main`. Las citas `archivo:línea` se refieren a ese commit, salvo las de `.github/workflows/ci.yml` y `CONTRIBUTING.md`, que se citan con los cambios del mismo commit que agrega este documento (la CI en `develop` y la sección "Ramas y versiones"). Las citas que llegaron con los resultados de los spikes ([`docs/multi-tenant-spikes.md`](multi-tenant-spikes.md)) se refieren al repositorio después de la fase 0.
 
 **Estado del repositorio:**
 - La CI (`.github/workflows/ci.yml`) corre en `main` y en `develop`, y `CONTRIBUTING.md` explica las ramas en "Ramas y versiones". Los dos cambios entran con el mismo commit que este documento; en `984d0b6` la CI solo corre en `main`.
-- No hay tags. El dueño etiqueta `v1.0.0` en la fase 0.
+- No hay tags. En la fase 0 el dueño crea el tag anotado `v1.0.0` y lo publica en GitHub (`git push origin v1.0.0`: el push de una rama no lleva los tags).
 - Dependencias: Prisma `^6.19.3` y PostgreSQL 17 (`docker-compose.yml:5`).
 - Hoy el API se conecta como `support`, que es `POSTGRES_USER` y superusuario (`docker-compose.yml:8,29`).
-- `api/Dockerfile:47` corre `prisma migrate deploy && exec node dist/main.js`.
+- `api/Dockerfile:47` corre `prisma migrate deploy && exec node dist/main.js`. Desde la fase 0, la imagen del api ya no trae npm ni npx, y el CMD (`api/Dockerfile:52`) llama a Prisma con `node node_modules/prisma/build/index.js` (10.8).
 
 **Convenciones:**
 - "Espacio" es el tenant.
@@ -47,9 +47,9 @@
 **Notas:**
 - **Alcance "espacio"** significa `spaceId Int NOT NULL`, FK a `Space` con `ON DELETE RESTRICT`, y las políticas RLS de la sección 3.5.
 - **Default de `spaceId`:**
-  - En 1B es `DEFAULT 1`.
+  - En 1B es `DEFAULT 1` en SQL y `@default(1)` en el esquema.
   - Desde 1C es `@default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))`. Sin contexto da NULL, así que la escritura falla cerrada.
-  - El texto exacto lo fija el spike S3.
+  - S3 confirmó ese texto: es el que guarda PostgreSQL (`pg_get_expr`) y el que devuelve `prisma db pull`. Se copia byte por byte en cada modelo de inquilino, porque `migrate diff` ignora las mayúsculas pero no los espacios, los casts ni los paréntesis. El SQL de la migración puede usar la forma legible, `NULLIF(current_setting('app.space_id', true), '')::integer`: PostgreSQL la normaliza.
 - **Tablas de inquilino actuales:** Assignee, TicketAssignee, Company, SupportType, TicketSupportType, SystemModule, SlaPolicy, Ticket, TicketNote, Attachment, TicketHistory, Setting, UserPreference y AiProviderConfig.
 
 | Modelo | Alcance | Columnas nuevas o cambiadas | Claves | Notas |
@@ -61,10 +61,10 @@
 | **Membership** (nuevo) | espacio (ver la política en 3.5) | `userId`, `roleId`, `active`, `removedAt?`, `createdAt` | `@@id([userId,spaceId])`; FK `(roleId,spaceId)` a `SpaceRole(id,spaceId)` | La FK compuesta impide asignar un rol de otro espacio. "Quitar del espacio" es una baja lógica (`removedAt`): el usuario sale de las listas, pero su nombre sigue visible como autor. |
 | **AuditLog** (nuevo) | mixto | `id BigInt autoincrement`, `createdAt`, `spaceId Int?`, `spaceSlug`, `actorUserId Int?`, `actorUsername`, `asSuperadmin`, `action`, `targetType`, `targetId`, `details Json?`, `ip`, `userAgent`, `dedupeKey String?` | `@@index([spaceId,createdAt])`, `@@index([createdAt])`, `dedupeKey @unique` | No tiene FKs: SET NULL o CASCADE serían updates o deletes. Los triggers de inmutabilidad usan `ENABLE ALWAYS`. Las filas globales (`spaceId` NULL) solo entran por una función SECURITY DEFINER. |
 | **Ticket** | espacio | `spaceId`, `number Int` | `@@unique([spaceId,number])`, `@@unique([id,spaceId])`; índices `(spaceId,status)`, `(spaceId,date)`, `(spaceId,dueAt)`, `(spaceId,lastActivityAt)`, `(spaceId,promisedDate)`, `(spaceId,archivedAt)` | `id` sigue siendo la clave global de rutas, FKs y `nextval`. |
-| TicketNote, TicketHistory, Attachment, TicketAssignee, TicketSupportType | espacio | `spaceId` | PKs sin cambio; `Attachment.storedName` sigue siendo un UUID único global | FKs compuestas a `Ticket(id,spaceId)`, según S2. Si S2 falla, se usan triggers de restricción (sección 3.7). |
+| TicketNote, TicketHistory, Attachment, TicketAssignee, TicketSupportType | espacio | `spaceId` | PKs sin cambio; `Attachment.storedName` sigue siendo un UUID único global | FKs compuestas a `Ticket(id,spaceId)` (S2: go). Las de TicketAssignee a Assignee y de TicketSupportType a SupportType también son compuestas (sección 3.7). |
 | Company | espacio | `spaceId` | `@@unique([spaceId,sortKey])` reemplaza `sortKey @unique`; `@@unique([id,spaceId])` | |
 | Assignee, SupportType | espacio | `spaceId` | `@@unique([spaceId,nameKey])`; `@@unique([id,spaceId])` | |
-| SystemModule | espacio | `spaceId` | `(spaceId,parentId,nameKey)` con NULLS NOT DISTINCT, escrito en SQL como en `20261114120000_unique_catalog_names/migration.sql:164` | `parentId` pasa de SetNull a Restrict (los módulos no se borran), según S2. |
+| SystemModule | espacio | `spaceId` | `(spaceId,parentId,nameKey)` con NULLS NOT DISTINCT, escrito en SQL como en `20261114120000_unique_catalog_names/migration.sql:164`; `@@unique([id,spaceId])` | `parentId` pasa de SetNull a Restrict (los módulos no se borran), según S2. `Ticket.moduleId`, una FK compuesta a SystemModule, también pasa de SetNull a Restrict: con SetNull, la FK compuesta pondría NULL también en `spaceId` (P2011, un 500). |
 | SlaPolicy | espacio | `spaceId` | `@@id([spaceId,priority])` | |
 | Setting | espacio | `spaceId` | `@@id([spaceId,key])` | Las filas `logo` y de recordatorios pasan al espacio 1. |
 | UserPreference | espacio | `spaceId` | `@@id([userId,spaceId,key])` | |
@@ -81,13 +81,15 @@
   - `JwtGuard` (`common/auth.ts:63`) llena el store con `spaceId`, `userId`, `superadmin`, `permissions` e `ip`.
   - También guarda el store en `req` para poder volver a entrar al contexto.
   - No se usa `enterWith`.
-- **Rutas multipart.** multer ejecuta sus callbacks fuera del contexto. Por eso las 4 rutas usan un decorador compuesto `@Uploads(...)`: el interceptor de multer, seguido de `SpaceContextInterceptor`, que vuelve a entrar con `als.run(req[STORE], …)` después de multer. Las rutas son:
+- **Rutas multipart.** Con Nest 11.2.9 y multer 2.5.0, el controlador, el servicio, la extensión de Prisma y los interceptores globales conservan el contexto en las 4 rutas, aun sin `@Uploads`: Nest espera a multer con `await`, y multer 2.3.0 o posterior envuelve `next` en un `AsyncResource` (S5). Solo los callbacks internos de multer (`fileFilter` y el storage) corren fuera del contexto. Igual, como defensa en profundidad, las 4 rutas usan un decorador compuesto `@Uploads(...)`: el interceptor de multer, seguido de `SpaceContextInterceptor`. Las rutas son:
   - `attachments.controller.ts:22`
   - `transfer.controller.ts:39`
   - `branding.controller.ts:62`
   - `ai.controller.ts:115`
 
-  El spike S5 lo valida.
+  `SpaceContextInterceptor` vuelve a entrar alrededor de la suscripción, `new Observable((s) => als.run(req[STORE], () => next.handle().subscribe(s)))`, y no con `als.run(req[STORE], () => next.handle())`: esa forma deja fuera del contexto el camino de vuelta de los interceptores de afuera (el `tap` de `ChangeEventsInterceptor`). Lee solo `req[STORE]`, nunca `als.getStore()`, porque él mismo puede correr sin contexto; en una ruta que no es pública y no tiene store, lanza un error. Detalle en [`docs/multi-tenant-spikes.md`](multi-tenant-spikes.md), S5.
+- **Callbacks de multer.** Nada lee ALS ni el cliente de inquilino dentro de `fileFilter`, `destination`, `filename`, `_handleFile` ni las funciones de límites de multer: corren fuera del contexto aun con multer 2.5.0. `attachmentStorage` sigue escribiendo en `.incoming`, en la raíz, y `spaceUploadDir(spaceId)` se aplica solo en `AttachmentsService` (3.8). multer se mantiene en 2.3.0 o posterior.
+- **Sin store, error.** `currentSpaceId()` y la extensión de Prisma lanzan un error si no hay store de ALS. Nunca corren una consulta con `spaceId` undefined: Prisma descarta ese filtro, y `set_config` dejaría el GUC en `''` (S5).
 - **Rutas públicas.** Salen de `JwtGuard` antes de que se resuelva el espacio (`common/auth.ts:72`). Solo dos leen datos de inquilino, y las dos resuelven su espacio de forma explícita y en solo lectura:
   - `GET /branding` usa `withSpace(defaultSpaceId)`. Las reglas de la fase 2 y de Q13 aplican cuando hay más de un espacio.
   - `GET /branding/logo?v=<hash>` busca `Space.logoHash` y luego usa `withSpace(space.id)`.
@@ -95,24 +97,32 @@
   Login y health no tocan tablas de inquilino. Un test de inventario comprueba que ninguna otra ruta `@Public` lo haga.
 - **Código fuera de una petición.** El seed, el mover de adjuntos, el heartbeat de SSE, la consola y el importador usan `withSpace(id, fn)`, `allSpaces(fn)` (solo lectura), `forUser(id, fn)` o `asConsole(fn)` de forma explícita.
 - **Flujo SSE.** Captura `spaceId`, `userId` y los permisos al abrirse. Nunca lee ALS dentro del pipe de RxJS.
+- **Promesas de Prisma.** Una `PrismaPromise` es perezosa: lee ALS cuando se espera (`.then`), no cuando se crea. Creada dentro de `als.run` y esperada fuera, falla cerrada por falta de contexto (S1). Importa en SSE, en RxJS y en los helpers que devuelven la promesa fuera del contexto.
 
 ### 3.2 Extensión de Prisma
 
-Hay dos clientes extendidos, que comparten el pool del cliente raíz.
+Hay dos clientes extendidos, que comparten el pool del cliente raíz. El spike S1 probó este diseño en Prisma 6.19.3 ([`docs/multi-tenant-spikes.md`](multi-tenant-spikes.md)).
 
 - **`TenantPrisma` (inyectable).**
-  - En modelos de inquilino, lanza un error si no hay contexto.
+  - En modelos de inquilino, lanza un error si no hay store de ALS (3.1).
   - Agrega `AND spaceId` al `where` de read, update, delete, count, aggregate, groupBy y upsert.
-  - Pone `data.spaceId` en create, en upsert-create y en cada fila de `createMany` y `createManyAndReturn`.
-  - Fuera de una transacción ejecuta `root.$transaction([set_config('app.space_id',id,true), query(args)])`.
+  - Pone `data.spaceId` en create, en upsert-create y en cada fila de `createMany` y `createManyAndReturn`. Solo funciona con entradas *unchecked* (`companyId`, no `company: { connect }`): con una entrada *checked*, Prisma rechaza el `spaceId` escalar ("Unknown argument `spaceId`"). Las escrituras de inquilino usan entradas *unchecked*, como ya hace el código (no hay ningún `connect` en `api/src`). Las entradas *checked* (`connect`, `connectOrCreate`) quedan prohibidas, y no son una salida: con las FKs compuestas (3.7), `spaceId` está en los `fields` de la relación, así que Prisma lo copia de la fila conectada (S2). La búsqueda anidada del `connect` no pasa por el hook de la extensión (no recibe el `AND spaceId`), el default del GUC nunca se usa y el trigger de `spaceId` inmutable es solo `BEFORE UPDATE`. Antes de 1F nada impide así insertar una fila en otro espacio; desde 1F la frena solo RLS. Una regla de ESLint las prohíbe en `api/src` desde 1B, junto a la de 10.6; la escritura de un modelo global (`User`, `Space`) que algún día necesite una apaga la regla en esa línea, con su motivo. El default del GUC solo pone el espacio cuando la escritura no lo da por ninguna vía (3.4).
+  - Fuera de una transacción ejecuta `root.$transaction([set_config('app.space_id', String(id), true), query(args)])`. El id va como texto: un número de JS se enlaza como bigint y `set_config` falla con P2010 (S4).
   - **Dentro de `tenantTransaction`** (el store tiene `tx`) redirige la operación a `store.tx[model][operation](args)`. Una llamada hecha por un servicio con el cliente inyectado (por ejemplo `SettingsService` o `TicketsService.get` dentro de la subida de adjuntos) corre así en la misma conexión y la misma transacción, y no en otra conexión del pool sin `set_config` (prisma#20678).
-- **`scopedTx(rawTx)`.** Solo aplica filtros. Es el `tx` que recibe `fn`, y sus llamadas van directo a la conexión de la transacción, sin redirección ni recursión.
+    - La redirección cubre **todos** los modelos, también los globales (`User`, `Space`, `InstanceSetting`), y `$queryRaw` y `$executeRaw` (hooks de consulta de nivel superior). Si no, esas escrituras escapan de la transacción y de su rollback.
+  - **No expone `$transaction`.** El tipo la omite (`Omit`) y una extensión de cliente la reemplaza por un error que pide `tenantTransaction`. Sobre este cliente, la forma interactiva corre los modelos en otra conexión, y la de lote no es atómica: en S1, una escritura sobrevivió a un lote que falló.
+  - **Sin API fluida.** `findUnique(…).notes()` se rompe con la redirección: devuelve el envoltorio `{ notes: […] }` en lugar de la lista. Un test o una regla de lint la prohíbe sobre `TenantPrisma` (hoy no hay ninguna llamada fluida). Desempaquetar el resultado con `__internalParams.dataPath`, que Prisma no documenta, queda como respaldo, fijado por un db-spec que se rompa al cambiar de versión de Prisma.
+- **`ScopedPrisma`** (`root.$extends(filtros)`). Solo aplica filtros y nunca redirige. `tenantTransaction` abre su transacción sobre él (3.3): ese `tx` es el que recibe `fn` y el que se guarda en ALS, y sus llamadas van directo a la conexión de la transacción, sin redirección ni recursión.
 - **Trabajo diferido.** El trabajo que se lanza dentro de `fn` y termina después del commit falla con un error explícito (transacción cerrada). Está prohibido lanzar promesas sin esperar dentro de `tenantTransaction`.
-- **Modelos globales.** `User`, `Space` e `InstanceSetting` pasan sin filtro de espacio; `User` queda cubierto por RLS (3.5). Los `update*` y `delete*` sobre AuditLog se rechazan.
+- **Modelos globales.** `User`, `Space` e `InstanceSetting` pasan sin filtro de espacio (dentro de `tenantTransaction` también van al `tx`); `User` queda cubierto por RLS (3.5). Los `update*` y `delete*` sobre AuditLog se rechazan.
 
 ### 3.3 Transacciones y SQL crudo
 
-- **`tenantTransaction(fn, opts)`** abre una transacción interactiva en el cliente raíz, ejecuta `set_config` una vez y llama a `als.run({...store, tx: scopedTx(rawTx)}, () => fn(tx))`. El tipo del cliente acotado omite `$transaction`.
+- **`tenantTransaction(fn, opts)`** abre una transacción interactiva sobre `ScopedPrisma` (3.2), ejecuta `set_config` una vez y llama a `als.run({...store, tx}, () => fn(tx))`. Una llamada anidada lanza un error explícito.
+  - No se abre sobre el cliente raíz: una transacción cruda no tiene `$extends` (en 6.19.3, `typeof tx.$extends` es `undefined`), así que no se le pueden agregar los filtros. Tampoco sobre `TenantPrisma`: sus llamadas vuelven a entrar en la redirección sin fin (S1 lo midió).
+  - `TenantPrisma` no expone `$transaction`, ni en el tipo ni en tiempo de ejecución (3.2).
+  - `maxWait` es igual al `pool_timeout` de la URL (10 000 ms por defecto, 1A). Con el default de Prisma 6, 2 000 ms, una transacción interactiva falla con P2028 bajo presión, 8 s antes de que una consulta suelta agote su `pool_timeout` (P2024). `timeout` se fija por uso: 5 000 ms por defecto, y la importación conserva sus 120 s. El API responde P2024 y P2028 con un 503 en español (S4).
+  - Una petición con varias consultas usa una sola `tenantTransaction` (los `Promise.all` agrupados de 1C): con 5 consultas le gana a 5 lotes (p95 de 6,96 contra 9,95 ms en serie) y ocupa una conexión en lugar de hasta 5. Una consulta suelta no se envuelve en su propia transacción interactiva, el modo más lento (S4).
 - **Transacciones a convertir:** `tickets.service.ts:39,152,177`, `attachments.service.ts:41`, `sla.service.ts:30`, `named-catalog.ts:192`, `ai.service.ts:124`, `users.service.ts:107` y `sheet-import.ts:403`.
 - **Funciones que reciben el cliente por parámetro.** Pasan a tiparse con `ScopedClient` o `ScopedTx`:
   - `named-catalog.ts:114` (`namedTable(table: Prisma.TransactionClient[...])`), `:121` (`rules.table(db: Prisma.TransactionClient)`) y `:139` (`renameWrites(db: PrismaService)`)
@@ -127,11 +137,11 @@ Hay dos clientes extendidos, que comparten el pool del cliente raíz.
   - `companies.service.ts:48` y `preferences.service.ts:60` llevan `spaceId` explícito y corren dentro de `tenantTransaction`.
   - `users.service.ts:108` usa un candado por espacio, `pg_advisory_xact_lock(7310, spaceId)`.
   - `sheet-import.ts:164` (`nextval`) y `health.service.ts:20` no cambian.
-- **Guarda de tipos.** Un test o regla de lint falla si `PrismaService`, `PrismaClient` o `Prisma.TransactionClient` aparecen fuera de los archivos permitidos.
+- **Guarda de tipos.** Un test o regla de lint falla si `PrismaService`, `PrismaClient` o `Prisma.TransactionClient` aparecen fuera de los archivos permitidos. Además de evitar filtraciones, evita agotar el pool: una llamada con el cliente raíz dentro de `tenantTransaction` espera otra conexión, y con pocas conexiones falla con P2024 (S1 lo midió con `connection_limit=1`).
 
 ### 3.4 Defaults que fallan cerrados
 
-El default de la columna basado en el GUC cubre los creates anidados (`tickets.service.ts:127-141`, `ticket-update.ts:114,128`), `createMany` y el SQL crudo. Sin contexto, el valor es NULL y la restricción NOT NULL rechaza la fila.
+El default de la columna basado en el GUC cubre el INSERT de nivel superior, `createMany` y el SQL crudo. Los creates anidados (`tickets.service.ts:127-141`, `ticket-update.ts:114,128`) toman el `spaceId` del padre: con las FKs compuestas, Prisma lo copia del `RETURNING` del padre (S2). Sin contexto, el valor es NULL y la restricción NOT NULL rechaza la fila (P2011). 1C agrega P2011 a `prisma-exception.filter.ts`, que hoy no lo distingue, para registrarlo como error.
 
 ### 3.5 RLS
 
@@ -178,14 +188,18 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
 
 **Roles:**
 - `support`: superusuario y dueño, que es `POSTGRES_USER`. Aplica las migraciones mediante `directUrl = env("DIRECT_DATABASE_URL")` y hace los respaldos.
-- `support_app`: es el rol con el que se conecta la aplicación. Tiene LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEDB y NOCREATEROLE, y no es dueño de nada.
+- `support_app`: es el rol con el que se conecta la aplicación. Tiene LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEDB y NOCREATEROLE, y no es dueño de nada. Su nombre se cambia con `APP_DB_USER` (Q15).
 
-**Arranque** (`api/docker-entrypoint.sh`, nuevo, reemplaza el CMD de `api/Dockerfile:47`):
-1. Si falta `DIRECT_DATABASE_URL`, toma el valor de `DATABASE_URL`, lo que evita el error P1012 en despliegues propios.
-2. Corre `npx prisma migrate deploy`.
-3. Corre `node dist/db-roles.js` (`ensureDbRoles`), un script aparte que no forma parte de `main.ts`.
-4. Si `DATABASE_URL` no viene definido, lo arma para `support_app` con la contraseña de Q15.
-5. Termina con `exec env DIRECT_DATABASE_URL="$DATABASE_URL" node dist/main.js`. La URL del dueño nunca llega al entorno del proceso Node.
+**Arranque** (`api/docker-entrypoint.sh`, nuevo). El prototipo del spike S6 funcionó con estos pasos ([`docs/multi-tenant-spikes.md`](multi-tenant-spikes.md)).
+- `api/Dockerfile:52` pasa a `CMD ["sh", "docker-entrypoint.sh"]`, no a `ENTRYPOINT`: con `ENTRYPOINT`, `docker compose run api <comando>` arranca el API en lugar del comando (README "Pasar a Docker", `README.md:451`, y los `chown` de "Restaurar", `:571` y `:606`, que además correrían el API como root).
+- La imagen no trae npm ni npx (10.8): el entrypoint llama a Prisma con `node node_modules/prisma/build/index.js`, como el CMD actual.
+
+1. Si falta `DIRECT_DATABASE_URL`, toma el valor de `DATABASE_URL`, lo que evita el error P1012 en despliegues propios. Si faltan las dos, termina con un mensaje en español.
+2. Corre `DATABASE_URL="${DATABASE_URL:-$DIRECT_DATABASE_URL}" node node_modules/prisma/build/index.js migrate deploy`. `migrate deploy` solo se conecta por `directUrl`, pero exige que `DATABASE_URL` esté definida y no vacía (P1012). Sin ese valor, limitado a este comando, el primer arranque con el compose de 1A (solo `DIRECT_DATABASE_URL`) falla.
+3. Corre `APP_DATABASE_URL="$(node dist/db-roles.js)"` (`ensureDbRoles`), un script aparte que no forma parte de `main.ts`. Prepara el rol (Permisos, abajo) y escribe la URL de la app en stdout; sus logs van a stderr.
+   - Si `DATABASE_URL` viene definido, toma el rol y la contraseña de esa URL y no aplica la contraseña de Q15, para no pisar la del operador. Si su usuario es el dueño, no gestiona ningún rol y avisa que la RLS no protege.
+   - Si no, usa `APP_DB_USER` (default `support_app`) con la contraseña de Q15. La deriva en Node y arma la URL desde `DIRECT_DATABASE_URL`, con `encodeURIComponent` en el usuario y la contraseña; la URL conserva sus parámetros (`schema`, `connection_limit`, `pool_timeout`). Nada se deriva en shell: `openssl dgst -hmac` pondría `APP_SECRET` en argv.
+4. Termina con `exec env -u APP_DB_PASSWORD DATABASE_URL="$APP_DATABASE_URL" DIRECT_DATABASE_URL="$APP_DATABASE_URL" node dist/main.js`. La URL del dueño nunca llega al entorno del proceso Node. El cliente de Prisma ignora `directUrl`; esa variable queda solo para que `env()` resuelva si algún comando del CLI corre en ejecución. `docker exec` y `docker inspect` siguen mostrando la URL del dueño, porque es la configuración del contenedor: se documenta.
 
 **Permisos** (`ensureDbRoles`, idempotente, se ejecuta en cada arranque; así cubre restauraciones y migraciones futuras):
 - `GRANT USAGE ON SCHEMA public`. Es necesario porque el `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` del README ("Restaurar un respaldo anterior a una actualización", README.md:581) deja el esquema sin permisos.
@@ -193,11 +207,17 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
 - `GRANT USAGE, SELECT ON ALL SEQUENCES`.
 - `REVOKE UPDATE, DELETE, TRUNCATE ON "AuditLog"` (1E) y `REVOKE ALL ON "_prisma_migrations"`.
 - `GRANT EXECUTE` sobre las funciones `app_*` y `audit_insert_global`.
-- `ALTER DEFAULT PRIVILEGES FOR ROLE support IN SCHEMA public …` con los mismos permisos.
-- `ALTER ROLE support_app PASSWORD …` en cada arranque.
+- `ALTER DEFAULT PRIVILEGES IN SCHEMA public …` con los mismos permisos, sin `FOR ROLE support`: toma el rol actual, el que migra, y funciona con cualquier `POSTGRES_USER`.
+- **El rol.** `CREATE ROLE … LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE` si falta. Esos atributos van solo en el `CREATE`: PostgreSQL rechaza `ALTER ROLE … NOSUPERUSER` de un dueño que no es superusuario, aunque no cambie nada. En cada arranque, `ALTER ROLE … WITH LOGIN PASSWORD …` y los tiempos límite (10.5), dentro de `EXCEPTION WHEN insufficient_privilege`. Después verifica `rolsuper` y `rolbypassrls`, y aborta si alguno es verdadero.
+- **Cómo corre.** Todo va en una sola transacción:
+  - `pg_advisory_xact_lock`: sin el candado, 4 de 6 arranques simultáneos fallaron con duplicate key en `pg_authid`;
+  - `set_config(…, true)` con el nombre del rol y un verificador SCRAM-SHA-256 de la contraseña, calculado en Node;
+  - un bloque `DO` sin parámetros, que arma las sentencias con `format(%I, %L)`. `CREATE ROLE`, `ALTER ROLE` y `GRANT` no aceptan parámetros; así no hace falta `$executeRawUnsafe` (10.6) y la contraseña no aparece en el SQL ni en los logs.
+  - El bloque devuelve un estado para el log: Prisma descarta los `RAISE NOTICE` y `WARNING`, y el log diría "listo" aunque la contraseña no haya cambiado.
 
 **Otras reglas:**
 - Los roles no se crean en las migraciones: son del clúster, y la base sombra de `migrate diff` los duplicaría.
+- Como el rol es del clúster, dos instalaciones sobre el mismo PostgreSQL necesitan `APP_DB_USER` distintos. Con el mismo nombre, cada arranque pisa la contraseña de la otra, y cada una puede leer los datos de la otra (S6). El candado consultivo es por base y no lo evita. Los tiempos límite van con `ALTER ROLE … IN DATABASE … SET`, que no alcanza a otras bases del clúster.
 - `health.service.ts` avisa si `current_user` tiene `rolsuper` o `rolbypassrls`. Desde la fase 2, con más de un espacio, el API no arranca en esa situación, y la consola no deja crear un segundo espacio mientras dure.
 
 ### 3.7 Integridad referencial entre espacios
@@ -206,8 +226,9 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
   - las búsquedas de `tickets.service.ts:237-251`;
   - la resolución de nombres de `sheet-import`;
   - el control del padre en `modules.service.ts:119`.
-- **FKs compuestas** `(xId, spaceId)` a `(id, spaceId)`: se usan si S2 demuestra que Prisma 6.19 las valida, que los tipos Unchecked siguen funcionando y que `migrate diff` queda limpio.
-- **Si S2 falla**, no queda para después: la misma migración de 1B crea triggers de restricción `BEFORE INSERT OR UPDATE OF <fk>`, generados para cada FK hacia una tabla de espacio. Cada trigger exige que la fila referida tenga el mismo `spaceId`, y tiene su db-spec.
+- **FKs compuestas** `(xId, spaceId)` a `(id, spaceId)`. S2 demostró en Prisma 6.19.3 que `prisma validate` pasa, que los tipos Unchecked conservan los ids escalares y que `migrate diff` queda limpio después de la migración escrita a mano. Toda referencia a otro espacio falla con P2003, que `prisma-exception.filter.ts` ya responde como 400. Van de las hijas a Ticket, de Ticket a Company y a SystemModule, de TicketAssignee a Assignee, de TicketSupportType a SupportType, del padre de SystemModule y (1D) de Membership a SpaceRole. `Ticket.moduleId` y `SystemModule.parentId` usan `onDelete: Restrict` (sección 2).
+- **`spaceId` inmutable.** La misma migración de 1B crea en cada tabla de inquilino un trigger `BEFORE UPDATE OF "spaceId"` que rechaza el cambio. Un `connect` de Prisma sobrescribe la columna compartida: movería la fila a otro espacio, y a sus hijas con ella por ON UPDATE CASCADE (S2 lo reprodujo). En un INSERT, donde el trigger no actúa, la deja en el espacio de la fila conectada (3.2). Hoy la app no usa `connect`, y desde 1B una regla de ESLint lo prohíbe.
+- **Alternativa documentada, no usada:** triggers `BEFORE INSERT OR UPDATE OF <fk>`, generados para cada FK hacia una tabla de espacio (triggers comunes: PostgreSQL solo admite `CONSTRAINT TRIGGER` como AFTER). Cada trigger exigiría que la fila referida tenga el mismo `spaceId`. Al insertar 100 000 notas costaron de 5 a 7 veces lo de la FK simple; la FK compuesta, un 15 a 30 % más. Si algún día `moduleId` o `parentId` necesitan SetNull, se usa esta variante solo para esas dos FKs.
 
 ### 3.8 Estado fuera de la base de datos
 
@@ -314,12 +335,12 @@ La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ti
    - Para cada tabla de inquilino: `ADD COLUMN "spaceId" INTEGER NOT NULL DEFAULT 1` (solo metadatos en PG11+) y la FK RESTRICT a `Space`.
    - `Ticket.number`: agrega la columna, `UPDATE … SET "number" = "id"`, NOT NULL e índice único.
    - Hace DROP y ADD de las PKs de Setting, SlaPolicy, AiProviderConfig y UserPreference, y DROP y CREATE de los 4 únicos de catálogos (con NULLS NOT DISTINCT en módulos) y de los 6 índices de Ticket. Los nombres siguen la convención de Prisma (por ejemplo `Company_spaceId_sortKey_key`).
-   - Agrega las FKs compuestas si S2 pasó, o los triggers de restricción si falló.
+   - Agrega los únicos `(id, spaceId)` y reemplaza las FKs simples por FKs compuestas, con los nombres de Prisma (`<Tabla>_<x>Id_spaceId_fkey`): Ticket a Company y a SystemModule; las hijas a Ticket; TicketAssignee a Assignee; TicketSupportType a SupportType; y el padre de SystemModule. `moduleId` y `parentId` quedan con Restrict. Crea los triggers que impiden cambiar `spaceId` (sección 3.7).
    - `Space.logoHash` se completa al arrancar (BrandingService), no en SQL.
-2. **`*_space_guc_defaults` (1C).** `ALTER COLUMN "spaceId" SET DEFAULT NULLIF(current_setting('app.space_id', true), '')::integer` en cada tabla de inquilino.
+2. **`*_space_guc_defaults` (1C).** `ALTER COLUMN "spaceId" SET DEFAULT NULLIF(current_setting('app.space_id', true), '')::integer` en cada tabla de inquilino. El SQL puede quedar en esta forma legible; el esquema copia el texto canónico de la sección 2 (S3).
 3. **`*_roles_memberships` (1D).**
    - Crea `Permission` (11 literales) y `SystemRole`, y renombra `"Role"` a `"LegacyRole"`.
-   - Crea `SpaceRole` y `Membership`, e inserta Administrador y Agente para el espacio 1.
+   - Crea `SpaceRole` y `Membership`, e inserta Administrador y Agente para el espacio 1. Su `spaceId` nace con el default del GUC de 1C (el esquema lleva el mismo texto canónico, sección 2) y con el trigger que impide cambiarlo (3.7).
    - `INSERT INTO "Membership" SELECT u.id, 1, r.id … JOIN … ON r."systemKey"::text = u."role"::text`. Los dos lados se convierten a `text`, porque `"SystemRole" = text` no tiene operador y la migración fallaría con P3009. Incluye a los usuarios inactivos (membresía `active=false`) y al usuario del MCP.
    - Agrega `User.isSuperadmin` e `User.isAssistant` (default false; el seed los fija desde el `.env`, porque la migración no lee variables). Elimina `User.role` y `LegacyRole`. Crea el trigger de roles de sistema.
    - No sube `tokenVersion`: las sesiones abiertas siguen funcionando.
@@ -401,20 +422,25 @@ La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ti
 - **Si una migración falla**, Prisma reporta P3009 y el API no arranca. Quien administra la instalación restaura el respaldo, **no** corre `prisma migrate resolve` y reporta el problema con logs que no contengan datos de clientes.
 - **Una restauración afecta a toda la instancia**, a todos los espacios. Está **prohibido** restaurar un dump v1 sobre una instancia con más de un espacio: el arranque lo detecta (sección 3.8) y se niega a seguir. Como respaldo por espacio se recomienda el paquete de la fase 6.
 - **Día de la actualización.**
-  - `docker compose stop backup` antes del `up -d --build`, y volver a encenderlo cuando el api esté healthy. Si no, el respaldo al arrancar toma ACCESS SHARE y bloquea los ALTER de la migración.
+  - `docker compose stop backup` antes de actualizar, y volver a encenderlo cuando el api esté healthy. Si no, el respaldo al arrancar toma ACCESS SHARE y bloquea los ALTER de la migración.
   - Además, `backup.sh` espera a `http://api:3000/api/health` antes de su primer respaldo.
+  - Las imágenes se preparan como en el "Actualizar" del README desde la fase 0: `docker compose pull db` y `docker compose build --pull --no-cache`. El arranque nombra sus servicios, `docker compose up -d db api web`, porque un `docker compose up -d` a secas encendería también el respaldo; ese `up` espera al api healthy, porque `web` depende de él. Después, `docker compose up -d` enciende el respaldo con su imagen nueva (`docker compose start backup` usaría el contenedor viejo).
   - Las copias planas de `backups/adjuntos/` pasan a `adjuntos/1/` con hardlinks (`cp -l`, en el mismo sistema de archivos), sin duplicar disco y sin romper la reversión.
-- En la fase 0, el dueño etiqueta el `main` actual como `v1.0.0`, el ancla de reversión (Q14).
+- En la fase 0, el dueño etiqueta el `main` actual como `v1.0.0`, el ancla de reversión, y publica el tag (Q14): sin él en GitHub, una instalación clonada de ahí no encuentra `v1.0.0`.
 
 ### 6.4 Prueba contra una copia de una base real
 
-- **CI.** Desde la fase 0, la suite e2e `upgrade` restaura `e2e/fixtures/v1` (datos inventados, generados desde el tag v1.0.0) en cada PR y comprueba los invariantes. Una variante sintética grande mide la duración.
+- **CI.** Desde la fase 0, la suite e2e `upgrade` restaura `e2e/fixtures/v1` (datos inventados, generados desde el tag v1.0.0) en cada PR y comprueba los invariantes.
+- **Duración, desde 1B.** La fase 0 no la mide: no trae migraciones nuevas. La mide 1B, la primera migración que reescribe `Ticket`, con una variante sintética grande:
+  - genera con `generate_series` miles de casos, notas, historial y responsables sobre el dump v1, antes de arrancar el API;
+  - corre en el job e2e `upgrade`, como una pasada propia de la suite (1B dice qué cambia en ella y en el fixture);
+  - la actualización tiene que caber en el presupuesto del healthcheck del api: `start_period` de 120 s más 6×5 s (healthcheck del servicio `api` en `docker-compose.yml`). `e2e/scripts/stack.mjs` ya falla desde la fase 0 si no cabe: levanta `api` y `web` con `docker compose up -d` (`stack.mjs:710-714`), y `web` espera al api healthy (`depends_on` del servicio `web` en `docker-compose.yml`), así que hacia los 150 s Compose termina con error ("dependency failed to start") y el script se detiene con "El API no arrancó sobre la base restaurada". Si cabe, informa la duración (`stack.mjs:719`). 1B solo agrega, si se quiere, un mensaje que diga que se pasó del presupuesto, o un margen.
 - **Compuerta de publicación (solo local).**
-  1. Correr `e2e/scripts/stack.mjs upgrade --dump <copia> --uploads <dir> --app-secret-file <archivo>`. El archivo va fuera del repo; si alguien lo deja dentro, `.gitignore` lo excluye (fase 0). Sin él no se puede probar el descifrado de las claves de IA.
+  1. Correr `e2e/scripts/stack.mjs upgrade --dump <copia> --uploads <dir> --app-secret-file <archivo>`. El archivo, la copia y sus adjuntos van fuera del repo; si alguno queda dentro en una ruta que `.gitignore` no excluye (solo excluye `.app-secret*` y `backups/`), el script se niega a empezar (fase 0). Sin el archivo no se puede probar el descifrado de las claves de IA.
   2. Correr el SQL de invariantes.
   3. Comparar los códigos SOP antes y después.
   4. Comparar el descifrado de la configuración de IA antes y después.
-  5. Medir la duración frente al healthcheck (`docker-compose.yml:66`: `start_period 120s` más 6×5 s).
+  5. Medir la duración frente al healthcheck (healthcheck del servicio `api` en `docker-compose.yml`: `start_period 120s` más 6×5 s). Si no cabe, `stack.mjs` ya falla (arriba); si cabe con poco margen, se sube `start_period` (fase 8).
   6. Borrar la copia.
 - Sin trazas ni capturas de Playwright. Nada de la copia entra nunca al repo ni a los artefactos de CI.
 
@@ -424,13 +450,13 @@ La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ti
 
 **Flujo:**
 - `develop` es la rama de integración y todo PR de desarrollo apunta a ella. `main` solo recibe publicaciones y hotfixes; los hotfixes salen de `main`, se fusionan en `main` y luego en `develop`.
-- La CI corre en push y en PR de ambas ramas (`ci.yml:1-10`, que cambia en el mismo commit que este documento). `README.md:341` todavía dice solo "a `main`": la fase 0 lo cambia a "a `main` o a `develop`".
+- La CI corre en push y en PR de ambas ramas (`ci.yml:1-10`, que cambia en el mismo commit que este documento). `README.md` ("Pruebas") decía solo "a `main`": la fase 0 lo cambia a "a `main` o a `develop`".
 - Checks obligatorios en ambas ramas, que el dueño configura en GitHub: api, web, mcp y e2e (main, fresh y upgrade).
-- Cada PR de fase actualiza en el mismo PR la documentación que toca (regla nueva; hoy `CONTRIBUTING.md:434-436` solo la exige para el MCP, en "Asistentes") y agrega una línea al `CHANGELOG.md` bajo "Sin publicar" (el archivo lo crea la fase 0).
+- Cada PR de fase actualiza en el mismo PR la documentación que toca y agrega una línea al `CHANGELOG.md` bajo "Sin publicar" (el archivo lo crea la fase 0). Desde la fase 0 la regla está en `CONTRIBUTING.md`, "Enviar cambios", para todo PR; antes solo se exigía para el MCP, en "Asistentes".
 
 **Checklist de publicación de v2.0.0:**
 1. [ ] El HEAD de `develop` está en verde, con las suites fresh y upgrade.
-2. [ ] Tag anotado `v1.0.0` sobre el `main` anterior (hecho en la fase 0).
+2. [ ] Tag anotado `v1.0.0` sobre el `main` anterior, publicado en GitHub (se crea y se publica en la fase 0).
 3. [ ] La prueba con copia real de 6.4 pasa y su tiempo cabe en el healthcheck.
 4. [ ] La sección "Sin publicar" del CHANGELOG pasa a 2.0.0; `api/package.json` y `web/package.json` en 2.0.0; sección de actualización del README; capturas regeneradas.
 5. [ ] PR de `develop` a `main` con CI en verde y el OK del dueño, fusionado con **merge commit** (no squash, para que los merges de hotfix queden limpios).
@@ -490,7 +516,7 @@ El orden busca tres cosas: que la base quede aislada antes de que cambie algo vi
 **Alcance**
 
 - **CI y ramas**
-  - El dueño etiqueta el `main` actual como `v1.0.0` (tag anotado), antes de generar el fixture: lo necesitan la reversión y el fixture (Q14).
+  - El dueño etiqueta el `main` actual como `v1.0.0` (tag anotado), antes de generar el fixture: lo necesitan la reversión y el fixture (Q14). Al publicar la fase 0 empuja el tag y `develop` (`git push origin v1.0.0 develop`; el push de una rama no lleva los tags). Sin el tag en GitHub, otro clon no regenera el fixture (`npm run fixture:v1` se detiene), la reversión de 6.3 no encuentra `v1.0.0` y los enlaces del final de `CHANGELOG.md` no abren.
   - Los cambios de `.github/workflows/ci.yml` (líneas 1-3, 8 y 10) y `CONTRIBUTING.md` ("Ramas y versiones") ya entran con este documento. Se edita `README.md:341` ("a `main` o a `develop`").
   - Crear `CHANGELOG.md` con una sección "Sin publicar", donde cada fase agrega sus líneas.
   - Agregar `workflow_dispatch`; sin `paths-ignore`.
@@ -498,8 +524,8 @@ El orden busca tres cosas: que la base quede aislada antes de que cambie algo vi
   - Job api: después de `npm test` (ci.yml:59), correr `npx prisma migrate deploy` y `npm run test:db`, con `DATABASE_URL` y `DIRECT_DATABASE_URL`.
   - Job e2e (ci.yml:118-155): matriz `suite: [main, fresh, upgrade]`, `fail-fast: false`, `E2E_PROJECT=support-e2e-${suite}` y artefacto `playwright-report-${suite}` (`upload-artifact@v7` rechaza nombres duplicados).
 - **API**
-  - `api/package.json`: `"test:db": "jest --testRegex '.*\\.db-spec\\.ts$' --runInBand"`. `npm test` sigue sin necesitar base de datos.
-  - Primer `*.db-spec.ts`: las migraciones se aplican sobre una base vacía y sobre el fixture v1.
+  - `api/package.json`: `"test:db": "jest --testRegex \".*\\.db-spec\\.ts$\" --runInBand"`, con comillas dobles escapadas: npm corre los scripts con `cmd` en Windows, que no entiende las simples. `npm test` sigue sin necesitar base de datos.
+  - Primer `*.db-spec.ts`: las migraciones se aplican sobre una base vacía y sobre el fixture v1; sobre el fixture, lo que lee `e2e/scripts/upgrade-invariants.sql` no cambia, salvo `migrations`.
   - Fijar `prisma` y `@prisma/client` en `~6.19.3`. Prisma 7 saca `directUrl` del esquema; se revisa después de la v2.
 - **E2E**
   - **Fixture** `e2e/fixtures/v1/`: `soporte-v1.dump` (formato custom), `adjuntos/` y `fixture.json` (APP_SECRET de prueba, admin, conteos esperados). Lo genera `npm run fixture:v1` desde el tag `v1.0.0`, solo con datos inventados. Debe contener:
@@ -509,21 +535,21 @@ El orden busca tres cosas: que la base quede aislada antes de que cambie algo vi
     - SLA y recordatorios modificados, preferencias, un logo y una configuración de IA cifrada;
     - notas, historial, un temporizador en marcha, varios responsables y tipos, y adjuntos.
   - **`e2e/scripts/stack.mjs`** gana tres comandos, además de `up`, `down` y `logs` (stack.mjs:208-211):
-    - `upgrade`, con los parámetros `--dump`, `--uploads` y `--app-secret-file`: restaura el dump, guarda un snapshot en `.upgrade-before.json`, copia los adjuntos con `chown node` y levanta `api` y `web`;
+    - `upgrade`, con los parámetros `--dump`, `--uploads` y `--app-secret-file`: restaura el dump, guarda un snapshot en `.upgrade-<p>.json`, copia los adjuntos con `chown node` y levanta `api` y `web`. Se niega a empezar si el archivo de `--app-secret-file`, o el dump y los adjuntos de una copia real (un dump sin `fixture.json` al lado), están dentro del repositorio en una ruta que `.gitignore` no excluye (`git check-ignore`);
     - `psql`;
     - `backup-check`.
 
-    Los archivos `.stack.<p>.env` y `.auth-<p>` llevan sufijo por proyecto (stack.mjs:18, `support/env.ts:14`).
-  - `e2e/scripts/upgrade-invariants.sql`, versión v1: conteos y códigos sin cambio.
+    Los archivos `.stack.<p>.env`, `.auth-<p>` y `.upgrade-<p>.json` llevan sufijo por proyecto (stack.mjs:18, `support/env.ts:14`).
+  - `e2e/scripts/upgrade-invariants.sql`, versión v1: conteos y códigos sin cambio, y una huella por caso (estado, prioridad, empresa, módulo, responsables, tipos, notas, historial, temporizador en marcha y archivado), para que una fila que pase a otro caso no quede oculta tras un conteo igual. La huella lleva además un md5 de lo que dice el caso (fecha y hora, descripción, tiempos, vencimiento, promesa, resolución, IA, respuesta al cliente, creador, creación, última actividad y archivo; sin `updatedAt` ni `searchText`), de sus notas (texto, autor y fecha) y de su historial (campo, valores, quién y cuándo), para que una descripción vaciada o una fecha corrida un día no pasen con conteos iguales.
   - `playwright.config.ts:13,32`: reemplazar `globalSetup` por un proyecto `setup` del que solo depende `chromium`, y agregar los proyectos `fresh` y `upgrade`.
-  - `.gitignore`: `e2e/.stack.*.env`, `e2e/.auth-*/`, `e2e/.upgrade-*.json`, `e2e/.backup-check/` y el archivo del `--app-secret-file`. `.gitattributes`: `e2e/fixtures/** -text` y `*.sql text eol=lf`.
-- **Spikes** (rama desechable; los resultados van en las descripciones de los PRs de 1A a 1C, con un go/no-go):
-  - **S1.** La extensión, `tenantTransaction` y la redirección a `store.tx` en Prisma 6.19 (prisma#20678). Comprobar que una llamada con el cliente inyectado dentro de la transacción ve las escrituras aún sin commit, y que los creates anidados toman `spaceId` del default del GUC.
-  - **S2.** FKs compuestas con `spaceId` solapado: si `prisma validate` pasa, si los tipos Unchecked siguen funcionando, si `migrate diff` queda limpio y qué pasa con `Ticket.moduleId` y `SystemModule.parentId` (SetNull). La alternativa son triggers de restricción generados.
-  - **S3.** El texto exacto de `dbgenerated` que mantiene limpio `migrate diff --exit-code` (ci.yml:62-68).
-  - **S4.** El costo de ida y vuelta de `[set_config, query]` y el tamaño del pool (`connection_limit`, `pool_timeout`).
-  - **S5.** El contexto ALS en las 4 rutas multipart (multer), con y sin el `SpaceContextInterceptor`.
-  - **S6.** `migrate deploy` con `directUrl` y la variable ausente (P1012); el cliente en tiempo de ejecución con `DIRECT_DATABASE_URL` igual a la URL de la app; y el entrypoint completo.
+  - `.gitignore`: `e2e/.stack.*.env`, `e2e/.auth-*/`, `e2e/.upgrade-*.json`, `e2e/.backup-check*/` y el archivo del `--app-secret-file`. `.gitattributes`: `e2e/fixtures/** -text` y `*.sql text eol=lf`.
+- **Spikes** (ramas desechables; hechos. Los resultados, con su go/no-go y lo que cambian en el plan, están en [`docs/multi-tenant-spikes.md`](multi-tenant-spikes.md)):
+  - **S1** (go con cambios, 1C). La extensión, `tenantTransaction` y la redirección a `store.tx` en Prisma 6.19 (prisma#20678). Comprobar que una llamada con el cliente inyectado dentro de la transacción ve las escrituras aún sin commit, y que los creates anidados toman `spaceId` del default del GUC.
+  - **S2** (go con cambios, 1B). FKs compuestas con `spaceId` solapado: si `prisma validate` pasa, si los tipos Unchecked siguen funcionando, si `migrate diff` queda limpio y qué pasa con `Ticket.moduleId` y `SystemModule.parentId` (SetNull). Nota para la CI: después de 1A, `prisma validate` exige `DATABASE_URL` y `DIRECT_DATABASE_URL` definidas (P1012); `migrate diff --to-schema-datamodel`, el paso del job api, no necesita ninguna.
+  - **S3** (go, 1C). El texto exacto de `dbgenerated` que mantiene limpio `migrate diff --exit-code` (el paso "Schema matches the migrations", `ci.yml:107-113`). Prisma 6.19.3 compara ese texto con `pg_get_expr`: ignora las mayúsculas pero no los espacios. Verificado también en `postgres:17-alpine` con los argumentos de initdb de la CI.
+  - **S4** (go con cambios, 1A y 1C). El costo de ida y vuelta de `[set_config, query]` y el tamaño del pool (`connection_limit`, `pool_timeout`).
+  - **S5** (go con cambios, 1C). El contexto ALS en las 4 rutas multipart (multer), con y sin el `SpaceContextInterceptor`.
+  - **S6** (go con cambios, 1A). `migrate deploy` con `directUrl` y la variable ausente (P1012); el cliente en tiempo de ejecución con `DIRECT_DATABASE_URL` igual a la URL de la app; y el entrypoint completo.
 - **Documentación.** CONTRIBUTING: `test:db`, los proyectos de Playwright, la regeneración del fixture solo con datos inventados y la regla de no guardar nunca copias de bases reales.
 - **Seguridad** (sección 10):
   - `.github/dependabot.yml` y el job de `npm audit` y escaneo de imágenes (10.8).
@@ -534,13 +560,12 @@ El orden busca tres cosas: que la base quede aislada antes de que cambie algo vi
 - [ ] El job de dependencias e imágenes corre en la CI, y un `$queryRawUnsafe` de prueba hace fallar el lint.
 - [ ] La suite `upgrade` restaura el fixture v1 sobre el `develop` actual y sus invariantes pasan.
 - [ ] `test:db` aplica todas las migraciones sobre `postgres-test`.
-- [ ] S1 a S6 tienen un resultado escrito y un go/no-go.
-- [ ] El tag `v1.0.0` existe y `CHANGELOG.md` tiene la sección "Sin publicar".
+- [x] S1 a S6 tienen un resultado escrito y un go/no-go (`docs/multi-tenant-spikes.md`).
+- [ ] El tag `v1.0.0` y la rama `develop` están publicados en GitHub (`git ls-remote origin`), y `CHANGELOG.md` tiene la sección "Sin publicar".
 
 **Riesgos.**
 - El fixture puede desviarse de la v1: se regenera desde el tag con un script.
 - La CI tarda más: los jobs de la matriz corren en paralelo.
-- S2 puede fallar: se usan triggers de restricción en 1B, no se deja para después.
 
 ---
 
@@ -553,11 +578,15 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 - **Base de datos.** `schema.prisma:6` agrega `directUrl = env("DIRECT_DATABASE_URL")`. No hay migración.
 - **Arranque.**
   - `api/docker-entrypoint.sh` y `api/src/db-roles.ts` (`ensureDbRoles`), según la sección 3.6.
-  - `api/Dockerfile:47` pasa a usar el entrypoint.
+  - `api/Dockerfile:52` pasa a `CMD ["sh", "docker-entrypoint.sh"]`, no a `ENTRYPOINT` (3.6). La imagen no trae npx: el entrypoint llama a Prisma con `node node_modules/prisma/build/index.js` (10.8).
   - El modo de desarrollo corre `db-roles` antes de arrancar (`devdb/start.mjs` y el script `prestart:dev`).
 - **Infraestructura.**
-  - `docker-compose.yml:29` reemplaza `DATABASE_URL` por `DIRECT_DATABASE_URL=postgresql://support:${POSTGRES_PASSWORD}@db…` y agrega `APP_DB_PASSWORD: ${APP_DB_PASSWORD:-}` (Q15). El entrypoint arma `DATABASE_URL`.
+  - `docker-compose.yml` (`environment` del servicio `api`) reemplaza `DATABASE_URL` por `DIRECT_DATABASE_URL=postgresql://support:${POSTGRES_PASSWORD}@db…` y agrega `APP_DB_USER: ${APP_DB_USER:-}` y `APP_DB_PASSWORD: ${APP_DB_PASSWORD:-}` (Q15). El entrypoint arma `DATABASE_URL`.
   - `api/.env.example:5`, `devdb/start.mjs`, `ci.yml` y `e2e/scripts/stack.mjs` reciben las dos URLs, así el desarrollo también corre bajo RLS.
+  - **Pool** (S4). Las URLs de `docker-compose.yml` (la pila e2e la hereda), `api/.env.example` y `ci.yml` llevan `connection_limit` y `pool_timeout` explícitos. Solo `docker-compose.yml` los toma de variables, porque solo Docker Compose expande `${VAR:-default}`: `…?schema=public&connection_limit=${DB_CONNECTION_LIMIT:-10}&pool_timeout=${DB_POOL_TIMEOUT:-10}`. `api/.env.example` y `ci.yml` llevan los valores escritos, `…?schema=public&connection_limit=10&pool_timeout=10`: ni el `env:` de GitHub Actions, ni el `ConfigModule` del API (`app.module.ts:34`, sin `expandVariables`), ni Prisma al leer `api/.env` entienden esa forma, y Prisma rechazaría la URL con el texto tal cual. La URL de la app que arma `db-roles` conserva esos parámetros.
+    - Sin ellos, Prisma usa `núcleos físicos × 2 + 1` conexiones: 41 en una máquina de desarrollo, 3 a 5 en un VPS de 1 o 2 vCPU.
+    - Con 5, 10 o 20 conexiones, el pool nunca fue el cuello de botella; 10 nunca fue peor que 20 y fue algo mejor que 5. Deja margen bajo `max_connections=100` para la migración, los respaldos y `psql`.
+    - `pool_timeout=0` no se usa: las peticiones esperarían sin fin.
   - `backup/backup.sh:27` ya usa `--no-owner`; se agrega `--no-privileges`, porque el arranque vuelve a conceder los permisos.
 - **API**
   - `health.service.ts`: aviso si `rolsuper` o `rolbypassrls`.
@@ -568,14 +597,18 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
   - `has_table_privilege` confirma que no hay TRUNCATE, REFERENCES ni TRIGGER.
   - `current_user` no es superusuario.
   - Un 42501 real (sobre `_prisma_migrations`) responde 404.
-  - El entrypoint funciona con y sin `DIRECT_DATABASE_URL`.
+  - El entrypoint funciona con y sin `DIRECT_DATABASE_URL`, y con solo `DIRECT_DATABASE_URL` (el compose de 1A).
+  - Los casos del prototipo de S6: primer arranque, reinicio, restauración con `DROP SCHEMA`, despliegue viejo solo con `DATABASE_URL` del dueño, `DATABASE_URL` explícita con un rol propio, un dueño con CREATEROLE que no es superusuario y varios `db-roles` simultáneos.
+  - Las pruebas de contraseñas se conectan por la red de Docker o por el puerto publicado: dentro del contenedor, `127.0.0.1` es `trust` en la imagen oficial de postgres.
+  - `docker compose run --rm --no-deps api <comando>` corre el comando, no el API.
   - Todas las pruebas e2e existentes pasan.
 - **Documentación.** README:
-  - "Pasar a Docker": `--disable-triggers` necesita un superusuario.
-  - Configuración del pool.
-  - Restaurar: un paso de verificación (el API queda healthy y el log muestra los permisos aplicados).
-  - Variables `DIRECT_DATABASE_URL` y `APP_DB_PASSWORD`.
-- **Tiempos límite** (10.5): `ensureDbRoles` fija `statement_timeout = '30s'` e `idle_in_transaction_session_timeout = '60s'` para `support_app`; la importación usa `SET LOCAL statement_timeout` acorde a sus 120 s (`sheet-import.ts:118`).
+  - "Pasar a Docker": `--disable-triggers` necesita un superusuario. `README.md:451` (`docker compose run --rm --no-deps api node node_modules/prisma/build/index.js migrate deploy`; la fase 0 le quitó `npx`, que la imagen ya no trae) fallaría con P1012 cuando el compose solo pase `DIRECT_DATABASE_URL`. Pasa a `docker compose run --rm --no-deps api sh -c 'DATABASE_URL="$DIRECT_DATABASE_URL" node node_modules/prisma/build/index.js migrate deploy'`, con una prueba que lo cubra.
+  - Configuración del pool (`DB_CONNECTION_LIMIT` y `DB_POOL_TIMEOUT`).
+  - Restaurar: un paso de verificación (el API queda healthy y el log muestra los permisos aplicados), y `--no-privileges` también en el `pg_restore` del README. Un dump con GRANTs, restaurado en un clúster sin el rol de la app, da 27 errores y exit 1.
+  - Variables `DIRECT_DATABASE_URL`, `APP_DB_USER` y `APP_DB_PASSWORD`. Dos instalaciones en el mismo clúster de PostgreSQL necesitan `APP_DB_USER` distintos (3.6).
+  - `docker exec` y `docker inspect` muestran la URL del dueño; el proceso Node no la tiene.
+- **Tiempos límite** (10.5): `ensureDbRoles` fija `statement_timeout = '30s'` e `idle_in_transaction_session_timeout = '60s'` para `support_app`, con `ALTER ROLE … IN DATABASE … SET`; la importación usa `SET LOCAL statement_timeout` acorde a sus 120 s (`sheet-import.ts:118`).
 
 **Criterios de aceptación**
 - [ ] En la pila e2e, el API reporta `current_user=support_app, rolsuper=false`, y el proceso Node no tiene la URL del dueño en su entorno.
@@ -586,6 +619,7 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 **Riesgos.**
 - Un despliegue propio que solo define `DATABASE_URL` con el dueño sigue funcionando, pero sin RLS efectivo. Health lo avisa, el README lo explica y desde la fase 2 eso impide tener más de un espacio.
 - Los errores de GRANT al restaurar dumps viejos se evitan con `--no-privileges` más el re-grant del arranque.
+- Dos instalaciones en un mismo clúster con el mismo nombre de rol se pisan la contraseña y se leen los datos: `APP_DB_USER` y el README lo resuelven.
 
 #### 1B: Space, `spaceId`, claves compuestas y numeración (L)
 
@@ -601,7 +635,7 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
     - `tickets.service.ts:246`
     - `ai.service.ts:125,146,290`
     - `preferences.service.ts:38` y `:60` (INSERT crudo con `spaceId` y `ON CONFLICT ("userId","spaceId","key")`)
-    - `named-catalog.ts:220`: hoy es un `findUnique` por la clave del nombre y pasa a `findFirst` (o a la única compuesta `spaceId_<clave>`); con él cambia la firma de `NamedTable.findUnique` (:101)
+    - `named-catalog.ts:220`: hoy es un `findUnique` por la clave del nombre y pasa a `findFirst` (o a la única compuesta `spaceId_<clave>`); con él cambia la firma de `NamedTable.findUnique` (:101). Compila contra el cliente v2 y solo falla en tiempo de ejecución (S2), con un 500 en lugar del 409 del nombre repetido. `named-catalog.spec.ts` no lo detecta, porque simula `findUnique` (:67-71) y solo revisa sus argumentos (:81): lo cubre el db-spec del nombre repetido (Pruebas, abajo)
     - `modules.service.ts:102-110`
   - **Cachés por espacio:** `settings.service.ts:25` y `branding.service.ts:47`.
   - **Numeración** (sección 3.9):
@@ -620,7 +654,8 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
   - **`SpaceProvisioner.provision(spaceId)`** toma la siembra de SLA y módulos de `seed.service.ts:53-67`. Los 19 módulos se siembran en el espacio por defecto solo en el caso Instalación nueva del seed (sin usuarios al arrancar), como en la v1; ningún otro arranque siembra módulos, y los espacios creados desde la consola siguen Q10. Al arrancar, SpaceProvisioner completa además las filas de SLA y, desde 1D, los roles de sistema que falten en los espacios existentes, sin fijar el id 1.
   - **Adjuntos.** `spaceUploadDir(spaceId)` con validación de nombre y contención (3.8). La usan `attachments.service.ts:37,62-72` y `tickets.service.ts:170`, con la ruta plana como respaldo. Un mover idempotente reubica los archivos al arrancar.
   - **Logo.** `Space.logoHash` se completa al arrancar, y BrandingService resuelve el logo por hash.
-  - **Eventos.** `ChangeEvent.spaceId` se emite (`events.service.ts:6`; interceptor :38,50,57), pero todavía no se filtra.
+  - **Eventos.** `ChangeEvent.spaceId` se emite (`events.service.ts:6`), pero todavía no se filtra. `ChangeEventsInterceptor` captura `spaceId` al entrar la petición (`change-events.interceptor.ts:26`), nunca dentro de su `tap`, como en la fase 2: el camino de vuelta puede correr sin contexto (S5).
+  - **Lint.** Una regla de ESLint en `api/eslint.config.mjs`, junto a la de 10.6, prohíbe las entradas *checked* `connect` y `connectOrCreate` en `api/src` (por ejemplo `no-restricted-syntax` sobre esas claves de un objeto): con las FKs compuestas copian el `spaceId` de la fila conectada (3.2).
 - **MCP**
   - `server.mjs`: `caseId` sigue siendo un parser. Un `findCase()` nuevo llama a la ruta by-code y verifica que el código devuelto coincida. Se usa en:
     - `ver_caso` (:770)
@@ -654,18 +689,29 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
     - en modo contador, la asignación concurrente da números únicos;
     - un número no se reutiliza al borrar el último caso;
     - se rechaza un `storedName` con `..` o con una ruta absoluta;
-    - los invariantes de actualización;
-    - `stack:backup-check` (sin duplicar disco).
+    - los invariantes de actualización. Este PR, el primero que reescribe `Ticket`, cambia `e2e/scripts/upgrade-invariants.sql` como pide su encabezado: el código de cada caso sale de `number`, y la lista de columnas de `contentMd5` (y la de `notesMd5` o `historyMd5`, si toca TicketNote o TicketHistory) sigue leyendo las de la v1 en los dos esquemas. `npm run test:db` lee el mismo archivo. 1D hace lo mismo con `users` (el rol sale de la membresía);
+    - `stack:backup-check` (sin duplicar disco);
+    - db-spec de las FKs compuestas (S2): cada una rechaza una referencia a otro espacio, en el insert y en el update (P2003, que el filtro responde como 400); borrar un módulo en uso responde P2003; el trigger de `spaceId` inmutable se dispara; y `pg_constraint` tiene las FKs compuestas con sus acciones. `migrate diff` no ve triggers, NULLS NOT DISTINCT ni la lista de columnas de SET NULL: solo estas pruebas los cubren;
+    - db-spec del nombre repetido (S2): contra una base real, crear o renombrar una empresa, un responsable y un tipo de soporte con el nombre de otra entrada responde el 409 de su catálogo, `taken` si la otra está activa y `takenInactive` si no, nunca un 500. Es la única prueba que llega al `findUnique` de `named-catalog.ts:220` sin simularlo.
+  - **Duración de la actualización** (6.4). Es la primera migración que reescribe `Ticket`, así que 1B trae la variante sintética grande que la fase 0 no tiene. Corre como una pasada propia de la suite `upgrade`, y para eso 1B cambia también la suite y el fixture: la suite de la fase 0 compara cada pasada con `fixture.json`, y sus variantes solo cambian usuarios.
+    - `e2e/scripts/fixture-v1.mjs`: `variants()` (:805) agrega la variante (por ejemplo `many-cases`), que con `generate_series` agrega miles de casos (con `nextval`, como un alta), notas, historial y responsables sobre el dump v1, sin tocar usuarios, adjuntos, archivados ni temporizadores. `VARIANT_WORKING_ADMINS` (:816) gana su entrada, 2 (los administradores que pueden entrar en el fixture), o la generación del fixture se detiene (:843-845). Esa misma prueba sobre la copia restaurada, que se deshace, mide lo que la variante agrega por tabla y las secuencias que deja, y `fixture.json` lo guarda en una clave propia: `variants` sigue siendo el SQL que lee `stack.mjs`. Después se regenera el fixture con `npm run fixture:v1`.
+    - `e2e/support/upgrade.ts`: el tipo `Fixture` gana esa clave.
+    - `e2e/tests/upgrade/upgrade-v1.spec.ts`: con esa variante, "el respaldo restaurado es el del fixture" (:103-129) espera los conteos de `fixture.json` más lo que agrega, los códigos del fixture seguidos de los nuevos y las secuencias que guardó `fixture.json`, y lo demás (archivados, temporizador, SLA, preferencias, adjuntos e IA) igual que sin variante. `ENV_ADMIN_AFTER` (:90-100) la agrega con el resultado de la pasada sin variante (`{ logsIn: true, role: 'ADMIN' }`), o la prueba del admin del `.env` falla (:213-214). La prueba del navegador busca los casos del fixture por su código, con el buscador de la lista, porque la lista muestra 50 casos por página (:249). La comparación de antes y después (:131-154) no cambia.
+    - `.github/workflows/ci.yml`, job `upgrade` (:221-237): una tercera pasada, con `npm run stack:down`, `npm run stack:upgrade:v1 -- --variant many-cases` y la suite, y el `timeout-minutes` del job revisado.
+    - `stack.mjs upgrade --variant` ya la aplica antes de tomar el snapshot y de arrancar el API (`stack.mjs:647-651`).
+    - La actualización cabe en el presupuesto del healthcheck del api (`start_period` de 120 s más 6×5 s, healthcheck del servicio `api` en `docker-compose.yml`); si no, `stack.mjs` ya falla desde la fase 0 (6.4). 1B solo agrega, si se quiere, un mensaje que diga que se pasó del presupuesto, o un margen.
 - **Documentación.** Las secciones de respaldo y restauración del README: carpetas por espacio y reubicación de las copias planas.
 
 **Criterios de aceptación**
-- [ ] La suite upgrade está en verde y todas las pruebas e2e existentes pasan sin cambios.
+- [ ] La suite upgrade está en verde en sus tres pasadas (el respaldo tal cual, `env-admin-inactive` y la variante grande), y las demás pruebas e2e pasan sin cambios. De la suite upgrade solo cambian `upgrade-invariants.sql` (el código desde `number`) y lo que pide la variante grande (arriba).
 - [ ] Las pruebas del MCP pasan con id y número distintos.
 - [ ] `q=SOP-00012` encuentra el `number` 12.
-- [ ] `migrate diff --exit-code` queda limpio.
+- [ ] `migrate diff --exit-code` queda limpio, y los db-spec de las FKs compuestas, del trigger de `spaceId` y del nombre repetido pasan.
+- [ ] Un `connect` de prueba en `api/src` hace fallar el lint.
+- [ ] La variante grande se actualiza dentro del presupuesto del healthcheck en el job `upgrade` (si no cabe, la pasada ya falla: 6.4).
 
 **Riesgos.**
-- La duración de la migración con candados ACCESS EXCLUSIVE sobre Ticket: se mide con el fixture sintético y se sube `start_period` si hace falta. El respaldo se detiene durante la actualización.
+- La duración de la migración con candados ACCESS EXCLUSIVE sobre Ticket: la mide la variante grande, que falla si no cabe en el healthcheck; si hace falta, se sube `start_period`. En S2, una migración equivalente tardó unos 2 s sobre datos v1 chicos. El respaldo se detiene durante la actualización.
 - La reutilización de códigos: el contador sale de la secuencia, con un invariante que lo comprueba.
 - Un MCP v1 es seguro mientras el espacio numera por id. En modo contador lo frena la guarda de la fase 2.
 
@@ -673,13 +719,14 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 
 #### 1C: contexto del inquilino, extensión de Prisma y transacciones (L)
 
-- **Base de datos.** Migración `*_space_guc_defaults`.
+- **Base de datos.** Migración `*_space_guc_defaults`. En el mismo PR, el `@default` de `spaceId` de los 14 modelos de inquilino pasa al texto canónico de la sección 2 (S3): si falta uno, el paso de `migrate diff` de la CI falla.
 - **API**
-  - `prisma.module.ts:9` provee `PrismaService` (raíz), `SpaceContext` (ALS) y `TenantPrisma`.
+  - `prisma.module.ts:9` provee `PrismaService` (raíz), `SpaceContext` (ALS), `ScopedPrisma` y `TenantPrisma` (3.2).
   - **Middleware** en `app.setup.ts`, después de los parsers (3.1). `JwtGuard` llena el store con el espacio implícito (el espacio por defecto) y lo guarda en `req`.
-  - **`@Uploads()`** con `SpaceContextInterceptor` en las 4 rutas multipart.
+  - **`@Uploads()`** con `SpaceContextInterceptor` en las 4 rutas multipart, en la forma de suscripción de la sección 3.1.
   - **Rutas públicas.** `/branding` y `/branding/logo` resuelven su espacio como dice la sección 3.1.
-  - **Helpers:** `withSpace`, `allSpaces`, `forUser`, `asConsole`, `currentSpaceId` y `tenantTransaction`, este último con redirección (3.2).
+  - **Helpers:** `withSpace`, `allSpaces`, `forUser`, `asConsole`, `currentSpaceId` y `tenantTransaction`, este último abierto sobre `ScopedPrisma` y con redirección (3.2 y 3.3). `currentSpaceId()` y la extensión lanzan un error sin store.
+  - **Pool y errores** (S4): `maxWait` de las transacciones interactivas igual a `pool_timeout` (3.3). `prisma-exception.filter.ts` agrega P2024 al 503 que ya da P2028 (`:24-25`), y registra P2011 como error (3.4).
   - **Conversiones:** las 9 transacciones, el SQL crudo y las firmas por parámetro de la sección 3.3.
   - **`Promise.all` agrupados**, uno por `tenantTransaction`:
     - `tickets.service.ts:68-89` y `:241-247`
@@ -702,15 +749,19 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
   - `prisma-extension.spec`:
     - inyección de filtros por operación;
     - lanza un error sin contexto;
-    - dentro de `tenantTransaction`, una llamada con el cliente inyectado va por `tx`;
+    - dentro de `tenantTransaction`, una llamada con el cliente inyectado va por `tx`, también en los modelos globales y en `$queryRaw`/`$executeRaw`;
     - el trabajo diferido después del commit falla;
-    - nunca anida `$transaction`.
+    - nunca anida `$transaction`, y `TenantPrisma.$transaction` lanza un error;
+    - no hay llamadas fluidas sobre `TenantPrisma`.
   - Un helper en `common/testing.ts` para correr specs dentro de un espacio; `app.module.spec.ts` (middleware).
   - e2e de las 4 rutas multipart, que comprueba el `spaceId` correcto en la escritura (S5).
+  - Spec de inventario: toda ruta con `FileInterceptor` o `FilesInterceptor` termina sus interceptores con `SpaceContextInterceptor` (`@Uploads`). Opcional: una regresión con subida lenta en trozos (16 KB cada 5 ms reprodujo la pérdida en S5; un cuerpo chico enviado de una vez nunca).
   - `security-headers.spec.ts:98` sigue respondiendo 200 sin sesión.
   - db-spec:
+    - los que porta S1 ([`docs/multi-tenant-spikes.md`](multi-tenant-spikes.md)): mismo pid y txid entre `tx` y el cliente inyectado, lo escrito sin commit visible para el cliente inyectado, rollback de lo escrito con él, P2028 para el trabajo diferido y profundidad de redirección 1;
     - los creates anidados toman `spaceId`;
-    - `set_config` es local y no se filtra por las conexiones del pool;
+    - `set_config` es local y no se filtra por las conexiones del pool: con `connection_limit=1`, el GUC es NULL en un backend nuevo y `''` (no NULL) en el mismo backend después del commit, lo que justifica el `NULLIF` de las secciones 2 y 3.5;
+    - el `column_default` de `spaceId` en cada tabla de inquilino es el texto canónico (S3), para que una tabla olvidada dé un mensaje claro;
     - el candado consultivo y la importación no se bloquean entre sí.
   - Test o lint de las firmas: `PrismaService`, `PrismaClient` y `Prisma.TransactionClient` solo aparecen en los archivos permitidos.
 
@@ -719,10 +770,11 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 - [ ] Una consulta de inquilino sin contexto lanza un error.
 - [ ] El pool no se agota durante la corrida e2e.
 - [ ] La pantalla de login carga la marca sin sesión.
+- [ ] El spec de inventario de las rutas multipart pasa.
 
 **Riesgos.**
-- Agotamiento del pool: se mide en S4, con `connection_limit` y lecturas agrupadas.
-- Pérdida del contexto ALS: el re-ingreso después de multer y el contexto explícito en los temporizadores.
+- Agotamiento del pool: S4 midió que el pool no es el cuello de botella con 5, 10 o 20 conexiones. Se fija `connection_limit=10` y `pool_timeout=10` en las URLs (1A; se cambian con `DB_CONNECTION_LIMIT` y `DB_POOL_TIMEOUT`), `maxWait` igual a `pool_timeout` y lecturas agrupadas.
+- Pérdida del contexto ALS: el re-ingreso en la forma de suscripción después de multer, nada de ALS en los callbacks de multer y el contexto explícito en los temporizadores.
 - Fricción de tipos: los tipos acotados de arriba.
 
 **Tamaño.** L: 124 llamadas a Prisma en 22 archivos, 9 transacciones, 5 sentencias SQL crudas y unos 30 specs cuyos mocks cambian.
@@ -781,7 +833,7 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
     - el seed devuelve a Agente al asistente al que le cambiaron el rol; el API responde 409 a otro rol para un `isAssistant`;
     - el seed rechaza adoptar a un usuario con membresías en otro espacio (db-spec con un segundo Space insertado a mano);
     - la migración corre sobre el fixture v1;
-    - los invariantes de membresías.
+    - los invariantes de membresías; en el mismo PR, `users` de `e2e/scripts/upgrade-invariants.sql` lee el rol de la membresía, como pide su encabezado.
   - Las pruebas e2e `roles.spec`, `sessions.spec` y `login.spec`, junto con `e2e/support/api.ts`, pasan **sin cambios** gracias al campo `role` derivado. Su migración a la forma nueva va en la fase 4.
 - **Documentación.** README "Actualizar": qué hace el seed cuando ningún superadmin puede entrar.
 
@@ -1322,7 +1374,7 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 |---|---|
 | Contenido y Características | Espacios, roles, auditoría |
 | Instalación | Primer arranque (Q1) |
-| Actualizar | Pasa a "Actualizar a la versión 2.0": respaldar primero; `docker compose stop backup`; `git fetch --tags && git checkout v2.0.0`; `up -d --build`; encender el respaldo cuando el api esté healthy; el primer arranque tarda más; qué cambia; si ningún superadmin puede entrar, `ADMIN_USERNAME` pasa a superadmin (se crea con `ADMIN_PASSWORD`, o se marca si es un Administrador activo; solo se reactiva, con su contraseña y sus sesiones terminadas, si no queda ningún Administrador activo); si queda sin superadmin, poner en `ADMIN_USERNAME` un Administrador activo y reiniciar; el MCP v1 sigue funcionando con un solo espacio y solo hace falta actualizarlo antes de crear el segundo; reversión a `v1.0.0` exportando antes la auditoría; qué hacer ante P3009; no restaurar un dump v1 sobre una instancia con varios espacios |
+| Actualizar | Pasa a "Actualizar a la versión 2.0": respaldar primero; `docker compose stop backup`; `git fetch --tags && git checkout v2.0.0`; `docker compose pull db` y `docker compose build --pull --no-cache`, como toda actualización desde la fase 0; `docker compose up -d db api web`, sin el respaldo; `docker compose up -d` cuando el api esté healthy, que enciende el respaldo con su imagen nueva (6.3); el primer arranque tarda más; qué cambia; si ningún superadmin puede entrar, `ADMIN_USERNAME` pasa a superadmin (se crea con `ADMIN_PASSWORD`, o se marca si es un Administrador activo; solo se reactiva, con su contraseña y sus sesiones terminadas, si no queda ningún Administrador activo); si queda sin superadmin, poner en `ADMIN_USERNAME` un Administrador activo y reiniciar; el MCP v1 sigue funcionando con un solo espacio y solo hace falta actualizarlo antes de crear el segundo; reversión a `v1.0.0` exportando antes la auditoría; qué hacer ante P3009; no restaurar un dump v1 sobre una instancia con varios espacios |
 | Pruebas (289-346) | Suites `fresh` y `upgrade`, `test:db`, CI en `develop` |
 | Accesibilidad (347-410) | Selector, banner y consola |
 | Cambios en la base de datos (411) | `spaceId`, RLS, control de catálogo |
@@ -1351,7 +1403,7 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 - `CHANGELOG.md` (creado en la fase 0): la sección "Sin publicar" pasa a 2.0.0.
 - `api/package.json` y `web/package.json` en 2.0.0.
 - Capturas de `docs/img` regeneradas con datos inventados.
-- `start_period` de `docker-compose.yml:66` según la medición.
+- `start_period` del healthcheck del servicio `api` (`docker-compose.yml`) según la medición.
 
 **Seguridad** (sección 10):
 - Respaldos cifrados con `age` y `BACKUP_AGE_RECIPIENT` (10.7), con la restauración probada.
@@ -1422,10 +1474,12 @@ Cada pregunta abierta trae el default que asume el plan; el trabajo avanza con �
     - Opciones: el ícono por defecto del producto, o un logo de instancia que gestiona el superadmin (`InstanceSetting`).
     - **Default: el ícono por defecto.**
 14. **Mecánica de publicación.**
-    - (decidido) El dueño etiqueta el `main` actual como `v1.0.0` en la fase 0, porque lo necesitan la reversión y el fixture. `api` y `web` pasan a 2.0.0 con la publicación, igual que el tag.
+    - (decidido) El dueño etiqueta el `main` actual como `v1.0.0` en la fase 0 y publica el tag (`git push origin v1.0.0`), porque lo necesitan la reversión y el fixture, también en otro clon. `api` y `web` pasan a 2.0.0 con la publicación, igual que el tag.
     - ¿La GitHub Release se crea sola al empujar el tag o a mano? **Default: a mano.**
 15. **Contraseña de `support_app`.**
-    - **Default nuevo:** una contraseña propia. `APP_DB_PASSWORD` es opcional; si está vacía, el entrypoint la deriva de `APP_SECRET` (HMAC). No hay variable nueva obligatoria y la actualización es transparente.
+    - **Default nuevo:** una contraseña propia. `APP_DB_PASSWORD` es opcional; si está vacía, `db-roles` la deriva de `APP_SECRET` (HMAC-SHA256, en Node; 3.6). No hay variable nueva obligatoria y la actualización es transparente.
+    - El nombre del rol también es opcional: `APP_DB_USER`, con default `support_app`. Dos instalaciones en el mismo clúster de PostgreSQL necesitan nombres distintos: el rol es del clúster, y con el mismo nombre se pisan la contraseña y cada una puede leer los datos de la otra (S6).
+    - Si `DATABASE_URL` viene definida, el rol y la contraseña salen de ella, y esta contraseña no se aplica.
     - Alternativa descartada: reutilizar `POSTGRES_PASSWORD`, porque ata el rol de la app al superusuario.
 16. **Superadmin después del login (decidido).** Una sola condición rige el login, el shell y el banner: hay exactamente un espacio no eliminado (activo o suspendido) y el superadmin es miembro de él.
     - Si se cumple, entra directo: sin selector, sin "Cambiar de espacio" y sin banner, y abre la consola desde el menú de su cuenta. Así prevalece el espacio único implícito.
@@ -1442,6 +1496,9 @@ Cada pregunta abierta trae el default que asume el plan; el trabajo avanza con �
       - las rutas del API conservan los ids;
       - la limitación se documenta en Seguridad.
     - Alternativa: ids opacos (UUID) en las rutas.
+19. **Dependabot antes de la v2.0.0.** GitHub lee `.github/dependabot.yml` solo desde la rama por defecto (`main`), y el `schedule` de un workflow también. Si el archivo llega a `main` con la v2.0.0 (fase 8), Dependabot no propone actualizaciones de versión durante las fases 1 a 7. El job de dependencias e imágenes no tiene `schedule`: corre con un push o un PR a `develop`, y a mano solo desde que el `ci.yml` de `main` tiene `workflow_dispatch` (GitHub solo ofrece lanzar a mano un workflow cuya versión en la rama por defecto lo tiene), que hoy no lo tiene (10.8).
+    - Pregunta: ¿se llevan el archivo y el disparador a `main` antes, o se espera a la v2.0.0 y se anota en el CHANGELOG?
+    - **Default: llevar a `main`, en un PR propio antes de la v2.0.0, `dependabot.yml` y el `workflow_dispatch:` de `ci.yml`** (solo ese disparador; el resto del `ci.yml` de `develop` llega con la v2.0.0). El archivo ya apunta a `develop` con `target-branch`. El PR sigue el camino de un hotfix (sección 7): sale de `main` y luego se fusiona en `develop`. Con el archivo en `main`, cada PR de versión de Dependabot hacia `develop` corre la CI completa, el job de dependencias e imágenes incluido: ese es todo el efecto del default sobre ese job, que sigue sin correr solo. Con el disparador, la CI de `develop` se puede lanzar a mano desde la pestaña Actions. Sin `schedule` antes de la v2.0.0: un `schedule` corre el `ci.yml` de `main` sobre `main`, que no tiene ese job hasta entonces.
 
 ---
 
@@ -1504,7 +1561,7 @@ Hoy la web guarda el token en `localStorage` (`web/src/app/core/auth.ts:62-68`):
   - `client_max_body_size` de 1 MB por defecto; los 151 MB de hoy (`nginx.conf:21`) quedan solo para las rutas de subida de adjuntos y de importación.
   - `client_body_timeout` y `client_header_timeout` cortos, contra conexiones lentas.
 - **SSE:** como máximo N flujos abiertos por usuario (default 10, configurable). El que pasa el tope recibe 429 y el más viejo no se corta.
-- **PostgreSQL** (`ensureDbRoles`, 1A): `ALTER ROLE support_app SET statement_timeout = '30s'` y `idle_in_transaction_session_timeout = '60s'`. La importación (`IMPORT_TRANSACTION`, `sheet-import.ts:118`, 120 s) usa `SET LOCAL statement_timeout` acorde dentro de su transacción.
+- **PostgreSQL** (`ensureDbRoles`, 1A): `ALTER ROLE support_app IN DATABASE <base> SET statement_timeout = '30s'` y `idle_in_transaction_session_timeout = '60s'`. `IN DATABASE` limita el ajuste a esta base: sin él, valdría en todo el clúster (3.6). La importación (`IMPORT_TRANSACTION`, `sheet-import.ts:118`, 120 s) usa `SET LOCAL statement_timeout` acorde dentro de su transacción.
 - Se mantienen el límite general por usuario o IP (`throttle.ts`), el bloqueo por intentos fallidos y el límite de logins fallidos por IP.
 - **Fuera del alcance del código:** un DDoS de volumen se frena antes de llegar al servidor (no exponerlo a internet, o un servicio de mitigación delante). Se documenta en Seguridad (fase 8).
 
@@ -1512,6 +1569,9 @@ Hoy la web guarda el token en `localStorage` (`web/src/app/core/auth.ts:62-68`):
 
 - Hoy todo el SQL escrito a mano usa plantillas parametrizadas (`` $executeRaw`…` ``) y no hay ninguna `$queryRawUnsafe` ni `$executeRawUnsafe`.
 - Una regla de ESLint (`no-restricted-properties`) en `api/` prohíbe `$queryRawUnsafe` y `$executeRawUnsafe`. `set_config` y las demás sentencias nuevas (secciones 3.3 y 3.5) pasan sus valores como parámetros, nunca concatenados.
+  - El id del espacio va como texto: `` $executeRaw`SELECT set_config('app.space_id', ${String(spaceId)}, true)` ``. Un número de JS se enlaza como bigint y `set_config` falla con P2010 (S4).
+  - Las sentencias de roles de `ensureDbRoles`, que no aceptan parámetros, reciben sus valores por `set_config(…, true)` y los arman con `format(%I, %L)` dentro de un bloque `DO` (3.6).
+  - La misma regla prohíbe `Prisma.raw`, que mete su texto tal cual dentro de una plantilla. El único uso es el nombre de una base de prueba en `api/src/database/testing.ts` (un identificador, que una sentencia no recibe como parámetro), revisado contra una lista de caracteres permitidos y con la regla apagada solo en esa línea. La otra excepción, también apagada en una sola línea, es `api/src/database/migrations.db-spec.ts`: corre con `$queryRawUnsafe` el archivo del repositorio `e2e/scripts/upgrade-invariants.sql`, una consulta que no recibe valores.
 
 ### 10.7 Respaldos cifrados
 
@@ -1523,7 +1583,15 @@ Hoy la web guarda el token en `localStorage` (`web/src/app/core/auth.ts:62-68`):
 ### 10.8 Dependencias e imágenes
 
 - `.github/dependabot.yml`: npm de `api/`, `web/`, `mcp/` y `e2e/`, las imágenes de Docker y las acciones de GitHub.
+  - GitHub lee este archivo solo desde la rama por defecto (`main`), y un `schedule` de un workflow también. Si el archivo llega a `main` con la v2.0.0 (fase 8), Dependabot no propone actualizaciones de versión durante las fases 1 a 7. El default (Q19) lleva a `main` antes de la v2.0.0 el archivo y el `workflow_dispatch:` de `ci.yml`. El job de dependencias e imágenes no tiene `schedule` ni lo gana con eso: corre con cada push o PR a `develop`, también con los PR de Dependabot, y a mano desde que `main` tiene el disparador.
+  - Las versiones de Node, PostgreSQL y nginx se cambian a mano: `dependabot.yml` ignora la mayor de Node y la de PostgreSQL, y la menor de nginx, que marca su rama estable (par, `1.30`; la siguiente sale cada abril). Con las etiquetas de hoy (`node:22-alpine`, `postgres:17-alpine`, `nginx:1.30-alpine`), la entrada de Docker no tiene qué proponer para ellas: queda para las imágenes que se agreguen. Lo que trae los arreglos de cada etiqueta es `pull: true` en `api`, `web` y `backup` de `docker-compose.yml`, que baja la imagen base en cada construcción, más el "Actualizar" del README, que también baja la de `db` y construye de cero.
 - Job nuevo en la CI: `npm audit --audit-level=high --omit=dev` en cada paquete, y un escaneo de las imágenes construidas (por ejemplo Trivy) que falla con vulnerabilidades altas o críticas que tengan corrección.
+  - Excepción, `e2e/`: todos sus paquetes son de desarrollo, así que `--omit=dev` no revisaría nada. Se revisa el árbol entero con `--audit-level=critical`: sus pruebas corren contra una pila desechable y con archivos que ellas mismas hacen, donde una vulnerabilidad alta no llega, y lo que sí llegaría es un paquete malicioso, que los avisos califican como crítico.
+  - `api/` sube con `overrides` de `package.json` tres paquetes cuya versión corregida no piden todavía sus padres: `deepmerge-ts` (a la 8) y `effect`, del CLI de Prisma 6.19 (la última 6.x; npm audit solo los corrige con Prisma 7), y `unzipper` (a la 0.12), de exceljs, que el API usa sin su lector en streaming. Cada uno se quita cuando su padre lo pide por su cuenta.
+  - Se escanean las imágenes de `api/`, `web/` y `backup/`. La de `backup` es `postgres:17-alpine` con un script, así que cubre también la imagen del servicio `db`, salvo `gosu`, que el escaneo salta (`skip-files`, `ci.yml`). La imagen de postgres lo corre una vez al arrancar, solo para pasar de root al usuario postgres; sus avisos son de la biblioteca estándar de Go con la que se compiló, código que gosu no usa, y solo una imagen nueva de postgres trae uno recompilado. Una vulnerabilidad alta de gosu deja el job en verde.
+- **Imágenes sin lo que no se usa** (fase 0).
+  - La etapa final de `api/Dockerfile` borra npm, npx, corepack y yarn (`:33-36`). El npm que trae `node:22-alpine` arrastra paquetes con vulnerabilidades altas y críticas que Trivy marca, y nada lo usa en ejecución. El CMD llama a Prisma con `node node_modules/prisma/build/index.js migrate deploy && exec node dist/main.js` (`:52`), y así lo hará el entrypoint de 1A (3.6). Ningún comando dentro de la imagen del api puede usar `npx` ni `npm`, tampoco los del README.
+  - La etapa nginx de `web/Dockerfile` corre `apk upgrade --no-cache` (`:16`): toma los arreglos de los paquetes de Alpine sin esperar una imagen nueva de nginx. Docker reutiliza esa capa mientras la imagen de nginx no cambia, así que solo vuelve a correr en una construcción sin caché. Por eso el "Actualizar" del README construye con `docker compose build --pull --no-cache`, y `docker-compose.yml` lleva `pull: true` en `api`, `web` y `backup`.
 
 ### 10.9 Alertas
 

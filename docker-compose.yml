@@ -20,7 +20,14 @@ services:
       retries: 20
 
   api:
-    build: ./api
+    # Every build of api, web and backup, also the one of `docker compose up -d --build`, pulls their
+    # base images (node, nginx, postgres) first, so it starts from the current image of each tag and
+    # not from the copy this machine downloaded the first time. On a base image that did not change, Docker
+    # still reuses the layers it built before, the apk steps of the Dockerfiles included: the update
+    # of the README ("Actualizar") builds without cache, so those steps run again.
+    build:
+      context: ./api
+      pull: true
     restart: unless-stopped
     depends_on:
       db:
@@ -66,7 +73,9 @@ services:
       start_period: 120s
 
   web:
-    build: ./web
+    build:
+      context: ./web
+      pull: true
     restart: unless-stopped
     # Started once the API answers, so the first page does not meet a 502.
     depends_on:
@@ -78,7 +87,9 @@ services:
   # Copies of the database and the attachments in a folder of this machine, outside Docker's
   # volumes: one when it starts, then every few hours (see backup/backup.sh and the README).
   backup:
-    build: ./backup
+    build:
+      context: ./backup
+      pull: true
     restart: unless-stopped
     depends_on:
       db:

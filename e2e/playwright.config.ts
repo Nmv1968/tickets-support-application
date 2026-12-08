@@ -1,16 +1,28 @@
 import { defineConfig, devices } from '@playwright/test';
 import { ADMIN_STATE, BASE_URL, TIME_ZONE } from './support/env';
+import { readSnapshot } from './support/upgrade';
 
 const CI = !!process.env.CI;
 
 /**
- * End-to-end tests against the throwaway stack of scripts/stack.mjs (`npm run stack:up`). Every
- * test makes its own data under unique names, so they run in parallel and in any order on the
- * same database.
+ * An upgrade from a copy of a real installation (docs/multi-tenant.md, 6.4) and not from the
+ * fixture: no trace, screenshot or video of its screens is kept, not even of a test that fails.
+ */
+const realCopy = readSnapshot()?.fixture === null;
+
+/**
+ * End-to-end tests against a throwaway stack of scripts/stack.mjs, one suite per stack, each in a
+ * Docker Compose project of its own (E2E_PROJECT):
+ *   - chromium: the application, on a stack of `npm run stack:up`. Every test makes its own data
+ *     under unique names, so they run in parallel and in any order on the same database. Starts
+ *     with the session the project "setup" saves.
+ *   - fresh: a new installation, on a stack of `npm run stack:up -- --mcp` that no other test used.
+ *   - upgrade: an installation of the v1 updated by this checkout, on a stack of
+ *     `npm run stack:upgrade:v1`. Only reads, so it can run in parallel too.
+ * Each suite runs on its own: `npm test` (chromium), `npm run test:fresh`, `npm run test:upgrade`.
  */
 export default defineConfig({
   testDir: './tests',
-  globalSetup: './support/global-setup.ts',
   fullyParallel: true,
   forbidOnly: CI,
   retries: CI ? 2 : 0,
@@ -20,7 +32,6 @@ export default defineConfig({
   reporter: CI ? [['list'], ['html', { open: 'never' }], ['github']] : [['list'], ['html', { open: 'never' }]],
   use: {
     baseURL: BASE_URL,
-    storageState: ADMIN_STATE,
     // The browser in the zone of the application: "today" is the same day for the case form and the API.
     timezoneId: TIME_ZONE,
     locale: 'es-EC',
@@ -29,5 +40,20 @@ export default defineConfig({
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  projects: [
+    // Logs in once as the admin of the stack and saves the session in .auth-<project>/ (support/admin.setup.ts).
+    { name: 'setup', testDir: './support', testMatch: /admin\.setup\.ts$/ },
+    {
+      name: 'chromium',
+      testIgnore: /[\\/]tests[\\/](fresh|upgrade)[\\/]/,
+      dependencies: ['setup'],
+      use: { ...devices['Desktop Chrome'], storageState: ADMIN_STATE },
+    },
+    { name: 'fresh', testDir: './tests/fresh', use: { ...devices['Desktop Chrome'] } },
+    {
+      name: 'upgrade',
+      testDir: './tests/upgrade',
+      use: { ...devices['Desktop Chrome'], ...(realCopy ? { trace: 'off', screenshot: 'off', video: 'off' } : {}) },
+    },
+  ],
 });

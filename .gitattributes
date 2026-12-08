@@ -1,2 +1,9 @@
 # Shell scripts run inside Linux containers: always LF, also in a checkout on Windows.
 *.sh text eol=lf
+# SQL read by psql and by Prisma, which keeps a checksum of the bytes of each migration file: always
+# LF, so a checkout on Windows has the same bytes as one on Linux.
+*.sql text eol=lf
+# The fixture of the upgrade tests, byte for byte as e2e/scripts/fixture-v1.mjs wrote it: its
+# fixture.json has the sha256 of the dump and of each attachment, and a text attachment converted
+# to CRLF would no longer match. Last, so it wins over the lines above for the files in there.
+e2e/fixtures/** -text

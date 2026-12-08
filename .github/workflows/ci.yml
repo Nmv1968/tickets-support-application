@@ -1,6 +1,7 @@
 # Checks every push and pull request to main and develop: the unit tests of each part, the type
-# checks, the build of the web, and the end-to-end tests against the application built with Docker
-# Compose.
+# checks, the migrations against a real PostgreSQL, the build of the web, the end-to-end tests
+# against the application built with Docker Compose (a new installation, one in use and one updated
+# from v1), and the known vulnerabilities of the dependencies and of the images.
 name: CI
 
 on:
@@ -8,6 +9,12 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+  # By hand, from the Actions tab, on any branch: one that has no pull request yet, or the
+  # vulnerability checks on a day nothing was pushed. GitHub shows the button only once the
+  # workflow file of the default branch (main) has this trigger (docs/multi-tenant.md, Q19).
+  workflow_dispatch:
+  # No paths-ignore: once these jobs are the required checks of a branch, a pull request whose run
+  # was skipped (a change only to the docs) would wait for them forever.
 
 permissions:
   contents: read
@@ -21,13 +28,13 @@ jobs:
   api:
     name: API (NestJS)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: api
-    # An empty database where Prisma replays the migrations to compare them with the schema,
-    # created like the one of docker-compose.yml. It only lives during this job.
     services:
+      # An empty database where Prisma replays the migrations to compare them with the schema,
+      # created like the one of docker-compose.yml. It only lives during this job.
       postgres:
         image: postgres:17-alpine
         env:
@@ -42,7 +49,27 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
+      # The server of `npm run test:db`, created like the one of docker-compose.yml too: the db-specs
+      # create their own databases on it (support_empty_test, support_v1_test), which is why it is not
+      # the one above, whose database `migrate diff` empties. Its user is the superuser of the image,
+      # so it may create and drop them. The name of the database ends in _test, or the db-specs refuse
+      # to run (api/src/database/testing.ts).
+      postgres-test:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: support
+          POSTGRES_DB: support_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8"
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U support -d support_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
     steps:
+      # The whole repository: the db-spec of the migrations reads the v1 backup of e2e/fixtures/v1.
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -54,9 +81,28 @@ jobs:
       # Also generates the Prisma client: the "postinstall" script of package.json.
       - run: npm ci
       - run: npx tsc --noEmit -p tsconfig.json
-      # ESLint with typescript-eslint (eslint.config.mjs), without --fix.
+      # ESLint with typescript-eslint (eslint.config.mjs), without --fix. It also fails on any
+      # $queryRawUnsafe or $executeRawUnsafe (docs/multi-tenant.md, 10.6).
       - run: npm run lint
       - run: npm test
+      # The command the API container runs when it starts (api/Dockerfile), with the variables it
+      # gets: the migrations apply one after another on a real PostgreSQL. DIRECT_DATABASE_URL is
+      # the connection of the owner of the tables, the one `migrate` uses once the schema has a
+      # directUrl (docs/multi-tenant.md, 1A); until then Prisma ignores it.
+      - name: Migrations on postgres-test
+        env:
+          DATABASE_URL: postgresql://support@localhost:5433/support_test?schema=public
+          DIRECT_DATABASE_URL: postgresql://support@localhost:5433/support_test?schema=public
+        run: npx prisma migrate deploy
+      # The *.db-spec.ts, which plain `npm test` leaves out: the migrations over an empty database
+      # and over the backup of a v1 installation. pg_restore runs with Docker, in the image the dump
+      # was made with (the postgres:17-alpine of the services, already pulled): the PostgreSQL of
+      # the runner is older than the pg_dump of the backup and refuses to read it.
+      - name: Database tests (npm run test:db)
+        env:
+          DATABASE_URL: postgresql://support@localhost:5433/support_test?schema=public
+          DIRECT_DATABASE_URL: postgresql://support@localhost:5433/support_test?schema=public
+        run: npm run test:db
       # A change to prisma/schema.prisma without its migration, or a migration the schema does not
       # say, fails here (exit code 2) and prints what differs.
       - name: Schema matches the migrations
@@ -115,14 +161,26 @@ jobs:
       - run: npm ci
       - run: npm test
 
+  # One job per suite of playwright.config.ts, in parallel, each on a stack of its own
+  # (scripts/stack.mjs): the suites need different databases, and a failure in one says nothing
+  # about the others, so none cancels the rest.
   e2e:
-    name: End-to-end (Playwright)
+    name: End-to-end (Playwright, ${{ matrix.suite }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [main, fresh, upgrade]
+    env:
+      # The Docker Compose project of the stack, and the suffix of its files in e2e/. One runner per
+      # suite would not need it, but it is the name each suite gets on a machine that runs them all.
+      E2E_PROJECT: support-e2e-${{ matrix.suite }}
     defaults:
       run:
         working-directory: e2e
     steps:
+      # The whole repository: the stack is built from api/ and web/, and the upgrade restores e2e/fixtures/v1.
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -134,18 +192,60 @@ jobs:
       - run: npm ci
       - run: npx tsc --noEmit -p tsconfig.json
       - run: npx playwright install --with-deps chromium
-      # Builds db, api and web from this checkout under the Docker Compose project "support-e2e",
-      # with random secrets, and waits until GET /api/health says the API and its database answer.
-      - run: npm run stack:up
-      - run: npx playwright test
+
+      # main: the application, every test with data of its own. Builds db, api and web from this
+      # checkout, with random secrets, and waits until GET /api/health says the API and its database
+      # answer. Only the project "chromium" depends on "setup", the login it starts with.
+      - name: Start the stack
+        if: matrix.suite == 'main'
+        run: npm run stack:up
+      - name: Tests (chromium)
+        if: matrix.suite == 'main'
+        run: npx playwright test --project=chromium
+
+      # fresh: an installation on its first start, which no other test touched, with the assistant
+      # user of the MCP server as an installation that uses it.
+      - name: Start a new installation
+        if: matrix.suite == 'fresh'
+        run: npm run stack:up -- --mcp
+      - name: Tests (fresh)
+        if: matrix.suite == 'fresh'
+        run: npx playwright test --project=fresh
+
+      # upgrade: the v1 backup of e2e/fixtures/v1, restored and updated by the API of this checkout,
+      # as an installation is updated. Twice, on a new stack each time: as it is, and with the admin
+      # of the .env deactivated while another administrator is active, which the start of the API
+      # must leave deactivated. The first pass also checks that the backup service still copies what
+      # an updated database holds. A failure stops the job there, so the logs and the report below
+      # are of the pass that failed.
+      - name: Restore the v1 backup and update it
+        if: matrix.suite == 'upgrade'
+        run: npm run stack:upgrade:v1
+      - name: Tests (upgrade)
+        if: matrix.suite == 'upgrade'
+        run: npx playwright test --project=upgrade
+      - name: Backup of the updated installation
+        if: matrix.suite == 'upgrade'
+        run: npm run stack:backup-check
+      - name: Remove the stack of the first pass
+        if: matrix.suite == 'upgrade'
+        run: npm run stack:down
+      - name: Restore the v1 backup with the admin of the .env inactive, and update it
+        if: matrix.suite == 'upgrade'
+        run: npm run stack:upgrade:v1 -- --variant env-admin-inactive
+      - name: Tests (upgrade, env-admin-inactive)
+        if: matrix.suite == 'upgrade'
+        run: npx playwright test --project=upgrade
+
       - name: Logs of the stack
         if: failure()
         run: npm run stack:logs
+      # One name per suite: upload-artifact refuses a name another job of the run already used.
       - name: Upload the Playwright report and traces
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.suite }}
           path: |
             e2e/playwright-report/
             e2e/test-results/
@@ -153,3 +253,108 @@ jobs:
       - name: Remove the stack
         if: always()
         run: npm run stack:down
+
+  # Known vulnerabilities of what an installation runs: the packages npm installs and the images
+  # Docker builds (docs/multi-tenant.md, 10.8). Dependabot proposes the updates; this job says when
+  # one is due. An advisory published today can turn it red without a change in the code, so every
+  # check runs even after another failed, and the run shows all there is to fix at once. It is not
+  # one of the required checks of the branches (docs/multi-tenant.md, 7).
+  security:
+    name: Dependencias e imágenes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      # npm audit reads package-lock.json, so nothing is installed. --omit=dev leaves out the build
+      # and test tools, which never reach an installation: the API and the MCP server run with their
+      # dependencies, and the web is served as the files its dependencies were compiled into. In
+      # api/, the "overrides" of package.json raise three packages that have a fixed version their
+      # parents do not ask for yet: deepmerge-ts and effect, of the Prisma CLI (the 6.19 line, the
+      # last of Prisma 6, is pinned until after version 2), and unzipper, of exceljs. Each override
+      # goes away once its parent depends on a fixed version by itself.
+      - name: npm audit (api)
+        working-directory: api
+        run: npm audit --audit-level=high --omit=dev
+      - name: npm audit (web)
+        if: ${{ !cancelled() }}
+        working-directory: web
+        run: npm audit --audit-level=high --omit=dev
+      - name: npm audit (mcp)
+        if: ${{ !cancelled() }}
+        working-directory: mcp
+        run: npm audit --audit-level=high --omit=dev
+      # Every package of e2e/ is a devDependency, so --omit=dev would audit nothing there. They run on
+      # this runner and on the machine of whoever runs the tests, never in an installation, against a
+      # throwaway stack and with files and pages the tests make themselves: a high vulnerability, which
+      # needs hostile input, does not reach them. What would is a package that is itself malicious,
+      # which the advisories rate critical, so the whole tree is audited at that level.
+      - name: npm audit (e2e)
+        if: ${{ !cancelled() }}
+        working-directory: e2e
+        run: npm audit --audit-level=critical
+
+      # The images of the installation, built from this checkout with --pull and, on a fresh runner,
+      # no cache: what a new installation builds today, and what an update following the README
+      # ("Actualizar") builds too, since it pulls the base images (node, nginx, postgres) and builds
+      # without cache, so the apk steps of the Dockerfiles run again. An installation that only runs
+      # `docker compose up -d --build` gets the current base images (pull: true in
+      # docker-compose.yml) but can keep older apk layers built on an unchanged one. The backup
+      # image is postgres:17-alpine with one script on top, so its scan also covers the image of the
+      # db service of docker-compose.yml, which nothing here builds and the update pulls.
+      - name: Build the API image
+        id: api-image
+        if: ${{ !cancelled() }}
+        run: docker build --pull --tag soporte-api:ci api
+      - name: Build the web image
+        id: web-image
+        if: ${{ !cancelled() }}
+        run: docker build --pull --tag soporte-web:ci web
+      - name: Build the backup image
+        id: backup-image
+        if: ${{ !cancelled() }}
+        run: docker build --pull --tag soporte-backup:ci backup
+      # Trivy, on the packages of the operating system and of each language in each image (those of
+      # Node in api and web, the Go programs that come with the postgres image in backup): fails on
+      # a high or critical vulnerability that already has a fixed version, the ones an update can
+      # remove. Pinned by commit and not by tag: in March 2026 the tags of this action were moved
+      # to malicious commits (GHSA-69fq-xp46-6x23), and a commit cannot be moved. Dependabot keeps
+      # the commit and its comment up to date. The version of Trivy is left to the action (the
+      # default of its `version` input), so it moves with each update of the action.
+      - name: Scan the API image
+        if: ${{ !cancelled() && steps.api-image.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: soporte-api:ci
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Scan the web image
+        if: ${{ !cancelled() && steps.web-image.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: soporte-web:ci
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      # gosu is skipped. The postgres image runs it once, at start, to drop from root to the postgres
+      # user: it only calls setuid and exec. Trivy reports the vulnerabilities of the Go standard
+      # library it was compiled with (HTTP, TLS, parsers…), code gosu never runs, and only a new
+      # postgres image brings a recompiled gosu. Everything else in the image is still scanned.
+      - name: Scan the backup image
+        if: ${{ !cancelled() && steps.backup-image.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: soporte-backup:ci
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          skip-files: /usr/local/bin/gosu
+          exit-code: "1"

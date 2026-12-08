@@ -1,37 +1,107 @@
-// The throwaway stack the end-to-end tests run against: db, api and web of this repository, built
-// by Docker Compose under a project of their own, with their own volumes and their own port.
+// The throwaway stacks the end-to-end tests run against: db, api and web of this repository, built
+// by Docker Compose under a project of their own (E2E_PROJECT, by default support-e2e), with their
+// own volumes and their own port (E2E_PORT, by default 4321).
 //
-//   node scripts/stack.mjs up     builds and starts it, and waits until the API and its database answer
-//   node scripts/stack.mjs down   removes it: containers, volumes, network and the images it built
-//   node scripts/stack.mjs logs   shows what its services wrote
+//   node scripts/stack.mjs up [--mcp]     builds and starts it, and waits until the API and its database answer.
+//                                         --mcp: with the assistant user of the MCP server (MCP_PASSWORD), as an
+//                                         installation that uses it
+//   node scripts/stack.mjs down           removes it: containers, volumes, network and the images it built
+//   node scripts/stack.mjs logs           shows what its services wrote
+//   node scripts/stack.mjs upgrade --dump <file> --uploads <dir> [--app-secret-file <file>] [--variant <name>]
+//                                         a new stack that starts from a backup of an older version (a dump and
+//                                         the folder of the attachments, as backup/backup.sh leaves them) and is
+//                                         updated by the API of this checkout, as an installation is updated
+//   node scripts/stack.mjs psql [args]    psql in its database; `-f <file>` reads a file of this machine
+//   node scripts/stack.mjs backup-check   runs the backup service of the stack once and checks what it left
+//
+// Each project has files of its own in e2e/, all of them git-ignored: .stack.<project>.env (its
+// secrets and its port, written by `up` and `upgrade`), .auth-<project>/ (the session the tests start
+// with, written by the setup project of playwright.config.ts) and .upgrade-<project>.json (what the
+// database held before the upgrade, written by `upgrade`). `down` removes them with the stack.
+// .backup-check-<project>/ holds the backup `backup-check` makes, and is gone when that command ends.
+//
+// `down` and `up` act only on a project this script made. Without its .stack.<project>.env, `down`
+// removes it only if every container and volume of it carries the label of docker-compose.e2e.yml,
+// and `up` makes a new stack only where Docker has no container or volume under that name. Anything
+// else under that name (another application, an installation) is refused.
 //
 // In Node and not in a shell script: it runs the same in PowerShell, Git Bash and Linux.
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const e2eDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoDir = resolve(e2eDir, '..');
-/** Secrets and port of the stack. Git-ignored; written by `up`, removed by `down`. */
-const envFile = join(e2eDir, '.stack.env');
-const authDir = join(e2eDir, '.auth');
 
 const DEFAULT_PROJECT = 'support-e2e';
 const DEFAULT_PORT = 4321;
 /** The real installation. Nothing here may ever touch it. */
 const REAL_PROJECT = 'support-tickets';
 const REAL_PORT = 4300;
-/** Never `backup`: it writes into the backups folder of the real installation. */
+/**
+ * What `up` starts. Never `backup`: the override of the tests (docker-compose.e2e.yml) points its
+ * folder at e2e/.backup-check-<project>, and only `backup-check` runs it, once.
+ */
 const SERVICES = ['db', 'api', 'web'];
+/** The services of docker-compose.yml that Compose builds: their images are named `<project>-<service>`. */
+const BUILT_SERVICES = ['api', 'web', 'backup'];
+/** The label docker-compose.e2e.yml puts, with the value "true", on every container and named volume of a stack. */
+const E2E_LABEL = 'soporte.e2e';
 const READY_TIMEOUT_MS = Number(process.env.E2E_STACK_TIMEOUT_MS) || 180_000;
+/** User and database of the db service in docker-compose.yml. */
+const DB_USER = 'support';
+const DB_NAME = 'support';
+/** What an upgrade must keep, read before and after it (see the file). */
+const INVARIANTS_SQL = join(e2eDir, 'scripts', 'upgrade-invariants.sql');
 
 const project = process.env.E2E_PROJECT?.trim() || DEFAULT_PROJECT;
+/** Secrets and port of the stack. Written by `up` and `upgrade`, removed by `down`. */
+const envFile = join(e2eDir, `.stack.${project}.env`);
+/** The session of the admin the tests start with, saved by the setup project of playwright.config.ts. */
+const authDir = join(e2eDir, `.auth-${project}`);
+/** What the database of an upgraded stack held before the API of this checkout started on it. */
+const snapshotFile = join(e2eDir, `.upgrade-${project}.json`);
+/**
+ * Where the backup service of the stack writes (E2E_BACKUP_CHECK_DIR of docker-compose.e2e.yml):
+ * one folder per project, so two runs of `backup-check` at once do not empty or mix each other's.
+ */
+const BACKUP_CHECK_DIR = join(e2eDir, `.backup-check-${project}`);
 
+class StackError extends Error {}
+
+/** Ends the command with this message, once the steps that clean up after it (`finally`) have run. */
 function fail(message) {
-  console.error(`\n[stack] ${message}`);
-  process.exit(1);
+  throw new StackError(message);
+}
+
+/** On stderr: the output of `psql` is what that command prints, and nothing else. */
+function log(message) {
+  console.error(`[stack] ${message}`);
+}
+
+/**
+ * A value as the env file must hold it for Docker Compose to read it back unchanged. Compose expands
+ * `$` in a value without quotes or between double quotes; between single quotes it keeps the value as
+ * written, with `\'` for a quote. A value that needs neither goes as it is: the ones of the stack
+ * (hexadecimal, names, numbers) read the same here, in e2e/support/env.ts and to whoever opens the
+ * file. A `\` before a quote or at the end would escape the closing quote: such a value goes without
+ * quotes, where a `\` is itself and `$$` is a `$`, unless it starts with a quote or has blank space
+ * at an end or before a `#` (Compose would read it as quoted, trim it or cut it as a comment).
+ */
+function envFileValue(key, value) {
+  if (/[\r\n]/.test(value)) fail(`El valor de ${key} tiene un salto de línea: no cabe en un archivo .env.`);
+  if (/^(?:[^\s$'"\\#]+(?: [^\s$'"\\#]+)*)?$/.test(value)) return value;
+  if (!/\\(?:'|$)/.test(value)) return `'${value.replaceAll("'", "\\'")}'`;
+  if (!/^['"]|^\s|\s$|\s#/.test(value)) return value.replaceAll('$', () => '$$');
+  fail(`El valor de ${key} no se puede escribir en un archivo .env sin que Docker Compose lo lea distinto.`);
+}
+
+/** A value of the env file as envFileValue got it. */
+function envFileRead(written) {
+  const quoted = /^'(.*)'$/.exec(written);
+  return quoted ? quoted[1].replaceAll("\\'", "'") : written.replaceAll('$$', () => '$');
 }
 
 function readEnvFile() {
@@ -39,7 +109,7 @@ function readEnvFile() {
   const values = {};
   for (const line of readFileSync(envFile, 'utf8').split(/\r?\n/)) {
     const match = /^([A-Z0-9_]+)=(.*)$/.exec(line.trim());
-    if (match) values[match[1]] = match[2];
+    if (match) values[match[1]] = envFileRead(match[2]);
   }
   return values;
 }
@@ -48,13 +118,40 @@ function writeEnvFile(values) {
   const lines = [
     '# Written by e2e/scripts/stack.mjs for the throwaway stack of the end-to-end tests.',
     `# Docker Compose project: ${project}. Removed by "npm run stack:down". Not the .env of an installation.`,
-    ...Object.entries(values).map(([key, value]) => `${key}=${value}`),
+    ...Object.entries(values).map(([key, value]) => `${key}=${envFileValue(key, value)}`),
     '',
   ];
   writeFileSync(envFile, lines.join('\n'), { mode: 0o600 });
 }
 
+/**
+ * The files of the default project from before they carried its name (.stack.env and .auth/): the
+ * env file takes the new name, so a stack made then is still the one `up` and `down` find, with the
+ * password its database volume was created with. The session is made again by the next run.
+ */
+function adoptLegacyFiles() {
+  if (project !== DEFAULT_PROJECT) return;
+  const legacyEnv = join(e2eDir, '.stack.env');
+  if (existsSync(legacyEnv) && !existsSync(envFile)) {
+    renameSync(legacyEnv, envFile);
+    log(`${basename(legacyEnv)} pasa a llamarse ${basename(envFile)}.`);
+  }
+  rmSync(join(e2eDir, '.auth'), { recursive: true, force: true });
+}
+
 const secret = (bytes) => randomBytes(bytes).toString('hex');
+const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+
+/** The sha256 of a file read in pieces: the dump of a real installation can be large. */
+function sha256File(path) {
+  return new Promise((done, failed) => {
+    const hash = createHash('sha256');
+    createReadStream(path)
+      .on('data', (chunk) => hash.update(chunk))
+      .on('error', failed)
+      .on('end', () => done(hash.digest('hex')));
+  });
+}
 
 /**
  * Every request of the tests reaches the API from one address, in parallel and as one of a few
@@ -63,7 +160,12 @@ const secret = (bytes) => randomBytes(bytes).toString('hex');
  */
 const LIMITS = { LOGIN_RATE_LIMIT: '1000', API_RATE_LIMIT: '100000' };
 
-function newEnv(port) {
+/** The assistant user of the MCP server, made by the API at start-up when MCP_PASSWORD has a value. */
+function assistantEnv() {
+  return { MCP_USERNAME: 'claude', MCP_NAME: 'Asistente E2E', MCP_PASSWORD: secret(16) };
+}
+
+function newEnv(port, withAssistant) {
   return {
     // Hexadecimal: the database password goes inside a connection URL.
     POSTGRES_PASSWORD: secret(24),
@@ -72,19 +174,36 @@ function newEnv(port) {
     ADMIN_USERNAME: 'admin',
     ADMIN_PASSWORD: secret(16),
     ADMIN_NAME: 'Administrador E2E',
-    // No assistant user: the tests do not go through the MCP server.
-    MCP_PASSWORD: '',
+    // No assistant user unless asked for: most tests do not go through the MCP server.
+    ...(withAssistant ? assistantEnv() : { MCP_PASSWORD: '' }),
     ...LIMITS,
     WEB_PORT: String(port),
     TZ: 'America/Guayaquil',
   };
 }
 
-function checkTarget(port) {
+function requestedPort() {
+  return process.env.E2E_PORT ? Number(process.env.E2E_PORT) : undefined;
+}
+
+function checkProject() {
   if (!/^[a-z0-9][a-z0-9_-]*$/.test(project)) fail(`Nombre de proyecto no válido: "${project}".`);
   if (project === REAL_PROJECT) fail(`"${REAL_PROJECT}" es el proyecto de la instalación real. Las pruebas usan otro (por defecto "${DEFAULT_PROJECT}").`);
+}
+
+function checkTarget(port) {
+  checkProject();
   if (!Number.isInteger(port) || port < 1 || port > 65535) fail(`Puerto no válido: "${port}".`);
   if (port === REAL_PORT) fail(`El puerto ${REAL_PORT} es el de la instalación real. Las pruebas usan otro (por defecto ${DEFAULT_PORT}).`);
+}
+
+/** The env file of a stack that exists, checked as `up` checks a new one. */
+function existingStack() {
+  checkProject();
+  const values = readEnvFile();
+  if (!values) fail(`La pila de pruebas "${project}" no está levantada (no existe ${basename(envFile)}).`);
+  checkTarget(Number(values.WEB_PORT));
+  return values;
 }
 
 /**
@@ -94,19 +213,50 @@ function checkTarget(port) {
 function composeEnv(fileValues) {
   const env = { ...process.env };
   for (const key of [...Object.keys(fileValues), 'COMPOSE_PROJECT_NAME', 'COMPOSE_FILE', 'COMPOSE_PROFILES', 'BACKUP_DIR']) delete env[key];
+  // The folder of the backup service of this project, from the root of the repository as in docker-compose.e2e.yml.
+  env.E2E_BACKUP_CHECK_DIR = `./e2e/${basename(BACKUP_CHECK_DIR)}`;
   return env;
 }
 
-function compose(args, fileValues, options = {}) {
+/**
+ * Docker Compose on the files of this checkout, always with `-p`: the docker-compose.yml of the
+ * repository names the project of the real installation, and only `-p` takes its place. What it
+ * prints goes to the terminal unless `capture` asks for it; `input` goes to its standard input.
+ */
+function compose(args, fileValues, { capture = false, input, binary = false } = {}) {
   const fullArgs = ['compose', '-p', project, '--env-file', envFile, '-f', join(repoDir, 'docker-compose.yml'), '-f', join(e2eDir, 'docker-compose.e2e.yml'), ...args];
-  const result = spawnSync('docker', fullArgs, { cwd: repoDir, env: composeEnv(fileValues), stdio: options.capture ? 'pipe' : 'inherit', encoding: 'utf8' });
+  const result = spawnSync('docker', fullArgs, {
+    cwd: repoDir,
+    env: composeEnv(fileValues),
+    input,
+    stdio: [input !== undefined ? 'pipe' : 'inherit', capture ? 'pipe' : 'inherit', capture ? 'pipe' : 'inherit'],
+    encoding: binary ? 'buffer' : 'utf8',
+    maxBuffer: 256 * 1024 * 1024,
+  });
   if (result.error) fail(`No se pudo ejecutar docker: ${result.error.message}`);
   return result;
 }
 
+/** Docker Compose that must work: a failure ends the script with what the command said. */
+function composeOk(args, fileValues, options = {}) {
+  const result = compose(args, fileValues, { capture: true, ...options });
+  if (result.status !== 0) fail(`docker compose ${args.slice(0, 3).join(' ')}… falló:\n${String(result.stderr).trim()}`);
+  return result;
+}
+
+/** Docker that must work: an empty answer of a command that failed would read as "nothing there". */
 function docker(args) {
   const result = spawnSync('docker', args, { encoding: 'utf8' });
   if (result.error) fail(`No se pudo ejecutar docker: ${result.error.message}`);
+  if (result.status !== 0) fail(`docker ${args.slice(0, 2).join(' ')}… falló:\n${result.stderr.trim()}`);
+  return result.stdout.trim();
+}
+
+/** Runs SQL in the database of the stack, from stdin; answers what psql printed (unaligned, without headers or command tags). */
+function psqlQuery(values, sql, { singleTransaction = false } = {}) {
+  const args = ['exec', '-T', 'db', 'psql', '-U', DB_USER, '-d', DB_NAME, '-X', '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1', ...(singleTransaction ? ['-1'] : []), '-f', '-'];
+  const result = compose(args, values, { capture: true, input: sql });
+  if (result.status !== 0) fail(`psql falló:\n${result.stderr.trim()}`);
   return result.stdout.trim();
 }
 
@@ -124,7 +274,7 @@ async function waitForApi(port) {
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
       if (response.ok && (await response.text()) === HEALTHY) {
-        console.log(`[stack] Listo en http://localhost:${port} (${Math.round((Date.now() - started) / 1000)} s esperando al API).`);
+        log(`Listo en http://localhost:${port} (${Math.round((Date.now() - started) / 1000)} s esperando al API).`);
         return true;
       }
       last = `HTTP ${response.status}`;
@@ -137,26 +287,41 @@ async function waitForApi(port) {
   return false;
 }
 
-async function up() {
-  const requested = process.env.E2E_PORT ? Number(process.env.E2E_PORT) : undefined;
+async function up(argv) {
+  const { mcp: withAssistant } = parseOptions(argv, { mcp: 'flag' });
+  const requested = requestedPort();
   let values = readEnvFile();
   const port = requested ?? (values?.WEB_PORT ? Number(values.WEB_PORT) : DEFAULT_PORT);
   checkTarget(port);
 
   if (!values) {
+    // A project Docker already has, without the env file of this script, is not taken over: it may be
+    // another application, and a stack that lost the file has a database with a password nobody has.
+    const existing = leftovers();
+    if (existing.containers || existing.volumes) {
+      fail(
+        `El proyecto "${project}" ya tiene contenedores o volúmenes en Docker y no existe ${basename(envFile)}: no es una pila de pruebas ` +
+          `de este script, o perdió sus secretos. Usa otro E2E_PROJECT; si es una pila de pruebas, "npm run stack:down" (con E2E_PROJECT=${project}) la borra.`,
+      );
+    }
     // New secrets only for a new stack: the database volume keeps the password it was created with.
-    values = newEnv(port);
+    values = newEnv(port, withAssistant);
     writeEnvFile(values);
-    console.log(`[stack] Configuración nueva con secretos aleatorios en ${envFile}.`);
-  } else if (values.WEB_PORT !== String(port) || Object.keys(LIMITS).some((key) => !(key in values))) {
+    log(`Configuración nueva con secretos aleatorios en ${envFile}.`);
+  } else if (values.WEB_PORT !== String(port) || Object.keys(LIMITS).some((key) => !(key in values)) || (withAssistant && !values.MCP_PASSWORD)) {
     // A file of a stack made before the limits existed gets them; its secrets stay as they are.
-    values = { ...LIMITS, ...values, WEB_PORT: String(port) };
+    values = { ...LIMITS, ...values, ...(withAssistant && !values.MCP_PASSWORD ? assistantEnv() : {}), WEB_PORT: String(port) };
     writeEnvFile(values);
   }
 
-  console.log(`[stack] Construyendo y levantando ${SERVICES.join(', ')} del proyecto "${project}" en el puerto ${port}…`);
+  // On a stack made before its volumes carried the label E2E_LABEL, Compose asks whether to make them
+  // again. Its standard input is closed (below): with no answer it keeps them, and their data.
+  if (unlabelled().volumes.length) {
+    log(`Los volúmenes de "${project}" son de antes de la etiqueta ${E2E_LABEL}: Docker Compose preguntará si rehacerlos; queda sin respuesta, así que se quedan como están, con sus datos.`);
+  }
+  log(`Construyendo y levantando ${SERVICES.join(', ')} del proyecto "${project}" en el puerto ${port}…`);
   // Compose starts the web once the healthcheck of the api service passes, and fails if it never does.
-  const result = compose(['up', '-d', '--build', ...SERVICES], values);
+  const result = compose(['up', '-d', '--build', ...SERVICES], values, { input: '' });
   if (result.status !== 0) {
     compose(['logs', '--tail', '80', 'api', 'web'], values);
     fail('docker compose up falló.');
@@ -170,43 +335,494 @@ async function up() {
 
 function leftovers() {
   const label = `label=com.docker.compose.project=${project}`;
+  // The images Compose built carry the label of the project; by their exact names too. Never a
+  // pattern such as `<project>-*`: it takes the images of every project whose name starts the same.
+  const byName = BUILT_SERVICES.flatMap((service) => ['--filter', `reference=${project}-${service}`]);
+  const images = [docker(['images', '--filter', label, '--format', '{{.Repository}}:{{.Tag}}']), docker(['images', ...byName, '--format', '{{.Repository}}:{{.Tag}}'])];
   return {
     containers: docker(['ps', '-a', '--filter', label, '--format', '{{.Names}}']),
     volumes: docker(['volume', 'ls', '--filter', label, '--format', '{{.Name}}']),
     networks: docker(['network', 'ls', '--filter', label, '--format', '{{.Name}}']),
-    images: [docker(['images', '--filter', label, '--format', '{{.Repository}}:{{.Tag}}']), docker(['images', '--filter', `reference=${project}-*`, '--format', '{{.Repository}}:{{.Tag}}'])]
+    images: [...new Set(images.join('\n').split('\n').filter(Boolean))].join('\n'),
+  };
+}
+
+/**
+ * The containers and volumes of the project without the label E2E_LABEL: this script did not make
+ * them, or made them before docker-compose.e2e.yml put that label.
+ */
+function unlabelled() {
+  const label = `label=com.docker.compose.project=${project}`;
+  const missing = (output) =>
+    output
+      .split('\n')
       .filter(Boolean)
-      .join('\n'),
+      .map((row) => row.split('\t'))
+      .filter(([, value]) => value !== 'true')
+      .map(([name]) => name);
+  return {
+    containers: missing(docker(['ps', '-a', '--filter', label, '--format', `{{.Names}}\t{{.Label "${E2E_LABEL}"}}`])),
+    volumes: missing(docker(['volume', 'ls', '--filter', label, '--format', `{{.Name}}\t{{.Label "${E2E_LABEL}"}}`])),
   };
 }
 
 function down() {
-  const port = Number(readEnvFile()?.WEB_PORT ?? DEFAULT_PORT);
+  const existing = readEnvFile();
+  const port = Number(existing?.WEB_PORT ?? DEFAULT_PORT);
   checkTarget(port);
+  if (!existing) {
+    // Without its env file only the label of docker-compose.e2e.yml shows that this script made the
+    // project: `down -v --remove-orphans` would otherwise take the containers and the volumes, data
+    // included, of whatever Docker has under that name.
+    const { containers, volumes } = unlabelled();
+    const foreign = [...containers.map((name) => `contenedor ${name}`), ...volumes.map((name) => `volumen ${name}`)];
+    if (foreign.length) {
+      fail(
+        `No existe ${basename(envFile)} y el proyecto "${project}" tiene contenedores o volúmenes sin la etiqueta ${E2E_LABEL}=true de las pilas de pruebas:\n` +
+          `  ${foreign.join('\n  ')}\n` +
+          'No se borra nada: puede ser otra aplicación o una instalación. Revisa E2E_PROJECT; si de verdad es una pila de pruebas de antes de esa etiqueta, bórrala a mano con docker.',
+      );
+    }
+  }
   // Compose reads the file to know the services; without it (already removed), a stand-in with no secrets.
-  const values = readEnvFile() ?? { WEB_PORT: String(port), POSTGRES_PASSWORD: 'x', JWT_SECRET: 'x', APP_SECRET: 'x', ADMIN_PASSWORD: 'x' };
-  if (!existsSync(envFile)) writeEnvFile(values);
+  const values = existing ?? { WEB_PORT: String(port), POSTGRES_PASSWORD: 'x', JWT_SECRET: 'x', APP_SECRET: 'x', ADMIN_PASSWORD: 'x' };
+  if (!existing) writeEnvFile(values);
 
-  console.log(`[stack] Eliminando el proyecto "${project}": contenedores, volúmenes, red e imágenes construidas…`);
-  const result = compose(['down', '-v', '--rmi', 'local', '--remove-orphans'], values);
+  log(`Eliminando el proyecto "${project}": contenedores, volúmenes, red e imágenes construidas…`);
+  // With the profile of the backup service, so the image `backup-check` built goes too.
+  const result = compose(['--profile', 'never', 'down', '-v', '--rmi', 'local', '--remove-orphans'], values);
   if (result.status !== 0) fail('docker compose down falló.');
   rmSync(envFile, { force: true });
   rmSync(authDir, { recursive: true, force: true });
+  rmSync(snapshotFile, { force: true });
 
   const left = Object.entries(leftovers()).filter(([, names]) => names);
   if (left.length) fail(`Quedó algo del proyecto "${project}":\n${left.map(([kind, names]) => `  ${kind}: ${names.replace(/\n/g, ', ')}`).join('\n')}`);
-  console.log(`[stack] No queda ningún contenedor, volumen, red ni imagen del proyecto "${project}".`);
+  log(`No queda ningún contenedor, volumen, red ni imagen del proyecto "${project}".`);
 }
 
 function logs() {
-  const values = readEnvFile();
-  if (!values) fail('La pila de pruebas no está levantada (no existe .stack.env).');
-  checkTarget(Number(values.WEB_PORT));
-  compose(['logs', '--tail', '200', ...SERVICES], values);
+  compose(['logs', '--tail', '200', ...SERVICES], existingStack());
 }
 
-const command = process.argv[2];
-if (command === 'up') await up();
-else if (command === 'down') down();
-else if (command === 'logs') logs();
-else fail('Uso: node scripts/stack.mjs up|down|logs');
+// ---------------------------------------------------------------------------------------------
+// upgrade: a stack that starts from a backup of an older version.
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * `--name value` and `--name=value` for the options of `spec` ('value'), `--name` alone for its
+ * flags ('flag'). Anything else is refused: a mistyped option must not be ignored.
+ */
+function parseOptions(argv, spec) {
+  const options = {};
+  for (let i = 0; i < argv.length; i++) {
+    const match = /^--([a-z-]+)(?:=(.*))?$/.exec(argv[i]);
+    const kind = match && spec[match[1]];
+    if (!kind) fail(`Opción no reconocida: "${argv[i]}". Las de este comando: ${Object.keys(spec).map((name) => `--${name}`).join(', ') || 'ninguna'}.`);
+    if (kind === 'flag') {
+      if (match[2] !== undefined) fail(`--${match[1]} no lleva valor.`);
+      options[match[1]] = true;
+      continue;
+    }
+    const value = match[2] ?? argv[++i];
+    if (value === undefined || value === '') fail(`Falta el valor de --${match[1]}.`);
+    options[match[1]] = value;
+  }
+  return options;
+}
+
+/**
+ * The fixture.json that e2e/scripts/fixture-v1.mjs writes next to its dump, or null for any other
+ * dump (a copy of a real installation): it brings the variants and the .env the backup was made with.
+ */
+function fixtureNextTo(dump) {
+  const file = join(dirname(dump), 'fixture.json');
+  if (!existsSync(file)) return null;
+  const fixture = JSON.parse(readFileSync(file, 'utf8'));
+  if (fixture.format !== 1) fail(`${file} tiene un formato que este script no conoce (${fixture.format}).`);
+  if (fixture.dump?.file !== basename(dump)) fail(`${file} describe otro dump (${fixture.dump?.file}), no ${basename(dump)}.`);
+  return { file, ...fixture };
+}
+
+/**
+ * The APP_SECRET in the file: its only line, or the line `APP_SECRET=…` of a file in the format of
+ * .env. It decrypts the AI keys stored by the installation: with another one they are lost.
+ */
+function readAppSecret(file) {
+  if (!existsSync(file) || !statSync(file).isFile()) fail(`No existe el archivo del APP_SECRET: ${file}`);
+  const lines = readFileSync(file, 'utf8')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'));
+  const assigned = lines.map((line) => /^APP_SECRET=(.*)$/.exec(line)?.[1]).find((value) => value !== undefined);
+  const value = assigned !== undefined ? installedValue(assigned, file) : lines.length === 1 && !lines[0].includes('=') ? lines[0].replace(/^(["'])(.*)\1$/, '$2') : '';
+  if (!value || /\s/.test(value)) fail(`${file} no tiene un APP_SECRET: debe tener una sola línea con el valor, o una línea APP_SECRET=… como el .env.`);
+  return value;
+}
+
+/**
+ * The value of `APP_SECRET=…` as Docker Compose hands it to the API of the installation: between
+ * single quotes as written (`\'` is a quote); without quotes, with `$$` as a `$`. Any other `$`, and a
+ * `$` or a `\` between double quotes, Compose expands or unescapes: the API does not run with what
+ * the line says, and the AI keys would be read with another secret.
+ */
+function installedValue(written, file) {
+  const single = /^'(.*)'$/.exec(written);
+  if (single) return single[1].replaceAll("\\'", "'");
+  const double = /^"(.*)"$/.exec(written);
+  if (double ? /[$\\]/.test(double[1]) : written.replaceAll('$$', '').includes('$')) {
+    fail(
+      `El APP_SECRET de ${file} tiene ${double ? 'un "$" o un "\\" entre comillas dobles' : 'un "$" sin comillas simples'}, que Docker Compose ` +
+        'cambia al leer el .env: el API de la instalación no corre con lo que dice esa línea. Pasa en --app-secret-file un archivo con solo ' +
+        'el valor que muestra "docker compose exec api printenv APP_SECRET" en esa instalación.',
+    );
+  }
+  return double ? double[1] : written.replaceAll('$$', () => '$');
+}
+
+/**
+ * Refuses a file or folder of a real installation (its dump, its attachments, its APP_SECRET) that
+ * sits inside the repository where Git would take it: the next `git add .` would put it in a commit,
+ * and the history does not forget (CONTRIBUTING.md, "Datos de prueba"). Outside the repository it
+ * passes, and inside only when .gitignore excludes it. `git check-ignore` says no for a file Git
+ * already tracks, and fails for a checkout without Git: both are refused, since nothing proves the
+ * copy stays out of a commit.
+ */
+function checkKeptOutOfGit(path, what) {
+  const inside = relative(repoDir, path);
+  if (isAbsolute(inside) || inside.split(/[\\/]/)[0] === '..') return;
+  const shown = inside.split('\\').join('/') || '.';
+  const rule = 'Una copia real, sus adjuntos y su APP_SECRET van fuera del repositorio (CONTRIBUTING.md, "Datos de prueba").';
+  const checked = spawnSync('git', ['check-ignore', '-q', '--', path], { cwd: repoDir, encoding: 'utf8' });
+  if (checked.status === 0) return;
+  if (checked.status === 1) fail(`${what} (${shown}) está dentro del repositorio y .gitignore no excluye esa ruta: podría terminar en un commit. ${rule}`);
+  const reason = checked.error ? checked.error.message : String(checked.stderr).trim();
+  fail(`${what} (${shown}) está dentro del repositorio y git no pudo comprobar que .gitignore excluya esa ruta: ${reason}\n${rule}`);
+}
+
+/** What the .env of the upgraded stack repeats of the one the backup was made with. */
+const FIXTURE_ENV_KEYS = ['ADMIN_USERNAME', 'ADMIN_PASSWORD', 'ADMIN_NAME', 'MCP_USERNAME', 'MCP_NAME', 'MCP_PASSWORD', 'TZ'];
+
+/**
+ * The .env of an upgraded stack. Database password and JWT secret are new, as on any stack; the
+ * APP_SECRET is the one of the backup. With a fixture, the users of the .env too, so the start-up
+ * finds them as it found them on the v1. Without one (a real copy), the assistant is left alone
+ * (no MCP_PASSWORD) and ADMIN_PASSWORD only counts if nobody there can administer.
+ */
+function upgradeEnv(port, appSecret, fixture) {
+  const fromFixture = fixture ? Object.fromEntries(FIXTURE_ENV_KEYS.filter((key) => key in fixture.env).map((key) => [key, String(fixture.env[key])])) : {};
+  return {
+    POSTGRES_PASSWORD: secret(24),
+    JWT_SECRET: secret(32),
+    APP_SECRET: appSecret,
+    ADMIN_USERNAME: 'admin',
+    ADMIN_PASSWORD: secret(16),
+    ADMIN_NAME: 'Administrador E2E',
+    MCP_PASSWORD: '',
+    TZ: 'America/Guayaquil',
+    ...fromFixture,
+    ...LIMITS,
+    WEB_PORT: String(port),
+  };
+}
+
+/** The AI key as the API decrypts it (api/src/common/crypto.ts), or null when this APP_SECRET does not open it. */
+function decryptSecret(appSecret, stored) {
+  try {
+    const key = scryptSync(appSecret, 'support-tickets-ai-keys', 32);
+    const [iv, tag, data] = stored.split('.').map((part) => Buffer.from(part, 'base64'));
+    const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+/** Shell, in a container: the sha256 of each file of the folder %s itself, as `sha256sum` prints them. */
+const SHA256_OF_FILES = 'cd %s && find . -maxdepth 1 -type f -exec sha256sum {} +';
+
+/** The output of SHA256_OF_FILES, as file name → sha256. */
+function sha256sumList(output) {
+  const files = {};
+  for (const line of output.split(/\r?\n/).filter(Boolean)) {
+    const match = /^([0-9a-f]{64}) [ *]\.\/(.+)$/.exec(line);
+    if (!match) fail(`Una línea de sha256sum que no se entiende: "${line}".`);
+    files[match[2]] = match[1];
+  }
+  return files;
+}
+
+/** A path as the snapshot records it: from e2e/ when it is inside the repository, whole when not. */
+function shownPath(path) {
+  const inside = relative(e2eDir, path);
+  return inside.startsWith('..') || isAbsolute(inside) ? path : inside.split('\\').join('/');
+}
+
+/**
+ * Waits for the server of the database, by TCP: during its first start the image runs a server of
+ * its own for initdb that answers on the socket only, and that one stops before the real one starts.
+ */
+async function waitForDatabase(values) {
+  const started = Date.now();
+  while (Date.now() - started < READY_TIMEOUT_MS) {
+    if (compose(['exec', '-T', 'db', 'pg_isready', '-q', '-h', '127.0.0.1', '-U', DB_USER, '-d', DB_NAME], values, { capture: true }).status === 0) return;
+    await new Promise((done) => setTimeout(done, 1000));
+  }
+  fail(`La base de datos no respondió en ${READY_TIMEOUT_MS / 1000} s.`);
+}
+
+/**
+ * The steps of an update of an installation, on a stack of its own:
+ *   1. builds api and web of this checkout, and starts only db, empty;
+ *   2. restores the dump with pg_restore inside the db container, on the empty database, as the
+ *      README restores a backup taken before an update, and applies the variant of fixture.json if
+ *      one was asked for;
+ *   3. saves the snapshot (.upgrade-<project>.json): what scripts/upgrade-invariants.sql reads, the
+ *      sha256 of each attachment and the AI keys as the APP_SECRET opens them, before any code of
+ *      this checkout touches the database;
+ *   4. copies the attachments into the uploads volume, owned by the user the API runs as;
+ *   5. starts api and web: the API applies its pending migrations on start (api/Dockerfile), and the
+ *      wait for it is measured against its healthcheck.
+ */
+async function upgrade(argv) {
+  const options = parseOptions(argv, { dump: 'value', uploads: 'value', 'app-secret-file': 'value', variant: 'value' });
+  if (!options.dump || !options.uploads) {
+    fail('Uso: node scripts/stack.mjs upgrade --dump <archivo> --uploads <carpeta> [--app-secret-file <archivo>] [--variant <nombre>]');
+  }
+  checkProject();
+  const dump = resolve(options.dump);
+  const uploads = resolve(options.uploads);
+  if (!existsSync(dump) || !statSync(dump).isFile()) fail(`No existe el dump: ${dump}`);
+  if (!existsSync(uploads) || !statSync(uploads).isDirectory()) fail(`No existe la carpeta de adjuntos: ${uploads}`);
+
+  const fixture = fixtureNextTo(dump);
+  const variant = options.variant ?? null;
+  if (variant && !fixture) fail(`--variant solo existe para un fixture: no hay un fixture.json junto a ${basename(dump)}.`);
+  if (variant && !Object.hasOwn(fixture.variants ?? {}, variant)) fail(`El fixture no tiene la variante "${variant}". Tiene: ${Object.keys(fixture.variants ?? {}).join(', ')}.`);
+  let appSecret;
+  if (options['app-secret-file']) appSecret = readAppSecret(resolve(options['app-secret-file']));
+  else if (fixture?.appSecret) appSecret = fixture.appSecret;
+  else fail('Falta --app-secret-file: el APP_SECRET de la instalación de la que viene el dump. Sin él no se pueden leer sus claves de IA.');
+  // A dump without the fixture.json of fixture-v1.mjs next to it is a copy of a real installation.
+  if (options['app-secret-file']) checkKeptOutOfGit(resolve(options['app-secret-file']), 'El archivo del APP_SECRET');
+  if (!fixture) {
+    checkKeptOutOfGit(dump, 'El dump');
+    checkKeptOutOfGit(uploads, 'La carpeta de adjuntos');
+  }
+
+  const port = requestedPort() ?? DEFAULT_PORT;
+  checkTarget(port);
+  // The database must start empty, so that the dump is all it holds: a project of its own, new.
+  const existing = leftovers();
+  if (existsSync(envFile) || existing.containers || existing.volumes) {
+    fail(`El proyecto "${project}" ya existe. Bórralo antes con "npm run stack:down" (con E2E_PROJECT=${project}), o usa otro proyecto.`);
+  }
+
+  const values = upgradeEnv(port, appSecret, fixture);
+  writeEnvFile(values);
+  rmSync(snapshotFile, { force: true });
+  rmSync(authDir, { recursive: true, force: true });
+  const left = `La pila quedó a medias: "npm run stack:down" (con E2E_PROJECT=${project}) la borra.`;
+  log(`Actualización desde ${shownPath(dump)}${variant ? `, variante "${variant}"` : ''}, proyecto "${project}", puerto ${port}.`);
+  log(`APP_SECRET de ${options['app-secret-file'] ? shownPath(resolve(options['app-secret-file'])) : shownPath(fixture.file)}.`);
+
+  // 1. The images first: a build that fails ends the run before anything else is made.
+  log('Construyendo api y web de este checkout…');
+  if (compose(['build', 'api', 'web'], values).status !== 0) fail(`docker compose build falló. ${left}`);
+  log('Levantando solo db, vacía…');
+  if (compose(['up', '-d', '--wait', 'db'], values).status !== 0) fail(`No arrancó la base de datos. ${left}`);
+  await waitForDatabase(values);
+
+  // 2. pg_restore reads the dump inside the container: `docker cp` takes a path of this machine on
+  // any system (a drive letter included), and the file is removed once restored.
+  log(`Restaurando ${basename(dump)} con pg_restore…`);
+  const db = composeOk(['ps', '-q', 'db'], values).stdout.trim();
+  const inContainer = '/tmp/upgrade.dump';
+  const copied = spawnSync('docker', ['cp', dump, `${db}:${inContainer}`], { encoding: 'utf8' });
+  if (copied.status !== 0) fail(`No se pudo copiar el dump al contenedor:\n${copied.stderr.trim()}\n${left}`);
+  const restored = compose(['exec', '-T', 'db', 'pg_restore', '-U', DB_USER, '--no-owner', '--exit-on-error', '-d', DB_NAME, inContainer], values, { capture: true });
+  if (restored.status !== 0) fail(`pg_restore falló:\n${restored.stderr.trim()}\n${left}`);
+  composeOk(['exec', '-T', 'db', 'rm', '-f', inContainer], values);
+  if (variant) {
+    // The first line of each variant says what it leaves: it goes to the log.
+    log(`Variante "${variant}": ${fixture.variants[variant].split('\n')[0].replace(/^--\s*/, '')}`);
+    psqlQuery(values, fixture.variants[variant], { singleTransaction: true });
+  }
+
+  // 3. The snapshot, before the API of this checkout starts on the database.
+  const invariants = JSON.parse(psqlQuery(values, readFileSync(INVARIANTS_SQL, 'utf8')));
+  const files = {};
+  for (const entry of readdirSync(uploads, { withFileTypes: true }).filter((item) => item.isFile()).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    files[entry.name] = await sha256File(join(uploads, entry.name));
+  }
+  const missing = invariants.attachments.filter((attachment) => !(attachment.storedName in files));
+  // A backup keeps the files of the attachments deleted after it copied them; a row without its file is another matter.
+  if (missing.length) log(`AVISO: ${missing.length} adjunto(s) de la base sin su archivo en ${shownPath(uploads)}: ${missing.map((a) => a.storedName).join(', ')}.`);
+  const keys = JSON.parse(psqlQuery(values, `SELECT coalesce(json_agg(json_build_object('provider', provider, 'apiKeyEnc', "apiKeyEnc") ORDER BY provider), '[]') FROM "AiProviderConfig";`));
+  const ai = keys.map(({ provider, apiKeyEnc }) => {
+    const key = apiKeyEnc ? decryptSecret(appSecret, apiKeyEnc) : null;
+    // What Configuración > IA shows of a stored key (AiService.config): the API is read the same way after the upgrade.
+    return { provider, keyHint: key === null ? null : `…${key.slice(-4)}` };
+  });
+  const unreadable = keys.filter(({ apiKeyEnc }, index) => apiKeyEnc && ai[index].keyHint === null).map(({ provider }) => provider);
+  if (unreadable.length) log(`AVISO: el APP_SECRET dado no descifra la clave de IA de: ${unreadable.join(', ')}.`);
+  const snapshot = {
+    format: 1,
+    about: 'Lo que tenía la base de datos antes de que el API de este checkout arrancara sobre ella. Lo escribe e2e/scripts/stack.mjs upgrade; lo leen las pruebas del proyecto "upgrade".',
+    project,
+    takenAt: new Date().toISOString(),
+    dump: { path: shownPath(dump), sha256: await sha256File(dump) },
+    uploads: shownPath(uploads),
+    fixture: fixture ? shownPath(fixture.file) : null,
+    variant,
+    invariants,
+    files,
+    ai,
+  };
+  writeFileSync(snapshotFile, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
+  log(
+    `Snapshot en ${basename(snapshotFile)}: ${invariants.tickets.length} casos, ${invariants.attachments.length} adjuntos, ` +
+      `${invariants.migrations.length} migraciones aplicadas (la última, ${invariants.migrations.at(-1) ?? 'ninguna'}).`,
+  );
+
+  // 4. The attachments, into the volume the API reads them from, owned by the user its image runs as.
+  // A one-off container of the api image, as root, with the folder mounted read-only: only the
+  // files of the folder itself, as backup.sh copies them (never a subfolder such as .incoming).
+  const owner = docker(['image', 'inspect', '--format', '{{.Config.User}}', `${project}-api`]);
+  if (!/^[a-z_][a-z0-9_-]*$/.test(owner)) fail(`La imagen ${project}-api no dice con qué usuario corre (Config.User: "${owner}"). ${left}`);
+  const copy = [
+    'set -e',
+    'find /restore -maxdepth 1 -type f -exec cp {} /data/uploads/ \\;',
+    `chown "${owner}:$(id -g ${owner})" /data/uploads`,
+    `find /data/uploads -maxdepth 1 -type f -exec chown "${owner}:$(id -g ${owner})" {} +`,
+    SHA256_OF_FILES.replace('%s', '/data/uploads'),
+  ].join('\n');
+  log(`Copiando ${Object.keys(files).length} archivo(s) de adjuntos al volumen, con dueño "${owner}"…`);
+  const copiedFiles = compose(['run', '--rm', '--no-deps', '-T', '--user', 'root', '--entrypoint', 'sh', '-v', `${uploads}:/restore:ro`, 'api', '-c', copy], values, { capture: true });
+  if (copiedFiles.status !== 0) fail(`No se pudieron copiar los adjuntos:\n${copiedFiles.stderr.trim()}\n${left}`);
+  const inVolume = sha256sumList(copiedFiles.stdout);
+  const wrong = Object.keys(files).filter((name) => inVolume[name] !== files[name]);
+  if (wrong.length || Object.keys(inVolume).length !== Object.keys(files).length) fail(`Los adjuntos del volumen no son los de ${shownPath(uploads)}: ${wrong.join(', ') || 'hay archivos de más'}. ${left}`);
+
+  // 5. The API of this checkout on the restored database: `prisma migrate deploy`, then the API.
+  log('Levantando api y web: el API aplica sus migraciones pendientes al arrancar…');
+  const started = Date.now();
+  const result = compose(['up', '-d', 'api', 'web'], values);
+  if (result.status !== 0 || !(await waitForApi(port))) {
+    compose(['logs', '--tail', '80', 'api', 'web'], values);
+    fail(`El API no arrancó sobre la base restaurada. ${left}`);
+  }
+  const applied = JSON.parse(psqlQuery(values, `SELECT coalesce(json_agg(migration_name ORDER BY migration_name), '[]') FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;`));
+  const seconds = Math.round((Date.now() - started) / 1000);
+  // docker-compose.yml: start_period 120 s, then 6 failures 5 s apart before the api counts as unhealthy.
+  log(`Actualización lista en ${seconds} s (el healthcheck del api espera hasta unos 150 s). Migraciones nuevas: ${applied.length - invariants.migrations.length}; aplicadas en total: ${applied.length}.`);
+}
+
+// ---------------------------------------------------------------------------------------------
+// psql and backup-check: for the suite "upgrade" and for whoever checks a stack by hand.
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * psql in the database of the stack, with the arguments given. A file of `-f`/`--file` is read here
+ * and handed to psql on its standard input: psql runs in the container, which does not see the
+ * files of this machine. Without arguments in a terminal, an interactive psql.
+ */
+function psql(argv) {
+  const values = existingStack();
+  const args = [];
+  let input;
+  for (let i = 0; i < argv.length; i++) {
+    const match = /^(?:-f|--file)(?:=(.*))?$/.exec(argv[i]);
+    if (!match) {
+      args.push(argv[i]);
+      continue;
+    }
+    const file = match[1] ?? argv[++i];
+    if (!file) fail('Falta el archivo de -f.');
+    if (input !== undefined) fail('Solo un -f por vez.');
+    input = readFileSync(resolve(file));
+  }
+  const interactive = input === undefined && process.stdin.isTTY && !args.some((arg) => /^(-c|--command)/.test(arg));
+  const execArgs = ['exec', ...(interactive ? [] : ['-T']), 'db', 'psql', '-U', DB_USER, '-d', DB_NAME, '-X', '-v', 'ON_ERROR_STOP=1', ...args, ...(input !== undefined ? ['-f', '-'] : [])];
+  process.exit(compose(execArgs, values, { input }).status ?? 1);
+}
+
+/** The files a backup left, and their sha256, read on this machine. */
+function folderHashes(folder) {
+  if (!existsSync(folder)) return {};
+  return Object.fromEntries(
+    readdirSync(folder, { withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => [entry.name, sha256(readFileSync(join(folder, entry.name)))]),
+  );
+}
+
+/**
+ * The backup service of docker-compose.yml, run once (`backup.sh once`) on this stack: the folder
+ * it writes to is e2e/.backup-check-<project> (docker-compose.e2e.yml), never the BACKUP_DIR of an
+ * installation. Then checks what it left, as someone who needs it would:
+ *   - one dump, soporte-YYYY-MM-DD.dump, that pg_restore --list reads, with the data of the tables;
+ *   - in adjuntos/, every file of the uploads volume with the same bytes;
+ * and removes the folder.
+ */
+function backupCheck() {
+  const values = existingStack();
+  // Every run below gets a closed standard input: on a stack made before the e2e labels, Compose
+  // asks whether to recreate its volumes, and a closed input answers no, as in up().
+  // The container writes as root: on Linux, what it makes in a folder it creates cannot be removed
+  // here. Made here first, the folders are of this user, and the container empties them at the end.
+  const clean = () => compose(['run', '--rm', '--no-deps', '-T', 'backup', 'sh', '-c', 'find /backups -mindepth 1 -delete'], values, { capture: true, input: '' });
+  if (existsSync(BACKUP_CHECK_DIR)) {
+    clean();
+    rmSync(BACKUP_CHECK_DIR, { recursive: true, force: true });
+  }
+  mkdirSync(join(BACKUP_CHECK_DIR, 'adjuntos'), { recursive: true });
+  try {
+    // Its image first, with the profile that holds the service: what the build prints goes to the terminal.
+    if (compose(['--profile', 'never', 'build', 'backup'], values).status !== 0) fail('No se pudo construir la imagen del servicio backup.');
+    log(`Un respaldo con el servicio backup del proyecto "${project}", en ${shownPath(BACKUP_CHECK_DIR)}…`);
+    const run = compose(['run', '--rm', '--no-deps', '-T', 'backup', 'backup.sh', 'once'], values, { capture: true, input: '' });
+    if (run.stdout.trim()) log(`backup.sh: ${run.stdout.trim()}`);
+    if (run.status !== 0) fail(`backup.sh once falló:\n${run.stderr.trim()}`);
+
+    const names = readdirSync(BACKUP_CHECK_DIR);
+    const dumps = names.filter((name) => /^soporte-\d{4}-\d{2}-\d{2}\.dump$/.test(name));
+    if (dumps.length !== 1) fail(`Se esperaba un dump soporte-AAAA-MM-DD.dump; la carpeta tiene: ${names.join(', ') || 'nada'}.`);
+    if (names.some((name) => name.endsWith('.tmp'))) fail('Quedó un dump a medio escribir (.tmp).');
+    if (statSync(join(BACKUP_CHECK_DIR, dumps[0])).size === 0) fail(`${dumps[0]} está vacío.`);
+
+    const list = compose(['run', '--rm', '--no-deps', '-T', 'backup', 'pg_restore', '--list', `/backups/${dumps[0]}`], values, { capture: true, input: '' });
+    if (list.status !== 0) fail(`pg_restore --list no lee ${dumps[0]}:\n${list.stderr.trim()}`);
+    const tables = ['Ticket', 'Attachment', 'User', '_prisma_migrations'];
+    const withoutData = tables.filter((table) => !new RegExp(`TABLE DATA public "?${table}"?(\\s|$)`, 'm').test(list.stdout));
+    if (withoutData.length) fail(`${dumps[0]} no tiene los datos de: ${withoutData.join(', ')}.`);
+
+    const listed = compose(['run', '--rm', '--no-deps', '-T', 'backup', 'sh', '-c', SHA256_OF_FILES.replace('%s', '/data/uploads')], values, { capture: true, input: '' });
+    if (listed.status !== 0) fail(`No se pudo leer el volumen de adjuntos:\n${listed.stderr.trim()}`);
+    const inVolume = sha256sumList(listed.stdout);
+    const copied = folderHashes(join(BACKUP_CHECK_DIR, 'adjuntos'));
+    const differ = [...new Set([...Object.keys(inVolume), ...Object.keys(copied)])].filter((name) => inVolume[name] !== copied[name]);
+    if (differ.length) fail(`La copia de los adjuntos no es la del volumen: ${differ.join(', ')}.`);
+    log(`Respaldo correcto: ${dumps[0]} (${statSync(join(BACKUP_CHECK_DIR, dumps[0])).size} bytes) se lista con pg_restore, y ${Object.keys(copied).length} adjunto(s) copiados con sus mismos bytes.`);
+  } finally {
+    clean();
+    rmSync(BACKUP_CHECK_DIR, { recursive: true, force: true });
+  }
+}
+
+const [command, ...rest] = process.argv.slice(2);
+try {
+  adoptLegacyFiles();
+  if (command === 'up') await up(rest);
+  else if (command === 'down') down();
+  else if (command === 'logs') logs();
+  else if (command === 'upgrade') await upgrade(rest);
+  else if (command === 'psql') psql(rest);
+  else if (command === 'backup-check') backupCheck();
+  else fail('Uso: node scripts/stack.mjs up|down|logs|upgrade|psql|backup-check');
+} catch (error) {
+  if (!(error instanceof StackError)) throw error;
+  console.error(`\n[stack] ${error.message}`);
+  process.exit(1);
+}

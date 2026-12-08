@@ -169,12 +169,21 @@ git rev-parse --short HEAD
 # 2. Un respaldo de este momento, y una copia suya con otro nombre
 docker compose run --rm backup sh -c 'backup.sh once && cp /backups/soporte-$(date +%F).dump /backups/antes-de-actualizar-$(date +%F).dump'
 
-# 3. Actualizar
+# 3. Actualizar: el código, la imagen de PostgreSQL y las de la aplicación, construidas de cero
 git pull
-docker compose up -d --build
+docker compose pull db
+docker compose build --pull --no-cache
+docker compose up -d
 ```
 
 Los comandos se escriben igual en bash y en PowerShell; el del paso 2, con sus comillas simples.
+
+El paso 3 baja la versión actual de las imágenes base (Node, nginx y PostgreSQL, la de la base de
+datos incluida) y construye las de la aplicación de cero, sin reusar nada de construcciones
+anteriores: así llegan los arreglos de seguridad publicados hasta hoy, también los de los paquetes
+de Alpine que la imagen web actualiza al construirse. Construir de cero tarda unos
+minutos más; mientras tanto la aplicación sigue en marcha, y `docker compose up -d` la vuelve a
+encender con las imágenes nuevas.
 
 Las migraciones de la base de datos se aplican solas al arrancar el API, y `docker compose up`
 espera a que termine y responda antes de encender la web (hasta dos minutos y medio; si no lo logra,
@@ -307,6 +316,11 @@ explican en español, y una señal de detención cierra el API antes de terminar
 `api/src/common/dto-messages.spec.ts` recorre todos los DTO del API, con un valor que rompe cada
 regla de cada campo, y falla si alguna respuesta llega en inglés.
 
+Lo que solo se ve en un PostgreSQL de verdad va aparte: `cd api && npm run test:db` aplica todas
+las migraciones sobre una base vacía y sobre el respaldo de una instalación de la v1.0.0. Necesita
+un PostgreSQL 17 desechable y Docker; cómo levantarlo está en
+[CONTRIBUTING.md](CONTRIBUTING.md#api-api).
+
 Las pruebas de extremo a extremo (`e2e/`, con [Playwright](https://playwright.dev/) en Chromium)
 recorren la aplicación como lo haría una persona: ingresar, registrar un caso y crear su empresa,
 editarlo, archivarlo y eliminarlo, elegir columnas, los tipos de soporte, la importación y los
@@ -318,31 +332,46 @@ campo por campo, lo que no acepta de una solicitud, y vigilan la accesibilidad y
 en un teléfono (ver [Accesibilidad](#accesibilidad)). Corren contra una instalación desechable que se construye con Docker
 Compose desde el código del repositorio, con su propio proyecto (`support-e2e`), sus propios
 volúmenes y su propio puerto (4321). No tocan la instalación con Docker de la máquina ni sus
-respaldos: el servicio `backup` nunca se enciende ahí.
+respaldos: el servicio `backup` de esa pila solo lo corre `npm run stack:backup-check`, una vez,
+hacia una carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que borra al terminar.
 
 ```bash
 cd e2e
 npm install
 npx playwright install chromium   # una sola vez
 npm run stack:up                  # construye db, api y web y espera a /api/health
-npm test                          # todas las pruebas; npm run test:ui para verlas paso a paso
+npm test                          # la suite chromium (fresh y upgrade van en sus propias pilas)
 npm run stack:down                # borra contenedores, volúmenes, red e imágenes de support-e2e
 ```
 
-`stack:up` genera `e2e/.stack.env` con contraseñas aleatorias, el puerto y unos límites holgados
-(todas las pruebas llegan al API desde la misma dirección, con ingresos fallidos entre ellas), y
-`stack:down` lo borra.
+`npm test` corre la suite principal, `chromium`, que entra primero como administrador y guarda esa
+sesión. `npm run test:ui` muestra esa misma suite paso a paso; ahí el ingreso no corre solo, así que
+primero va un `npm test` sobre la misma pila. Las otras dos suites necesitan una pila hecha para
+ellas: `fresh`, una instalación recién creada (`npm run stack:up -- --mcp` y `npm run test:fresh`),
+y `upgrade`, el respaldo de la v1.0.0 restaurado y actualizado por este código
+(`npm run stack:upgrade:v1` y `npm run test:upgrade`). Los pasos de cada una están en
+[CONTRIBUTING.md](CONTRIBUTING.md#pruebas-de-extremo-a-extremo-e2e).
+
+`stack:up` genera `e2e/.stack.<proyecto>.env` (`e2e/.stack.support-e2e.env` por defecto) con
+contraseñas aleatorias, el puerto y unos límites holgados (todas las pruebas llegan al API desde la
+misma dirección, con ingresos fallidos entre ellas), y `stack:down` lo borra.
 Necesitan Docker, como la instalación. Para usar otro puerto: `E2E_PORT=4322 npm run stack:up` (en
 PowerShell: `$env:E2E_PORT=4322; npm run stack:up`). Se niega a usar el proyecto
 `support-tickets` o el puerto 4300, los de una instalación real. Si algo falla,
 `npm run stack:logs` muestra lo que escribieron sus servicios y `npm run report` abre el informe
 de la última corrida.
 
-En GitHub, cada push y cada pull request a `main` pasa por
+En GitHub, cada push y cada pull request a `main` o a `develop` pasa por
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml): las pruebas del API, de la web y del
-servidor MCP, la revisión de tipos, el lint del API y de la web, que el esquema de la base de datos
-coincida con sus migraciones, la compilación de la web y las pruebas de extremo a extremo.
-Cuando estas fallan, el informe de Playwright y sus trazas quedan como artefacto de la ejecución.
+servidor MCP, la revisión de tipos, el lint del API y de la web, las migraciones sobre un
+PostgreSQL de verdad (`prisma migrate deploy` y `npm run test:db`), que el esquema de la base de
+datos coincida con sus migraciones, la compilación de la web y las tres suites de extremo a
+extremo (`main`, `fresh` y `upgrade`), en paralelo y cada una en su pila. Cuando una falla, su
+informe de Playwright y sus trazas quedan como artefacto de la ejecución
+(`playwright-report-<suite>`). Un job aparte, "Dependencias e imágenes", busca vulnerabilidades
+conocidas en los paquetes de npm (`npm audit`) y en las imágenes de Docker que se construyen
+(Trivy); los detalles están en
+[CONTRIBUTING.md](CONTRIBUTING.md#integración-continua).
 
 ### Accesibilidad
 
@@ -428,7 +457,7 @@ configuración y adjuntos. La base de desarrollo debe estar encendida.
 ```bash
 # 1. Solo la base de datos de Docker, con sus tablas vacías
 docker compose up -d db
-docker compose run --rm --no-deps api npx prisma migrate deploy
+docker compose run --rm --no-deps api node node_modules/prisma/build/index.js migrate deploy
 
 # 2. Datos, leídos con un cliente de la versión de la base de desarrollo (PostgreSQL 18)
 docker run --rm postgres:18-alpine pg_dump "postgresql://support:support@host.docker.internal:5433/support" --data-only --disable-triggers --exclude-table-data=_prisma_migrations --no-owner > datos.sql
@@ -585,8 +614,9 @@ docker compose run --rm backup pg_restore --dbname=support --no-owner /backups/a
 docker compose cp ./backups/adjuntos/. api:/data/uploads/
 docker compose run --rm --no-deps -u root api chown -R node:node /data/uploads
 
-# 5. Construir esa versión y encender todo
-docker compose up -d --build
+# 5. Construir esa versión de cero, como al actualizar, y encender todo
+docker compose build --pull --no-cache
+docker compose up -d
 ```
 
 - Si no anotaste la versión, `git reflog` muestra en qué versión estaba el código antes del

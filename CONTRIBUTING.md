@@ -34,11 +34,18 @@ Sigue la sección [Desarrollo en local](README.md#desarrollo-en-local) del READM
    cd mcp && npm test
    ```
 
-   Si el cambio toca algo que una persona hace en la pantalla, corre también las pruebas de extremo
-   a extremo (ver [Pruebas](README.md#pruebas)): `cd e2e && npm run stack:up && npm test`, y al
-   terminar `npm run stack:down`.
+   Si el cambio toca la base de datos (`api/prisma/`, una consulta escrita a mano), corre también
+   `npm run test:db` en `api/`, con un PostgreSQL desechable (ver [API](#api-api)). Si toca algo
+   que una persona hace en la pantalla, corre también las pruebas de extremo a extremo (ver
+   [Pruebas](README.md#pruebas)): `cd e2e && npm run stack:up && npm test`, y al terminar
+   `npm run stack:down`. Si toca el arranque del API, una migración o lo que se guarda, corre además
+   las suites `fresh` y `upgrade` (ver
+   [Pruebas de extremo a extremo](#pruebas-de-extremo-a-extremo-e2e)).
 
-4. Abre un pull request hacia `develop` que explique qué cambia y por qué. Si cambia algo que se
+4. Actualiza la documentación que el cambio toca (`README.md`, `CONTRIBUTING.md`, `mcp/GUIA.md`,
+   `docs/`) y agrega su línea a [`CHANGELOG.md`](CHANGELOG.md), bajo "Sin publicar": van en el
+   mismo pull request que el cambio (paso 5).
+5. Abre un pull request hacia `develop` que explique qué cambia y por qué. Si cambia algo que se
    ve, agrega una captura (con datos inventados).
 
 Un pull request pequeño y con un solo propósito se revisa mucho más rápido que uno grande.
@@ -48,8 +55,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 - `develop` recibe el trabajo en curso. La integración continua corre en cada push y pull request.
 - `main` guarda solo lo validado: de ahí salen las versiones y las instalaciones en uso.
 - Para pasar `develop` a `main` hace falta la integración continua en verde, las migraciones nuevas
-  probadas contra una copia de una base real y el visto bueno de quien mantiene el proyecto. Cada
-  versión se marca con una etiqueta (`v2.0.0`).
+  probadas contra una copia de una base real (fuera del repositorio; ver
+  [Pruebas de extremo a extremo](#pruebas-de-extremo-a-extremo-e2e)) y el visto bueno de quien
+  mantiene el proyecto. Cada versión se marca con una etiqueta (`v2.0.0`).
 - Una corrección urgente sale de `main`, vuelve a `main` y después se fusiona en `develop`.
 
 ## Convenciones del código
@@ -131,7 +139,28 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 - Un cambio en `prisma/schema.prisma` lleva su migración (`npx prisma migrate dev --name ...`). Si
   la migración mueve datos que ya existen, se termina a mano para que no se pierdan. La integración
   continua aplica todas las migraciones en una base vacía y falla si el resultado no es lo que dice
-  `schema.prisma` (`prisma migrate diff --exit-code`).
+  `schema.prisma` (`prisma migrate diff --exit-code`). Además, `npm run test:db`
+  (`src/database/migrations.db-spec.ts`) las aplica con `prisma migrate deploy`, como el contenedor
+  del API al arrancar, sobre una base vacía y sobre el respaldo de una instalación de la v1.0.0
+  (`e2e/fixtures/v1`): falla si cambia el número de filas de una tabla de la v1, si cambian los
+  códigos de los casos (con sus huecos) o el del siguiente, si cambia algo de lo que lee
+  `e2e/scripts/upgrade-invariants.sql` antes y después de las migraciones (lo que dice cada caso:
+  descripción, fechas, respuesta al cliente, creador; el texto, el autor y la fecha de sus notas;
+  su historial, los usuarios, los catálogos y la configuración), o si el resultado no es lo que
+  dice `schema.prisma`.
+- El SQL escrito a mano va con las plantillas de Prisma (`` $queryRaw`…` `` y
+  `` $executeRaw`…` ``), que envían cada valor como un parámetro de la sentencia, nunca unido a su
+  texto. `npm run lint` falla con `$queryRawUnsafe` y `$executeRawUnsafe` sobre cualquier objeto, en
+  el código y en las pruebas (`no-restricted-properties`, en `eslint.config.mjs`): reciben el SQL
+  como texto, y un valor unido a ese texto es la puerta de una inyección. Por la misma razón falla
+  con `Prisma.raw`, que mete su texto tal cual dentro de una plantilla. Lo único que una sentencia
+  no recibe como parámetro es un identificador (el nombre de una base de datos en
+  `src/database/testing.ts`): se revisa contra una lista de caracteres permitidos antes de
+  escribirlo con `Prisma.raw`, y esa sola línea apaga la regla con
+  `// eslint-disable-next-line no-restricted-properties` y su motivo. La otra excepción es
+  `src/database/migrations.db-spec.ts`: corre con `$queryRawUnsafe` el archivo del repositorio
+  `e2e/scripts/upgrade-invariants.sql`, una consulta que no recibe ningún valor, y apaga la regla
+  en esa línea de la misma forma.
 - Toda columna de `Ticket` por la que la lista, las exportaciones, el dashboard o la campana filtran
   u ordenan los casos tiene un índice en `schema.prisma`. `src/tickets/tickets.service.spec.ts`
   recorre las consultas de la lista con cada filtro y cada orden, y las de la campana, y falla si
@@ -198,13 +227,45 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   (`src/tickets/attachments.controller.ts` y `attachments.service.ts`). Una subida nueva más
   grande que las de hoy cambia también `client_max_body_size` de `web/nginx.conf`, y una lectura
   más pesada en memoria se mide contra el `mem_limit` del API en `docker-compose.yml`.
-- Las pruebas no usan base de datos: sustituyen `PrismaService` por un objeto con las llamadas que
-  esperan. `src/app.http.spec.ts` arranca el `AppModule` entero, con `configureApp` como `main.ts`, y
-  le habla por HTTP con supertest: ahí se prueba lo que solo existe al unir las piezas (los guards
-  globales y su orden, el `ValidationPipe`, el filtro de errores de Prisma). Jest carga el
-  `@nestjs/jwt` real, que se publica solo como módulo ES: `jest.esm-transform.cjs` lo pasa a
-  CommonJS (los paquetes que convierte están en `transformIgnorePatterns` de `package.json`).
-  `@nestjs/config` se sustituye siempre en las pruebas, para que nunca lean un `.env`.
+- Las pruebas de `npm test` no usan base de datos: sustituyen `PrismaService` por un objeto con las
+  llamadas que esperan. `src/app.http.spec.ts` arranca el `AppModule` entero, con `configureApp`
+  como `main.ts`, y le habla por HTTP con supertest: ahí se prueba lo que solo existe al unir las
+  piezas (los guards globales y su orden, el `ValidationPipe`, el filtro de errores de Prisma).
+  Jest carga el `@nestjs/jwt` real, que se publica solo como módulo ES: `jest.esm-transform.cjs` lo
+  pasa a CommonJS (los paquetes que convierte están en `transformIgnorePatterns` de
+  `package.json`). `@nestjs/config` se sustituye siempre en las pruebas, para que nunca lean un
+  `.env`.
+- Lo que solo se ve en un PostgreSQL de verdad (las migraciones sobre los datos de una instalación,
+  por ahora) va en un `*.db-spec.ts`, que solo corre `npm run test:db`: el `testRegex` de `npm test`
+  busca `.spec.ts`, y `.db-spec.ts` no lo cumple. Cada archivo envuelve sus pruebas en
+  `describeDatabase(__filename, ...)`: `src/common/dto-messages.spec.ts` carga todo `src/` para
+  encontrar los DTO, y sin esa guarda sus pruebas correrían dentro de `npm test`, que no tiene base
+  de datos. Cada uno trabaja en bases propias, que crea con `createTestDatabase('<etiqueta>')` (una
+  etiqueta distinta por archivo, solo minúsculas y dígitos) y borra al terminar. Lo que comparten
+  (el CLI de Prisma contra una base, `pg_restore`, un cliente que se cierra solo) está en
+  `src/database/testing.ts`. Para correrlas basta un PostgreSQL 17 desechable en un puerto libre,
+  creado como el de `docker-compose.yml`, y Docker:
+
+  ```bash
+  docker run -d --name soporte-testdb -e POSTGRES_USER=support -e POSTGRES_PASSWORD=support \
+    -e POSTGRES_DB=support_test -p 55430:5432 \
+    -e POSTGRES_INITDB_ARGS="--encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8" \
+    postgres:17-alpine
+  cd api
+  DATABASE_URL=postgresql://support:support@localhost:55430/support_test npm run test:db
+  docker rm -f -v soporte-testdb    # al terminar: borra el contenedor y su volumen de datos
+  ```
+
+  En PowerShell, la variable va antes: `$env:DATABASE_URL="postgresql://..."; npm run test:db`.
+  Crean y borran bases con los permisos de esa conexión, así que se niegan a correr si el nombre de
+  la base de `DATABASE_URL`, y el de `DIRECT_DATABASE_URL` si está, no termina en `_test`: una URL
+  que quedó de desarrollo, o peor, de una instalación, perdería una base de verdad. En ese servidor
+  crean `<base sin _test>_<etiqueta>_test` (`support_empty_test`, `support_v1_test`); si una corrida
+  interrumpida dejó una, la borran antes de empezar. El respaldo de la v1 se restaura con el
+  `pg_restore` de la imagen de PostgreSQL que lo creó (la de `fixture.json`), en un contenedor que
+  lo recibe por la entrada estándar: el `pg_restore` de la máquina puede ser de una versión anterior
+  a la del respaldo, que no lo lee. Con Docker Desktop (Windows, macOS), ese contenedor llega a una
+  base de `localhost` como `host.docker.internal`.
 
 ### Web (`web/`)
 
@@ -447,15 +508,109 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 
 ### Pruebas de extremo a extremo (`e2e/`)
 
-- Playwright con Chromium, contra la aplicación construida con Docker Compose bajo el proyecto
-  `support-e2e` (`scripts/stack.mjs`). Nunca contra una instalación con casos reales, y nunca con el
-  servicio `backup` encendido.
-- Cada prueba crea sus propios datos, con nombres únicos (el `uid` de `support/fixtures.ts`), a
-  través del API o de la pantalla. Ninguna depende de otra ni del orden: corren en paralelo sobre la
-  misma base de datos. Lo que se guarda por usuario (columnas, filtros a la vista) se prueba con un
-  usuario propio de la prueba (`newUser` y `pageAs`). `newUser()` crea un agente y
-  `newUser('ADMIN')`, un administrador; las pruebas que no dicen con quién corren como el
-  administrador de la pila.
+- Playwright con Chromium, contra una pila desechable de la aplicación que `scripts/stack.mjs`
+  construye con Docker Compose desde el checkout, con su propio proyecto (`E2E_PROJECT`, por defecto
+  `support-e2e`), sus propios volúmenes y su propio puerto (`E2E_PORT`, por defecto 4321). Nunca
+  contra una instalación con casos reales: el script se niega a usar el proyecto `support-tickets` o
+  el puerto 4300 y, sin el `.stack.<proyecto>.env` de una pila suya, `stack:down` no borra un
+  proyecto con contenedores o volúmenes sin la etiqueta `soporte.e2e=true` (la que
+  `docker-compose.e2e.yml` pone a todo lo de una pila de pruebas), y `stack:up` no toma un proyecto
+  que Docker ya tenga. El servicio `backup` nunca queda encendido: solo `npm run stack:backup-check`
+  lo corre, una vez, hacia una carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que
+  borra al terminar.
+- Las pruebas se reparten en los proyectos de `playwright.config.ts`, y cada suite corre sola sobre
+  una pila hecha para ella:
+  - `setup` entra una vez como el administrador de la pila y guarda la sesión en
+    `.auth-<proyecto>/` (`support/admin.setup.ts`). Solo `chromium` depende de él.
+  - `chromium` (`npm test`): la aplicación, todo `tests/` salvo `fresh/` y `upgrade/`, sobre una
+    pila de `npm run stack:up`. Aquí va casi toda prueba nueva. `npm run test:ui` la muestra paso a
+    paso, pero ese modo no corre `setup`: antes, un `npm test` sobre la misma pila guarda la sesión.
+  - `fresh` (`npm run test:fresh`): una instalación en su primer arranque, que ninguna otra prueba
+    tocó, con el usuario del asistente del MCP (`npm run stack:up -- --mcp`). Solo lee.
+  - `upgrade` (`npm run test:upgrade`): el respaldo de la v1.0.0 de `fixtures/v1`, restaurado y
+    actualizado por el API del checkout, como se actualiza una instalación
+    (`npm run stack:upgrade:v1`). Compara la base y lo que responde el API con lo que había antes
+    de arrancarlo (`.upgrade-<proyecto>.json`, con lo que imprime `scripts/upgrade-invariants.sql`)
+    y con `fixture.json`. Solo lee. Con `npm run stack:upgrade:v1 -- --variant <nombre>`, antes de
+    arrancar el API se aplica al respaldo una de las variantes de `fixture.json`
+    (`env-admin-inactive`, `env-admin-agent`, `no-active-admin`), que cambian a los
+    administradores; la integración continua corre el respaldo tal cual y `env-admin-inactive`.
+
+  ```bash
+  cd e2e
+  npm run stack:up                  # chromium
+  npm test
+  npm run stack:down
+  npm run stack:up -- --mcp         # fresh
+  npm run test:fresh
+  npm run stack:down
+  npm run stack:upgrade:v1          # upgrade
+  npm run test:upgrade
+  npm run stack:backup-check        # el servicio backup, una vez, sobre la base actualizada
+  npm run stack:down
+  npm run stack:upgrade:v1 -- --variant env-admin-inactive
+  npm run test:upgrade
+  npm run stack:down
+  ```
+
+  `stack:upgrade` se niega si el proyecto ya existe: primero `npm run stack:down`. Para tener varias
+  pilas a la vez, cada una lleva su `E2E_PROJECT` y su `E2E_PORT` al crearla
+  (`E2E_PROJECT=support-e2e-fresh E2E_PORT=4322 npm run stack:up -- --mcp`), y el mismo
+  `E2E_PROJECT` en las pruebas y en `stack:down`: el puerto queda en su `.stack.<proyecto>.env`.
+  Los archivos de cada proyecto (`.stack.<proyecto>.env`, `.auth-<proyecto>/`,
+  `.upgrade-<proyecto>.json`) no se versionan y `stack:down` los borra; `.backup-check-<proyecto>/`
+  existe solo mientras corre `stack:backup-check`. Una pila creada antes de la etiqueta
+  `soporte.e2e=true` se borra con `stack:down` mientras tenga su `.stack.<proyecto>.env`; sin él,
+  hay que borrarla a mano con `docker`. `npm run stack:psql` abre `psql` en la base de la pila;
+  `node scripts/stack.mjs psql -qAt -f scripts/upgrade-invariants.sql` imprime los invariantes que
+  comparan la suite `upgrade` y `npm run test:db` de `api/`.
+- El fixture de `upgrade` (`fixtures/v1/`: `soporte-v1.dump`, `adjuntos/` y `fixture.json`) se
+  regenera con `npm run fixture:v1` (`scripts/fixture-v1.mjs`), nunca a mano ni desde otra base.
+  Saca el tag `v1.0.0` en un worktree temporal, fuera del repositorio (el tag tiene que estar en tu
+  clon: `git fetch --tags` lo trae desde que quien mantiene el proyecto lo publica en GitHub; sin
+  él, el script se detiene antes de empezar), levanta esa versión bajo el proyecto
+  `support-fixture-v1` en el puerto 4331 (`FIXTURE_V1_PORT`), la llena con datos inventados a
+  través de su propio API, toma el respaldo como `backup/backup.sh`, comprueba que se restaura y
+  solo entonces reemplaza la carpeta.
+  Al terminar borra la pila y el worktree; si una corrida quedó a medias, la siguiente los borra
+  antes de empezar. Las contraseñas, el `APP_SECRET`, los nombres de los adjuntos y los sha256
+  cambian en cada regeneración: las pruebas los leen de `fixture.json` y nunca los escriben en el
+  código. Un caso nuevo que el fixture deba cubrir se agrega al script, con datos inventados, y se
+  regenera. `.gitattributes` guarda la carpeta byte por byte (`-text`): `fixture.json` tiene el
+  sha256 del dump y de cada adjunto.
+- La prueba de una actualización contra una copia de una base real, antes de pasar `develop` a
+  `main` ([Ramas y versiones](#ramas-y-versiones)), se hace solo en la máquina de quien mantiene el
+  proyecto, con la copia, sus adjuntos y su `APP_SECRET` fuera del repositorio (ver
+  [Datos de prueba](#datos-de-prueba)):
+
+  ```bash
+  cd e2e
+  export E2E_PROJECT=support-e2e-copia E2E_PORT=4322
+  npm run stack:upgrade -- --dump <copia.dump> --uploads <carpeta de adjuntos> \
+    --app-secret-file <archivo fuera del repositorio>
+  npm run test:upgrade
+  npm run stack:down
+  ```
+
+  El archivo de `--app-secret-file` trae el valor solo, o una línea `APP_SECRET=…` como un `.env`.
+  Una línea `APP_SECRET=` con un `$` sin comillas simples (salvo `$$`), o con `$` o `\` entre
+  comillas dobles, se rechaza: Docker Compose la cambia al leer el `.env`, así que el API no corre
+  con ese valor. En ese caso el archivo lleva solo el valor que muestra
+  `docker compose exec api printenv APP_SECRET`. Entre comillas simples se lee como lo lee Compose.
+  El script se niega a empezar si ese archivo, o el dump y la carpeta de adjuntos de una copia (un
+  dump sin `fixture.json` al lado), están dentro del repositorio en una ruta que `.gitignore` no
+  excluye (lo pregunta a `git check-ignore`). Sin fixture, la suite no guarda trazas, capturas ni
+  videos de sus pantallas, y salta las pruebas que necesitan una sesión salvo que
+  `E2E_ADMIN_USERNAME` y `E2E_ADMIN_PASSWORD` nombren a un administrador de la copia. Con ellos
+  ingresa una vez por worker, y la prueba de los adjuntos, que los descarga todos, suma a su tiempo
+  límite 250 ms por archivo y 100 ms por MB. Al terminar, borra la copia, `playwright-report/` y
+  `test-results/`.
+- En `chromium`, cada prueba crea sus propios datos, con nombres únicos (el `uid` de
+  `support/fixtures.ts`), a través del API o de la pantalla. Ninguna depende de otra ni del orden:
+  corren en paralelo sobre la misma base de datos. Lo que se guarda por usuario (columnas, filtros
+  a la vista) se prueba con un usuario propio de la prueba (`newUser` y `pageAs`). `newUser()` crea
+  un agente y `newUser('ADMIN')`, un administrador; las pruebas que no dicen con quién corren como
+  el administrador de la pila.
 - Los selectores son los que usa una persona: roles, etiquetas y textos en español de las
   plantillas. Los desplegables se eligen con `chooseOption` de `support/ui.ts`.
 - Lo que una prueba hace en el API sin pasar por la pantalla está en `support/`: `Api` (como el
@@ -500,14 +655,75 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 
 ### Integración continua
 
-Cada push y cada pull request a `main` o `develop` corre `.github/workflows/ci.yml`: el API (tipos, lint, Jest y que
-`schema.prisma` coincida con las migraciones), la web (tipos, lint, Karma y compilación), el servidor MCP y las pruebas de extremo a extremo. Si fallan las de extremo a extremo, descarga el
-artefacto `playwright-report` de la ejecución y ábrelo con `npx playwright show-report` (las
-trazas, con `npx playwright show-trace`).
+Cada push y cada pull request a `main` o `develop` corre `.github/workflows/ci.yml`. También se
+puede lanzar a mano, en cualquier rama, desde la pestaña Actions de GitHub (`workflow_dispatch`),
+pero GitHub solo lo ofrece cuando el `ci.yml` de `main`, la rama por defecto, tiene ese disparador:
+hasta que llegue ahí (ver la pregunta 19 de [docs/multi-tenant.md](docs/multi-tenant.md)), la CI de
+`develop` corre solo con un push o un pull request. Sus jobs corren en paralelo:
+
+- **API**: tipos, lint, Jest, `prisma migrate deploy` y `npm run test:db` sobre un PostgreSQL 17
+  propio del job (el servicio `postgres-test`, con la base `support_test`), y que `schema.prisma`
+  coincida con las migraciones.
+- **Web**: tipos, lint, Karma y compilación.
+- **Servidor MCP**: sus pruebas.
+- **End-to-end**: un job por suite (`main`, que es el proyecto `chromium`, `fresh` y `upgrade`),
+  cada uno con su pila (`support-e2e-<suite>`). Uno que falla no cancela los otros. Si falla,
+  descarga el artefacto `playwright-report-<suite>` de la ejecución y ábrelo con
+  `npx playwright show-report` (las trazas, con `npx playwright show-trace`).
+- **Dependencias e imágenes**: `npm audit --audit-level=high --omit=dev` en `api/`, `web/` y
+  `mcp/`, que deja fuera las herramientas de compilación y de pruebas, porque nunca llegan a una
+  instalación. En `e2e/` todo es de desarrollo, así que revisa el árbol entero, pero solo falla con
+  un aviso crítico, como el de un paquete malicioso: sus pruebas solo abren archivos y páginas que
+  ellas mismas hacen, así que una vulnerabilidad alta no las alcanza, pero un paquete malicioso
+  correría en la máquina que las ejecuta. Además, [Trivy](https://trivy.dev/) revisa las imágenes
+  que construyen `api/Dockerfile`, `web/Dockerfile` y `backup/Dockerfile`, y falla con una
+  vulnerabilidad alta o crítica que ya tenga corrección. Se construyen como las construye
+  **Actualizar** del README: con las imágenes base actuales y, en un runner nuevo, sin caché (un
+  `docker compose up -d --build` a secas también baja las imágenes base, pero puede conservar
+  capas de `apk` de antes). La de `backup` es `postgres:17-alpine` con un script encima, así que
+  cubre también la imagen del servicio `db`, salvo `gosu`, que se salta (`skip-files`): la imagen
+  de postgres lo corre una vez al arrancar, solo para pasar de root al usuario postgres, y sus avisos
+  son de la biblioteca estándar de Go con la que se compiló, código que gosu no usa; solo una imagen
+  nueva de postgres trae uno recompilado. Cada revisión corre aunque otra haya fallado, para ver de
+  una vez todo lo pendiente.
+
+Los checks obligatorios de `main` y `develop`, que se configuran en GitHub, son los del API, la
+web, el MCP y las tres suites de extremo a extremo. El de dependencias e imágenes no lo es: un aviso
+publicado hoy lo pone en rojo sin ningún cambio en el código. Cuando falla, se corrige en un pull
+request propio, actualizando la dependencia o la imagen base. Si el paquete vulnerable llega a
+través de otro que todavía no pide la versión corregida, esa versión va a `overrides` del
+`package.json`, después de revisar que lo que cambia no toca lo que usa el paquete que lo trae, y se
+quita cuando ese paquete ya la pide por su cuenta. Hoy `api/` sube así `deepmerge-ts` y `effect`,
+que trae el CLI de Prisma (fijado en 6.19 hasta después de la versión 2), y `unzipper`, que trae
+exceljs.
+
+Dependabot (`.github/dependabot.yml`) propone cada semana, hacia `develop`, las actualizaciones de
+npm, de las imágenes de Docker y de las acciones de GitHub. GitHub lee ese archivo solo desde
+`main`, así que empieza a proponerlas cuando el archivo llega ahí. Las versiones de Node,
+PostgreSQL y nginx se cambian a mano: el archivo ignora la mayor de Node y la de PostgreSQL, y la
+menor de nginx, que marca su rama estable (par, como `1.30`; la siguiente sale cada abril). Con las
+etiquetas de hoy (`node:22-alpine`, `postgres:17-alpine`, `nginx:1.30-alpine`) no tiene qué
+proponer para ellas, solo para las imágenes que se agreguen. Los arreglos de cada etiqueta llegan
+sin cambiar un `Dockerfile`: `docker-compose.yml` baja la imagen base en cada construcción
+(`pull: true`), y **Actualizar** del README baja también la de PostgreSQL y construye de cero. Las
+acciones de GitHub (`actions/*`) van por etiqueta de versión mayor; la de Trivy, que es de
+terceros, va fijada por commit, con su versión en un comentario: en marzo de 2026 movieron sus
+etiquetas a código malicioso, y un commit no se puede mover.
 
 ### Datos de prueba
 
-Usa siempre empresas, personas y casos inventados en pruebas, ejemplos y capturas.
+Usa siempre empresas, personas y casos inventados en pruebas, ejemplos, capturas y fixtures.
+
+Nunca guardes en el repositorio una copia de una base de datos real, ni recortada ni "anonimizada",
+ni sus adjuntos ni su `APP_SECRET`: el historial de Git no olvida, y lo que llega a GitHub no se
+puede retirar del todo. El fixture de la v1 sale solo de `npm run fixture:v1`, con datos inventados
+(ver [Pruebas de extremo a extremo](#pruebas-de-extremo-a-extremo-e2e)). Una copia real para probar
+una actualización vive fuera del repositorio y se borra al terminar; tampoco va a un issue, a un
+pull request ni a un artefacto de la integración continua. Por si algo queda dentro por error,
+`npm run stack:upgrade` no usa una copia, sus adjuntos ni el archivo de su `APP_SECRET` si están
+dentro del repositorio en una ruta que `.gitignore` no excluye. `.gitignore` solo excluye los
+archivos `.app-secret*` y la carpeta `backups/` de una instalación: un dump o una carpeta de
+adjuntos que copies a cualquier otro lugar del checkout se podría versionar igual.
 
 ## Licencia
 
