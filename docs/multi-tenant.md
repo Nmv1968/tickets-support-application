@@ -36,7 +36,8 @@
 - **Migración.**
   1. Una migración automática convierte una base v1 en "Espacio 1".
   2. Una herramienta de la consola importa otra instalación como un espacio nuevo.
-- **Espacio único implícito (obligatorio).** Quien instala para un solo equipo no debe notar ninguna diferencia. La única excepción posible, pendiente de aprobación del dueño, es la de Q5.
+- **Seguridad.** Además del aislamiento: sesión del navegador en cookie `HttpOnly`, JWT con algoritmo fijo, contraseñas más fuertes, límites contra DoS, SQL solo parametrizado, respaldos cifrados, revisión de dependencias y alertas (sección 10). HTTPS y el doble factor del superadmin quedan anotados para después.
+- **Espacio único implícito (obligatorio).** Quien instala para un solo equipo no debe notar ninguna diferencia. Las únicas excepciones son la longitud mínima de las contraseñas nuevas (10.4, aprobada por el dueño) y la de Q5, pendiente de su aprobación.
 - **Ramas.** `develop` es la rama de desarrollo y `main` la de versiones validadas; la CI corre en ambas. La v2.0.0 se publica con CI en verde, la migración probada sobre una copia de una base real y el OK del dueño. Los hotfixes van a `main` y luego se fusionan en `develop`.
 
 ---
@@ -217,8 +218,8 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
 - **Cachés en memoria** con clave por espacio: `settings.service.ts:25` y `branding.service.ts:47`.
 - **SSE.** Los eventos llevan `spaceId` y se filtran por flujo. Ante un cambio de rol o de membresía, el servidor cierra los flujos del usuario afectado.
 - **Web.**
-  - Guarda un token por slug (`st.space.<slug>`) más el token de identidad `st.token`.
-  - Envía el header `X-Space`; si no coincide con el token, el API responde 409.
+  - La sesión vive en una cookie `HttpOnly` que solo identifica al usuario (sección 10.2); la web ya no guarda tokens en `localStorage`.
+  - Cada pestaña envía su espacio en el header `X-Space`; sin acceso a ese espacio, el API responde como ante un slug inexistente.
   - Cambiar de espacio recarga el documento completo, para que los singletons raíz (Catalogs, Reminders, Live, Branding) no arrastren datos. `UserPreference` no es un singleton (se crea en cada componente), pero su copia local (`st.<key>.<userId>`, `user-preference.ts:47`) sobrevive a la recarga: su clave pasa a incluir el espacio (`st.<key>.<spaceId>.<userId>`, fase 2).
 - **Logo público.** Se sirve por hash (`Space.logoHash`); no se pueden enumerar slugs y no hace falta `allSpaces`.
 - **Ids de otro espacio.** Responden exactamente igual que un id inexistente (404 o 400 MISSING_ENTRY), nunca 403.
@@ -287,7 +288,7 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
 | Categoría | Acciones | Espacio |
 |---|---|---|
 | Autenticación | `auth.login_succeeded`; `auth.login_failed` {usuario intentado, motivo, ip}; `auth.username_locked` (una vez por bloqueo; `LoginFailures.fail`, `login-failures.ts:48`, que hoy devuelve `void`, pasa a devolver `'locked'` cuando aplica el bloqueo); `auth.address_blocked` (una vez por ventana; `address-failures.ts:53`); `auth.password_changed`; `auth.password_change_failed` | Global (NULL). Q4 decide si los fallos de un usuario existente se copian también en cada uno de sus espacios. |
-| Entradas a un espacio | `auth.space_entered` {viaSuperadmin}: al emitir un token ligado a un espacio y, para un superadmin con un token sin `sid`, cuando `JwtGuard` resuelve el espacio implícito (una vez por token, fase 2) | El espacio al que se entra |
+| Entradas a un espacio | `auth.space_entered` {viaSuperadmin}: al entrar por el login directo o por `POST /auth/space` y, para un superadmin, en la primera petición de cada sesión a cada espacio (fase 2) | El espacio al que se entra |
 | Usuarios globales (consola) | `user.created`, `user.password_reset` (sin el valor), `user.deactivated`, `user.reactivated`, `superadmin.granted`, `superadmin.revoked` | Global. Un reseteo de contraseña hecho por el superadmin se copia además en cada espacio del usuario (fase 3). |
 | Usuarios y membresías del espacio | `users.created`, `users.updated` (campos cambiados; `password_reset` sin el valor), `users.create_conflict` (el 409 de "el usuario ya existe", fase 2), `memberships.added`, `.role_changed`, `.deactivated`, `.reactivated`, `.removed` (también desde la consola, con `asSuperadmin`; fase 2) | Espacio |
 | Roles | `roles.created`, `roles.updated` (diferencia de permisos), `roles.deleted` | Espacio |
@@ -446,20 +447,20 @@ La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ti
 
 | # | Fase | Depende de | Tamaño |
 |---|---|---|---|
-| 0 | Rama, CI, arnés de pruebas, spikes | – | M |
-| 1A | Roles de base de datos, entrypoint, permisos | 0 | M |
+| 0 | Rama, CI, arnés de pruebas, spikes, revisión de dependencias, lint contra SQL crudo | – | M |
+| 1A | Roles de base de datos, entrypoint, permisos, tiempos límite de PostgreSQL | 0 | M |
 | 1B | Space e InstanceSetting, `spaceId`, claves compuestas, numeración, códigos en el MCP | 1A | L |
 | 1C | Contexto del inquilino, extensión de Prisma, transacciones, rutas públicas y multipart | 1B | L |
 | 1D | Roles, membresías, permisos 1:1 y protección de cuentas globales | 1C | L |
 | 1E | AuditLog (escritura) | 1C (1D para el rol del actor) | M |
 | 1F | Row-Level Security, incluida User | 1C, 1D, 1E | M |
-| 2 | Sesión multiespacio, selector, filtro SSE, API mínima de espacios, SSRF, guarda del MCP v1 | 1F | L |
+| 2 | Sesión multiespacio con cookie `HttpOnly`, selector, filtro SSE, API mínima de espacios, SSRF, guarda del MCP v1, contraseñas, límites de nginx | 1F | L |
 | 3 | Consola de superadmin (ciclo de vida, usuarios globales, espacio por defecto, asistentes, AAD) | 2 | L |
 | 4 | Permisos por campo, roles personalizados, UI por permisos | 2 (3 para membresías) | L |
-| 5 | Visor de auditoría | 1E, 3 (en paralelo con 4) | S/M |
+| 5 | Visor de auditoría y alertas | 1E, 3 (en paralelo con 4) | S/M |
 | 6 | Paquete de exportación e importación de instalaciones | 3 | L |
 | 7 | MCP por espacio | 2, 3 (en paralelo con 4 a 6) | M |
-| 8 | Documentación, endurecimiento, publicación v2.0.0 | todas | M |
+| 8 | Documentación, endurecimiento, respaldos cifrados, publicación v2.0.0 | todas | M |
 
 ### Por qué este orden
 
@@ -470,7 +471,7 @@ El orden busca tres cosas: que la base quede aislada antes de que cambie algo vi
 3. **La resolución del espacio en rutas públicas y en multipart va en 1C**, junto con la extensión. Sin ella, `/branding` falla en cuanto se activa el contexto obligatorio.
 4. **Todo lo que filtra datos en cuanto existe un segundo espacio cae en la fase 2 o antes:**
    - el filtro y el cierre de SSE;
-   - los tokens por slug y `X-Space`;
+   - la cookie de sesión `HttpOnly` y `X-Space` por pestaña (10.2);
    - el logo por hash y las cachés por espacio;
    - `GET /users` con `{id,name}` y `createdByName` en la lista;
    - el control de SSRF de la IA (Q12);
@@ -524,9 +525,13 @@ El orden busca tres cosas: que la base quede aislada antes de que cambie algo vi
   - **S5.** El contexto ALS en las 4 rutas multipart (multer), con y sin el `SpaceContextInterceptor`.
   - **S6.** `migrate deploy` con `directUrl` y la variable ausente (P1012); el cliente en tiempo de ejecución con `DIRECT_DATABASE_URL` igual a la URL de la app; y el entrypoint completo.
 - **Documentación.** CONTRIBUTING: `test:db`, los proyectos de Playwright, la regeneración del fixture solo con datos inventados y la regla de no guardar nunca copias de bases reales.
+- **Seguridad** (sección 10):
+  - `.github/dependabot.yml` y el job de `npm audit` y escaneo de imágenes (10.8).
+  - La regla de ESLint que prohíbe `$queryRawUnsafe` y `$executeRawUnsafe` (10.6).
 
 **Criterios de aceptación**
 - [ ] Un push a `develop` corre todos los jobs, y la matriz e2e de 3 suites queda en verde.
+- [ ] El job de dependencias e imágenes corre en la CI, y un `$queryRawUnsafe` de prueba hace fallar el lint.
 - [ ] La suite `upgrade` restaura el fixture v1 sobre el `develop` actual y sus invariantes pasan.
 - [ ] `test:db` aplica todas las migraciones sobre `postgres-test`.
 - [ ] S1 a S6 tienen un resultado escrito y un go/no-go.
@@ -570,9 +575,11 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
   - Configuración del pool.
   - Restaurar: un paso de verificación (el API queda healthy y el log muestra los permisos aplicados).
   - Variables `DIRECT_DATABASE_URL` y `APP_DB_PASSWORD`.
+- **Tiempos límite** (10.5): `ensureDbRoles` fija `statement_timeout = '30s'` e `idle_in_transaction_session_timeout = '60s'` para `support_app`; la importación usa `SET LOCAL statement_timeout` acorde a sus 120 s (`sheet-import.ts:118`).
 
 **Criterios de aceptación**
 - [ ] En la pila e2e, el API reporta `current_user=support_app, rolsuper=false`, y el proceso Node no tiene la URL del dueño en su entorno.
+- [ ] Una consulta de más de 30 s como `support_app` se corta, y una importación grande sigue funcionando.
 - [ ] Reiniciar es idempotente, y una restauración con `DROP SCHEMA` vuelve a arrancar sin pasos manuales.
 - [ ] Todas las pruebas e2e y la suite upgrade están en verde.
 
@@ -887,36 +894,36 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 - Quien trabaja en una instalación de un solo espacio no nota ninguna diferencia: la web conserva las URLs de la v1 y el espacio viaja solo en el token. El prefijo `/o/<slug>` aparece desde el segundo espacio (Q2).
 
 **API**
-- **Token** (`session-token.ts`):
-  - El payload es `{sub, ver, sid|null}`; `verifiedPayload` acepta `sid` nulo o ausente.
-  - `tokenPayload(user, sid)`.
-  - `POST /auth/space` conserva el `exp` del token presentado.
+- **Sesión y token** (`session-token.ts`; diseño completo en la sección 10.2):
+  - El JWT solo identifica al usuario: `{sub, ver}`, sin `role` ni espacio. Se firma y verifica con `algorithms: ['HS256']` (10.3).
+  - El navegador lo recibe en la cookie `st_session` (`HttpOnly`, `SameSite=Strict`, `Path=/api`); el MCP y otros clientes, en el cuerpo de la respuesta, para usarlo como `Authorization: Bearer`.
+  - Las peticiones autenticadas por cookie que no sean GET o HEAD exigen `X-Soporte-Client: web` y, si traen `Origin`, que sea el del sitio (CSRF).
+  - `POST /auth/logout` borra la cookie. `POST /auth/session` canjea una vez el token v1 guardado en `localStorage` por la cookie.
 - **Resolución del espacio en `JwtGuard`:**
-  - Con `sid`, ese espacio.
-  - Sin `sid`, la única membresía usable del usuario; para un superadmin, solo si además se cumple la condición de entrada directa (exactamente un espacio no eliminado, del que es miembro; Q16). Así siguen funcionando los tokens v1. En otro caso responde 409 `SPACE_REQUIRED` ("Elige un espacio para continuar.").
-  - Un `X-Space` que no coincide con el token responde 409.
+  - Con `X-Space`, ese espacio si el usuario tiene acceso; si no, el mismo 404 que un slug inexistente.
+  - Sin `X-Space`, la única membresía usable del usuario; para un superadmin, solo si además se cumple la condición de entrada directa (exactamente un espacio no eliminado, del que es miembro; Q16). Así siguen funcionando los tokens v1 y el MCP de un solo espacio. En otro caso responde 409 `SPACE_REQUIRED` ("Elige un espacio para continuar.").
   - `membershipStands` exige la membresía activa y no dada de baja, y el espacio ACTIVE. El superadmin pasa a cualquier espacio no eliminado, incluso suspendido.
 - **Login y sesión** (`auth.controller.ts`):
-  - `LoginDto.space?`. El login devuelve `{token, user, space|null, spaces?}`.
+  - `LoginDto.space?`. El login pone la cookie de sesión y devuelve `{token, user, space|null, spaces?}`; `token` solo lo usan los clientes que no son navegador.
   - **Reglas del login:**
 
     | Quién | Membresías o espacios usables | Resultado |
     |---|---|---|
     | Miembro | 0 | El mismo 401 genérico, nunca un 403 distinguible |
-    | Miembro | 1 | Token ligado a ese espacio |
-    | Miembro | 2 o más | `sid=null` más la lista |
-    | Superadmin | 0 espacios | Token sin `sid` y selector con el estado vacío |
+    | Miembro | 1 | Entra directo a ese espacio |
+    | Miembro | 2 o más | `space=null` más la lista, y selector |
+    | Superadmin | 0 espacios | `space=null` y selector con el estado vacío |
     | Superadmin | Exactamente 1 espacio no eliminado (activo o suspendido), del que es miembro | Entra directo, sin selector ni banner |
     | Superadmin | Cualquier otro caso (2 o más espacios, o no es miembro del único) | Selector |
 
   - La misma condición de entrada directa del superadmin rige el shell y el banner (Q16).
   - `GET /auth/spaces` (`@NoSpace`, bajo `forUser`).
-  - `POST /auth/space`: el mismo 404 para un slug desconocido y para falta de acceso.
+  - `POST /auth/space`: valida el acceso y devuelve el espacio, sin emitir un token nuevo; el mismo 404 para un slug desconocido y para falta de acceso.
   - `GET /auth/me`: `{user, space, role, spaceRole, permissions, viaSuperadmin}`. Esta respuesta y la del login dicen además si hay más de un espacio, para que la web elija las URLs.
-  - `POST /auth/password` conserva `sid`.
+  - `POST /auth/password` renueva la cookie (y devuelve el token nuevo a los clientes que no son navegador).
 - **Auditoría de entradas.** `auth.space_entered {viaSuperadmin}` se registra:
-  - al emitir un token ligado a un espacio (login directo, `POST /auth/space`, cambio de contraseña);
-  - para un superadmin con un token sin `sid` (por ejemplo, uno de la v1), cuando `JwtGuard` resuelve el espacio implícito, una vez por token (`dedupeKey = userId:spaceId:iat`).
+  - al entrar a un espacio por el login directo o por `POST /auth/space`;
+  - para un superadmin, la primera petición de cada sesión a cada espacio, sea por `X-Space` o por el espacio implícito, aunque no pase por el selector (`dedupeKey = userId:spaceId:iat`, con el `iat` del JWT de la sesión).
 - **SpacesModule mínimo** (`@Superadmin`):
   - `GET` y `POST /admin/spaces`.
     - Crear un espacio corre `SpaceProvisioner` (roles de sistema, SLA por defecto y módulos según Q10) y audita `space.created`.
@@ -933,7 +940,8 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
     - envía los eventos de casos solo a quien tiene `casos.ver`;
     - ante `rolesChanged` o `membershipChanged` del usuario, envía `{type:'session'}` y **cierra el flujo desde el servidor**; el cliente lo reabre y `JwtGuard` vuelve a evaluar;
     - termina con `sessionsEnded`, `membershipEnded` o `spaceClosed`;
-    - el heartbeat revisa la membresía y el estado del espacio.
+    - el heartbeat revisa la membresía y el estado del espacio;
+    - como máximo N flujos abiertos por usuario (default 10, configurable); el que pasa el tope recibe 429 (10.5).
   - `change-events.interceptor.ts:26` lee `spaceId` al entrar la petición. Las rutas del API no llevan prefijo de espacio, así que `nginx.conf:38` no cambia.
 - **Revocación.** Los cambios de membresía y de rol emiten eventos sin `END_SESSIONS`. `tokenVersion` solo sube por un cambio de contraseña, una desactivación global o la revocación de un superadmin.
 - **Marca** (`branding.controller.ts:33,44`):
@@ -953,6 +961,8 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 - **Arranque.**
   - No arranca si hay carpetas de espacios inexistentes en `UPLOAD_DIR` (3.8).
   - No arranca si hay más de un espacio y la app corre como superusuario o con BYPASSRLS.
+- **Contraseñas** (10.4): mínimo 10 caracteres para las nuevas o cambiadas (`auth.controller.ts:15`, `users.service.ts:19,27`), lista de contraseñas comunes, bcrypt costo 12 con rehash al entrar y `DUMMY_HASH` del mismo costo.
+- **nginx** (10.5): `limit_req` y `limit_conn` por IP, `client_max_body_size` de 1 MB salvo en las rutas de subida e importación, y tiempos de espera cortos para el cuerpo y las cabeceras.
 
 **Web**
 - **Archivos nuevos:**
@@ -960,16 +970,16 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
   - `core/space-guards.ts` (`spaceGuard`, `permissionGuard`, `superadminGuard`, `homeRedirect`, `legacySpaceRedirect`).
 - **Rutas** (`app.routes.ts:7-34`):
   - `o/:slug` con los hijos existentes, y `/espacios`.
-  - Mientras exista un solo espacio, la web conserva las URLs de la v1 sin prefijo (`/casos`, `/tablero`, `/dashboard`, `/configuracion`) y el espacio viaja solo en el token (Q2).
+  - Mientras exista un solo espacio, la web conserva las URLs de la v1 sin prefijo (`/casos`, `/tablero`, `/dashboard`, `/configuracion`) y no envía `X-Space`: el API usa el espacio implícito (Q2).
   - Desde el segundo espacio, los enlaces usan `/o/<slug>/…`, y las URLs sin prefijo redirigen al espacio activo y conservan el query string (`?caso=`, `?olvidados=1`, `?promesa=due`).
   - `''` pasa por `homeRedirect`.
   - `?caso=` acepta el código (`SOP-00012`) y los enlaces nuevos lo usan; el id numérico se sigue aceptando.
   - `app.config.ts:19`: `paramsInheritanceStrategy: 'always'`.
 - **Autenticación** (`core/auth.ts:11-147`):
-  - Token de identidad `st.token` y tokens por espacio `st.space.<slug>`.
-  - El interceptor elige el token y agrega `X-Space`.
-  - Ante un 401 con un token de espacio, vuelve a entrar una vez. Ante un 403 después de reingresar, va a `/espacios` con un toast. Ante un 409 `SPACE_REQUIRED`, reingresa en silencio.
-  - El listener de storage solo reacciona a sus propias claves. El logout limpia `st.space.*`, y un cambio de contraseña reingresa.
+  - La sesión es la cookie `HttpOnly` (10.2): la web deja de guardar el token y de enviar `Authorization`. Al cargar, canjea una vez el token v1 de `localStorage` por la cookie (`POST /auth/session`) y lo borra.
+  - El interceptor agrega `X-Space` (del prefijo de la URL, si lo hay) y `X-Soporte-Client: web`.
+  - Ante un 401 va al login. Ante un 404 o un 403 del espacio, va a `/espacios` con un toast. Ante un 409 `SPACE_REQUIRED`, va al selector.
+  - La sincronización entre pestañas usa solo `st.user` y un contador de sesión, sin secretos. El logout llama a `POST /auth/logout`.
   - El cambio de espacio recarga el documento completo, mediante un `OPEN_URL` inyectable.
 - **`layout/shell.ts`:**
   - Los enlaces son relativos y calculados.
@@ -978,13 +988,13 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
   - Los enlaces a la consola ("Ir a la consola" en el banner y "Consola" en el menú de la cuenta) llegan con la fase 3, junto con su interfaz.
 - **`pages/spaces/space-selector.ts`:** la lista con el estado de cada espacio (un miembro no puede entrar a uno suspendido) y los estados vacíos "Todavía no hay espacios" (superadmin; el botón "Consola de superadmin" llega en la fase 3) y "Tu usuario no pertenece a ningún espacio…".
 - **Otros archivos:**
-  - `core/live.ts:7,91,96`: token por espacio, filtro por `spaceId`, reconexión al cerrarse el flujo y el evento `session`.
+  - `core/live.ts:7,91,96`: `credentials: 'same-origin'` con `X-Space` en lugar del header `Authorization`, filtro por `spaceId`, reconexión al cerrarse el flujo y el evento `session`.
   - `core/user-preference.ts:46-47`: la clave pasa a `st.<key>.<spaceId>.<userId>`.
   - `core/branding.ts:33`: URL por hash y `/branding/space` dentro de un espacio.
   - `reminders-panel.ts:143,149`: navegación con `link()`.
   - `login.ts`: `returnUrl`.
 
-**MCP.** Sin cambios de código: un agente con una membresía recibe un token ligado. `contract.test.mjs:131-147` acepta el `space` opcional del login y los campos nuevos de la respuesta.
+**MCP.** Sin cambios de código: sigue usando `Authorization: Bearer`, y un agente con una sola membresía entra a ese espacio sin `X-Space`. `contract.test.mjs:131-147` acepta el `space` opcional del login y los campos nuevos de la respuesta.
 
 **Pruebas**
 - **Specs del API:**
@@ -1030,9 +1040,14 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 - [ ] El spec de aislamiento con dos espacios está en verde, y el flujo SSE del espacio B no recibe nada del espacio A.
 - [ ] Un servidor MCP v1 recibe un error claro en un espacio en modo contador y nunca modifica otro caso.
 - [ ] `POST /ai/models` no llega a la red interna.
+- [ ] La web no guarda ningún token en `localStorage`; una sesión abierta con la v1 sigue sin volver a entrar; un POST con la cookie y sin `X-Soporte-Client`, o con un `Origin` ajeno, recibe 403; un token firmado con otro algoritmo se rechaza.
+- [ ] Una contraseña nueva de menos de 10 caracteres, común o igual al usuario se rechaza; un hash de costo 10 pasa a costo 12 al entrar.
+- [ ] nginx responde 413 a un cuerpo de más de 1 MB fuera de las rutas de subida e importación, y limita a una IP que pasa `limit_req`; el flujo SSE número N+1 de un usuario recibe 429.
 
 **Riesgos.**
-- Pestañas que cruzan espacios: los tokens por slug y `X-Space`.
+- Pestañas que cruzan espacios: `X-Space` por pestaña y la membresía comprobada en cada petición.
+- Robo de la sesión por XSS: la cookie `HttpOnly` y la CSP estricta. CSRF: `SameSite=Strict`, `X-Soporte-Client` y el control de `Origin` (10.2).
+- Cookie sin `Secure` mientras la instalación sirva HTTP: HTTPS queda anotado para después (10.1).
 - Singletons con datos viejos: la recarga completa.
 - Enumeración de slugs: el logo por hash.
 - Fricción en instalaciones de un solo espacio: no se admite ninguna. Las suites `fresh` y `upgrade`, que nunca crean un segundo espacio, corren `short-screens.spec` y `login.spec` y verifican que las URLs, los textos y las pantallas sean los de la v1.
@@ -1204,9 +1219,12 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 
 `accessibility.spec` y `responsive.spec` cubren la pestaña.
 
+**Alertas** (10.9): `AlertService`, el aviso en la app para los administradores del espacio afectado y los superadmins, y el webhook opcional `ALERT_WEBHOOK_URL` con el control de SSRF de la fase 2. Pruebas: cada disparador genera un aviso y una llamada al webhook simulado, sin secretos en el JSON.
+
 **Criterios de aceptación**
 - [ ] Se cumple lo descrito en las pruebas.
 - [ ] En el visor no aparece ningún usuario intentado en texto plano ni ningún secreto.
+- [ ] Superar el umbral de logins fallidos y la entrada de un superadmin a un espacio ajeno generan su alerta.
 
 **Riesgos.**
 - Tablas grandes: la paginación.
@@ -1335,6 +1353,10 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 - Capturas de `docs/img` regeneradas con datos inventados.
 - `start_period` de `docker-compose.yml:66` según la medición.
 
+**Seguridad** (sección 10):
+- Respaldos cifrados con `age` y `BACKUP_AGE_RECIPIENT` (10.7), con la restauración probada.
+- README "Seguridad": rotación de `JWT_SECRET` (10.3), DDoS fuera del alcance del código (10.5), respaldos cifrados y lo anotado para después (HTTPS y doble factor del superadmin).
+
 **Compuerta de publicación.** La prueba con copia real (6.4) y el checklist de la sección 7.
 
 **Criterios de aceptación**
@@ -1420,3 +1442,96 @@ Cada pregunta abierta trae el default que asume el plan; el trabajo avanza con �
       - las rutas del API conservan los ids;
       - la limitación se documenta en Seguridad.
     - Alternativa: ids opacos (UUID) en las rutas.
+
+---
+
+## 10. Seguridad: endurecimiento
+
+Medidas acordadas con el dueño, además del aislamiento de las secciones 3 a 5. Ninguna cambia lo que ve un equipo de un solo espacio, salvo la longitud mínima de las contraseñas nuevas (10.4).
+
+### 10.1 Resumen
+
+| # | Medida | Fase |
+|---|---|---|
+| 1 | Sesión del navegador en cookie `HttpOnly` y protección CSRF | 2 |
+| 2 | JWT con algoritmo fijo y rotación de `JWT_SECRET` documentada | 2 (rotación: 8) |
+| 3 | Contraseñas: mínimo 10, lista de comunes, bcrypt 12 con rehash al entrar | 2 |
+| 4 | DoS: límites en nginx, tamaño de cuerpo por ruta, tope de flujos SSE por usuario, `statement_timeout` | 1A (base) y 2 (nginx y SSE) |
+| 5 | Prohibición de SQL crudo sin parámetros | 0 |
+| 6 | Respaldos cifrados | 8 |
+| 7 | Dependencias e imágenes revisadas en la CI | 0 |
+| 8 | Alertas de seguridad | 5 |
+
+**Anotado para después (decisión del dueño, fuera de la v2.0.0):**
+- **HTTPS obligatorio.** Hoy la instalación sirve HTTP en `:4300`, y en la misma red se pueden capturar contraseñas y la cookie de sesión. El README ya recomienda un proxy con HTTPS. Cuando se haga: proxy con certificado (también en la red interna), HSTS y cookie `Secure` siempre.
+- **Doble factor (TOTP) para el superadmin.**
+
+### 10.2 Sesión del navegador en cookie `HttpOnly`
+
+Hoy la web guarda el token en `localStorage` (`web/src/app/core/auth.ts:62-68`): un XSS podría leerlo. La CSP estricta (`web/security-headers.conf`) lo mitiga, pero la cookie `HttpOnly` lo impide: JavaScript no la puede leer.
+
+- **Cookie.** El login y el cambio de contraseña responden `Set-Cookie: st_session=<jwt>; HttpOnly; SameSite=Strict; Path=/api`, con `Max-Age` igual a la vida del token. `Secure` se agrega cuando la petición llegó por HTTPS (`req.secure`, con el `trust proxy` de `app.setup.ts:11`); con HTTP no se puede, porque el navegador la descartaría.
+- **Contenido.** El JWT de la cookie solo identifica al usuario (`{sub, ver}`, sin espacio): el espacio activo no vive en la cookie, porque es una sola por navegador y cada pestaña puede estar en otro espacio.
+- **Espacio de cada pestaña.** La web envía `X-Space: <slug>` en cada petición (del prefijo de la URL, o nada con un solo espacio). `JwtGuard` resuelve el espacio con la misma regla de la fase 2: con `X-Space`, ese espacio si el usuario tiene acceso (si no, el mismo 404 que un slug inexistente); sin `X-Space`, la única membresía usable o la entrada directa del superadmin (Q16); en otro caso, 409 `SPACE_REQUIRED`. La membresía se comprueba en cada petición, como hoy `sessionStands`.
+- **CSRF.**
+  - `SameSite=Strict` impide que otro sitio envíe la cookie.
+  - Además, toda petición autenticada por cookie que no sea GET o HEAD exige el header `X-Soporte-Client: web`. Un formulario de otro sitio no puede ponerlo, y el API no habilita CORS, así que un `fetch` de otro origen con ese header no pasa el preflight.
+  - Si llega `Origin`, debe ser el del propio sitio.
+- **Clientes que no son navegador.** El MCP y cualquier otro cliente siguen usando `Authorization: Bearer`, sin cookie ni CSRF. Si llegan los dos, gana el header y la cookie se ignora.
+- **Cierre de sesión.** `POST /auth/logout` (nuevo) borra la cookie. El cierre en todas partes sigue siendo `END_SESSIONS`.
+- **SSE.** `core/live.ts` ya lee el flujo con `fetch` (`live.ts:54`): pasa a `credentials: 'same-origin'` en lugar del header.
+- **Pestañas.** La sincronización entre pestañas usa un marcador sin secretos en `localStorage` (`st.user` y un contador de sesión), nunca el token.
+- **Migración sin fricción.** Al cargar, si la web encuentra un token v1 en `localStorage`, lo canjea una vez por la cookie (`POST /auth/session` con `Authorization: Bearer`) y lo borra. Nadie tiene que volver a entrar.
+- **Consecuencias en la fase 2:** no hay un token por espacio; `POST /auth/space` no emite token (solo valida el acceso, devuelve el espacio y audita `auth.space_entered`); y el `dedupeKey` de la entrada del superadmin usa el `iat` del JWT de la cookie.
+
+### 10.3 JWT
+
+- Firma y verificación con `algorithms: ['HS256']` explícito (`session-token.ts:28`, `jwtOptions`), para que nunca se acepte otro algoritmo.
+- Se mantienen: secreto con largo mínimo y sin el valor de ejemplo (`env-check.ts`), vida de 12 h (`DEFAULT_TOKEN_LIFETIME`) y revocación inmediata por `tokenVersion` en cada petición.
+- **Rotación (README, fase 8):** cambiar `JWT_SECRET` y reiniciar cierra todas las sesiones de todos los usuarios. Es el paso a seguir si se sospecha que el secreto se filtró.
+
+### 10.4 Contraseñas
+
+- **Mínimo 10 caracteres** para contraseñas nuevas o cambiadas (hoy 6: `auth.controller.ts:15` y `users.service.ts:19,27`). Las contraseñas existentes siguen sirviendo para entrar; el mínimo solo se exige al cambiarlas.
+- **Lista de contraseñas comunes** incluida en el API (sin llamadas externas): una contraseña nueva que esté en la lista, o que sea igual al nombre de usuario, se rechaza con un 400 que lo explica.
+- **bcrypt costo 12** (hoy `PASSWORD_COST = 10`, `credentials.ts:25`). `DUMMY_HASH` pasa al mismo costo, para que el login siga tardando lo mismo exista o no el usuario. Un login correcto con un hash de costo menor lo vuelve a calcular con costo 12 (sin `END_SESSIONS`).
+- Las contraseñas del `.env` (`ADMIN_PASSWORD`, `MCP_PASSWORD`) que no cumplan el mínimo dan un aviso al arrancar, no un error.
+
+### 10.5 DoS
+
+- **nginx** (`web/nginx.conf`):
+  - `limit_req` por IP para `/api/` y uno más estricto para `/api/auth/login`; `limit_conn` por IP. Los valores se leen del entorno, como `API_RATE_LIMIT`.
+  - `client_max_body_size` de 1 MB por defecto; los 151 MB de hoy (`nginx.conf:21`) quedan solo para las rutas de subida de adjuntos y de importación.
+  - `client_body_timeout` y `client_header_timeout` cortos, contra conexiones lentas.
+- **SSE:** como máximo N flujos abiertos por usuario (default 10, configurable). El que pasa el tope recibe 429 y el más viejo no se corta.
+- **PostgreSQL** (`ensureDbRoles`, 1A): `ALTER ROLE support_app SET statement_timeout = '30s'` y `idle_in_transaction_session_timeout = '60s'`. La importación (`IMPORT_TRANSACTION`, `sheet-import.ts:118`, 120 s) usa `SET LOCAL statement_timeout` acorde dentro de su transacción.
+- Se mantienen el límite general por usuario o IP (`throttle.ts`), el bloqueo por intentos fallidos y el límite de logins fallidos por IP.
+- **Fuera del alcance del código:** un DDoS de volumen se frena antes de llegar al servidor (no exponerlo a internet, o un servicio de mitigación delante). Se documenta en Seguridad (fase 8).
+
+### 10.6 SQL crudo
+
+- Hoy todo el SQL escrito a mano usa plantillas parametrizadas (`` $executeRaw`…` ``) y no hay ninguna `$queryRawUnsafe` ni `$executeRawUnsafe`.
+- Una regla de ESLint (`no-restricted-properties`) en `api/` prohíbe `$queryRawUnsafe` y `$executeRawUnsafe`. `set_config` y las demás sentencias nuevas (secciones 3.3 y 3.5) pasan sus valores como parámetros, nunca concatenados.
+
+### 10.7 Respaldos cifrados
+
+- `backup/backup.sh` cifra con [age](https://age-encryption.org/) a una clave pública (`BACKUP_AGE_RECIPIENT`): el dump (`soporte-*.dump.age`) y cada adjunto nuevo al copiarlo (`adjuntos/<espacio>/<archivo>.age`).
+- La clave privada no vive en el servidor: quien robe los respaldos no puede leerlos.
+- Sin `BACKUP_AGE_RECIPIENT`, los respaldos siguen como hoy y el log avisa en cada copia. Así una instalación existente no se rompe al actualizar.
+- El README explica cómo generar la clave, guardarla fuera del servidor y restaurar (`age -d`).
+
+### 10.8 Dependencias e imágenes
+
+- `.github/dependabot.yml`: npm de `api/`, `web/`, `mcp/` y `e2e/`, las imágenes de Docker y las acciones de GitHub.
+- Job nuevo en la CI: `npm audit --audit-level=high --omit=dev` en cada paquete, y un escaneo de las imágenes construidas (por ejemplo Trivy) que falla con vulnerabilidades altas o críticas que tengan corrección.
+
+### 10.9 Alertas
+
+- `AlertService` revisa la auditoría (sección 5) al escribirla y avisa cuando:
+  - un usuario o una IP superan un umbral de logins fallidos en una ventana (`auth.login_failed`, `auth.username_locked`, `auth.address_blocked`);
+  - un superadmin entra a un espacio del que no es miembro (`auth.space_entered` con `viaSuperadmin`);
+  - se otorga o revoca superadmin, o se suspende o elimina un espacio;
+  - se exporta un espacio completo.
+- **Canales:** un aviso en la app (para los administradores del espacio afectado y para los superadmins) y, si está definido, un webhook (`ALERT_WEBHOOK_URL`) con un JSON sin secretos.
+- El webhook pasa por el mismo control de SSRF que el proveedor de IA (fase 2), con su propia lista de hosts permitidos.
+- Las alertas no se pueden silenciar desde un espacio; sí se ajustan los umbrales en el `.env`.
