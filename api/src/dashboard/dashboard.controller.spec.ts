@@ -2,16 +2,21 @@ import { BadRequestException, StreamableFile } from '@nestjs/common';
 import ExcelJS from 'exceljs';
 import type { Response } from 'express';
 import { formatDateOnly, todayDateOnly } from '../common/labels';
-import { day } from '../common/testing';
+import { TEST_SPACE, day } from '../common/testing';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
 import type { PrismaService } from '../prisma.service';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { DashboardController } from './dashboard.controller';
 import { DashboardService } from './dashboard.service';
 
 describe('dashboard', () => {
+  // The screen and its report count the cases of the space of the request.
+  beforeEach(() => setCurrentSpaceId(TEST_SPACE));
+  afterEach(() => setCurrentSpaceId(undefined));
+
   /** A case with the columns the dashboard and its report read. */
   const ticket = (changes: Record<string, unknown> = {}): Record<string, unknown> => ({
-    id: 7,
+    number: 7,
     date: day('2026-11-02'),
     time: null,
     description: 'No abre la factura',
@@ -33,7 +38,7 @@ describe('dashboard', () => {
   });
   const cases = (count: number, changes: Record<string, unknown>): Record<string, unknown>[] => Array.from({ length: count }, () => ticket(changes));
 
-  /** The controller and its service over a fake database with these cases. The filters go through the real `buildWhere`. */
+  /** The controller and its service over a fake database with these cases. The filters go through the real `spaceWhere`. */
   const setup = (tickets: Record<string, unknown>[] = [], total = tickets.length) => {
     const db = { ticket: { findMany: jest.fn().mockResolvedValue(tickets), count: jest.fn().mockResolvedValue(total) } };
     return { db, controller: new DashboardController(new DashboardService(db as unknown as PrismaService)), res: { set: jest.fn() } };
@@ -110,11 +115,11 @@ describe('dashboard', () => {
     expect(JSON.stringify(db.ticket.findMany.mock.calls)).not.toContain('archivedAt');
 
     await controller.get(undefined, undefined, 'exclude');
-    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { AND: [{ archivedAt: null }] } }));
+    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { spaceId: TEST_SPACE, AND: [{ archivedAt: null }] } }));
 
     // Only that word leaves them out. Anything else is the screen as it opens: with them.
     await controller.get(undefined, undefined, 'only');
-    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: {} }));
+    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { spaceId: TEST_SPACE } }));
   });
 
   it('counts each module under its full name, so submodules with the same name are not added together', async () => {
@@ -152,14 +157,14 @@ describe('dashboard', () => {
 
     await controller.get('2026-09-01', '2026-09-30');
     expect(db.ticket.findMany).toHaveBeenLastCalledWith(
-      expect.objectContaining({ where: { AND: [{ date: { gte: day('2026-09-01') } }, { date: { lte: day('2026-09-30') } }] } }),
+      expect.objectContaining({ where: { spaceId: TEST_SPACE, AND: [{ date: { gte: day('2026-09-01') } }, { date: { lte: day('2026-09-30') } }] } }),
     );
 
     await controller.get(undefined, '2026-09-30');
-    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { AND: [{ date: { lte: day('2026-09-30') } }] } }));
+    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { spaceId: TEST_SPACE, AND: [{ date: { lte: day('2026-09-30') } }] } }));
 
     await controller.get();
-    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: {} }));
+    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { spaceId: TEST_SPACE } }));
   });
 
   // Counted without that end of the range, the numbers would cover cases the person did not ask for.
@@ -178,7 +183,7 @@ describe('dashboard', () => {
       ['xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
       ['pdf', 'application/pdf'],
     ] as const;
-    const sample = [ticket({ id: 1, status: 'RESOLVED' }), ticket({ id: 2, company: { name: 'Corporación Ñandú' } })];
+    const sample = [ticket({ number: 1, status: 'RESOLVED' }), ticket({ number: 2, company: { name: 'Corporación Ñandú' } })];
     const bytes = async (file: StreamableFile): Promise<Buffer> => {
       const chunks: Buffer[] = [];
       for await (const chunk of file.getStream()) chunks.push(chunk as Buffer);
@@ -204,7 +209,7 @@ describe('dashboard', () => {
       await controller[format](res as unknown as Response, '2026-09-01', '2026-09-30', 'exclude');
 
       const [[screen], [file]] = db.ticket.findMany.mock.calls as [{ where: unknown }][];
-      expect(file.where).toEqual({ AND: [{ archivedAt: null }, { date: { gte: day('2026-09-01') } }, { date: { lte: day('2026-09-30') } }] });
+      expect(file.where).toEqual({ spaceId: TEST_SPACE, AND: [{ archivedAt: null }, { date: { gte: day('2026-09-01') } }, { date: { lte: day('2026-09-30') } }] });
       expect(file.where).toEqual(screen.where);
     });
 
@@ -238,8 +243,9 @@ describe('dashboard', () => {
       expect(workbook.getWorksheet('Resumen')?.getCell('B3').value).toBe('Incluidos');
       expect((workbook.getWorksheet('Datos')?.getColumn(1).values as unknown[]).slice(1)).toEqual(['Código', 'SOP-00001', 'SOP-00002']);
       // What the sheet of data needs of each case comes in the same query, in a known order.
-      expect(asked(db).orderBy).toEqual({ id: 'asc' });
-      expect(asked(db).select).toMatchObject({ id: true, description: true, archivedAt: true, createdBy: { select: { name: true } } });
+      // By the number of the case in its space, the one of its code, which the query loads instead of the id.
+      expect(asked(db).orderBy).toEqual({ number: 'asc' });
+      expect(asked(db).select).toMatchObject({ number: true, description: true, archivedAt: true, createdBy: { select: { name: true } } });
       expect(asked(db)).not.toHaveProperty('take');
     });
 
@@ -254,7 +260,7 @@ describe('dashboard', () => {
         'El reporte en Excel admite hasta 20000 casos y el periodo elegido tiene 20001. ' +
           'Acota el periodo con las fechas "Desde" y "Hasta" y descarga el reporte por partes.',
       );
-      expect(db.ticket.count).toHaveBeenCalledWith({ where: { AND: [{ archivedAt: null }, { date: { gte: day('2020-01-01') } }] } });
+      expect(db.ticket.count).toHaveBeenCalledWith({ where: { spaceId: TEST_SPACE, AND: [{ archivedAt: null }, { date: { gte: day('2020-01-01') } }] } });
       expect(db.ticket.findMany).not.toHaveBeenCalled();
       expect(res.set).not.toHaveBeenCalled();
     });

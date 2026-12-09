@@ -4,6 +4,12 @@ import { BehaviorSubject, Subject, filter, take } from 'rxjs';
 
 /** Something changed on the server. Open browsers use it to refresh what they show. */
 export interface ChangeEvent {
+  /**
+   * The space the change was made in: the space of the request that made it, taken as the request
+   * came in. Kept on the server: the streams do not send it. From phase 2 a stream passes on only
+   * the changes of its own space (docs/multi-tenant.md 3.8); with one space, all of them are.
+   */
+  spaceId: number;
   /** What kind of data changed: cases, the catalogs behind the selects, or app settings. */
   scope: 'tickets' | 'catalogs' | 'settings';
   /** The case that changed, when the change was on a single case. */

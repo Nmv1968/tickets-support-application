@@ -1,11 +1,16 @@
 import { inflateSync } from 'node:zlib';
 import { BadRequestException } from '@nestjs/common';
 import PdfPrinter from 'pdfmake';
+import { TEST_SPACE } from '../common/testing';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { parseTicketFilters } from '../tickets/ticket-filters';
 import { PDF_EXPORT_LIMIT } from './pdf-export';
 import { active, exportRow, serviceOn } from './testing';
 
 afterEach(() => jest.restoreAllMocks());
+// The exports ask for the cases of the space of the request.
+beforeEach(() => setCurrentSpaceId(TEST_SPACE));
+afterEach(() => setCurrentSpaceId(undefined));
 
 describe('pdf', () => {
   /** Watches the real pdfmake and gives the text of each paragraph of the document it was handed. */
@@ -28,7 +33,7 @@ describe('pdf', () => {
       'La exportación a PDF admite hasta 5000 casos y la selección actual tiene 5001. ' +
         'Acota los filtros (por ejemplo, por fechas, estado o responsable) o exporta a Excel.',
     );
-    expect(db.ticket.count).toHaveBeenCalledWith({ where: { AND: [active, { status: { in: ['PENDING'] } }] } });
+    expect(db.ticket.count).toHaveBeenCalledWith({ where: { spaceId: TEST_SPACE, AND: [active, { status: { in: ['PENDING'] } }] } });
     expect(db.ticket.findMany).not.toHaveBeenCalled();
   });
 
@@ -51,9 +56,9 @@ describe('pdf', () => {
     const file = await serviceOn(db).pdf({ moduleId: 4, dir: 'asc' });
 
     expect(file.subarray(0, 5).toString('latin1')).toBe('%PDF-');
-    const where = { AND: [active, { moduleId: 4 }] };
+    const where = { spaceId: TEST_SPACE, AND: [active, { moduleId: 4 }] };
     expect(db.ticket.count).toHaveBeenCalledWith({ where });
-    expect(db.ticket.findMany).toHaveBeenCalledWith(expect.objectContaining({ where, orderBy: [{ id: 'asc' }] }));
+    expect(db.ticket.findMany).toHaveBeenCalledWith(expect.objectContaining({ where, orderBy: [{ number: 'asc' }] }));
     expect(paragraphs()).toContain('Filtros: Módulo: Ventas > Facturas  ·  Sin archivados');
     expect(paragraphs()).toContain('Total: 1   ·   Resueltos: 0   ·   Pendientes: 1   ·   Sin resolver: 0');
   });
@@ -64,7 +69,7 @@ describe('pdf', () => {
 
     await serviceOn(db).pdf({ sort: 'company', dir: 'desc' });
 
-    expect(db.ticket.findMany).toHaveBeenCalledWith(expect.objectContaining({ orderBy: [{ company: { sortKey: 'desc' } }, { id: 'asc' }] }));
+    expect(db.ticket.findMany).toHaveBeenCalledWith(expect.objectContaining({ orderBy: [{ company: { sortKey: 'desc' } }, { number: 'asc' }] }));
   });
 
   it('says that there are no filters only when there are none, and that the archived cases are not in it', async () => {
@@ -74,7 +79,7 @@ describe('pdf', () => {
     // The order is not a filter.
     await serviceOn(db).pdf(parseTicketFilters({ sort: 'date', dir: 'asc' }));
 
-    expect(db.ticket.count).toHaveBeenCalledWith({ where: { AND: [active] } });
+    expect(db.ticket.count).toHaveBeenCalledWith({ where: { spaceId: TEST_SPACE, AND: [active] } });
     expect(paragraphs()).toContain('Sin filtros: todos los casos sin archivar');
   });
 
@@ -141,9 +146,10 @@ describe('pdf', () => {
   });
 
   // The header says "Incluye archivados" for the whole file. Which of its cases they are, only each row can say.
+  // The code is made of the number of the case in its space, not of its id.
   it('marks each archived case under its code, and no other', async () => {
     const print = jest.spyOn(PdfPrinter.prototype, 'createPdfKitDocument');
-    const cases = [exportRow({ id: 7, archivedAt: new Date(2026, 10, 5, 9, 0) }), exportRow({ id: 8 })];
+    const cases = [exportRow({ id: 31, number: 7, archivedAt: new Date(2026, 10, 5, 9, 0) }), exportRow({ id: 32, number: 8 })];
     const db = { ticket: { count: jest.fn().mockResolvedValue(2), findMany: jest.fn().mockResolvedValue(cases) } };
 
     const file = await serviceOn(db).pdf({ archived: 'all' });

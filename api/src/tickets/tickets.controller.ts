@@ -31,6 +31,17 @@ export class TicketsController {
     return this.tickets.reminders();
   }
 
+  /**
+   * A case by its code ("SOP-00012"), with the same answer as `GET /tickets/:id`. What the MCP server
+   * looks a case up by: the code is made of the number of the case in its space, which is its id
+   * only while the space numbers by id. 404 for a code that names no case and for a text that is not
+   * a code. Before `:id`, as `reminders`, so that the path is never read as an id.
+   */
+  @Get('by-code/:code')
+  getByCode(@Param('code') code: string): Promise<TicketDetailDto> {
+    return this.tickets.getByCode(code);
+  }
+
   @Get(':id')
   get(@Param('id', IdPipe) id: number): Promise<TicketDetailDto> {
     return this.tickets.get(id);

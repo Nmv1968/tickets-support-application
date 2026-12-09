@@ -3,6 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { PrismaClient } from '@prisma/client';
 import { ticketCode } from '../common/labels';
+import { readDefaultSpaceId } from '../spaces/default-space';
 import { MIGRATIONS, SCHEMA, createTestDatabase, describeDatabase, pgRestore, prismaCli, withClient } from './testing';
 import type { CommandRun, TestDatabase } from './testing';
 
@@ -188,17 +189,58 @@ describeDatabase(__filename, 'the migrations', () => {
       expect(counts._prisma_migrations).toBe(writtenMigrations().length);
     });
 
-    // The code of a case is its id (ticketCode). The deleted ones leave gaps that must stay, and the
-    // sequence must not go back: a new case after the update takes the next code, never a deleted one.
+    // The code of a case is made of its number (ticketCode), which in v1 was its id: the update gives
+    // every case its id as its number, and space 1 goes on numbering by id (docs/multi-tenant.md 3.9).
+    // The deleted ones leave gaps that must stay, and the sequence must not go back: a new case after
+    // the update takes the next code, never a deleted one.
     it('keep the codes of the cases, with their gaps, and the code of the next one', async () => {
-      const tickets = await client!.ticket.findMany({ select: { id: true }, orderBy: { id: 'asc' } });
+      const tickets = await client!.ticket.findMany({ select: { id: true, number: true }, orderBy: { id: 'asc' } });
       const sequences = await client!.$queryRaw<{ name: string; last: bigint | null }[]>`
         SELECT sequencename AS name, last_value AS last FROM pg_sequences WHERE schemaname = 'public'`;
       const lastValues = Object.fromEntries(sequences.map((row) => [row.name, row.last === null ? null : Number(row.last)]));
 
-      expect(tickets.map((ticket) => ticketCode(ticket.id))).toEqual(fixture.tickets.codes);
+      expect(tickets.filter((ticket) => ticket.number !== ticket.id)).toEqual([]);
+      expect(tickets.map((ticket) => ticketCode(ticket.number))).toEqual(fixture.tickets.codes);
       expect(pick(lastValues, Object.keys(fixture.sequences))).toEqual(fixture.sequences);
       expect(ticketCode(Number(lastValues.Ticket_id_seq) + 1)).toBe(fixture.tickets.nextCode);
+    });
+
+    // The migration 20261209120000_spaces (docs/multi-tenant.md 6.1, step 1): the data of v1 becomes
+    // space 1, the only space and the default one, numbered by id. Every row of each table of a space
+    // is in it.
+    it('put every row of v1 in space 1, the only space and the default one, numbered by id', async () => {
+      const db = client!;
+      expect(await db.space.findMany({ select: { id: true, slug: true, name: true, status: true, lastTicketNumber: true, deletedAt: true } })).toEqual([
+        { id: 1, slug: 'espacio-1', name: 'Espacio 1', status: 'ACTIVE', lastTicketNumber: null, deletedAt: null },
+      ]);
+      expect(await db.instanceSetting.findMany()).toEqual([{ key: 'defaultSpaceId', value: 1 }]);
+      expect(await readDefaultSpaceId(db)).toBe(1);
+
+      // The spaces the rows of each table are in: [1], or [] for a table v1 left empty.
+      const select = { select: { spaceId: true as const }, distinct: ['spaceId' as const] };
+      const spacesOf = async (rows: Promise<{ spaceId: number }[]>): Promise<number[]> => (await rows).map((row) => row.spaceId);
+      const spaces = {
+        AiProviderConfig: await spacesOf(db.aiProviderConfig.findMany(select)),
+        Assignee: await spacesOf(db.assignee.findMany(select)),
+        Attachment: await spacesOf(db.attachment.findMany(select)),
+        Company: await spacesOf(db.company.findMany(select)),
+        Setting: await spacesOf(db.setting.findMany(select)),
+        SlaPolicy: await spacesOf(db.slaPolicy.findMany(select)),
+        SupportType: await spacesOf(db.supportType.findMany(select)),
+        SystemModule: await spacesOf(db.systemModule.findMany(select)),
+        Ticket: await spacesOf(db.ticket.findMany(select)),
+        TicketAssignee: await spacesOf(db.ticketAssignee.findMany(select)),
+        TicketHistory: await spacesOf(db.ticketHistory.findMany(select)),
+        TicketNote: await spacesOf(db.ticketNote.findMany(select)),
+        TicketSupportType: await spacesOf(db.ticketSupportType.findMany(select)),
+        UserPreference: await spacesOf(db.userPreference.findMany(select)),
+      };
+      const spaceTables = Object.entries(fixture.counts).filter(([table]) => table !== '_prisma_migrations' && table !== 'User');
+      expect(spaces).toEqual(Object.fromEntries(spaceTables.map(([table, rows]) => [table, rows > 0 ? [1] : []])));
+
+      // The next space does not take the id of space 1.
+      const [sequence] = await db.$queryRaw<{ last: bigint; called: boolean }[]>`SELECT last_value AS last, is_called AS called FROM "Space_id_seq"`;
+      expect(sequence).toEqual({ last: 1n, called: true });
     });
 
     // Equal counts and codes would not see a description emptied or a date moved one day by the

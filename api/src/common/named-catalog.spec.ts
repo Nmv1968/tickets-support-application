@@ -2,8 +2,9 @@ import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { ASSIGNEES } from '../assignees/assignees.service';
 import type { PrismaService } from '../prisma.service';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { NamedCatalogService, entryDto, labelOfNone, requiredName, tidyName, usableName } from './named-catalog';
-import { uniqueViolation } from './testing';
+import { TEST_SPACE, uniqueViolation } from './testing';
 
 // What the catalogs share. The routes of `NamedCatalogService` are gone through by the specs of
 // the companies, the responsibles and the support types, each with its own rules; here is what
@@ -61,30 +62,37 @@ describe('an entry as the API answers it', () => {
 });
 
 // The specs of each catalog go through a fake table with the unique index of its key. These are
-// the refusals of the database that are not the one of the name.
+// the refusals of the database that are not the one of the name. A real database, with the index
+// per space, is in src/database/named-catalog.db-spec.ts.
 describe('a write the database refuses', () => {
+  beforeEach(() => setCurrentSpaceId(TEST_SPACE));
+  afterEach(() => setCurrentSpaceId(undefined));
+
   const failing = (error: unknown) => {
     const assignee = {
       create: jest.fn().mockRejectedValue(error),
       update: jest.fn().mockRejectedValue(error),
-      findUnique: jest.fn().mockResolvedValue({ active: false }),
+      findFirst: jest.fn().mockResolvedValue({ active: false }),
     };
     return { assignee, catalog: new NamedCatalogService({ assignee } as unknown as PrismaService, ASSIGNEES) };
   };
   const known = (code: string, target: string[]): Prisma.PrismaClientKnownRequestError =>
     new Prisma.PrismaClientKnownRequestError('refused', { code, clientVersion: Prisma.prismaVersion.client, meta: { target } });
 
-  it('is told apart by the index of the key of the name, which it reads the other entry by', async () => {
-    const { assignee, catalog } = failing(uniqueViolation('Assignee', 'nameKey'));
+  // The index is per space: the key of the name alone is no unique key of the table, so the other
+  // entry is looked for in the space of the request, by the key (a findUnique by the key alone
+  // compiles, and Prisma refuses it as the API runs: a 500 in place of the 409).
+  it('is told apart by the index of the key of the name, which it reads the other entry of the space by', async () => {
+    const { assignee, catalog } = failing(uniqueViolation('Assignee', 'spaceId', 'nameKey'));
 
     await expect(catalog.create({ name: ' Ana  Pérez ' })).rejects.toThrow(new ConflictException(ASSIGNEES.messages.takenInactive));
-    expect(assignee.findUnique).toHaveBeenCalledWith({ where: { nameKey: 'ana perez' }, select: { active: true } });
+    expect(assignee.findFirst).toHaveBeenCalledWith({ where: { spaceId: TEST_SPACE, nameKey: 'ana perez' }, select: { active: true } });
   });
 
   // Gone between the refusal and the reading (deleted meanwhile): it was there, and it was taken.
   it('says the name is taken when the other entry cannot be read any more', async () => {
-    const { assignee, catalog } = failing(uniqueViolation('Assignee', 'nameKey'));
-    assignee.findUnique.mockResolvedValue(null);
+    const { assignee, catalog } = failing(uniqueViolation('Assignee', 'spaceId', 'nameKey'));
+    assignee.findFirst.mockResolvedValue(null);
 
     await expect(catalog.update(4, { name: 'Ana' })).rejects.toThrow(new ConflictException(ASSIGNEES.messages.taken));
   });
@@ -98,12 +106,12 @@ describe('a write the database refuses', () => {
 
     await expect(catalog.create({ name: 'Ana' })).rejects.toBe(error);
     await expect(catalog.update(4, { name: 'Ana' })).rejects.toBe(error);
-    expect(assignee.findUnique).not.toHaveBeenCalled();
+    expect(assignee.findFirst).not.toHaveBeenCalled();
   });
 
   // A write that changes no name cannot repeat one.
   it('is not taken for a repeated name when the edit sends no name', async () => {
-    const refusal = uniqueViolation('Assignee', 'nameKey');
+    const refusal = uniqueViolation('Assignee', 'spaceId', 'nameKey');
     const { catalog } = failing(refusal);
 
     await expect(catalog.update(4, { active: false })).rejects.toBe(refusal);

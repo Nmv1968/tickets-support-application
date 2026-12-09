@@ -1,8 +1,9 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { catalogTable } from '../common/testing';
+import { TEST_SPACE, catalogTable } from '../common/testing';
 import type { PrismaService } from '../prisma.service';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { SupportTypesController } from './support-types.controller';
 import { SupportTypeInput, SupportTypesService } from './support-types.service';
 
@@ -15,6 +16,9 @@ interface Row {
 }
 
 describe('support types catalog', () => {
+  beforeEach(() => setCurrentSpaceId(TEST_SPACE));
+  afterEach(() => setCurrentSpaceId(undefined));
+
   const training: Row = { id: 1, name: 'Capacitación', color: '#0c7beb', active: true, _count: { tickets: 3 } };
   const failure: Row = { id: 2, name: 'Falla del sistema', color: '#e5484d', active: true, _count: { tickets: 0 } };
   const other: Row = { id: 3, name: 'Otro', color: '#64748b', active: false, _count: { tickets: 1 } };
@@ -50,7 +54,7 @@ describe('support types catalog', () => {
         tickets: 0,
       });
       expect(db.supportType.create).toHaveBeenCalledWith({
-        data: { name: 'Error de usuario', nameKey: 'error de usuario', color: '#1a2b3c' },
+        data: { name: 'Error de usuario', nameKey: 'error de usuario', color: '#1a2b3c', spaceId: 1 },
         include: { _count: { select: { tickets: true } } },
       });
     });
@@ -148,7 +152,7 @@ describe('support types catalog', () => {
       const { db, controller } = setup();
 
       expect(await controller.update(1, { name: 'Capacitacion' })).toMatchObject({ id: 1, name: 'Capacitacion', color: '#0c7beb', tickets: 3 });
-      expect(db.supportType.update.mock.calls[0][0]).toMatchObject({ where: { id: 1 }, data: { name: 'Capacitacion', nameKey: 'capacitacion' } });
+      expect(db.supportType.update.mock.calls[0][0]).toMatchObject({ where: { id: 1, spaceId: 1 }, data: { name: 'Capacitacion', nameKey: 'capacitacion' } });
     });
 
     it('cannot take the name of another type', async () => {
@@ -223,7 +227,7 @@ describe('support types catalog', () => {
 
       await controller.remove(2);
 
-      expect(db.supportType.delete).toHaveBeenCalledWith({ where: { id: 2 } });
+      expect(db.supportType.delete).toHaveBeenCalledWith({ where: { id: 2, spaceId: 1 } });
     });
 
     // Deleting it would take the label off those cases without anyone deciding so.

@@ -1,4 +1,7 @@
 // The tools of server.mjs against a fake API: what each one sends and what it answers.
+// In the fake, as in a space that numbers its cases with a counter, the id of a case is not its
+// number: SOP-00007 has the id 107, SOP-00012 the id 112, and a new case is SOP-00021 with the id
+// 121. The tools take codes; the routes that follow a case go by the id the API answered.
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -327,7 +330,7 @@ describe('crear_caso', () => {
     await writeFile(log, 'texto del registro');
     const created = ok(await mcp.call('crear_caso', { empresa: 'Acme Logística', descripcion: 'Error.', imagenes: [image, log] }));
     assert.deepEqual(
-      onlyCall('POST', 'tickets/21/attachments').body.files.map(({ field, name, type, text }) => ({ field, name, type, text })),
+      onlyCall('POST', 'tickets/121/attachments').body.files.map(({ field, name, type, text }) => ({ field, name, type, text })),
       [
         { field: 'files', name: 'pantalla.png', type: 'image/png', text: 'png' },
         { field: 'files', name: 'registro.txt', type: 'text/plain', text: 'texto del registro' },
@@ -340,7 +343,7 @@ describe('crear_caso', () => {
     const created = ok(await mcp.call('crear_caso', { empresa: 'Acme Logística', descripcion: 'Error.', imagenes: [join(files, 'no-existe.png')] }));
     assert.equal(created.codigo, 'SOP-00021');
     assert.match(created.aviso, /^El caso se registró, pero no se pudieron adjuntar los archivos: No se pudo leer el archivo/);
-    assert.equal(api.calls('POST', 'tickets/21/attachments').length, 0);
+    assert.equal(api.calls('POST', 'tickets/121/attachments').length, 0);
   });
 });
 
@@ -364,7 +367,7 @@ describe('actualizar_caso', () => {
         archivar: true,
       }),
     );
-    assert.deepEqual(onlyCall('PATCH', 'tickets/7').body, {
+    assert.deepEqual(onlyCall('PATCH', 'tickets/107').body, {
       status: 'PENDING',
       priority: 'LOW',
       moduleId: 3,
@@ -386,7 +389,7 @@ describe('actualizar_caso', () => {
 
   test('null, empty and "ninguno" take a value off', async () => {
     ok(await mcp.call('actualizar_caso', { caso: '7', prioridad: null, modulo: '', responsable: 'ninguno', hora_caso: null, promesa_entrega: null, minutos_estimados: null, respuesta_cliente: '', tipos_soporte: [], archivar: false }));
-    assert.deepEqual(onlyCall('PATCH', 'tickets/7').body, {
+    assert.deepEqual(onlyCall('PATCH', 'tickets/107').body, {
       priority: null,
       moduleId: null,
       assigneeIds: [],
@@ -401,20 +404,20 @@ describe('actualizar_caso', () => {
 
   test('replaces the responsibles with the list given, reading the case once for it and the types', async () => {
     const updated = ok(await mcp.call('actualizar_caso', { caso: '7', responsables: ['Mario Ruiz', 'María Pérez', 'Cliente'], tipos_soporte: ['Capacitación'] }));
-    assert.deepEqual(onlyCall('PATCH', 'tickets/7').body, { assigneeIds: [2, 1, 4], supportTypeIds: [2] });
-    assert.equal(onlyCall('GET', 'tickets/7').method, 'GET');
+    assert.deepEqual(onlyCall('PATCH', 'tickets/107').body, { assigneeIds: [2, 1, 4], supportTypeIds: [2] });
+    assert.equal(onlyCall('GET', 'tickets/by-code/SOP-00007').method, 'GET');
     assert.deepEqual(updated.responsables, ['Cliente', 'María Pérez', 'Mario Ruiz']);
 
     api.reset();
     ok(await mcp.call('actualizar_caso', { caso: '7', responsables: [] }));
-    assert.deepEqual(onlyCall('PATCH', 'tickets/7').body, { assigneeIds: [] });
+    assert.deepEqual(onlyCall('PATCH', 'tickets/107').body, { assigneeIds: [] });
   });
 
   test('an inactive responsible the case already has may stay; a new inactive one may not', async () => {
     // Case 12 is given the inactive "Lucía Gómez" by hand, as the web lets a case keep her.
-    api.data.tickets.find((t) => t.id === 12).assignees = [{ id: 3, name: 'Lucía Gómez' }];
+    api.data.tickets.find((t) => t.number === 12).assignees = [{ id: 3, name: 'Lucía Gómez' }];
     ok(await mcp.call('actualizar_caso', { caso: '12', responsables: ['Lucía Gómez', 'Mario Ruiz'] }));
-    assert.deepEqual(onlyCall('PATCH', 'tickets/12').body, { assigneeIds: [3, 2] });
+    assert.deepEqual(onlyCall('PATCH', 'tickets/112').body, { assigneeIds: [3, 2] });
 
     api.reset();
     fails(await mcp.call('actualizar_caso', { caso: '7', responsables: ['Lucía Gómez'] }), '"Lucía Gómez" está en la lista de responsables pero inactivo');
@@ -424,18 +427,27 @@ describe('actualizar_caso', () => {
   test('an inactive support type the case already carries may stay; a new inactive one may not', async () => {
     // Case 7 carries "Falla del sistema" and the inactive "Migración".
     ok(await mcp.call('actualizar_caso', { caso: '7', tipos_soporte: ['Migración', 'Falla del sistema', 'Capacitación'] }));
-    assert.deepEqual(onlyCall('PATCH', 'tickets/7').body, { supportTypeIds: [3, 1, 2] });
-    assert.equal(onlyCall('GET', 'tickets/7').method, 'GET');
+    assert.deepEqual(onlyCall('PATCH', 'tickets/107').body, { supportTypeIds: [3, 1, 2] });
+    assert.equal(onlyCall('GET', 'tickets/by-code/SOP-00007').method, 'GET');
 
     api.reset();
     fails(await mcp.call('actualizar_caso', { caso: '12', tipos_soporte: ['Migración'] }), 'El tipo de soporte "Migración" existe pero está inactivo');
     noWrites();
   });
 
-  test('without changes, or with a code that is not one, nothing is sent', async () => {
+  test('without changes, or with a code that is not one, nothing is asked', async () => {
     fails(await mcp.call('actualizar_caso', { caso: '7' }), 'No se indicó ningún cambio.');
     fails(await mcp.call('actualizar_caso', { caso: 'el de Acme', estado: 'Resuelto' }), '"el de Acme" no es un código de caso. Ejemplo: SOP-00020.');
-    noWrites();
+    fails(await mcp.call('actualizar_caso', { caso: '7', responsable: 'Mario Ruiz', responsables: ['Cliente'] }), 'solo en `responsables`');
+    assert.deepEqual(api.requests, []);
+  });
+
+  test('a case that does not exist is told before any catalog is read', async () => {
+    fails(await mcp.call('actualizar_caso', { caso: 'SOP-00999', empresa: 'Acme Logística', responsables: ['Cliente'] }), 'El caso no existe');
+    assert.deepEqual(
+      api.requests.filter((r) => r.path !== 'auth/login').map((r) => [r.method, r.path]),
+      [['GET', 'tickets/by-code/SOP-00999']],
+    );
   });
 });
 
@@ -534,7 +546,7 @@ describe('buscar_casos', () => {
 describe('ver_caso', () => {
   test('ver_caso returns the whole case, the notes in chronological order', async () => {
     const shown = ok(await mcp.call('ver_caso', { caso: 'SOP-00007' }));
-    onlyCall('GET', 'tickets/7');
+    onlyCall('GET', 'tickets/by-code/SOP-00007');
     assert.deepEqual(
       shown.observaciones.map((n) => n.texto),
       ['El error aparece al guardar.', 'Se revisó el log del servidor.'],
@@ -555,6 +567,94 @@ describe('ver_caso', () => {
 
   test('a case that does not exist answers the message of the API', async () => {
     fails(await mcp.call('ver_caso', { caso: 'SOP-00999' }), 'El caso no existe');
+  });
+});
+
+describe('a case is found by its code', () => {
+  test('however the code is written, the API is asked for it as it writes it', async () => {
+    for (const reference of ['SOP-00007', 'sop-7', 'SOP7', '7', ' 0007 ', 'caso 7']) {
+      api.reset();
+      assert.equal(ok(await mcp.call('ver_caso', { caso: reference })).codigo, 'SOP-00007', reference);
+      assert.deepEqual(
+        api.requests.filter((r) => r.path !== 'auth/login').map((r) => [r.method, r.path]),
+        [['GET', 'tickets/by-code/SOP-00007']],
+        reference,
+      );
+    }
+  });
+
+  // Each tool that changes a case writes to the id of the answer, never to the digits of the code.
+  test('the tools that change a case go by the id the API answered', async () => {
+    const pdf = join(files, 'acta.pdf');
+    await writeFile(pdf, '%PDF');
+    ok(await mcp.call('actualizar_caso', { caso: 'SOP-00007', prioridad: 'Media' }));
+    ok(await mcp.call('agregar_observacion', { caso: 'SOP-00007', texto: 'Se llamó al cliente.' }));
+    ok(await mcp.call('adjuntar_archivos', { caso: 'SOP-00007', rutas: [pdf] }));
+    ok(await mcp.call('cerrar_caso', { caso: 'SOP-00012', respuesta_cliente: 'Listo.', solucion: 'Se cuadró la caja.' }));
+    assert.deepEqual(
+      api.writes().map((r) => [r.method, r.path]),
+      [
+        ['PATCH', 'tickets/107'],
+        ['POST', 'tickets/107/notes'],
+        ['POST', 'tickets/107/attachments'],
+        ['POST', 'tickets/112/notes'],
+        ['PATCH', 'tickets/112'],
+      ],
+    );
+    assert.equal(api.calls('GET', 'tickets/by-code/SOP-00007').length, 3);
+    assert.equal(api.calls('GET', 'tickets/by-code/SOP-00012').length, 1);
+  });
+
+  test('a case the API answers with another code is not used', async () => {
+    const other = api.data.tickets.find((t) => t.number === 12);
+    for (const [name, args] of [
+      ['ver_caso', {}],
+      ['actualizar_caso', { estado: 'Resuelto' }],
+      ['agregar_observacion', { texto: 'x' }],
+      ['cerrar_caso', { respuesta_cliente: 'Listo.', solucion: 'x' }],
+    ]) {
+      api.answerNext('GET', 'tickets/by-code/SOP-00007', 200, other);
+      fails(await mcp.call(name, { caso: 'SOP-00007', ...args }), 'respondió con el caso SOP-00012 cuando se pidió el SOP-00007', 'no se hizo nada');
+    }
+    noWrites();
+  });
+
+  test('adjuntar_archivos finds the case before it reads a file', async () => {
+    const result = await mcp.call('adjuntar_archivos', { caso: 'SOP-00999', rutas: [join(files, 'no-existe.png')] });
+    fails(result, 'El caso no existe');
+    assert.ok(!result.text.includes('no-existe.png'), result.text);
+    noWrites();
+  });
+});
+
+// v1.0.0 has no route by code, and there the code of a case is made of its id.
+describe('an API from before spaces', () => {
+  test('without the route by code, the case is read by the digits of its code, which were its id', async () => {
+    api.state.withoutCodeRoute = true;
+    api.data.tickets.find((t) => t.number === 7).id = 7;
+    const updated = ok(await mcp.call('agregar_observacion', { caso: 'SOP-00007', texto: 'Se llamó al cliente.' }));
+    assert.equal(updated.codigo, 'SOP-00007');
+    assert.deepEqual(
+      api.requests.filter((r) => r.path !== 'auth/login').map((r) => [r.method, r.path]),
+      [
+        ['GET', 'tickets/by-code/SOP-00007'],
+        ['GET', 'tickets/7'],
+        ['POST', 'tickets/7/notes'],
+      ],
+    );
+  });
+
+  test('a case read so with another code is not used', async () => {
+    api.state.withoutCodeRoute = true;
+    // The id 12 is the one of SOP-00007 here: SOP-00012 must not lead to it.
+    api.data.tickets.find((t) => t.number === 7).id = 12;
+    fails(await mcp.call('cerrar_caso', { caso: 'SOP-00012', respuesta_cliente: 'Listo.', solucion: 'x' }), 'respondió con el caso SOP-00007 cuando se pidió el SOP-00012');
+    noWrites();
+  });
+
+  test('any other 404 of the route by code is not read as an older API', async () => {
+    fails(await mcp.call('ver_caso', { caso: 'SOP-00999' }), 'El caso no existe');
+    assert.deepEqual(api.calls('GET', 'tickets/999'), []);
   });
 });
 
@@ -584,8 +684,8 @@ describe('ver_adjuntos', () => {
   });
 
   test('shows text files as text and lists the other types without downloading them', async () => {
-    api.addAttachment(7, 'registro.txt', 'text/plain; charset=utf-8', Buffer.from('Error 500 al guardar'));
-    api.addAttachment(7, 'Factura.pdf', 'application/pdf', Buffer.from('%PDF-1.7'));
+    api.addAttachment(107, 'registro.txt', 'text/plain; charset=utf-8', Buffer.from('Error 500 al guardar'));
+    api.addAttachment(107, 'Factura.pdf', 'application/pdf', Buffer.from('%PDF-1.7'));
     const result = await mcp.call('ver_adjuntos', { caso: '7' });
     assert.equal(result.isError, false, result.text);
     const { adjuntos } = JSON.parse(result.content[0].text);
@@ -603,7 +703,7 @@ describe('ver_adjuntos', () => {
   });
 
   test('picks attachments by number or by name, and names the ones that exist when one does not', async () => {
-    api.addAttachment(7, 'Pantalla 2.PNG', 'image/png', PNG_PIXEL);
+    api.addAttachment(107, 'Pantalla 2.PNG', 'image/png', PNG_PIXEL);
     const byName = await mcp.call('ver_adjuntos', { caso: '7', adjuntos: ['pantalla 2.png'] });
     assert.deepEqual(JSON.parse(byName.content[0].text).adjuntos.map((a) => a.numero), [2]);
     assert.equal(images(byName).length, 1);
@@ -615,7 +715,7 @@ describe('ver_adjuntos', () => {
   });
 
   test('an image is judged by its content, not by the type it was uploaded with', async () => {
-    api.addAttachment(7, 'falsa.png', 'image/png', Buffer.from('<script>no soy una imagen</script>'));
+    api.addAttachment(107, 'falsa.png', 'image/png', Buffer.from('<script>no soy una imagen</script>'));
     const result = await mcp.call('ver_adjuntos', { caso: '7', adjuntos: ['falsa.png'] });
     const [entry] = JSON.parse(result.content[0].text).adjuntos;
     assert.equal(entry.mostrado, false);
@@ -624,8 +724,8 @@ describe('ver_adjuntos', () => {
   });
 
   test('shows at most five images per call and leaves out the heavy ones', async () => {
-    for (let n = 2; n <= 6; n++) api.addAttachment(7, `foto${n}.png`, 'image/png', PNG_PIXEL);
-    api.addAttachment(7, 'enorme.png', 'image/png', Buffer.alloc(6 * 1024 * 1024));
+    for (let n = 2; n <= 6; n++) api.addAttachment(107, `foto${n}.png`, 'image/png', PNG_PIXEL);
+    api.addAttachment(107, 'enorme.png', 'image/png', Buffer.alloc(6 * 1024 * 1024));
     const result = await mcp.call('ver_adjuntos', { caso: '7' });
     const { adjuntos } = JSON.parse(result.content[0].text);
     assert.equal(images(result).length, 5);
@@ -639,7 +739,7 @@ describe('agregar_observacion, adjuntar_archivos, cerrar_caso', () => {
 
   test('agregar_observacion sends the text', async () => {
     const updated = ok(await mcp.call('agregar_observacion', { caso: 'SOP-00007', texto: 'Se llamó al cliente.' }));
-    assert.deepEqual(onlyCall('POST', 'tickets/7/notes').body, { text: 'Se llamó al cliente.' });
+    assert.deepEqual(onlyCall('POST', 'tickets/107/notes').body, { text: 'Se llamó al cliente.' });
     assert.equal(updated.observaciones.at(-1).texto, 'Se llamó al cliente.');
   });
 
@@ -647,7 +747,7 @@ describe('agregar_observacion, adjuntar_archivos, cerrar_caso', () => {
     const pdf = join(files, 'Factura 001.PDF');
     await writeFile(pdf, '%PDF');
     const updated = ok(await mcp.call('adjuntar_archivos', { caso: '7', rutas: [pdf] }));
-    const [file] = onlyCall('POST', 'tickets/7/attachments').body.files;
+    const [file] = onlyCall('POST', 'tickets/107/attachments').body.files;
     assert.deepEqual({ field: file.field, name: file.name, type: file.type }, { field: 'files', name: 'Factura 001.PDF', type: 'application/pdf' });
     assert.deepEqual(updated.adjuntos, ['captura.png', 'Factura 001.PDF']);
   });
@@ -657,8 +757,8 @@ describe('agregar_observacion, adjuntar_archivos, cerrar_caso', () => {
     assert.deepEqual(
       api.writes().map((r) => [r.method, r.path, r.body]),
       [
-        ['POST', 'tickets/7/notes', { text: 'Solución: Se corrigió la serie.' }],
-        ['PATCH', 'tickets/7', { status: 'RESOLVED', customerReply: 'Ya puede emitir la nota.' }],
+        ['POST', 'tickets/107/notes', { text: 'Solución: Se corrigió la serie.' }],
+        ['PATCH', 'tickets/107', { status: 'RESOLVED', customerReply: 'Ya puede emitir la nota.' }],
       ],
     );
     assert.equal(closed.estado, 'Resuelto');
@@ -670,7 +770,7 @@ describe('agregar_observacion, adjuntar_archivos, cerrar_caso', () => {
     ok(await mcp.call('cerrar_caso', { caso: '7', respuesta_cliente: 'Listo.', solucion: '   ' }));
     assert.deepEqual(
       api.writes().map((r) => [r.method, r.path]),
-      [['PATCH', 'tickets/7']],
+      [['PATCH', 'tickets/107']],
     );
   });
 });
@@ -690,6 +790,27 @@ describe('login and errors of the API', () => {
     assert.equal(api.requests.filter((r) => r.authorization === fresh).length, 5);
   });
 
+  // From phase 2 the API refuses, in a space that numbers its cases with a counter, an assistant
+  // that does not say it: a server from before reads the digits of a code as the id of the case.
+  test('every request, the login among them, says it comes from the MCP server that finds cases by code', async () => {
+    api.expireTokens();
+    const shown = await mcp.call('ver_adjuntos', { caso: '7' });
+    assert.equal(shown.isError, false, shown.text);
+    ok(await mcp.call('cerrar_caso', { caso: '7', respuesta_cliente: 'Listo.', solucion: 'Se reinició el servicio.' }));
+    assert.deepEqual(
+      api.requests.map((r) => [r.method, r.path, r.client]),
+      [
+        ['GET', 'tickets/by-code/SOP-00007', 'mcp/2'],
+        ['POST', 'auth/login', 'mcp/2'],
+        ['GET', 'tickets/by-code/SOP-00007', 'mcp/2'],
+        ['GET', 'attachments/1', 'mcp/2'],
+        ['GET', 'tickets/by-code/SOP-00007', 'mcp/2'],
+        ['POST', 'tickets/107/notes', 'mcp/2'],
+        ['PATCH', 'tickets/107', 'mcp/2'],
+      ],
+    );
+  });
+
   test('a 401 logs in again and repeats the request once', async () => {
     ok(await mcp.call('ver_caso', { caso: '7' }));
     api.reset();
@@ -699,9 +820,9 @@ describe('login and errors of the API', () => {
     assert.deepEqual(
       api.requests.map((r) => [r.method, r.path]),
       [
-        ['GET', 'tickets/7'],
+        ['GET', 'tickets/by-code/SOP-00007'],
         ['POST', 'auth/login'],
-        ['GET', 'tickets/7'],
+        ['GET', 'tickets/by-code/SOP-00007'],
       ],
     );
     assert.notEqual(api.requests[0].authorization, api.requests[2].authorization);
@@ -733,21 +854,21 @@ describe('login and errors of the API', () => {
     ok(await mcp.call('ver_caso', { caso: '7' }));
     api.reset();
     const refused = { statusCode: 401, error: 'Unauthorized', message: 'La sesión terminó o no es válida. Vuelve a ingresar.' };
-    api.answerNext('GET', 'tickets/7', 401, refused);
-    api.answerNext('GET', 'tickets/7', 401, refused);
+    api.answerNext('GET', 'tickets/by-code/SOP-00007', 401, refused);
+    api.answerNext('GET', 'tickets/by-code/SOP-00007', 401, refused);
     fails(await mcp.call('ver_caso', { caso: '7' }), 'Error: La sesión terminó o no es válida. Vuelve a ingresar.');
-    assert.equal(api.calls('GET', 'tickets/7').length, 2);
+    assert.equal(api.calls('GET', 'tickets/by-code/SOP-00007').length, 2);
   });
 
   test('the messages of the API reach the assistant', async () => {
-    api.answerNext('POST', 'tickets/7/notes', 400, { message: ['La observación está vacía', 'Otra regla'], error: 'Bad Request', statusCode: 400 });
+    api.answerNext('POST', 'tickets/107/notes', 400, { message: ['La observación está vacía', 'Otra regla'], error: 'Bad Request', statusCode: 400 });
     fails(await mcp.call('agregar_observacion', { caso: '7', texto: 'x' }), 'Error: La observación está vacía. Otra regla');
 
-    api.answerNext('GET', 'tickets/7', 500, null);
+    api.answerNext('GET', 'tickets/by-code/SOP-00007', 500, null);
     fails(await mcp.call('ver_caso', { caso: '7' }), 'El sistema de soporte respondió HTTP 500');
 
     // What a proxy in front of the API answers when the API is down: a page, not JSON.
-    api.answerNext('GET', 'tickets/7', 502, '<html><body>502 Bad Gateway</body></html>');
+    api.answerNext('GET', 'tickets/by-code/SOP-00007', 502, '<html><body>502 Bad Gateway</body></html>');
     fails(await mcp.call('ver_caso', { caso: '7' }), 'El sistema de soporte respondió HTTP 502');
   });
 });

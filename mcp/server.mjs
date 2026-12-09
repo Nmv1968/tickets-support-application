@@ -53,13 +53,20 @@ const PASSWORD = process.env.SUPPORT_PASSWORD ?? fileEnv.MCP_PASSWORD;
 // HTTP client with automatic login
 // ---------------------------------------------------------------------------
 
+/**
+ * Sent with every request, the login among them: it tells the API that this server finds a case by
+ * its code. Older servers read the digits of a code as the id of the case, which is right only while
+ * the space numbers its cases by id.
+ */
+const CLIENT = 'mcp/2';
+
 let token;
 /** The login under way: the calls that need a token at the same time wait for the same one. */
 let pendingLogin;
 
 async function request(url, init) {
   try {
-    return await fetch(url, { ...init, signal: AbortSignal.timeout(60_000) });
+    return await fetch(url, { ...init, headers: { ...init.headers, 'X-Soporte-Client': CLIENT }, signal: AbortSignal.timeout(60_000) });
   } catch {
     throw new Error(`No se pudo conectar con el sistema de soporte en ${API_URL}. Verifica que esté encendido.`);
   }
@@ -119,7 +126,7 @@ async function api(method, path, { query, body, form, raw } = {}) {
     }
     if (!res.ok) {
       const message = Array.isArray(data?.message) ? data.message.join('. ') : data?.message;
-      throw new Error(message ?? `El sistema de soporte respondió HTTP ${res.status}`);
+      throw Object.assign(new Error(message ?? `El sistema de soporte respondió HTTP ${res.status}`), { status: res.status });
     }
     return data;
   }
@@ -158,10 +165,45 @@ function key(text) {
     .trim();
 }
 
-function caseId(reference) {
+/**
+ * The number in a code the assistant gives ("SOP-00020", "sop-20", "20"): its last digits. It only
+ * reads the text. The number is never the id of the case: findCase looks the case up by its code.
+ */
+function caseNumber(reference) {
   const match = /(\d+)\s*$/.exec(String(reference));
-  if (!match) throw new Error(`"${reference}" no es un código de caso. Ejemplo: SOP-00020.`);
-  return Number(match[1]);
+  const number = match ? Number(match[1]) : Number.NaN;
+  if (!Number.isSafeInteger(number)) throw new Error(`"${reference}" no es un código de caso. Ejemplo: SOP-00020.`);
+  return number;
+}
+
+/** The code of the case with this number, written as the API writes it (`ticketCode` of api/src/common/labels.ts). */
+function caseCode(number) {
+  return `SOP-${String(number).padStart(5, '0')}`;
+}
+
+/** The 404 of the API for a path it has no route for (`NO_ROUTE_MESSAGE` of api/src/common/route-errors.filter.ts). */
+const NO_ROUTE = 'La ruta no existe.';
+
+/**
+ * The case a code names, as `GET /tickets/:id` answers it. The tools that change a case take its `id`
+ * from here: the code is made of the number of the case in its space, which is its id only while the
+ * space numbers its cases by id. An API from before spaces has no route by code, and there the code
+ * is made of the id, so the case is read by it. Either way, a case with another code is refused.
+ */
+async function findCase(reference) {
+  const number = caseNumber(reference);
+  const code = caseCode(number);
+  const found = await api('GET', `tickets/by-code/${encodeURIComponent(code)}`).catch((error) => {
+    if (error.status !== 404 || error.message !== NO_ROUTE) throw error;
+    return api('GET', `tickets/${number}`);
+  });
+  if (found?.code !== code) {
+    throw new Error(
+      `El sistema de soporte respondió con el caso ${found?.code ?? 'sin código'} cuando se pidió el ${code}, así que no se hizo nada. ` +
+        'Dile a la persona que avise a quien administra el sistema de soporte.',
+    );
+  }
+  return found;
 }
 
 /** The module called `name`, by its full name ("Ventas > Notas de crédito") or by its own, among `modules`. */
@@ -767,7 +809,7 @@ tool(
   },
 );
 
-tool('ver_caso', 'Ver un caso', 'Devuelve un caso completo: datos, observaciones en orden cronológico, los nombres de sus adjuntos y la respuesta para el cliente si existe. Para ver el contenido de los adjuntos (las capturas), usa `ver_adjuntos`.', { caso }, async (args) => detail(await api('GET', `tickets/${caseId(args.caso)}`)));
+tool('ver_caso', 'Ver un caso', 'Devuelve un caso completo: datos, observaciones en orden cronológico, los nombres de sus adjuntos y la respuesta para el cliente si existe. Para ver el contenido de los adjuntos (las capturas), usa `ver_adjuntos`.', { caso }, async (args) => detail(await findCase(args.caso)));
 
 // Answers with images, not only text: registered without `tool()`, with the same handling of errors.
 server.registerTool(
@@ -786,7 +828,7 @@ server.registerTool(
   },
   async (args) => {
     try {
-      return { content: await attachmentContent(await api('GET', `tickets/${caseId(args.caso)}`), args.adjuntos) };
+      return { content: await attachmentContent(await findCase(args.caso), args.adjuntos) };
     } catch (error) {
       return { content: [{ type: 'text', text: `Error: ${error instanceof Error ? error.message : String(error)}` }], isError: true };
     }
@@ -889,18 +931,18 @@ tool(
       .describe('true archiva el caso: deja de aparecer en las listas, el tablero y los avisos, y se conserva completo. false lo desarchiva. Solo cuando la persona lo pida'),
   },
   async (args) => {
-    const id = caseId(args.caso);
+    const { caso: _code, ...changes } = args;
+    if (Object.values(changes).every((value) => value === undefined)) throw new Error('No se indicó ningún cambio.');
+    const people = responsibleNames(args);
+    // The case is read once: its id is where the change goes, and the lists given replace its
+    // responsibles and types, so an inactive responsible or type it already has may stay in them.
+    const current = await findCase(args.caso);
     const body = {};
     if (args.estado !== undefined) body.status = STATUS[args.estado];
     if (args.prioridad !== undefined) body.priority = args.prioridad ? PRIORITY[args.prioridad] : null;
     if (args.modulo !== undefined) body.moduleId = await moduleId(args.modulo);
-    // The lists replace the ones the case has, so an inactive responsible or type the case already
-    // has is allowed to stay in them. The case is read once, for either.
-    let current;
-    const stored = async () => (current ??= await api('GET', `tickets/${id}`));
-    const people = responsibleNames(args);
-    if (people !== undefined) body.assigneeIds = await assigneeIds(people, { carried: (await stored()).assignees });
-    if (args.tipos_soporte !== undefined) body.supportTypeIds = await supportTypeIds(args.tipos_soporte, { carried: (await stored()).supportTypes });
+    if (people !== undefined) body.assigneeIds = await assigneeIds(people, { carried: current.assignees });
+    if (args.tipos_soporte !== undefined) body.supportTypeIds = await supportTypeIds(args.tipos_soporte, { carried: current.supportTypes });
     if (args.empresa !== undefined) body.companyId = await companyId(args.empresa);
     if (args.descripcion !== undefined) body.description = args.descripcion;
     if (args.fecha_caso !== undefined) body.date = args.fecha_caso;
@@ -910,8 +952,7 @@ tool(
     if (args.minutos_reales !== undefined) body.spentMinutes = args.minutos_reales;
     if (args.respuesta_cliente !== undefined) body.customerReply = args.respuesta_cliente;
     if (args.archivar !== undefined) body.archived = args.archivar;
-    if (!Object.keys(body).length) throw new Error('No se indicó ningún cambio.');
-    return detail(await api('PATCH', `tickets/${id}`, { body }));
+    return detail(await api('PATCH', `tickets/${current.id}`, { body }));
   },
 );
 
@@ -920,7 +961,10 @@ tool(
   'Agregar una observación',
   'Agrega una observación interna a un caso. Queda con fecha y con tu usuario como autor.',
   { caso, texto: z.string().min(1).max(5000) },
-  async (args) => detail(await api('POST', `tickets/${caseId(args.caso)}/notes`, { body: { text: args.texto } })),
+  async (args) => {
+    const { id } = await findCase(args.caso);
+    return detail(await api('POST', `tickets/${id}/notes`, { body: { text: args.texto } }));
+  },
 );
 
 tool(
@@ -928,7 +972,11 @@ tool(
   'Adjuntar archivos',
   `Adjunta a un caso archivos que están en el disco de esta máquina: ${TYPES}, máximo ${megabytes(MAX_FILE_BYTES)} MB por archivo. No adjunta archivos ocultos ni de carpetas ocultas (.env, .ssh...), ni de rutas de red, y si el servidor tiene carpetas permitidas, solo de ellas. Adjunta solo los archivos que la persona te dio o señaló.`,
   { caso, rutas: z.array(z.string()).min(1).max(MAX_FILES).describe('Rutas absolutas de los archivos') },
-  async (args) => detail(await attach(caseId(args.caso), args.rutas)),
+  async (args) => {
+    // The case first: no file is read for a case that is not there.
+    const { id } = await findCase(args.caso);
+    return detail(await attach(id, args.rutas));
+  },
 );
 
 tool(
@@ -941,7 +989,7 @@ tool(
     solucion: z.string().max(5000).optional().describe('Cómo se resolvió, según lo dijo el técnico. Queda como observación interna'),
   },
   async (args) => {
-    const id = caseId(args.caso);
+    const { id } = await findCase(args.caso);
     if (args.solucion?.trim()) await api('POST', `tickets/${id}/notes`, { body: { text: `Solución: ${args.solucion.trim()}` } });
     return detail(await api('PATCH', `tickets/${id}`, { body: { status: 'RESOLVED', customerReply: args.respuesta_cliente } }));
   },

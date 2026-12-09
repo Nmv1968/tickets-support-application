@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma.service';
+import { currentSpaceId } from '../spaces/current-space';
 
 const STALE_HOURS_KEY = 'reminders.staleHours';
 const PROMISE_SOON_DAYS_KEY = 'reminders.promiseSoonDays';
@@ -18,11 +19,14 @@ export interface ReminderRules {
   promiseSoonDays: number;
 }
 
-/** App-wide settings stored in the database and edited from Configuración. */
+/** Settings of a space, stored in the database and edited from Configuración. Each space has its own. */
 @Injectable()
 export class SettingsService {
-  /** Read on almost every ticket request, so values are kept in memory after the first read. */
-  private readonly cache = new Map<string, number>();
+  /**
+   * Read on almost every ticket request, so values are kept in memory after the first read: by
+   * space, then by key. A space never reads what another one saved.
+   */
+  private readonly cache = new Map<number, Map<string, number>>();
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -50,17 +54,31 @@ export class SettingsService {
   }
 
   private async read(key: string): Promise<number> {
-    const cached = this.cache.get(key);
+    const spaceId = currentSpaceId();
+    const values = this.cached(spaceId);
+    const cached = values.get(key);
     if (cached !== undefined) return cached;
-    const row = await this.prisma.setting.findUnique({ where: { key } });
+    const row = await this.prisma.setting.findUnique({ where: { spaceId_key: { spaceId, key } } });
     const stored = Number(row?.value);
     const value = row && Number.isFinite(stored) && stored >= 0 ? stored : DEFAULTS[key];
-    this.cache.set(key, value);
+    values.set(key, value);
     return value;
   }
 
   private async write(key: string, value: number): Promise<void> {
-    await this.prisma.setting.upsert({ where: { key }, create: { key, value: String(value) }, update: { value: String(value) } });
-    this.cache.set(key, value);
+    const spaceId = currentSpaceId();
+    await this.prisma.setting.upsert({
+      where: { spaceId_key: { spaceId, key } },
+      create: { spaceId, key, value: String(value) },
+      update: { value: String(value) },
+    });
+    this.cached(spaceId).set(key, value);
+  }
+
+  /** The values of `spaceId` kept in memory. */
+  private cached(spaceId: number): Map<string, number> {
+    let values = this.cache.get(spaceId);
+    if (!values) this.cache.set(spaceId, (values = new Map<string, number>()));
+    return values;
   }
 }

@@ -1,9 +1,14 @@
 import { BadRequestException } from '@nestjs/common';
 import ExcelJS from 'exceljs';
+import { TEST_SPACE } from '../common/testing';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { active, exportRow, serviceOn } from './testing';
 
 afterEach(() => jest.restoreAllMocks());
+// The exports ask for the cases of the space of the request.
+beforeEach(() => setCurrentSpaceId(TEST_SPACE));
+afterEach(() => setCurrentSpaceId(undefined));
 
 describe('xlsx', () => {
   /** The rows of the sheet of an exported file, read by the title of their column. */
@@ -19,17 +24,18 @@ describe('xlsx', () => {
       { text: 'Se llamó al cliente', createdAt: new Date(2026, 10, 11, 0, 30) },
       { text: 'Se reinició el servicio', createdAt: new Date(2026, 10, 11, 23, 30) },
     ];
-    const db = { ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow({ notes })]) } };
+    const db = { ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow({ id: 31, number: 7, notes })]) } };
 
     const file = await serviceOn(db).xlsx({ companyId: 9 });
 
     const [cell] = await sheetRows(file);
+    // The code is made of the number of the case in its space, not of its id.
     expect(cell('Código')).toBe('SOP-00007');
     expect(cell('Empresa')).toBe('ACME');
     expect(cell('Estado')).toBe('Pendiente');
     expect(cell('Responsables')).toBe('Ana');
     expect(cell('Observación')).toBe('11/11/2026: Se llamó al cliente\n11/11/2026: Se reinició el servicio');
-    const where = { AND: [active, { companyId: 9 }] };
+    const where = { spaceId: TEST_SPACE, AND: [active, { companyId: 9 }] };
     expect(db.ticket.count).toHaveBeenCalledWith({ where });
     expect(db.ticket.findMany).toHaveBeenCalledWith(expect.objectContaining({ where }));
   });
@@ -39,15 +45,15 @@ describe('xlsx', () => {
     const db = { ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow()]) } };
 
     await serviceOn(db).xlsx({});
-    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { AND: [active] } }));
+    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { spaceId: TEST_SPACE, AND: [active] } }));
 
     await serviceOn(db).xlsx({ archived: 'all' });
-    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: {} }));
+    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { spaceId: TEST_SPACE } }));
   });
 
   // With the filter on "Todos" the file has both kinds of case, and nothing else tells them apart.
   it('says of each case whether it is archived, in the last column', async () => {
-    const cases = [exportRow({ id: 1, archivedAt: new Date(2026, 10, 5, 9, 0) }), exportRow({ id: 2 })];
+    const cases = [exportRow({ id: 1, number: 1, archivedAt: new Date(2026, 10, 5, 9, 0) }), exportRow({ id: 2, number: 2 })];
     const db = { ticket: { count: jest.fn().mockResolvedValue(2), findMany: jest.fn().mockResolvedValue(cases) } };
 
     const file = await serviceOn(db).xlsx({ archived: 'all' });
@@ -90,7 +96,7 @@ describe('xlsx', () => {
 
     expect(rows.map((cell) => cell('Tipos de soporte'))).toEqual(['Capacitación, Falla del sistema', '']);
     // The filter chooses the cases that carry the type; each case still lists all of its own.
-    expect(db.ticket.count).toHaveBeenCalledWith({ where: { AND: [active, { supportTypes: { some: { supportTypeId: 5 } } }] } });
+    expect(db.ticket.count).toHaveBeenCalledWith({ where: { spaceId: TEST_SPACE, AND: [active, { supportTypes: { some: { supportTypeId: 5 } } }] } });
     const [query] = db.ticket.findMany.mock.calls[0] as [{ include: { supportTypes: unknown } }];
     expect(query.include.supportTypes).toEqual({ select: { supportType: { select: { name: true } } } });
   });
@@ -123,7 +129,7 @@ describe('xlsx', () => {
       'La exportación a Excel admite hasta 20000 casos y la selección actual tiene 20001. ' +
         'Acota los filtros (por ejemplo, por fechas, estado o responsable) y exporta por partes.',
     );
-    expect(db.ticket.count).toHaveBeenCalledWith({ where: { AND: [active, { status: { in: ['PENDING'] } }] } });
+    expect(db.ticket.count).toHaveBeenCalledWith({ where: { spaceId: TEST_SPACE, AND: [active, { status: { in: ['PENDING'] } }] } });
     expect(db.ticket.findMany).not.toHaveBeenCalled();
   });
 });

@@ -5,7 +5,7 @@ import type { FileName } from '../common/exports';
 import { renderPdf } from '../common/pdf';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
 import { PrismaService } from '../prisma.service';
-import { buildWhere, parseTicketFilters } from '../tickets/ticket-filters';
+import { parseTicketFilters, spaceWhere } from '../tickets/ticket-filters';
 import { buildReportWorkbook, reportPdf, reportSelect, summarize, summarySelect } from './dashboard.report';
 import type { ReportOptions, StatusCount } from './dashboard.report';
 
@@ -83,7 +83,7 @@ export class DashboardService {
         'Acota el periodo con las fechas "Desde" y "Hasta" y descarga el reporte por partes.',
     );
     // By case number: the order the sheet of data has when nobody has sorted it yet.
-    const rows = await this.prisma.ticket.findMany({ where, select: reportSelect, orderBy: { id: 'asc' } });
+    const rows = await this.prisma.ticket.findMany({ where, select: reportSelect, orderBy: { number: 'asc' } });
     const file = Buffer.from(await buildReportWorkbook(rows, options).xlsx.writeBuffer());
     return { file, filename: datedFileName(REPORT_FILE, 'xlsx', options.now) };
   }
@@ -106,7 +106,7 @@ function selection({ from, to, archived }: DashboardQuery): { where: Prisma.Tick
   // The numbers are about the work done: an archived case counts like any other, unless the person leaves them out.
   const includeArchived = archived !== 'exclude';
   return {
-    where: buildWhere({ ...range, archived: includeArchived ? 'all' : undefined }),
+    where: spaceWhere({ ...range, archived: includeArchived ? 'all' : undefined }),
     options: { from: range.from, to: range.to, includeArchived, now: new Date() },
   };
 }

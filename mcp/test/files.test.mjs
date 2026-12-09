@@ -47,7 +47,7 @@ async function file(path, content = 'contenido') {
   return full;
 }
 
-const uploads = () => api.calls('POST', 'tickets/7/attachments');
+const uploads = () => api.calls('POST', 'tickets/107/attachments');
 
 /** `server` refused to attach `paths`, saying every one of `fragments`, and uploaded nothing. */
 async function refused(server, paths, ...fragments) {
@@ -146,7 +146,7 @@ describe('the path the assistant gives', () => {
     const created = result.json();
     assert.equal(created.codigo, 'SOP-00021');
     assert.match(created.aviso, /^El caso se registró, pero no se pudieron adjuntar los archivos: No se adjunta ".+": es un archivo oculto/);
-    assert.equal(api.calls('POST', 'tickets/21/attachments').length, 0);
+    assert.equal(api.calls('POST', 'tickets/121/attachments').length, 0);
   });
 
   test('the tools tell the assistant which files are attached', async () => {

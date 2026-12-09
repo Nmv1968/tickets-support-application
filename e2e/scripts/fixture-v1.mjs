@@ -5,9 +5,18 @@
 //   soporte-v1.dump   the database, pg_dump --format=custom --no-owner, as backup.sh takes it
 //   adjuntos/         the attachments, one file per attachment under its stored name, as backup.sh copies them
 //   fixture.json      the tag and commit it came from, the test secrets (APP_SECRET, passwords),
-//                     the counts and codes the upgrade must keep, and the variants of the data
+//                     the counts and codes the upgrade must keep, the variants of the data and
+//                     what each variant does to them
 //
-//   node scripts/fixture-v1.mjs     (npm run fixture:v1)
+//   node scripts/fixture-v1.mjs                (npm run fixture:v1)
+//   node scripts/fixture-v1.mjs --variants     (npm run fixture:v1 -- --variants)
+//
+// --variants only writes the variants again, and what each one does, into the fixture.json there is:
+// it tries them on the dump next to it, restored in a throwaway postgres container, and keeps the
+// dump, the attachments and the rest of fixture.json as they are. For a change of a variant that
+// needs no new data: a whole run makes a new dump, with new secrets and new names for the files.
+// FIXTURE_V1_PROJECT names the Docker Compose project of a whole run (by default
+// support-fixture-v1), and that container (<project>-variants).
 //
 // What it does, in order:
 //   1. Checks out the tag v1.0.0 in a temporary git worktree, in the temp folder of the system and
@@ -29,7 +38,7 @@
 // In Node and not in a shell script, like stack.mjs: it runs the same in PowerShell, Git Bash and Linux.
 import { spawnSync } from 'node:child_process';
 import { createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,7 +49,7 @@ const repoDir = resolve(e2eDir, '..');
 const fixtureDir = join(e2eDir, 'fixtures', 'v1');
 
 const TAG = 'v1.0.0';
-const PROJECT = 'support-fixture-v1';
+const PROJECT = process.env.FIXTURE_V1_PROJECT?.trim() || 'support-fixture-v1';
 const PORT = Number(process.env.FIXTURE_V1_PORT) || 4331;
 /** The real installation. Nothing here may ever touch it. */
 const REAL_PROJECT = 'support-tickets';
@@ -56,6 +65,8 @@ const DB_USER = 'support';
 const DB_NAME = 'support';
 /** Scratch database, in the same container, where the dump is restored to check it. */
 const RESTORE_CHECK_DB = 'fixture_restore_check';
+/** Scratch database where each variant is tried, on a copy of the dump restored for it alone. */
+const VARIANT_CHECK_DB = 'fixture_variant_check';
 const DUMP_FILE = 'soporte-v1.dump';
 const ATTACHMENTS_DIR = 'adjuntos';
 /** Options of pg_dump, the same as backup/backup.sh: the fixture is a backup like the ones a v1 installation keeps. */
@@ -287,6 +298,7 @@ function removeStaleWorktrees() {
 }
 
 function checkTarget() {
+  if (!/^[a-z0-9][a-z0-9_-]*$/.test(PROJECT)) fail(`Nombre de proyecto no válido: "${PROJECT}".`);
   if (PROJECT === REAL_PROJECT) fail(`"${REAL_PROJECT}" es el proyecto de la instalación real.`);
   if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) fail(`Puerto no válido: "${PORT}".`);
   if (PORT === REAL_PORT) fail(`El puerto ${REAL_PORT} es el de la instalación real. El fixture usa otro (por defecto 4331).`);
@@ -800,20 +812,256 @@ function collect(psql, env, seeded) {
 /**
  * Changes of the data the upgrade tests apply to the restored dump before the API of the new
  * version starts, instead of a dump of their own each: SQL for psql, with what each one is for
- * in its first line.
+ * in its first line. `admin` is the admin of the .env, `other` the other active administrator.
+ * Each one runs in a transaction of its own (stack.mjs runs it with `psql -1`): none has BEGIN or
+ * COMMIT, nor anything that prints.
  */
-function variants(env, users) {
-  const admin = env.ADMIN_USERNAME;
-  const other = users.rosa.username;
+function variants(admin, other) {
   return {
     'env-admin-inactive': `-- El admin del .env ("${admin}") desactivado; "${other}" sigue siendo un ADMIN activo con contraseña.\nUPDATE "User" SET "active" = false WHERE "username" = '${admin}';`,
     'env-admin-agent': `-- El admin del .env ("${admin}") es AGENT; "${other}" sigue siendo un ADMIN activo con contraseña.\nUPDATE "User" SET "role" = 'AGENT' WHERE "username" = '${admin}';`,
     'no-active-admin': `-- Ningún ADMIN activo: todos los administradores, el del .env ("${admin}") incluido, desactivados.\nUPDATE "User" SET "active" = false WHERE "role" = 'ADMIN';`,
+    'many-cases': manyCases(MANY_CASES),
   };
 }
 
+/**
+ * The cases the variant "many-cases" adds: thousands, so that the update of a large installation is
+ * measured against the healthcheck of the api (docs/multi-tenant.md, 6.4). Not many more: the suite
+ * "upgrade" reads every case before and after the update (upgrade-invariants.sql), some 2 s and 9 MB
+ * of JSON with these.
+ */
+const MANY_CASES = 20_000;
+
+/** Ticket.searchText and TicketNote.searchText as the v1 writes them (searchKey of api/src/common/labels.ts): NFD without its marks, lowercase, single spaces. */
+const searchKeySql = (expression) => `btrim(regexp_replace(lower(regexp_replace(normalize(${expression}, NFD), '[\\u0300-\\u036f]', '', 'g')), '\\s+', ' ', 'g'))`;
+
+/**
+ * The variant "many-cases": `count` cases registered after the ones of the backup, each with the
+ * next id of the sequence of the cases (nextval, as an insert takes it), with two notes, three
+ * entries of history, one or two people in charge and a support type. Every value comes from the
+ * number of the case and from the active entries of the catalogs, so that every run adds the same
+ * rows, which fixture.json counts. Its dates go over the two years before the cases of the backup.
+ * Users, attachments, archived cases and timers stay as they were: none of the new cases is
+ * archived or has a timer running. Plain SQL in the tables of the v1.
+ */
+function manyCases(count) {
+  return String.raw`-- Muchos casos: ${count} casos más, después de los del respaldo (con nextval, como un alta), con observaciones, historial, responsables y tipos de soporte; sin tocar usuarios, adjuntos, archivados ni temporizadores.
+-- One row per new case, with its id and what the rows below take from the catalogs.
+CREATE TEMP TABLE many_cases AS
+WITH numbered AS (
+  SELECT g, nextval(pg_get_serial_sequence('"Ticket"', 'id'))::int AS id
+  FROM generate_series(1, ${count}) AS g
+), catalogs AS (
+  SELECT
+    (SELECT array_agg(id ORDER BY id) FROM "Company" WHERE active) AS companies,
+    (SELECT array_agg(id ORDER BY id) FROM "SystemModule" WHERE active) AS modules,
+    (SELECT array_agg(id ORDER BY id) FROM "User" WHERE active) AS users,
+    (SELECT array_agg(id ORDER BY id) FROM "Assignee" WHERE active) AS assignees,
+    (SELECT array_agg(id ORDER BY id) FROM "SupportType" WHERE active) AS "supportTypes"
+), picked AS (
+  SELECT
+    n.g,
+    n.id,
+    DATE '2024-11-01' + (n.g - 1) * 730 / ${count} AS date,
+    CASE WHEN n.g % 3 = 0 THEN to_char(TIME '08:00' + (n.g % 600) * INTERVAL '1 minute', 'HH24:MI') END AS time,
+    c.companies[1 + n.g % cardinality(c.companies)] AS "companyId",
+    CASE WHEN n.g % 6 <> 0 THEN c.modules[1 + n.g % cardinality(c.modules)] END AS "moduleId",
+    c.users[1 + n.g % cardinality(c.users)] AS "userId",
+    c.users[1 + (n.g + 1) % cardinality(c.users)] AS "otherUserId",
+    c.assignees[1 + n.g % cardinality(c.assignees)] AS "assigneeId",
+    CASE WHEN n.g % 3 <> 0 AND cardinality(c.assignees) > 1 THEN c.assignees[1 + (n.g + 1) % cardinality(c.assignees)] END AS "otherAssigneeId",
+    c."supportTypes"[1 + n.g % cardinality(c."supportTypes")] AS "supportTypeId",
+    (ARRAY['RESOLVED', 'RESOLVED', 'RESOLVED', 'RESOLVED', 'RESOLVED', 'RESOLVED', 'RESOLVED', 'UNRESOLVED', 'PENDING', 'PENDING'])[1 + n.g % 10]::"TicketStatus" AS status,
+    (ARRAY['LOW', 'MEDIUM', 'HIGH', 'CRITICAL', NULL])[1 + n.g % 5]::"Priority" AS priority,
+    format('Caso de volumen %s: %s', n.g, (ARRAY[
+      'no se puede emitir una factura electrónica con varios descuentos.',
+      'consulta sobre el cierre de caja del día anterior.',
+      'el reporte de inventario sale en blanco al exportarlo.',
+      'solicita capacitación para una persona nueva del área de ventas.',
+      'las bodegas no cuadran después de una transferencia.',
+      'la sesión se cierra al cambiar de sucursal.',
+      'pide configurar un nuevo punto de emisión.'
+    ])[1 + n.g % 7]) AS description
+  FROM numbered n CROSS JOIN catalogs c
+)
+SELECT
+  p.*,
+  (p.date + TIME '13:00' + (p.g % 240) * INTERVAL '1 minute')::timestamp(3) AS "createdAt",
+  (SELECT string_agg(a.name, ', ' ORDER BY a."nameKey") FROM "Assignee" a WHERE a.id IN (p."assigneeId", p."otherAssigneeId")) AS "assigneeNames"
+FROM picked p;
+
+INSERT INTO "Ticket" (
+  id, date, time, "companyId", description, "searchText", status, priority, "estimatedMinutes", "spentMinutes",
+  "moduleId", "dueAt", "promisedDate", "resolvedAt", "aiGenerated", "customerReply", "createdById",
+  "createdAt", "lastActivityAt", "updatedAt"
+)
+SELECT
+  m.id, m.date, m.time, m."companyId", m.description, ${searchKeySql(`co.name || ' ' || m.description`)}, m.status, m.priority,
+  CASE WHEN m.g % 4 = 0 THEN 30 + m.g % 6 * 15 END,
+  CASE WHEN m.status = 'RESOLVED' THEN m.g % 7 * 10 ELSE 0 END,
+  m."moduleId",
+  m."createdAt" + sla.hours * INTERVAL '1 hour',
+  CASE WHEN m.g % 9 = 0 THEN m.date + 7 END,
+  done."resolvedAt",
+  m.g % 25 = 0,
+  CASE WHEN m.status = 'RESOLVED' AND m.g % 2 = 0 THEN 'Revisamos el caso con usted y quedó resuelto; cualquier novedad, escríbanos.' END,
+  m."userId",
+  m."createdAt",
+  coalesce(done."resolvedAt", m."createdAt" + (1 + m.g % 48) * INTERVAL '1 hour'),
+  coalesce(done."resolvedAt", m."createdAt" + (1 + m.g % 48) * INTERVAL '1 hour')
+FROM many_cases m
+JOIN "Company" co ON co.id = m."companyId"
+LEFT JOIN "SlaPolicy" sla ON sla.priority = m.priority
+CROSS JOIN LATERAL (
+  SELECT CASE WHEN m.status = 'RESOLVED' THEN m."createdAt" + (2 + m.g % 72) * INTERVAL '1 hour' END AS "resolvedAt"
+) done
+ORDER BY m.id;
+
+-- Two notes per case, by two people.
+INSERT INTO "TicketNote" ("ticketId", text, "searchText", "authorId", "createdAt")
+SELECT m.id, n.text, ${searchKeySql('n.text')}, CASE WHEN k = 1 THEN m."userId" ELSE m."otherUserId" END, m."createdAt" + k * INTERVAL '30 minutes'
+FROM many_cases m
+CROSS JOIN generate_series(1, 2) AS k
+CROSS JOIN LATERAL (
+  SELECT (ARRAY[
+    'Se pidió al cliente una captura del mensaje.',
+    'El cliente confirmó que el problema se repite.',
+    'Se revisó la configuración de la sucursal.',
+    'Quedó pendiente una llamada con el área contable.'
+  ])[1 + (m.g + k) % 4] AS text
+) n
+ORDER BY m.id, k;
+
+-- Three entries of history per case: who it went to, then how its status got where it is.
+INSERT INTO "TicketHistory" ("ticketId", "userId", field, "oldValue", "newValue", "createdAt")
+SELECT m.id, CASE WHEN h.step = 1 THEN m."userId" ELSE m."otherUserId" END, h.field, h."oldValue", coalesce(h."newValue", m."assigneeNames"), m."createdAt" + h.step * INTERVAL '1 hour'
+FROM many_cases m
+JOIN (VALUES
+  (NULL, 1, 'Responsables', NULL, NULL),
+  ('PENDING', 2, 'Estado', 'Pendiente', 'Sin resolver'),
+  ('PENDING', 3, 'Estado', 'Sin resolver', 'Pendiente'),
+  ('UNRESOLVED', 2, 'Estado', 'Pendiente', 'Resuelto'),
+  ('UNRESOLVED', 3, 'Estado', 'Resuelto', 'Sin resolver'),
+  ('RESOLVED', 2, 'Estado', 'Pendiente', 'Sin resolver'),
+  ('RESOLVED', 3, 'Estado', 'Sin resolver', 'Resuelto')
+) AS h(status, step, field, "oldValue", "newValue") ON h.status IS NULL OR h.status = m.status::text
+ORDER BY m.id, h.step;
+
+-- One or two people in charge, and a support type.
+INSERT INTO "TicketAssignee" ("ticketId", "assigneeId")
+SELECT id, "assigneeId" FROM many_cases
+UNION ALL
+SELECT id, "otherAssigneeId" FROM many_cases WHERE "otherAssigneeId" IS NOT NULL
+ORDER BY 1, 2;
+
+INSERT INTO "TicketSupportType" ("ticketId", "supportTypeId")
+SELECT id, "supportTypeId" FROM many_cases
+ORDER BY id;
+
+DROP TABLE many_cases;`;
+}
+
 /** The working administrators each variant must leave, checked on the restored copy and undone. */
-const VARIANT_WORKING_ADMINS = { 'env-admin-inactive': 1, 'env-admin-agent': 1, 'no-active-admin': 0 };
+const VARIANT_WORKING_ADMINS = { 'env-admin-inactive': 1, 'env-admin-agent': 1, 'no-active-admin': 0, 'many-cases': 2 };
+
+/**
+ * What each variant may write, checked on the restored copy: `updates`, the tables whose rows it
+ * changes; `adds`, the tables it only adds rows to. Every other table must come out as it was.
+ */
+const VARIANT_WRITES = {
+  'env-admin-inactive': { updates: ['User'] },
+  'env-admin-agent': { updates: ['User'] },
+  'no-active-admin': { updates: ['User'] },
+  'many-cases': { adds: ['Ticket', 'TicketAssignee', 'TicketHistory', 'TicketNote', 'TicketSupportType'] },
+};
+
+/**
+ * What a variant is checked by, read on the restored copy before it and, in its transaction, after
+ * it: one line of JSON (jsonb prints no line break), the last one psql prints. `written` counts the
+ * rows of a table the transaction that reads it wrote (their xmin), added and changed alike.
+ */
+function variantFactsSql(tables) {
+  const perTable = tables.map(
+    (table) => `'${table}', jsonb_build_object('rows', (SELECT count(*) FROM "${table}"), 'written', (SELECT count(*) FROM "${table}" WHERE xmin = pg_current_xact_id()::xid))`,
+  );
+  return `SELECT jsonb_build_object(
+  'tables', jsonb_build_object(${perTable.join(',\n    ')}),
+  'sequences', (SELECT coalesce(jsonb_object_agg(sequencename, last_value), '{}') FROM pg_sequences WHERE schemaname = 'public'),
+  'ticketIds', (SELECT coalesce(jsonb_agg(id ORDER BY id), '[]') FROM "Ticket"),
+  'archived', (SELECT coalesce(jsonb_agg(id ORDER BY id), '[]') FROM "Ticket" WHERE "archivedAt" IS NOT NULL),
+  'runningTimer', (SELECT coalesce(jsonb_agg(id ORDER BY id), '[]') FROM "Ticket" WHERE "timerStartedAt" IS NOT NULL),
+  'workingAdmins', (SELECT count(*) FROM "User" WHERE "role" = 'ADMIN' AND "active" AND "passwordHash" IS NOT NULL)
+);`;
+}
+
+const byKey = (object) => Object.fromEntries(Object.entries(object).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+
+/**
+ * What a variant did, from the facts of the restored copy before and after it, checked against
+ * VARIANT_WORKING_ADMINS and VARIANT_WRITES: the rows it adds to each table, the sequences it leaves
+ * and, when it adds cases, their codes. Its cases must come right after the last one the sequence
+ * gave in the backup, one after another, as inserts number them; no archived case or running timer
+ * may change.
+ */
+function variantEffect(name, before, after) {
+  const refuse = (problem) => fail(`La variante "${name}" ${problem}.`);
+  const writes = VARIANT_WRITES[name] ?? refuse('no está en VARIANT_WRITES');
+  if (!(name in VARIANT_WORKING_ADMINS)) refuse('no está en VARIANT_WORKING_ADMINS');
+  if (after.workingAdmins !== VARIANT_WORKING_ADMINS[name]) refuse(`deja ${after.workingAdmins} ADMIN activos; se esperaban ${VARIANT_WORKING_ADMINS[name]}`);
+
+  const added = {};
+  for (const table of Object.keys(before.tables).sort()) {
+    const rows = after.tables[table].rows - before.tables[table].rows;
+    const { written } = after.tables[table];
+    if (writes.adds?.includes(table)) {
+      if (rows <= 0 || written !== rows) refuse(`debía solo agregar filas a "${table}", y agrega ${rows} con ${written} escritas`);
+      added[table] = rows;
+    } else if (writes.updates?.includes(table)) {
+      if (rows !== 0 || written === 0) refuse(`debía cambiar filas de "${table}" sin agregar ni borrar, y cambia ${written} con ${rows} de diferencia`);
+    } else if (rows !== 0 || written !== 0) {
+      refuse(`no debía tocar "${table}", y escribe ${written} filas con ${rows} de diferencia`);
+    }
+  }
+  if (after.archived.join() !== before.archived.join()) refuse(`cambia los casos archivados: ${after.archived.map(code).join(', ')}`);
+  if (after.runningTimer.join() !== before.runningTimer.join()) refuse(`cambia los temporizadores en marcha: ${after.runningTimer.map(code).join(', ')}`);
+
+  const kept = new Set(before.ticketIds);
+  const newIds = after.ticketIds.filter((id) => !kept.has(id));
+  const first = before.sequences.Ticket_id_seq + 1;
+  if (newIds.some((id, index) => id !== first + index)) refuse(`no numera sus casos uno tras otro desde ${code(first)}, después del último del respaldo, como un alta`);
+  if (newIds.length && after.sequences.Ticket_id_seq !== newIds.at(-1)) refuse(`deja la secuencia de los casos en ${after.sequences.Ticket_id_seq}, no en su último caso`);
+  return {
+    added,
+    sequences: byKey(after.sequences),
+    ...(newIds.length ? { newCases: { count: newIds.length, first: code(newIds[0]), last: code(newIds.at(-1)) } } : {}),
+  };
+}
+
+/**
+ * Tries each variant on a copy of the dump restored for it alone (its nextval calls are not undone
+ * by a rollback), inside a transaction that is rolled back, and answers what each one does
+ * (variantEffect). `db` runs commands and psql in a container of PostgreSQL that has the dump at
+ * `dumpPath`.
+ */
+function tryVariants(db, dumpPath, variantSql) {
+  const effects = {};
+  for (const [name, sql] of Object.entries(variantSql)) {
+    db.exec(['dropdb', '-U', DB_USER, '--if-exists', VARIANT_CHECK_DB]);
+    db.exec(['createdb', '-U', DB_USER, VARIANT_CHECK_DB]);
+    db.exec(['pg_restore', '-U', DB_USER, '--no-owner', '--exit-on-error', '-d', VARIANT_CHECK_DB, dumpPath]);
+    const factsSql = variantFactsSql(tableNames(db.psql, VARIANT_CHECK_DB));
+    const lastLine = (output) => JSON.parse(output.split(/\r?\n/).at(-1));
+    const before = lastLine(db.psql(factsSql, VARIANT_CHECK_DB));
+    const started = Date.now();
+    const after = lastLine(db.psql(`BEGIN;\n${sql}\n${factsSql}\nROLLBACK;`, VARIANT_CHECK_DB));
+    db.exec(['dropdb', '-U', DB_USER, VARIANT_CHECK_DB]);
+    effects[name] = variantEffect(name, before, after);
+    const rows = Object.entries(effects[name].added).map(([table, count]) => `${count} en ${table}`);
+    log(`Variante "${name}" probada (${((Date.now() - started) / 1000).toFixed(1)} s)${rows.length ? `: agrega ${rows.join(', ')}` : ''}.`);
+  }
+  return effects;
+}
 
 // ---------------------------------------------------------------------------------------------
 // The files of the fixture.
@@ -822,7 +1070,7 @@ const VARIANT_WORKING_ADMINS = { 'env-admin-inactive': 1, 'env-admin-agent': 1, 
 /**
  * The dump as backup.sh takes it, checked as backup.sh checks it (pg_restore --list), and then
  * restored into a scratch database of the same server, which must end with the same rows in
- * every table. The variants are tried there too, each inside a transaction that is rolled back.
+ * every table. The variants are tried on copies of it too (tryVariants): answers what each does.
  */
 function takeDump(compose, psql, counts, variantSql) {
   const inContainer = `/tmp/${DUMP_FILE}`;
@@ -840,11 +1088,8 @@ function takeDump(compose, psql, counts, variantSql) {
   exec(['pg_restore', '-U', DB_USER, '--no-owner', '--exit-on-error', '-d', RESTORE_CHECK_DB, inContainer]);
   const restored = tableCounts(psql, RESTORE_CHECK_DB);
   if (JSON.stringify(restored) !== JSON.stringify(counts)) fail(`El dump restaurado no tiene los mismos conteos:\n${JSON.stringify(restored)}\n${JSON.stringify(counts)}`);
-  for (const [name, sql] of Object.entries(variantSql)) {
-    const left = psql(`BEGIN;\n${sql}\nSELECT count(*) FROM "User" WHERE "role" = 'ADMIN' AND "active" AND "passwordHash" IS NOT NULL;\nROLLBACK;`, RESTORE_CHECK_DB);
-    if (Number(left) !== VARIANT_WORKING_ADMINS[name]) fail(`La variante "${name}" deja ${left} ADMIN activos; se esperaban ${VARIANT_WORKING_ADMINS[name]}.`);
-  }
   exec(['dropdb', '-U', DB_USER, RESTORE_CHECK_DB]);
+  const variantEffects = tryVariants({ exec, psql }, inContainer, variantSql);
 
   // Read through `docker compose exec`, as bytes: checked against the checksum the container computes.
   const expected = exec(['sha256sum', inContainer]).split(/\s+/)[0];
@@ -853,7 +1098,7 @@ function takeDump(compose, psql, counts, variantSql) {
   const data = result.stdout;
   if (sha256(data) !== expected) fail('El dump copiado no tiene el mismo sha256 que el del contenedor.');
   exec(['rm', '-f', inContainer]);
-  return { data, pgDumpVersion };
+  return { data, pgDumpVersion, variantEffects };
 }
 
 /**
@@ -891,6 +1136,80 @@ function publish(staging) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// --variants: the variants of the fixture there is, tried again on its own dump.
+// ---------------------------------------------------------------------------------------------
+
+/** The label of the container of --variants: one of that name without it is not of this script, and is left alone. */
+const VARIANTS_LABEL = 'soporte.fixture-v1';
+
+/** Removes the container of --variants, with its volume, if there is one; refuses one this script did not make. */
+function removeVariantsContainer(container) {
+  const found = run('docker', ['ps', '-a', '--filter', `name=^${container}$`, '--format', `{{.Label "${VARIANTS_LABEL}"}}`], { encoding: 'utf8' });
+  if (found.status !== 0) fail(`docker ps falló:\n${found.stderr.trim()}`);
+  const label = found.stdout.trim();
+  if (!label) return;
+  if (label !== 'true') fail(`Ya existe un contenedor "${container}" que no hizo este script: no se toca. Usa otro FIXTURE_V1_PROJECT.`);
+  const removed = run('docker', ['rm', '-f', '-v', container], { encoding: 'utf8' });
+  if (removed.status !== 0) fail(`No se pudo eliminar el contenedor "${container}":\n${removed.stderr.trim()}`);
+}
+
+/**
+ * Writes the variants of fixture.json again, with what each one does, tried on the dump next to it.
+ * The dump is restored in a throwaway container of the image it was made with (postgres.image of
+ * fixture.json), with no port: everything goes through `docker exec`. The container goes, with its
+ * volume, also when a step failed. The dump, the attachments and the other keys of fixture.json
+ * stay as they are.
+ */
+async function refreshVariants() {
+  checkTarget();
+  const file = join(fixtureDir, 'fixture.json');
+  if (!existsSync(file)) fail(`No existe ${file}: primero "npm run fixture:v1".`);
+  const fixture = JSON.parse(readFileSync(file, 'utf8'));
+  if (fixture.format !== 1) fail(`${file} tiene un formato que este script no conoce (${fixture.format}).`);
+  const dumpFile = join(fixtureDir, fixture.dump.file);
+  if (!existsSync(dumpFile) || sha256(readFileSync(dumpFile)) !== fixture.dump.sha256) {
+    fail(`${dumpFile} no es el dump que describe fixture.json (otro sha256): regenera el fixture entero con "npm run fixture:v1".`);
+  }
+  const other = fixture.users.find((user) => user.username === PEOPLE.rosa.username) ?? fail(`fixture.json no tiene al usuario "${PEOPLE.rosa.username}".`);
+  const variantSql = variants(fixture.admin.username, other.username);
+
+  const container = `${PROJECT}-variants`;
+  log(`Variantes de ${fixture.dump.file}, probadas en el contenedor "${container}" (${fixture.postgres.image}).`);
+  removeVariantsContainer(container);
+  let variantEffects;
+  try {
+    // The password through the environment of docker, never on its command line. Nothing connects with it: no port.
+    const started = run('docker', ['run', '-d', '--name', container, '--label', `${VARIANTS_LABEL}=true`, '-e', 'POSTGRES_USER', '-e', 'POSTGRES_DB', '-e', 'POSTGRES_PASSWORD', fixture.postgres.image], {
+      encoding: 'utf8',
+      env: { ...process.env, POSTGRES_USER: DB_USER, POSTGRES_DB: DB_NAME, POSTGRES_PASSWORD: secret(24) },
+    });
+    if (started.status !== 0) fail(`docker run falló:\n${started.stderr.trim()}`);
+    const exec = (args, input) => {
+      const result = run('docker', ['exec', '-i', container, ...args], { encoding: 'utf8', input });
+      if (result.status !== 0) fail(`${args[0]} falló:\n${result.stderr.trim()}`);
+      return result.stdout.trim();
+    };
+    const psql = (sql, database = DB_NAME) => exec(['psql', '-U', DB_USER, '-d', database, '-X', '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-f', '-'], sql);
+
+    // By TCP: during its first start the image runs a server of its own for initdb that answers on the socket only.
+    const waited = Date.now();
+    while (run('docker', ['exec', container, 'pg_isready', '-q', '-h', '127.0.0.1', '-U', DB_USER, '-d', DB_NAME]).status !== 0) {
+      if (Date.now() - waited > READY_TIMEOUT_MS) fail(`La base de datos del contenedor "${container}" no respondió en ${READY_TIMEOUT_MS / 1000} s.`);
+      await new Promise((done) => setTimeout(done, 1000));
+    }
+    const dumpPath = `/tmp/${DUMP_FILE}`;
+    const copied = run('docker', ['cp', dumpFile, `${container}:${dumpPath}`], { encoding: 'utf8' });
+    if (copied.status !== 0) fail(`No se pudo copiar el dump al contenedor:\n${copied.stderr.trim()}`);
+    variantEffects = tryVariants({ exec, psql }, dumpPath, variantSql);
+  } finally {
+    log(`Eliminando el contenedor "${container}" y su volumen…`);
+    removeVariantsContainer(container);
+  }
+  writeFileSync(file, `${JSON.stringify({ ...fixture, variants: variantSql, variantEffects }, null, 2)}\n`);
+  log(`fixture.json escrito de nuevo con ${Object.keys(variantSql).length} variantes (${Object.keys(variantSql).join(', ')}); el dump y los adjuntos no cambiaron.`);
+}
+
+// ---------------------------------------------------------------------------------------------
 
 async function main() {
   checkTarget();
@@ -925,10 +1244,10 @@ async function main() {
 
     const seeded = await seed(env, psql);
     const facts = collect(psql, env, seeded);
-    const variantSql = variants(env, seeded.users);
+    const variantSql = variants(env.ADMIN_USERNAME, seeded.users.rosa.username);
 
-    log('Tomando el dump y comprobando que se restaura…');
-    const { data: dump, pgDumpVersion } = takeDump(compose, psql, facts.counts, variantSql);
+    log('Tomando el dump y comprobando que se restaura, y probando las variantes…');
+    const { data: dump, pgDumpVersion, variantEffects } = takeDump(compose, psql, facts.counts, variantSql);
     mkdirSync(paths.staging, { recursive: true });
     writeFileSync(join(paths.staging, DUMP_FILE), dump);
     copyAttachments(compose, facts.attachments, join(paths.staging, ATTACHMENTS_DIR));
@@ -971,6 +1290,7 @@ async function main() {
       ai: facts.ai,
       attachments: facts.attachments,
       variants: variantSql,
+      variantEffects,
     };
     writeFileSync(join(paths.staging, 'fixture.json'), `${JSON.stringify(fixture, null, 2)}\n`);
 
@@ -999,4 +1319,14 @@ async function main() {
   if (failed) process.exitCode = 1;
 }
 
-await main();
+const options = process.argv.slice(2);
+if (options.length === 0) await main();
+else if (options.length === 1 && options[0] === '--variants') {
+  await refreshVariants().catch((error) => {
+    console.error(`\n[fixture] ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  });
+} else {
+  console.error(`[fixture] Opción no reconocida: "${options.join(' ')}". Uso: node scripts/fixture-v1.mjs [--variants]`);
+  process.exitCode = 1;
+}

@@ -17,6 +17,7 @@ import {
   todayDateOnly,
 } from '../common/labels';
 import { PrismaService } from '../prisma.service';
+import { currentSpaceId } from '../spaces/current-space';
 import { TEXT_MAX } from '../tickets/ticket-input';
 import { TICKET_NOT_FOUND, TicketsService } from '../tickets/tickets.service';
 import { anthropicAdapter } from './anthropic.adapter';
@@ -83,6 +84,7 @@ function storedBaseUrl(info: ProviderInfo, row: { baseUrl: string | null } | nul
   return info.needsBaseUrl ? cleanBaseUrl(row?.baseUrl) : null;
 }
 
+/** The AI of a space: each space has its own providers, keys and models, and one of them active at most. */
 @Injectable()
 export class AiService {
   constructor(
@@ -91,7 +93,7 @@ export class AiService {
   ) {}
 
   async config(): Promise<ProviderConfigDto[]> {
-    const rows = await this.prisma.aiProviderConfig.findMany();
+    const rows = await this.prisma.aiProviderConfig.findMany({ where: { spaceId: currentSpaceId() } });
     return PROVIDERS.map((info) => {
       const row = rows.find((r) => r.provider === info.id);
       let keyHint: string | null = null;
@@ -115,14 +117,16 @@ export class AiService {
 
   /** An active provider with a model chosen: what `analyze` and `reply` need besides a key that works. */
   async ready(): Promise<boolean> {
-    return !!(await this.prisma.aiProviderConfig.findFirst({ where: { active: true } }))?.model;
+    return !!(await this.prisma.aiProviderConfig.findFirst({ where: { spaceId: currentSpaceId(), active: true } }))?.model;
   }
 
   async save(provider: ProviderId, input: SaveConfigInput): Promise<void> {
+    const spaceId = currentSpaceId();
     const info = providerInfo(provider);
     const apiKey = input.apiKey?.trim();
+    const where = { spaceId_provider: { spaceId, provider } };
     await this.prisma.$transaction(async (tx) => {
-      const storedUrl = storedBaseUrl(info, await tx.aiProviderConfig.findUnique({ where: { provider } }));
+      const storedUrl = storedBaseUrl(info, await tx.aiProviderConfig.findUnique({ where }));
       // Undefined keeps the stored URL. The providers with a fixed address never store one.
       const baseUrl = info.needsBaseUrl && input.baseUrl !== undefined ? cleanBaseUrl(input.baseUrl) : storedUrl;
       // An empty string removes the stored key and undefined keeps it, except when the URL changes:
@@ -141,11 +145,11 @@ export class AiService {
         baseUrl: !info.needsBaseUrl ? null : apiKeyEnc === undefined ? undefined : baseUrl,
         model: input.model === undefined ? undefined : input.model?.trim() || null,
       };
-      // Only one provider is active at a time.
-      if (input.active === true) await tx.aiProviderConfig.updateMany({ data: { active: false } });
+      // Only one provider of the space is active at a time. The ones of other spaces stay as they are.
+      if (input.active === true) await tx.aiProviderConfig.updateMany({ where: { spaceId }, data: { active: false } });
       await tx.aiProviderConfig.upsert({
-        where: { provider },
-        create: { provider, ...data, active: input.active ?? false },
+        where,
+        create: { spaceId, provider, ...data, active: input.active ?? false },
         // A null is read as "not sent": the column takes no null.
         update: { ...data, active: input.active ?? undefined },
       });
@@ -190,7 +194,7 @@ export class AiService {
     const { provider, cred, model } = await this.activeProvider();
 
     const modules = await this.prisma.systemModule.findMany({
-      where: { active: true },
+      where: { spaceId: currentSpaceId(), active: true },
       include: { parent: { select: { name: true } } },
     });
     const moduleNames = modules.map((m) => ({ id: m.id, name: moduleFullName(m) }));
@@ -221,7 +225,8 @@ export class AiService {
    */
   async reply(ticketId: number): Promise<void> {
     const ticket = await this.prisma.ticket.findUnique({
-      where: { id: ticketId },
+      // A case of another space is not there, as one that does not exist.
+      where: { id: ticketId, spaceId: currentSpaceId() },
       include: {
         company: { select: { name: true } },
         module: { select: { name: true } },
@@ -233,7 +238,7 @@ export class AiService {
     const { provider, cred, model } = await this.activeProvider();
 
     const caseText = [
-      `Código: ${ticketCode(ticket.id)}`,
+      `Código: ${ticketCode(ticket.number)}`,
       `Empresa: ${ticket.company.name}`,
       `Fecha en que el cliente lo reportó: ${formatDateEs(ticket.date)}${ticket.time ? ` a las ${ticket.time}` : ''}`,
       `Estado: ${STATUS_LABEL[ticket.status]}`,
@@ -268,7 +273,7 @@ export class AiService {
   }
 
   private async activeProvider(): Promise<{ provider: ProviderId; cred: AiCredentials; model: string }> {
-    const active = await this.prisma.aiProviderConfig.findFirst({ where: { active: true } });
+    const active = await this.prisma.aiProviderConfig.findFirst({ where: { spaceId: currentSpaceId(), active: true } });
     // Agents reach this too, and Configuración > IA is a tab of administrators: the texts say who does it.
     if (!active) throw new AiError('La IA no está configurada. Un administrador debe guardar una API key y activar un proveedor en Configuración > IA.');
     const provider = active.provider as ProviderId;
@@ -287,7 +292,7 @@ export class AiService {
    */
   private async credentials(provider: ProviderId, typed: TypedCredentials = {}): Promise<{ cred: AiCredentials; model: string | null }> {
     const info = providerInfo(provider);
-    const row = await this.prisma.aiProviderConfig.findUnique({ where: { provider } });
+    const row = await this.prisma.aiProviderConfig.findUnique({ where: { spaceId_provider: { spaceId: currentSpaceId(), provider } } });
 
     const storedUrl = storedBaseUrl(info, row);
     const baseUrl = info.needsBaseUrl && typed.baseUrl !== undefined ? cleanBaseUrl(typed.baseUrl) : storedUrl;

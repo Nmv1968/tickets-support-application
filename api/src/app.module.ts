@@ -20,13 +20,15 @@ import { PreferencesModule } from './preferences/preferences.module';
 import { PrismaModule } from './prisma.module';
 import { SeedService } from './seed.service';
 import { SettingsModule } from './settings/settings.module';
+import { SpaceProvisioner } from './spaces/space-provisioner';
+import { SpacesModule } from './spaces/spaces.module';
 import { TicketsModule } from './tickets/tickets.module';
 import { TransferModule } from './transfer/transfer.module';
 
 /**
  * The API: one module per part of it, and here what goes for every request (the guards, the
  * interceptor of the live events, the filters of the errors of the database and of the routes)
- * and the seed.
+ * and the seed, with what it gives each space.
  */
 @Module({
   imports: [
@@ -38,6 +40,9 @@ import { TransferModule } from './transfer/transfer.module';
     // JwtService of the login check: a request with a valid token counts for its user.
     ThrottlerModule.forRootAsync({ inject: [JwtService], useFactory: (jwt: JwtService) => throttlerOptions(process.env, jwt) }),
     PrismaModule,
+    // Right after the database: it reads the default space as the API starts, which every request
+    // and the seed work in (currentSpaceId).
+    SpacesModule,
     AuthModule,
     CatalogsModule,
     TicketsModule,
@@ -52,6 +57,7 @@ import { TransferModule } from './transfer/transfer.module';
   ],
   providers: [
     SeedService,
+    SpaceProvisioner,
     // Before the login check: a flood of requests is cut before each one reaches the database. It
     // checks the signature of the token itself to tell whose budget a request spends.
     { provide: APP_GUARD, useClass: ThrottlerGuard },

@@ -4,9 +4,14 @@ import { validate } from 'class-validator';
 import { searchKey } from '../common/labels';
 import { uniqueViolation } from '../common/testing';
 import type { PrismaService } from '../prisma.service';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { CatalogController } from './catalog.controller';
 import { ModuleInput, ModulesService } from './modules.service';
 import { SlaService } from './sla.service';
+
+// The space of the requests of these tests.
+beforeEach(() => setCurrentSpaceId(1));
+afterEach(() => setCurrentSpaceId(undefined));
 
 describe('module input', () => {
   /** What the person would read for this request body: the messages of the 400, none when it is accepted. */
@@ -56,8 +61,8 @@ describe('module name', () => {
     await controller.updateModule(3, { name: ' Ventas ' });
 
     // With the key of the name, which no other module in the same place can have.
-    expect(db.systemModule.create).toHaveBeenCalledWith({ data: { name: 'Sin módulo asignado', nameKey: 'sin modulo asignado', parentId: null } });
-    expect(db.systemModule.update).toHaveBeenCalledWith({ where: { id: 3 }, data: { name: 'Ventas', nameKey: 'ventas', parentId: undefined, active: undefined } });
+    expect(db.systemModule.create).toHaveBeenCalledWith({ data: { spaceId: 1, name: 'Sin módulo asignado', nameKey: 'sin modulo asignado', parentId: null } });
+    expect(db.systemModule.update).toHaveBeenCalledWith({ where: { id: 3, spaceId: 1 }, data: { name: 'Ventas', nameKey: 'ventas', parentId: undefined, active: undefined } });
   });
 
   it('is required for a new module', async () => {
@@ -81,7 +86,7 @@ describe('module edit', () => {
 
     await controller.updateModule(3, { name: null, active: null } as unknown as ModuleInput);
 
-    expect(db.systemModule.update).toHaveBeenCalledWith({ where: { id: 3 }, data: { name: undefined, parentId: undefined, active: undefined } });
+    expect(db.systemModule.update).toHaveBeenCalledWith({ where: { id: 3, spaceId: 1 }, data: { name: undefined, parentId: undefined, active: undefined } });
   });
 
   it('deactivates a module, and makes it a top-level one when the parent is null', async () => {
@@ -89,7 +94,7 @@ describe('module edit', () => {
 
     await controller.updateModule(3, { active: false, parentId: null });
 
-    expect(db.systemModule.update).toHaveBeenCalledWith({ where: { id: 3 }, data: { parentId: null, active: false } });
+    expect(db.systemModule.update).toHaveBeenCalledWith({ where: { id: 3, spaceId: 1 }, data: { parentId: null, active: false } });
   });
 });
 
@@ -116,7 +121,7 @@ describe('modules with the same name', () => {
     });
     const refusal = (wanted: Pick<ModuleRow, 'parentId' | 'nameKey'>, selfId: number | null): Error | null =>
       rows.some((other) => other.id !== selfId && other.parentId === wanted.parentId && other.nameKey === wanted.nameKey)
-        ? uniqueViolation('SystemModule', 'parentId', 'nameKey')
+        ? uniqueViolation('SystemModule', 'spaceId', 'parentId', 'nameKey')
         : null;
     const withParent = (found: ModuleRow | undefined) => found && { ...found, parent: rows.find((other) => other.id === found.parentId) ?? null };
     const systemModule = {
@@ -211,5 +216,108 @@ describe('modules with the same name', () => {
 
     expect(await refused(controller.createModule({ name: 'Bodega' }))).toBe(other);
     expect(systemModule.findFirst).not.toHaveBeenCalled();
+  });
+});
+
+// Each space has its catalog of modules. With one space, the only one of 1B, these are what keep
+// a second one from showing through when there are more.
+describe('modules of another space', () => {
+  interface SpacedRow {
+    id: number;
+    spaceId: number;
+    name: string;
+    nameKey: string;
+    parentId: number | null;
+    active: boolean;
+  }
+  const rows: SpacedRow[] = [
+    { id: 1, spaceId: 1, name: 'Ventas', nameKey: 'ventas', parentId: null, active: true },
+    { id: 2, spaceId: 2, name: 'Compras', nameKey: 'compras', parentId: null, active: true },
+    { id: 3, spaceId: 2, name: 'Ventas', nameKey: 'ventas', parentId: null, active: false },
+  ];
+  /** Like the database: the rows of the space a query names, and every row when it names none. */
+  const inSpace = (where: { spaceId?: number }) => rows.filter((each) => where.spaceId === undefined || each.spaceId === where.spaceId);
+
+  const setup = () => {
+    const systemModule = {
+      findMany: jest.fn(({ where }: { where: { spaceId: number } }) => Promise.resolve(inSpace(where))),
+      findUnique: jest.fn(({ where }: { where: { id: number; spaceId?: number } }) => Promise.resolve(inSpace(where).find((each) => each.id === where.id) ?? null)),
+      findFirst: jest.fn(({ where }: { where: { spaceId?: number; parentId: number | null; nameKey: string } }) =>
+        Promise.resolve(inSpace(where).find((each) => each.parentId === where.parentId && each.nameKey === where.nameKey) ? { active: true, parent: null } : null),
+      ),
+      count: jest.fn().mockResolvedValue(0),
+      // The unique index is per space: "Ventas" is taken in space 1.
+      create: jest.fn(({ data }: { data: SpacedRow }) =>
+        inSpace(data).some((each) => each.parentId === data.parentId && each.nameKey === data.nameKey)
+          ? Promise.reject(uniqueViolation('SystemModule', 'spaceId', 'parentId', 'nameKey'))
+          : Promise.resolve({ ...data, id: 9 }),
+      ),
+    };
+    return { systemModule, controller: new CatalogController(new ModulesService({ systemModule } as unknown as PrismaService), new SlaService({} as PrismaService)) };
+  };
+
+  it('lists only the modules of the space of the request', async () => {
+    const { systemModule, controller } = setup();
+
+    expect((await controller.modules('1')).map((module) => module.id)).toEqual([1]);
+    expect(systemModule.findMany).toHaveBeenCalledWith({ where: { spaceId: 1 }, orderBy: { name: 'asc' } });
+  });
+
+  // As a module that does not exist: the request learns nothing of the other space.
+  it('cannot take a module of another space as parent', async () => {
+    const { systemModule, controller } = setup();
+
+    await expect(controller.createModule({ name: 'Facturas', parentId: 2 })).rejects.toThrow(new BadRequestException('El módulo padre no existe'));
+    expect(systemModule.create).not.toHaveBeenCalled();
+  });
+
+  // The index refuses the name because of the module of space 1; the answer says that one is
+  // active, not that the inactive one of space 2 is.
+  it('answers a repeated name with the module of its own space', async () => {
+    const { systemModule, controller } = setup();
+
+    await expect(controller.createModule({ name: 'VENTAS' })).rejects.toThrow(new ConflictException('Ya existe un módulo principal con ese nombre'));
+    expect(systemModule.findFirst.mock.calls.map(([{ where }]) => where.spaceId)).toEqual([1]);
+    // A name taken only in another space is free in this one.
+    expect(await controller.createModule({ name: 'Compras' })).toEqual({ id: 9 });
+    expect(systemModule.create).toHaveBeenLastCalledWith({ data: { spaceId: 1, name: 'Compras', nameKey: 'compras', parentId: null } });
+  });
+});
+
+describe('SLA of a space', () => {
+  const setup = () => {
+    const slaPolicy = {
+      findMany: jest.fn().mockResolvedValue([
+        { spaceId: 1, priority: 'HIGH', hours: 8 },
+        { spaceId: 1, priority: 'LOW', hours: 72 },
+      ]),
+      upsert: jest.fn((args: unknown) => args),
+    };
+    const db = { slaPolicy, $transaction: jest.fn((writes: unknown[]) => Promise.resolve(writes)) };
+    return { slaPolicy, controller: new CatalogController(new ModulesService(db as unknown as PrismaService), new SlaService(db as unknown as PrismaService)) };
+  };
+
+  it('reads the hours of the space of the request, 0 for a priority it gives none', async () => {
+    const { slaPolicy, controller } = setup();
+
+    expect(await controller.sla()).toEqual([
+      { priority: 'LOW', hours: 72 },
+      { priority: 'MEDIUM', hours: 0 },
+      { priority: 'HIGH', hours: 8 },
+      { priority: 'CRITICAL', hours: 0 },
+    ]);
+    expect(slaPolicy.findMany).toHaveBeenCalledWith({ where: { spaceId: 1 } });
+  });
+
+  it('saves the hours of each priority in the space of the request, by the pair of space and priority', async () => {
+    const { slaPolicy, controller } = setup();
+
+    await controller.saveSla({ items: [{ priority: 'CRITICAL', hours: 2 }] });
+
+    expect(slaPolicy.upsert).toHaveBeenCalledWith({
+      where: { spaceId_priority: { spaceId: 1, priority: 'CRITICAL' } },
+      create: { spaceId: 1, priority: 'CRITICAL', hours: 2 },
+      update: { hours: 2 },
+    });
   });
 });

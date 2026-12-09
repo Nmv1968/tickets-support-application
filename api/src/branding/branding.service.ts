@@ -1,6 +1,8 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import type { OnApplicationBootstrap } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
+import { currentSpaceId } from '../spaces/current-space';
 
 /** The logo is shown small (menu, login, browser tab); the web shrinks it before sending it. */
 export const LOGO_MAX_BYTES = 512 * 1024;
@@ -26,9 +28,16 @@ export function imageType(file: Buffer): string | null {
 export interface Logo {
   mime: string;
   data: Buffer;
-  /** Changes with the image. The web puts it in the address of the logo, so browsers can keep each one for good. */
+  /**
+   * Changes with the image: the first 16 hex digits of its sha256. The web puts it in the address of
+   * the logo, so browsers can keep each one for good. It is also the `logoHash` of its space, which
+   * that address finds the space by (`logoByHash`).
+   */
   version: string;
 }
+
+/** What a version of a logo looks like (`Logo.version`): anything else in the address finds no space. */
+const LOGO_VERSION = /^[0-9a-f]{16}$/;
 
 interface StoredLogo {
   mime: string;
@@ -38,21 +47,71 @@ interface StoredLogo {
 }
 
 /**
- * The look an installation gives itself: for now, the company logo that takes the place of the
- * default icon. It lives in the settings table, so it travels with the database and its backups.
+ * The look a space gives itself: for now, the company logo that takes the place of the default
+ * icon. It lives in the settings table of the space, so it travels with the database and its backups.
+ * Its version is kept on the space too (`Space.logoHash`), for the public address of the logo to find
+ * the space without knowing it (docs/multi-tenant.md 3.1 and 3.8).
  */
 @Injectable()
-export class BrandingService {
-  /** Read on every page load of every visitor, so it is kept in memory. `undefined`: not read yet. */
-  private cached: Logo | null | undefined;
+export class BrandingService implements OnApplicationBootstrap {
+  private readonly logger = new Logger(BrandingService.name);
+
+  /**
+   * Read on every page load of every visitor, so it is kept in memory, by space. A space that is not
+   * here has not been read yet; null, a space without a logo.
+   */
+  private readonly cached = new Map<number, Logo | null>();
 
   constructor(private readonly prisma: PrismaService) {}
 
-  async logo(): Promise<Logo | null> {
-    if (this.cached !== undefined) return this.cached;
-    const row = await this.prisma.setting.findUnique({ where: { key: KEY } });
-    this.cached = row ? read(row.value) : null;
-    return this.cached;
+  /** The logo of `spaceId`, the space of the request unless the caller names another one. */
+  async logo(spaceId: number = currentSpaceId()): Promise<Logo | null> {
+    const cached = this.cached.get(spaceId);
+    if (cached !== undefined) return cached;
+    const row = await this.prisma.setting.findUnique({ where: { spaceId_key: { spaceId, key: KEY } } });
+    const logo = row ? read(row.value) : null;
+    this.cached.set(spaceId, logo);
+    return logo;
+  }
+
+  /**
+   * The logo whose version is `hash` (`?v=` of its public address), of whichever space has it
+   * (`Space.logoHash`). Without one, or for a hash no space has (an address from before a change of
+   * the logo), the logo of the space of the request, as before there was more than one space.
+   */
+  async logoByHash(hash: unknown): Promise<Logo | null> {
+    if (typeof hash === 'string' && LOGO_VERSION.test(hash)) {
+      for (const logo of this.cached.values()) if (logo?.version === hash) return logo;
+      const space = await this.prisma.space.findFirst({ where: { logoHash: hash, deletedAt: null }, select: { id: true } });
+      const logo = space ? await this.logo(space.id) : null;
+      if (logo?.version === hash) return logo;
+    }
+    return this.logo();
+  }
+
+  /**
+   * Fills in `Space.logoHash` as the API starts, from the logo each space has: the migration
+   * 20261209120000_spaces leaves it empty (docs/multi-tenant.md 6.1), and a hand edit of the settings
+   * table could leave it behind. A failure is logged and the start goes on: the public address of the
+   * logo still finds the logo of the default space.
+   */
+  async onApplicationBootstrap(): Promise<void> {
+    try {
+      await this.fillLogoHashes();
+    } catch (error) {
+      this.logger.error(`No se pudo completar el hash del logo de los espacios: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** `Space.logoHash` of each space that is not deleted: the version of its logo, or null without one. Writes only what changed. */
+  private async fillLogoHashes(): Promise<void> {
+    const spaces = await this.prisma.space.findMany({ where: { deletedAt: null }, select: { id: true, logoHash: true }, orderBy: { id: 'asc' } });
+    for (const space of spaces) {
+      // One space at a time: a logo can weigh up to 512 KB, and none is kept in memory here.
+      const row = await this.prisma.setting.findUnique({ where: { spaceId_key: { spaceId: space.id, key: KEY } }, select: { value: true } });
+      const hash = (row && read(row.value)?.version) ?? null;
+      if (hash !== space.logoHash) await this.prisma.space.update({ where: { id: space.id }, data: { logoHash: hash } });
+    }
   }
 
   async setLogo(file: Buffer): Promise<Logo> {
@@ -61,16 +120,24 @@ export class BrandingService {
     if (file.length > LOGO_MAX_BYTES) {
       throw new BadRequestException(`El logo no puede pesar más de ${LOGO_MAX_BYTES / 1024} KB. Usa una imagen más pequeña.`);
     }
+    const spaceId = currentSpaceId();
     const logo: Logo = { mime, data: file, version: createHash('sha256').update(file).digest('hex').slice(0, 16) };
     const value = JSON.stringify({ mime, version: logo.version, data: file.toString('base64') } satisfies StoredLogo);
-    await this.prisma.setting.upsert({ where: { key: KEY }, create: { key: KEY, value }, update: { value } });
-    this.cached = logo;
+    await this.prisma.$transaction([
+      this.prisma.setting.upsert({ where: { spaceId_key: { spaceId, key: KEY } }, create: { spaceId, key: KEY, value }, update: { value } }),
+      this.prisma.space.update({ where: { id: spaceId }, data: { logoHash: logo.version } }),
+    ]);
+    this.cached.set(spaceId, logo);
     return logo;
   }
 
   async removeLogo(): Promise<void> {
-    await this.prisma.setting.deleteMany({ where: { key: KEY } });
-    this.cached = null;
+    const spaceId = currentSpaceId();
+    await this.prisma.$transaction([
+      this.prisma.setting.deleteMany({ where: { spaceId, key: KEY } }),
+      this.prisma.space.update({ where: { id: spaceId }, data: { logoHash: null } }),
+    ]);
+    this.cached.set(spaceId, null);
   }
 }
 

@@ -24,9 +24,14 @@ export type AssigneeRow = typeof ANA;
 /** The responsibles of a case as the database returns them: one row per person. */
 export const assignedTo = (...people: AssigneeRow[]): StoredTicket['assignees'] => people.map((assignee) => ({ assignee }));
 
-/** A case as stored. Ana is its responsible. */
+/**
+ * A case as stored. Ana is its responsible. It is in space 1, which numbers its cases by id: its
+ * `number` is its id unless `changes` gives another one.
+ */
 export const stored = (changes: Partial<StoredTicket> = {}): StoredTicket => ({
   id: 7,
+  spaceId: 1,
+  number: changes.id ?? 7,
   date: day('2026-11-02'),
   time: null,
   companyId: 2,

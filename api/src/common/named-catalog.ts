@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../prisma.service';
+import { currentSpaceId } from '../spaces/current-space';
 import { searchKey } from './labels';
 import { violatesUnique } from './prisma-exception.filter';
 
@@ -8,7 +9,8 @@ import { violatesUnique } from './prisma-exception.filter';
 // their entries, which cannot repeat a name, are deactivated instead of deleted while a case has
 // them, and are answered with the number of cases that do. `NamedCatalogService` is all of that,
 // once; each catalog sets it up with its `NamedCatalogRules`: its table, its texts, and what it
-// stores besides the name.
+// stores besides the name. Each space has its own catalogs: every call names the space of the
+// request, and an entry of another space is not there, as one that does not exist.
 
 /** A name as the catalogs keep it: without spaces around it, and with single spaces inside. */
 export function tidyName(text: string): string {
@@ -94,14 +96,27 @@ export interface NamedInput {
  */
 export type NameKeyColumn = 'sortKey' | 'nameKey';
 
-/** The calls the catalogs make on their tables. */
+/** An entry of a space: its id, and the space, which an entry of another space does not match. */
+export interface EntryOfSpace {
+  id: number;
+  spaceId: number;
+}
+
+/** The entry of a space whose name has a key: what the unique index of the key of the name compares. */
+export type NameOfSpace = { spaceId: number } & Partial<Record<NameKeyColumn, string>>;
+
+/**
+ * The calls the catalogs make on their tables. The entry with a name is read with `findFirst`: the
+ * unique index of the key of the name is per space, so the key alone is no unique key for
+ * `findUnique`, and Prisma would refuse it at run time, with a 500 in place of the 409.
+ */
 export interface NamedTable<Row extends CountedEntry> {
-  findMany(args: { include: typeof WITH_CASES }): Promise<Row[]>;
-  findUnique(args: { where: { id: number }; include: typeof WITH_CASES }): Promise<Row | null>;
-  findUnique(args: { where: Partial<Record<NameKeyColumn, string>>; select: { active: true } }): Promise<{ active: boolean } | null>;
-  create(args: { data: { name: string }; include: typeof WITH_CASES }): Promise<Row>;
-  update(args: { where: { id: number }; data: { name?: string; active?: boolean }; include: typeof WITH_CASES }): Prisma.PrismaPromise<Row>;
-  delete(args: { where: { id: number } }): Promise<unknown>;
+  findMany(args: { where: { spaceId: number }; include: typeof WITH_CASES }): Promise<Row[]>;
+  findUnique(args: { where: EntryOfSpace; include: typeof WITH_CASES }): Promise<Row | null>;
+  findFirst(args: { where: NameOfSpace; select: { active: true } }): Promise<{ active: boolean } | null>;
+  create(args: { data: { name: string; spaceId: number }; include: typeof WITH_CASES }): Promise<Row>;
+  update(args: { where: EntryOfSpace; data: { name?: string; active?: boolean }; include: typeof WITH_CASES }): Prisma.PrismaPromise<Row>;
+  delete(args: { where: EntryOfSpace }): Promise<unknown>;
 }
 
 /**
@@ -122,9 +137,9 @@ export interface NamedCatalogRules<Row extends CountedEntry, Dto, Input extends 
   /** Its column with the key of the name. `newEntry` and `edit` write it next to every name. */
   key: NameKeyColumn;
   /**
-   * The columns a new entry is stored with: the name, its key, and what goes with them. Refuses
-   * with a 400 what a new entry needs and `input` lacks. The import stores what a sheet adds with
-   * it too.
+   * The columns a new entry is stored with: the name, its key, and what goes with them, all but its
+   * space, which the caller adds. Refuses with a 400 what a new entry needs and `input` lacks. The
+   * import stores what a sheet adds with it too.
    */
   newEntry: (name: string, input: Input) => { name: string };
   /**
@@ -135,8 +150,8 @@ export interface NamedCatalogRules<Row extends CountedEntry, Dto, Input extends 
   toDto: (row: Row) => Dto;
   /** A name that no entry can have, new or renamed. */
   reserved?: ReservedName;
-  /** Writes that a rename owes to the cases of the entry, run in one transaction with it. */
-  renameWrites?: (db: PrismaService, id: number, name: string) => Promise<Prisma.PrismaPromise<unknown>[]>;
+  /** Writes that a rename owes to the cases of the entry `entry`, run in one transaction with it. */
+  renameWrites?: (db: PrismaService, entry: EntryOfSpace, name: string) => Promise<Prisma.PrismaPromise<unknown>[]>;
   messages: {
     /** The 404 of a delete of an entry that is not there. */
     missing: string;
@@ -164,32 +179,34 @@ export class NamedCatalogService<Row extends CountedEntry, Dto, Input extends Na
     private readonly rules: NamedCatalogRules<Row, Dto, Input>,
   ) {}
 
-  /** Every entry, active first, then by name. The screens that register or edit a case offer the active ones. */
+  /** Every entry of the space, active first, then by name. The screens that register or edit a case offer the active ones. */
   async list(): Promise<Dto[]> {
-    const rows = await this.rules.table(this.prisma).findMany({ include: WITH_CASES });
+    const rows = await this.rules.table(this.prisma).findMany({ where: { spaceId: currentSpaceId() }, include: WITH_CASES });
     return rows.sort((a, b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name, 'es')).map(this.rules.toDto);
   }
 
   async create(input: Input): Promise<Dto> {
+    const spaceId = currentSpaceId();
     const name = requiredName(input.name, this.rules.reserved);
-    const data = this.rules.newEntry(name, input);
+    const data = { ...this.rules.newEntry(name, input), spaceId };
     // "Crear empresa «X»" and the like are one click on the screens that register a case, so two
     // people with a case of the same new client send the same name at once. The index lets the
     // first one in, and the other is told the name is taken.
-    return this.rules.toDto(await this.unlessTaken(name, () => this.rules.table(this.prisma).create({ data, include: WITH_CASES })));
+    return this.rules.toDto(await this.unlessTaken(spaceId, name, () => this.rules.table(this.prisma).create({ data, include: WITH_CASES })));
   }
 
   async update(id: number, input: Input): Promise<Dto> {
+    const entry: EntryOfSpace = { id, spaceId: currentSpaceId() };
     const name = usableName(input.name, this.rules.reserved);
     // `@IsOptional()` lets a null through, and none of these columns can be empty: null means "not sent".
     const data = { name: name ?? undefined, ...this.rules.edit(name, input), active: input.active ?? undefined };
     const { renameWrites } = this.rules;
     const table = this.rules.table(this.prisma);
-    const row = await this.unlessTaken(name, async () => {
-      if (!renameWrites) return table.update({ where: { id }, data, include: WITH_CASES });
-      const caseWrites = name === null ? [] : await renameWrites(this.prisma, id, name);
+    const row = await this.unlessTaken(entry.spaceId, name, async () => {
+      if (!renameWrites) return table.update({ where: entry, data, include: WITH_CASES });
+      const caseWrites = name === null ? [] : await renameWrites(this.prisma, entry, name);
       // One transaction: the entry never has its new name while its cases still carry the old one.
-      const [updated] = await this.prisma.$transaction([table.update({ where: { id }, data, include: WITH_CASES }), ...caseWrites]);
+      const [updated] = await this.prisma.$transaction([table.update({ where: entry, data, include: WITH_CASES }), ...caseWrites]);
       return updated;
     });
     return this.rules.toDto(row);
@@ -197,27 +214,29 @@ export class NamedCatalogService<Row extends CountedEntry, Dto, Input extends Na
 
   /** Only an entry no case has: deleting it would leave those cases without it, and the history without the name. */
   async remove(id: number): Promise<void> {
+    const entry: EntryOfSpace = { id, spaceId: currentSpaceId() };
     const table = this.rules.table(this.prisma);
-    const row = await table.findUnique({ where: { id }, include: WITH_CASES });
+    const row = await table.findUnique({ where: entry, include: WITH_CASES });
     if (!row) throw new NotFoundException(this.rules.messages.missing);
     const cases = row._count.tickets;
     if (cases > 0) throw new ConflictException(this.rules.messages.inUse(row.name, cases));
-    await table.delete({ where: { id } });
+    await table.delete({ where: entry });
   }
 
   /**
-   * Does `write`, which stores `name` (null: the name is not changed). When another entry has a
-   * name with the same key, however it is written, the unique index refuses the write, and the
-   * answer is the 409 of the catalog: the one that says where the other entry is, if it is
-   * deactivated. A rename to its own name written another way keeps the key of the entry itself,
-   * which the index lets through.
+   * Does `write`, which stores `name` in an entry of `spaceId` (null: the name is not changed).
+   * When another entry of the space has a name with the same key, however it is written, the unique
+   * index refuses the write, and the answer is the 409 of the catalog: the one that says where the
+   * other entry is, if it is deactivated. A rename to its own name written another way keeps the
+   * key of the entry itself, which the index lets through.
    */
-  private async unlessTaken<T>(name: string | null, write: () => Promise<T>): Promise<T> {
+  private async unlessTaken<T>(spaceId: number, name: string | null, write: () => Promise<T>): Promise<T> {
     try {
       return await write();
     } catch (error) {
       if (name === null || !violatesUnique(error, this.rules.key)) throw error;
-      const taken = await this.rules.table(this.prisma).findUnique({ where: { [this.rules.key]: searchKey(name) }, select: { active: true } });
+      const where: NameOfSpace = { spaceId, [this.rules.key]: searchKey(name) };
+      const taken = await this.rules.table(this.prisma).findFirst({ where, select: { active: true } });
       throw new ConflictException(taken?.active === false ? this.rules.messages.takenInactive : this.rules.messages.taken);
     }
   }

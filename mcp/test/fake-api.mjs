@@ -22,7 +22,29 @@ const byActiveThenName = (a, b) => Number(b.active) - Number(a.active) || a.name
 /** A real PNG of one pixel: what the seed case keeps as its screenshot. */
 export const PNG_PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==', 'base64');
 
-/** The catalogs and cases every test starts from. Invented names only. */
+/** The code of the case with this number, as the API writes it (`ticketCode` of api/src/common/labels.ts). */
+function ticketCode(number) {
+  return `SOP-${String(number).padStart(5, '0')}`;
+}
+
+/**
+ * The number a code names, or null for a text that is not a code, as the API reads it
+ * (`parseTicketCode` of api/src/common/labels.ts).
+ */
+function parseTicketCode(text) {
+  const match = /^(?:sop-?)?0*(\d{1,9})$/i.exec(text.trim());
+  const number = match ? Number(match[1]) : 0;
+  return number > 0 ? number : null;
+}
+
+/** The 404 of the API for a path it has no route for (`NO_ROUTE_MESSAGE` of api/src/common/route-errors.filter.ts). */
+const NO_ROUTE_MESSAGE = 'La ruta no existe.';
+
+/**
+ * The catalogs and cases every test starts from. Invented names only. The id of a case and its
+ * number are never the same, as in a space that numbers its cases with a counter: SOP-00007 has the
+ * id 107, SOP-00012 the id 112, and the next case is SOP-00021 with the id 121.
+ */
 export function seed() {
   const modules = [
     { id: 1, name: 'Ventas', parentId: null, active: true },
@@ -56,13 +78,16 @@ export function seed() {
     // ModuleDto
     modules: modules.map((m) => ({ ...m, fullName: m.parentId ? `${modules.find((p) => p.id === m.parentId).name} > ${m.name}` : m.name })),
     tickets: [],
-    nextId: 21,
+    // Two counters, as the API has: the id comes from the sequence of the table, the number from the space.
+    nextId: 121,
+    nextNumber: 21,
     // The content of each attachment, by its id: what GET attachments/:id answers.
     files: new Map([[1, { mime: 'image/png', bytes: PNG_PIXEL }]]),
   };
   data.tickets.push(
     ticket(data, {
-      id: 7,
+      id: 107,
+      number: 7,
       date: '2026-11-10',
       time: '09:15',
       companyId: 1,
@@ -84,7 +109,8 @@ export function seed() {
       attachments: [{ id: 1, filename: 'captura.png', mime: 'image/png', size: PNG_PIXEL.length, createdAt: '2026-11-10T09:20:00.000Z' }],
     }),
     ticket(data, {
-      id: 12,
+      id: 112,
+      number: 12,
       date: '2026-10-02',
       companyId: 3,
       description: 'Consulta sobre el cierre de caja.',
@@ -116,7 +142,8 @@ function ticket(data, fields) {
   const now = new Date().toISOString();
   return {
     id: fields.id,
-    code: `SOP-${String(fields.id).padStart(5, '0')}`,
+    number: fields.number,
+    code: ticketCode(fields.number),
     date: fields.date ?? now.slice(0, 10),
     time: fields.time ?? null,
     companyId: fields.companyId,
@@ -173,6 +200,18 @@ class HttpError extends Error {
   }
 }
 
+/**
+ * The route of a path, written as api/src declares it ("tickets/:id/notes"), and its parameters:
+ * the segment after the resource is its id, except in `tickets/by-code/:code`.
+ */
+function routeOf(path) {
+  const [resource, ...rest] = path.split('/');
+  if (rest[0] === 'by-code' && rest.length === 2) return { route: `${resource}/by-code/:code`, params: { code: decodeURIComponent(rest[1]) } };
+  if (!rest.length) return { route: resource, params: {} };
+  const [id, ...tail] = rest;
+  return { route: [resource, ':id', ...tail].join('/'), params: { id } };
+}
+
 async function readBody(req) {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -201,10 +240,19 @@ export async function startFakeApi() {
   let issued = 0;
   /** Answers set by a test for the next request to a route, before the route itself. */
   let overrides = [];
-  const state = { rejectLogin: false };
+  // `withoutCodeRoute`: an API from before spaces (v1.0.0), which has no route by code.
+  const state = { rejectLogin: false, withoutCodeRoute: false };
 
   const findTicket = (id) => {
     const found = data.tickets.find((t) => t.id === Number(id));
+    if (!found) throw new HttpError(404, 'El caso no existe');
+    return found;
+  };
+
+  /** The case of a code, by its number, as `TicketsService.getByCode`: 404 too for a text that is not a code. */
+  const findByCode = (code) => {
+    const number = parseTicketCode(code);
+    const found = number === null ? undefined : data.tickets.find((t) => t.number === number);
     if (!found) throw new HttpError(404, 'El caso no existe');
     return found;
   };
@@ -255,8 +303,8 @@ export async function startFakeApi() {
     // The API's 401 for a token it no longer accepts (api/src/common/auth.ts).
     if (!auth || !tokens.has(auth[1])) throw new HttpError(401, 'La sesión terminó o no es válida. Vuelve a ingresar.');
 
-    const segments = path.split('/');
-    switch (`${method} ${segments[0]}${segments.length > 1 ? '/:id' : ''}${segments.slice(2).map((s) => `/${s}`).join('')}`) {
+    const { route: shape, params } = routeOf(path);
+    switch (`${method} ${shape}`) {
       case 'GET companies':
         return [200, [...data.companies].sort(byActiveThenName)];
       case 'POST companies':
@@ -289,14 +337,18 @@ export async function startFakeApi() {
         const items = data.tickets.filter((t) => (query.archived === 'all' ? true : query.archived === 'only' ? t.archivedAt : !t.archivedAt));
         return [200, { items: items.map(listItem), total: items.length, page: 1, pageSize: Number(query.pageSize) || 50 }];
       }
+      case 'GET tickets/by-code/:code':
+        if (state.withoutCodeRoute) throw new HttpError(404, NO_ROUTE_MESSAGE);
+        return [200, findByCode(params.code)];
       case 'GET tickets/:id':
-        return [200, findTicket(segments[1])];
+        return [200, findTicket(params.id)];
       case 'POST tickets': {
         if (!data.companies.some((c) => c.id === body.companyId)) throw new HttpError(400, 'La empresa no existe');
         const note = body.note?.trim();
         const created = ticket(data, {
           ...body,
           id: data.nextId++,
+          number: data.nextNumber++,
           assigneeIds: [...new Set(body.assigneeIds ?? [])],
           supportTypeIds: [...new Set(body.supportTypeIds ?? [])],
           notes: note ? [{ id: 100, text: note, authorName: 'Asistente', createdAt: new Date().toISOString() }] : [],
@@ -305,14 +357,14 @@ export async function startFakeApi() {
         return [201, created];
       }
       case 'PATCH tickets/:id':
-        return [200, replace(applyInput(findTicket(segments[1]), body ?? {}))];
+        return [200, replace(applyInput(findTicket(params.id), body ?? {}))];
       case 'POST tickets/:id/notes': {
-        const current = findTicket(segments[1]);
+        const current = findTicket(params.id);
         const note = { id: 200 + current.notes.length, text: body.text, authorName: 'Asistente', createdAt: new Date().toISOString() };
         return [201, replace(ticket(data, { ...fieldsOf(current), notes: [note, ...current.notes] }))];
       }
       case 'POST tickets/:id/attachments': {
-        const current = findTicket(segments[1]);
+        const current = findTicket(params.id);
         if (!body?.files?.length) throw new HttpError(400, 'No se recibió ningún archivo');
         const added = body.files.map((file, index) => ({ id: 300 + index, filename: file.name, mime: file.type, size: file.size, createdAt: new Date().toISOString() }));
         body.files.forEach((file, index) => data.files.set(300 + index, { mime: file.type, bytes: Buffer.from(file.text, 'utf8') }));
@@ -320,13 +372,13 @@ export async function startFakeApi() {
       }
       case 'GET attachments/:id': {
         // The file itself, with the type it was stored with (AttachmentsController.download).
-        const file = data.files.get(Number(segments[1]));
+        const file = data.files.get(Number(params.id));
         if (!file) throw new HttpError(404, 'El adjunto no existe');
         return [200, file.bytes, file.mime];
       }
       default:
         // The API's 404 for a method and path without a route (api/src/common/route-errors.filter.ts).
-        throw new HttpError(404, 'La ruta no existe.');
+        throw new HttpError(404, NO_ROUTE_MESSAGE);
     }
   }
 
@@ -340,7 +392,7 @@ export async function startFakeApi() {
     } catch {
       body = raw.toString('utf8');
     }
-    const record = { method: req.method, path, query: Object.fromEntries(url.searchParams), body, authorization: req.headers.authorization ?? null };
+    const record = { method: req.method, path, query: Object.fromEntries(url.searchParams), body, authorization: req.headers.authorization ?? null, client: req.headers['x-soporte-client'] ?? null };
     requests.push(record);
 
     let status;
@@ -386,6 +438,7 @@ export async function startFakeApi() {
       requests.length = 0;
       overrides = [];
       state.rejectLogin = false;
+      state.withoutCodeRoute = false;
     },
     /** Adds to case `ticketId` an attachment with this content, as if someone had uploaded it from the web. */
     addAttachment(ticketId, filename, mime, bytes) {

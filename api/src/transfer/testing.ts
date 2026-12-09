@@ -11,7 +11,8 @@ export const active = { archivedAt: null };
 
 /**
  * A TransferService over a fake database: an object with only the Prisma calls the test expects.
- * The filters go through the real `buildWhere`, with both reminders off.
+ * The filters go through the real `spaceWhere`, with both reminders off: the test sets the space
+ * (`setCurrentSpaceId(TEST_SPACE)`).
  */
 export function serviceOn(db: object): TransferService {
   const settings: Pick<SettingsService, 'reminderRules'> = {

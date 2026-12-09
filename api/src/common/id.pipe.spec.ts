@@ -58,6 +58,9 @@ describe('routes that take the id of a record from the URL', () => {
     const pipes = controllers.map(paramPipes);
 
     expect(Object.assign({}, ...pipes)).toEqual({
+      // A code of a case ("SOP-00012"), not an id: the service reads it with parseTicketCode, and a
+      // text that is not a code answers the 404 "El caso no existe" without reaching the database.
+      'TicketsController.getByCode(code)': [],
       'TicketsController.get(id)': [IdPipe],
       'TicketsController.update(id)': [IdPipe],
       'TicketsController.remove(id)': [IdPipe],

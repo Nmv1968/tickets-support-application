@@ -37,10 +37,11 @@ export const COMPANIES = {
    * was, the cases of a renamed company would only be found by the old name. One statement for all
    * of its cases, however many: the key of each one is worked out here, with the `ticketSearchKey`
    * of every other write of a case, and the database gets the list. A case moved to another company
-   * meanwhile is left alone. `updatedAt` as Prisma writes it: the moment in UTC.
+   * meanwhile is left alone. `updatedAt` as Prisma writes it: the moment in UTC. Only the cases of
+   * the space of the company: the statement names it, as SQL written by hand always does.
    */
-  renameWrites: async (db, id, name) => {
-    const cases = await db.ticket.findMany({ where: { companyId: id }, select: { id: true, description: true } });
+  renameWrites: async (db, { id, spaceId }, name) => {
+    const cases = await db.ticket.findMany({ where: { spaceId, companyId: id }, select: { id: true, description: true } });
     if (!cases.length) return [];
     const ids = cases.map((ticket) => ticket.id);
     const keys = cases.map((ticket) => ticketSearchKey(name, ticket.description));
@@ -48,7 +49,7 @@ export const COMPANIES = {
       db.$executeRaw`
         UPDATE "Ticket" SET "searchText" = renamed."searchText", "updatedAt" = now() AT TIME ZONE 'UTC'
         FROM unnest(${ids}::integer[], ${keys}::text[]) AS renamed("id", "searchText")
-        WHERE "Ticket"."id" = renamed."id" AND "Ticket"."companyId" = ${id}`,
+        WHERE "Ticket"."id" = renamed."id" AND "Ticket"."spaceId" = ${spaceId} AND "Ticket"."companyId" = ${id}`,
     ];
   },
   messages: {

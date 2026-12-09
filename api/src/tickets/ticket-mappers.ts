@@ -56,8 +56,11 @@ export function promiseState(t: { status: TicketStatus; promisedDate: Date | nul
 function baseDto(t: StoredTicket, rules: ReminderRules) {
   const { staleBefore } = rules;
   return {
+    /** What the routes go by. People never see it: they know the case by its code. */
     id: t.id,
-    code: ticketCode(t.id),
+    /** The number of the case in its space, the one its code is made of. The same as the id while the space numbers by id. */
+    number: t.number,
+    code: ticketCode(t.number),
     date: formatDateOnly(t.date),
     time: t.time,
     companyId: t.companyId,
