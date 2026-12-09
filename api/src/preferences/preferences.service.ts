@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
+import { currentSpaceId } from '../spaces/current-space';
 
 /** Longest value a preference can hold, counted on its JSON text. */
 export const PREFERENCE_VALUE_MAX = 10_000;
@@ -17,9 +18,9 @@ const HALF_PAIR = /\p{Cs}/u;
 
 /**
  * Small settings of the web that each person chooses for themselves, such as the columns of the
- * case list. Always those of one user: what applies to everyone lives in `settings`. The value is
- * a JSON column (PostgreSQL `json`) and comes back as it was sent: the keys of an object in their
- * order, every number with all its digits.
+ * case list. Always those of one user, in one space: what applies to everyone lives in `settings`.
+ * The value is a JSON column (PostgreSQL `json`) and comes back as it was sent: the keys of an
+ * object in their order, every number with all its digits.
  */
 @Injectable()
 export class PreferencesService {
@@ -34,8 +35,9 @@ export class PreferencesService {
    * screen then starts from its default, as for a preference never saved, until it saves again.
    */
   async get(userId: number, key: string): Promise<unknown> {
+    const spaceId = currentSpaceId();
     try {
-      const row = await this.prisma.userPreference.findUnique({ where: { userId_key: { userId, key } } });
+      const row = await this.prisma.userPreference.findUnique({ where: { userId_spaceId_key: { userId, spaceId, key } } });
       return row ? row.value : null;
     } catch (error) {
       if (!(error instanceof Prisma.PrismaClientUnknownRequestError)) throw error;
@@ -48,9 +50,11 @@ export class PreferencesService {
    * `value` is any JSON value: the screen that saves the preference decides its shape. It is
    * stored as its JSON text, in one statement that adds the row or replaces its value: Prisma's
    * own write of a JSON column would round a number to 16 digits (0.1 + 0.2 stored as 0.3).
-   * Prisma's read keeps every digit, and `get` uses it.
+   * Prisma's read keeps every digit, and `get` uses it. The statement names the space of the
+   * request, as SQL written by hand always does.
    */
   async save(userId: number, key: string, sent: unknown): Promise<void> {
+    const spaceId = currentSpaceId();
     if (sent === undefined) throw new BadRequestException('Falta el valor de la preferencia');
     const text = JSON.stringify(sent);
     if (text.length > PREFERENCE_VALUE_MAX) throw new BadRequestException('La preferencia es demasiado grande');
@@ -58,9 +62,9 @@ export class PreferencesService {
     if (refusal) throw new BadRequestException(refusal);
     // `updatedAt` as Prisma writes it: the moment in UTC.
     await this.prisma.$executeRaw`
-      INSERT INTO "UserPreference" ("userId", "key", "value", "updatedAt")
-      VALUES (${userId}, ${key}, ${text}::json, now() AT TIME ZONE 'UTC')
-      ON CONFLICT ("userId", "key") DO UPDATE SET "value" = EXCLUDED."value", "updatedAt" = EXCLUDED."updatedAt"`;
+      INSERT INTO "UserPreference" ("userId", "spaceId", "key", "value", "updatedAt")
+      VALUES (${userId}, ${spaceId}, ${key}, ${text}::json, now() AT TIME ZONE 'UTC')
+      ON CONFLICT ("userId", "spaceId", "key") DO UPDATE SET "value" = EXCLUDED."value", "updatedAt" = EXCLUDED."updatedAt"`;
   }
 }
 

@@ -1,9 +1,9 @@
 import { Logger } from '@nestjs/common';
 import { compareSync, hashSync } from 'bcryptjs';
-import { searchKey } from './common/labels';
 import { EventsService } from './events/events.service';
 import type { PrismaService } from './prisma.service';
 import { SeedService } from './seed.service';
+import type { SpaceProvisioner } from './spaces/space-provisioner';
 import { WORKING_ADMIN } from './users/admins';
 
 interface Row {
@@ -26,9 +26,21 @@ function written(row: Row, data: Record<string, unknown>): Row {
   return next as unknown as Row;
 }
 
+/** What the seed asks of the spaces, recorded: the spaces themselves have tests of their own (space-provisioner.spec.ts). */
+function fakeSpaces() {
+  return { provisionAll: jest.fn().mockResolvedValue(undefined), provision: jest.fn().mockResolvedValue(undefined) };
+}
+
+/** The default space of the installation, as the seed reads it: space 3, which is not the first one. */
+const defaultSpace = (id: number | null = 3) => ({
+  instanceSetting: { findUnique: () => Promise.resolve(id === null ? null : { value: id }) },
+  space: { findFirst: ({ where }: { where: { id: number } }) => Promise.resolve(where.id === id ? { id } : null) },
+});
+
 /**
- * The users table in memory, with what the seed asks of it. `count` only knows the question the
- * seed asks (an administrator who can log in), and says so if it is asked another one.
+ * The users table in memory, with what the seed asks of it. `count` only knows the questions the
+ * seed asks (how many users there are, and how many administrators who can log in), and says so
+ * if it is asked another one.
  */
 function fakeDb(rows: Row[]) {
   let lastId = 0;
@@ -36,8 +48,9 @@ function fakeDb(rows: Row[]) {
   const users = new Map<string, Row>(rows.map((values) => [values.username, row(values)]));
   const calls: string[] = [];
   const user = {
-    count: jest.fn(({ where }: { where: unknown }) => {
-      expect(where).toEqual(WORKING_ADMIN);
+    count: jest.fn((args?: { where: unknown }) => {
+      if (args === undefined) return Promise.resolve(users.size);
+      expect(args.where).toEqual(WORKING_ADMIN);
       calls.push('count');
       return Promise.resolve([...users.values()].filter((stored) => stored.role === 'ADMIN' && stored.active && stored.passwordHash).length);
     }),
@@ -54,8 +67,7 @@ function fakeDb(rows: Row[]) {
       return Promise.resolve({ ...users.get(where.username) });
     }),
   };
-  // The other catalogs already have their rows: these tests are about the users.
-  const db = { user, slaPolicy: { count: () => Promise.resolve(4) }, systemModule: { count: () => Promise.resolve(1) } };
+  const db = { user, ...defaultSpace() };
   // Each user whose open streams of events were told to end, with the version of the sessions
   // stored at that moment: the one the write left.
   const events = new EventsService();
@@ -64,7 +76,8 @@ function fakeDb(rows: Row[]) {
     const stored = [...users.values()].find((candidate) => candidate.id === id);
     ended.push(`${stored?.username} ${stored?.tokenVersion}`);
   });
-  return { users, calls, ended, seed: new SeedService(db as unknown as PrismaService, events) };
+  const spaces = fakeSpaces();
+  return { users, calls, ended, spaces, seed: new SeedService(db as unknown as PrismaService, events, spaces as unknown as SpaceProvisioner) };
 }
 
 describe('SeedService and the roles', () => {
@@ -237,29 +250,100 @@ describe('SeedService and the roles', () => {
   });
 });
 
-describe('SeedService and the modules', () => {
+// What a space needs besides its data: the hours of the SLA, in every space on every start, and the
+// initial modules, in the default space of a new installation only (docs/multi-tenant.md 6.1).
+describe('SeedService and the spaces', () => {
   const saved = { ...process.env };
+  beforeEach(() => {
+    process.env.ADMIN_USERNAME = 'admin';
+    process.env.ADMIN_PASSWORD = 'clave-admin';
+    delete process.env.MCP_PASSWORD;
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+  });
   afterEach(() => {
     process.env = { ...saved };
+    jest.restoreAllMocks();
   });
 
-  // The unique index of the modules compares the keys of their names: one the seed left out
-  // would make the first start fail.
-  it('fills an empty catalog of modules with the main ones, each with the key of its name', async () => {
-    delete process.env.MCP_PASSWORD;
-    const createMany = jest.fn().mockResolvedValue({ count: 0 });
+  it('completes the SLA of every space on every start, after the users', async () => {
+    const { spaces, calls, seed } = fakeDb([{ username: 'admin', passwordHash: 'x', role: 'ADMIN' }]);
+
+    await seed.onApplicationBootstrap();
+    await seed.onApplicationBootstrap();
+
+    expect(spaces.provisionAll).toHaveBeenCalledTimes(2);
+    expect(calls).toEqual(['count', 'count']);
+  });
+
+  // A new installation is one without users when the API starts: its first start. The modules go to
+  // the default space, whatever its id.
+  it('gives the default space of a new installation the initial modules', async () => {
+    const { spaces, users, seed } = fakeDb([]);
+
+    await seed.onApplicationBootstrap();
+
+    expect(users.has('admin')).toBe(true);
+    expect(spaces.provision.mock.calls).toEqual([[3, { modules: true }]]);
+  });
+
+  // Once a user is made, no later start is a new installation: a first start cut short after that
+  // must have given the modules already.
+  it('gives the modules before it makes any user, so that a first start cut short afterwards keeps them', async () => {
+    const { spaces, users, calls, seed } = fakeDb([]);
+    spaces.provision.mockImplementation(() => {
+      calls.push('modules');
+      return Promise.resolve();
+    });
+    spaces.provisionAll.mockRejectedValueOnce(new Error('the database went away'));
+
+    await expect(seed.onApplicationBootstrap()).rejects.toThrow('the database went away');
+    expect(calls).toEqual(['modules', 'count', 'upsert admin']);
+
+    // The next start finds a user: it gives no modules again, and the space has them.
+    await seed.onApplicationBootstrap();
+    expect(users.has('admin')).toBe(true);
+    expect(spaces.provision.mock.calls).toEqual([[3, { modules: true }]]);
+  });
+
+  // Cut short before any user, the next start is still a new installation: it gives the modules again.
+  it('gives the modules on the next start when the first one failed before making any user', async () => {
+    const { spaces, users, seed } = fakeDb([]);
+    spaces.provision.mockRejectedValueOnce(new Error('the database went away'));
+
+    await expect(seed.onApplicationBootstrap()).rejects.toThrow('the database went away');
+    expect(users.size).toBe(0);
+
+    await seed.onApplicationBootstrap();
+    expect(users.has('admin')).toBe(true);
+    expect(spaces.provision.mock.calls).toEqual([
+      [3, { modules: true }],
+      [3, { modules: true }],
+    ]);
+  });
+
+  // An installation that is updated already has its modules, or chose to have none: they stay as they are.
+  it('gives no modules to any space of an installation that already has users', async () => {
+    const { spaces, seed } = fakeDb([{ username: 'jefa', passwordHash: 'x', role: 'ADMIN', active: false }]);
+
+    await seed.onApplicationBootstrap();
+
+    expect(spaces.provisionAll).toHaveBeenCalledTimes(1);
+    expect(spaces.provision).not.toHaveBeenCalled();
+  });
+
+  it('only warns when a new installation has no default space', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const events = new EventsService();
+    const spaces = fakeSpaces();
     const db = {
-      user: { count: () => Promise.resolve(1) },
-      slaPolicy: { count: () => Promise.resolve(4) },
-      systemModule: { count: () => Promise.resolve(0), createMany },
+      ...defaultSpace(null),
+      user: { count: () => Promise.resolve(0), findUnique: () => Promise.resolve(null), upsert: () => Promise.resolve({ id: 1 }) },
     };
 
-    await new SeedService(db as unknown as PrismaService, new EventsService()).onApplicationBootstrap();
+    await new SeedService(db as unknown as PrismaService, events, spaces as unknown as SpaceProvisioner).onApplicationBootstrap();
 
-    const [[{ data }]] = createMany.mock.calls as [[{ data: { name: string; nameKey: string; parentId?: number }[] }]];
-    expect(data.length).toBeGreaterThan(10);
-    expect(data.find((module) => module.name === 'Órdenes de trabajo')).toEqual({ name: 'Órdenes de trabajo', nameKey: 'ordenes de trabajo' });
-    expect(data.every((module) => module.nameKey === searchKey(module.name) && module.parentId === undefined)).toBe(true);
-    expect(new Set(data.map((module) => module.nameKey)).size).toBe(data.length);
+    expect(spaces.provisionAll).toHaveBeenCalledTimes(1);
+    expect(spaces.provision).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith('No hay espacio por defecto: la instalación nueva arranca sin los módulos iniciales.');
   });
 });

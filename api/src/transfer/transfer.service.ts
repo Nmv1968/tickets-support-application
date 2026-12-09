@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import type { AuthUser } from '../common/auth';
 import { PrismaService } from '../prisma.service';
 import { SettingsService } from '../settings/settings.service';
-import { buildWhere } from '../tickets/ticket-filters';
+import { spaceWhere } from '../tickets/ticket-filters';
 import type { TicketFilters } from '../tickets/ticket-filters';
 import { templateFile } from './import-template';
 import { pdfExport } from './pdf-export';
@@ -43,6 +43,6 @@ export class TransferService {
 
   /** The query of the cases the filters choose, as the list runs it. */
   private async where(filters: TicketFilters): Promise<Prisma.TicketWhereInput> {
-    return buildWhere(filters, await this.settings.reminderRules());
+    return spaceWhere(filters, await this.settings.reminderRules());
   }
 }

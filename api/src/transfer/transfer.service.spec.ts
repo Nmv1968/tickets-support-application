@@ -1,11 +1,15 @@
 import ExcelJS from 'exceljs';
-import { ADMIN_USER } from '../common/testing';
+import { ADMIN_USER, TEST_SPACE } from '../common/testing';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { PDF_EXPORT_LIMIT } from './pdf-export';
 import { exportRow, serviceOn } from './testing';
 
 describe('export', () => {
   afterEach(() => jest.restoreAllMocks());
+  // The exports ask for the cases of the space of the request.
+  beforeEach(() => setCurrentSpaceId(TEST_SPACE));
+  afterEach(() => setCurrentSpaceId(undefined));
 
   // The count has just checked the selection against the limit. A `take` on top of it would cut
   // the file, without notice, when a case is registered between the count and the read.

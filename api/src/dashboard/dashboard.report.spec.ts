@@ -15,7 +15,7 @@ const FAILURE = { supportType: { name: 'Falla del sistema', color: '#e5484d' } }
 
 /** A case as the report loads it: pending, of ACME, with nothing else set. */
 const ticket = (changes: Partial<ReportRow> = {}): ReportRow => ({
-  id: 7,
+  number: 7,
   date: day('2026-11-02'),
   time: null,
   description: 'No abre la factura',
@@ -202,7 +202,7 @@ describe('report spreadsheet', () => {
 
   const sample = [
     ticket({
-      id: 1,
+      number: 1,
       time: '14:35',
       status: 'RESOLVED',
       priority: 'HIGH',
@@ -218,8 +218,8 @@ describe('report spreadsheet', () => {
       supportTypes: [FAILURE, TRAINING],
       createdBy: { name: 'José Pérez' },
     }),
-    ticket({ id: 2, date: day('2026-10-20'), company: { name: 'Corporación Ñandú' }, priority: 'CRITICAL', dueAt: hoursAfter(now, -5), supportTypes: [TRAINING] }),
-    ticket({ id: 3, date: day('2026-10-21'), status: 'UNRESOLVED', description: 'Pide un reporte' }),
+    ticket({ number: 2, date: day('2026-10-20'), company: { name: 'Corporación Ñandú' }, priority: 'CRITICAL', dueAt: hoursAfter(now, -5), supportTypes: [TRAINING] }),
+    ticket({ number: 3, date: day('2026-10-21'), status: 'UNRESOLVED', description: 'Pide un reporte' }),
   ];
 
   it('has the summary, one sheet per breakdown, and the cases last', async () => {

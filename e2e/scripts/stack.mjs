@@ -12,7 +12,8 @@
 //                                         the folder of the attachments, as backup/backup.sh leaves them) and is
 //                                         updated by the API of this checkout, as an installation is updated
 //   node scripts/stack.mjs psql [args]    psql in its database; `-f <file>` reads a file of this machine
-//   node scripts/stack.mjs backup-check   runs the backup service of the stack once and checks what it left
+//   node scripts/stack.mjs backup-check   runs the backup service of the stack once, over copies left as v1 left them,
+//                                         checks what it left, and that as it starts it waits for the API
 //   node scripts/stack.mjs entrypoint-check
 //                                         starts containers of its api image with other variables (a command of
 //                                         its own, the migrations of the README with either URL, no URL, a pool
@@ -828,18 +829,59 @@ async function upgrade(argv) {
   if (wrong.length || Object.keys(inVolume).length !== Object.keys(files).length) fail(`Los adjuntos del volumen no son los de ${shownPath(uploads)}: ${wrong.join(', ') || 'hay archivos de más'}. ${left}`);
 
   // 5. The API of this checkout on the restored database: `prisma migrate deploy`, then the API.
+  // Compose starts the web once the api is healthy, and gives up when its healthcheck says it never
+  // will be: the update has to fit in what that healthcheck allows (docs/multi-tenant.md, 6.4).
   log('Levantando api y web: el API aplica sus migraciones pendientes al arrancar…');
   const started = Date.now();
   const result = compose(['up', '-d', 'api', 'web'], values);
   if (result.status !== 0 || !(await waitForApi(port))) {
     compose(['logs', '--tail', '80', 'api', 'web'], values);
-    fail(`El API no arrancó sobre la base restaurada. ${left}`);
+    const budget = healthBudget(values);
+    const over = budget?.status === 'unhealthy' && (Date.now() - started) / 1000 >= budget.seconds;
+    fail(
+      `El API no arrancó sobre la base restaurada. ${
+        over
+          ? `Se pasó del presupuesto del healthcheck del api (${budget.text}, unos ${budget.seconds} s) sin quedar healthy: si en los registros la migración seguía corriendo, la actualización no cabe en él (docs/multi-tenant.md, 6.4). `
+          : ''
+      }${left}`,
+    );
   }
   const applied = JSON.parse(psqlQuery(values, `SELECT coalesce(json_agg(migration_name ORDER BY migration_name), '[]') FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;`));
   const seconds = Math.round((Date.now() - started) / 1000);
-  // docker-compose.yml: start_period 120 s, then 6 failures 5 s apart before the api counts as unhealthy.
-  log(`Actualización lista en ${seconds} s (el healthcheck del api espera hasta unos 150 s). Migraciones nuevas: ${applied.length - invariants.migrations.length}; aplicadas en total: ${applied.length}.`);
+  const budget = healthBudget(values);
+  const allowed = budget ? `de unos ${budget.seconds} s que da el healthcheck del api (${budget.text})` : 'sin poder leer el healthcheck del api';
+  log(`Actualización lista en ${seconds} s, ${allowed}. Migraciones nuevas: ${applied.length - invariants.migrations.length}; aplicadas en total: ${applied.length}.`);
+  if (budget && seconds > budget.seconds * HEALTH_MARGIN) {
+    log(
+      `AVISO: la actualización usó más del ${Math.round(HEALTH_MARGIN * 100)} % del presupuesto del healthcheck del api: con algo más de datos no cabría. ` +
+        'Hay que subir start_period en docker-compose.yml (docs/multi-tenant.md, 6.4).',
+    );
+  }
   await checkApiRole(values);
+}
+
+/** The share of the budget of the healthcheck of the api over which `upgrade` warns that an update is close to not fitting. */
+const HEALTH_MARGIN = 2 / 3;
+
+/**
+ * What the healthcheck of the api service of the stack allows its start before Compose takes it as
+ * unhealthy (docker-compose.yml): its start_period, then `retries` failures `interval` apart. Read
+ * from the container, with its health now; null when it cannot be read.
+ */
+function healthBudget(values) {
+  const id = compose(['ps', '-a', '-q', 'api'], values, { capture: true }).stdout.trim();
+  if (!id) return null;
+  // One JSON a line: JSON writes no line break of its own (the output of the checks in Health.Log included).
+  const inspected = spawnSync('docker', ['inspect', '--format', '{{json .Config.Healthcheck}}\n{{json .State.Health}}', id], { encoding: 'utf8' });
+  if (inspected.status !== 0) return null;
+  try {
+    const [config, health] = inspected.stdout.trim().split(/\r?\n/).map((part) => JSON.parse(part));
+    const [start, interval] = [config?.StartPeriod, config?.Interval].map((nanoseconds) => nanoseconds / 1e9);
+    if (!Number.isFinite(start) || !Number.isFinite(interval) || !Number.isInteger(config.Retries)) return null;
+    return { seconds: start + interval * config.Retries, text: `start_period de ${start} s más ${config.Retries}×${interval} s`, status: health?.Status ?? null };
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -871,32 +913,57 @@ function psql(argv) {
   process.exit(compose(execArgs, values, { input }).status ?? 1);
 }
 
-/** The files a backup left, and their sha256, read on this machine. */
+/** The files under a folder a backup left, by path from it with "/" (`1/<name>`), and their sha256, read on this machine. */
 function folderHashes(folder) {
   if (!existsSync(folder)) return {};
   return Object.fromEntries(
-    readdirSync(folder, { withFileTypes: true })
+    readdirSync(folder, { withFileTypes: true, recursive: true })
       .filter((entry) => entry.isFile())
-      .map((entry) => [entry.name, sha256(readFileSync(join(folder, entry.name)))]),
+      .map((entry) => join(entry.parentPath, entry.name))
+      .map((path) => [relative(folder, path).split('\\').join('/'), sha256(readFileSync(path))]),
   );
 }
 
+/** Shell, in a container: the sha256 of each file under the folder %s, its subfolders but .incoming included, as `sha256sum` prints them (`./1/<name>`). */
+const SHA256_OF_TREE = 'cd %s && find . -path ./.incoming -prune -o -type f -exec sha256sum {} +';
+
+/** Shell, in a container: the inode, the number of links and the path of each file under /backups/adjuntos (`./1/<name>`). */
+const LINKS_OF_BACKUP = 'cd /backups/adjuntos && find . -type f -exec stat -c "%i %h %n" {} +';
+
 /**
- * The backup service of docker-compose.yml, run once (`backup.sh once`) on this stack: the folder
- * it writes to is e2e/.backup-check-<project> (docker-compose.e2e.yml), never the BACKUP_DIR of an
- * installation. Then checks what it left, as someone who needs it would:
+ * The space whose folder of the backups (adjuntos/<id>/) gets the copies of v1 as links
+ * (backup/backup.sh, link_v1_copies): the one the update makes (docs/multi-tenant.md 3.8 and 6.3).
+ */
+const V1_SPACE = '1';
+
+/**
+ * The backup service of docker-compose.yml on this stack: the folder it writes to is
+ * e2e/.backup-check-<project> (docker-compose.e2e.yml), never the BACKUP_DIR of an installation.
+ *
+ * Before it runs, the folder gets at its root what the backups of v1 left in adjuntos/: a copy of
+ * each attachment of space 1 of the volume but one, as on the day of an update (the API moved the
+ * files of v1 into the folder of space 1 as it started). Then `backup.sh once`, and the check of
+ * what it left, as someone who needs it would:
  *   - one dump, soporte-YYYY-MM-DD.dump, that pg_restore --list reads, with the data of the tables
  *     and without grants;
- *   - in adjuntos/, every file of the uploads volume with the same bytes;
- * and removes the folder.
+ *   - in adjuntos/<space>/, every file of the folder of that space in the volume, with the same
+ *     bytes, and at the root of adjuntos/ the files still at the root of the volume (never .incoming);
+ *   - each copy of v1 kept at the root, and under its name in adjuntos/1/ as a link of the same file:
+ *     nothing copied twice (docs/multi-tenant.md 6.3); the attachment left out, copied from the volume;
+ *   - no copy cut short (.tmp, .adjunto-en-copia).
+ * Last, the service as it starts (`backup.sh` without `once`): its first backup waits until the API
+ * of the stack answers at the address of docker-compose.yml, and an API that does not answer holds
+ * it back. Then removes the folder.
  */
 function backupCheck() {
   const values = existingStack();
   // Every run below gets a closed standard input: on a stack made before the e2e labels, Compose
   // asks whether to recreate its volumes, and a closed input answers no, as in up().
+  const inBackup = (args, env = {}) =>
+    compose(['run', '--rm', '--no-deps', '-T', ...Object.entries(env).flatMap(([key, value]) => ['-e', `${key}=${value}`]), 'backup', ...args], values, { capture: true, input: '' });
   // The container writes as root: on Linux, what it makes in a folder it creates cannot be removed
   // here. Made here first, the folders are of this user, and the container empties them at the end.
-  const clean = () => compose(['run', '--rm', '--no-deps', '-T', 'backup', 'sh', '-c', 'find /backups -mindepth 1 -delete'], values, { capture: true, input: '' });
+  const clean = () => inBackup(['sh', '-c', 'find /backups -mindepth 1 -delete']);
   if (existsSync(BACKUP_CHECK_DIR)) {
     clean();
     rmSync(BACKUP_CHECK_DIR, { recursive: true, force: true });
@@ -905,8 +972,15 @@ function backupCheck() {
   try {
     // Its image first, with the profile that holds the service: what the build prints goes to the terminal.
     if (compose(['--profile', 'never', 'build', 'backup'], values).status !== 0) fail('No se pudo construir la imagen del servicio backup.');
-    log(`Un respaldo con el servicio backup del proyecto "${project}", en ${shownPath(BACKUP_CHECK_DIR)}…`);
-    const run = compose(['run', '--rm', '--no-deps', '-T', 'backup', 'backup.sh', 'once'], values, { capture: true, input: '' });
+
+    // The copies of v1: every file of the folder of space 1 of the volume but the first, at the root of adjuntos/.
+    const seed = `set -e; first=1; for file in /data/uploads/${V1_SPACE}/*; do [ -f "$file" ] || continue; if [ $first = 1 ]; then first=0; continue; fi; cp "$file" /backups/adjuntos/; done`;
+    const seeded = inBackup(['sh', '-c', seed]);
+    if (seeded.status !== 0) fail(`No se pudieron dejar las copias de la v1 en la carpeta del respaldo:\n${seeded.stderr.trim()}`);
+    const v1Copies = Object.keys(folderHashes(join(BACKUP_CHECK_DIR, 'adjuntos')));
+
+    log(`Un respaldo con el servicio backup del proyecto "${project}", en ${shownPath(BACKUP_CHECK_DIR)}, con ${v1Copies.length} copia(s) de la v1 en adjuntos/…`);
+    const run = inBackup(['backup.sh', 'once']);
     if (run.stdout.trim()) log(`backup.sh: ${run.stdout.trim()}`);
     if (run.status !== 0) fail(`backup.sh once falló:\n${run.stderr.trim()}`);
 
@@ -914,9 +988,10 @@ function backupCheck() {
     const dumps = names.filter((name) => /^soporte-\d{4}-\d{2}-\d{2}\.dump$/.test(name));
     if (dumps.length !== 1) fail(`Se esperaba un dump soporte-AAAA-MM-DD.dump; la carpeta tiene: ${names.join(', ') || 'nada'}.`);
     if (names.some((name) => name.endsWith('.tmp'))) fail('Quedó un dump a medio escribir (.tmp).');
+    if (names.includes('.adjunto-en-copia')) fail('Quedó un adjunto a medio copiar (.adjunto-en-copia).');
     if (statSync(join(BACKUP_CHECK_DIR, dumps[0])).size === 0) fail(`${dumps[0]} está vacío.`);
 
-    const list = compose(['run', '--rm', '--no-deps', '-T', 'backup', 'pg_restore', '--list', `/backups/${dumps[0]}`], values, { capture: true, input: '' });
+    const list = inBackup(['pg_restore', '--list', `/backups/${dumps[0]}`]);
     if (list.status !== 0) fail(`pg_restore --list no lee ${dumps[0]}:\n${list.stderr.trim()}`);
     const tables = ['Ticket', 'Attachment', 'User', '_prisma_migrations'];
     const withoutData = tables.filter((table) => !new RegExp(`TABLE DATA public "?${table}"?(\\s|$)`, 'm').test(list.stdout));
@@ -926,13 +1001,59 @@ function backupCheck() {
     const grants = list.stdout.split('\n').filter((line) => /^\d+; \d+ \d+ (?:DEFAULT )?ACL /.test(line));
     if (grants.length) fail(`${dumps[0]} trae permisos (GRANT) que pg_restore intentaría aplicar: ${grants.length} entrada(s) ACL.`);
 
-    const listed = compose(['run', '--rm', '--no-deps', '-T', 'backup', 'sh', '-c', SHA256_OF_FILES.replace('%s', '/data/uploads')], values, { capture: true, input: '' });
+    // The volume, and on top of it the copies of v1 at the root. Each file at the root of adjuntos/
+    // (a copy of v1, or a file still at the root of the volume) also takes its name in adjuntos/1/.
+    const listed = inBackup(['sh', '-c', SHA256_OF_TREE.replace('%s', '/data/uploads')]);
     if (listed.status !== 0) fail(`No se pudo leer el volumen de adjuntos:\n${listed.stderr.trim()}`);
     const inVolume = sha256sumList(listed.stdout);
+    const expected = { ...inVolume };
+    for (const name of v1Copies) expected[name] = inVolume[`${V1_SPACE}/${name}`];
+    for (const name of Object.keys(expected).filter((path) => !path.includes('/'))) expected[`${V1_SPACE}/${name}`] = expected[name];
     const copied = folderHashes(join(BACKUP_CHECK_DIR, 'adjuntos'));
-    const differ = [...new Set([...Object.keys(inVolume), ...Object.keys(copied)])].filter((name) => inVolume[name] !== copied[name]);
+    const differ = [...new Set([...Object.keys(expected), ...Object.keys(copied)])].filter((name) => expected[name] !== copied[name]);
     if (differ.length) fail(`La copia de los adjuntos no es la del volumen: ${differ.join(', ')}.`);
-    log(`Respaldo correcto: ${dumps[0]} (${statSync(join(BACKUP_CHECK_DIR, dumps[0])).size} bytes) se lista con pg_restore, y ${Object.keys(copied).length} adjunto(s) copiados con sus mismos bytes.`);
+
+    // Without taking the disk twice: each copy of v1 and its name in adjuntos/1/ are one file.
+    const linked = inBackup(['sh', '-c', LINKS_OF_BACKUP]);
+    if (linked.status !== 0) fail(`No se pudieron leer los enlaces de la carpeta del respaldo:\n${linked.stderr.trim()}`);
+    const inodes = Object.fromEntries(
+      linked.stdout
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => {
+          const match = /^(\d+) (\d+) \.\/(.+)$/.exec(line);
+          if (!match) fail(`Una línea de stat que no se entiende: "${line}".`);
+          return [match[3], { inode: match[1], links: Number(match[2]) }];
+        }),
+    );
+    const twice = v1Copies.filter((name) => inodes[name]?.inode !== inodes[`${V1_SPACE}/${name}`]?.inode);
+    if (twice.length) fail(`Copias de la v1 duplicadas en adjuntos/${V1_SPACE}/ en lugar de enlazadas: ${twice.join(', ')}.`);
+    const notCopied = Object.keys(inVolume).filter((path) => path.startsWith(`${V1_SPACE}/`) && !v1Copies.includes(path.slice(V1_SPACE.length + 1)));
+    const linkedNew = notCopied.filter((path) => inodes[path]?.links !== 1);
+    if (linkedNew.length) fail(`Adjuntos que no tenían copia de la v1 aparecen enlazados a otro archivo: ${linkedNew.join(', ')}.`);
+    log(
+      `Respaldo correcto: ${dumps[0]} (${statSync(join(BACKUP_CHECK_DIR, dumps[0])).size} bytes) se lista con pg_restore, ` +
+        `${Object.keys(inVolume).length} adjunto(s) del volumen copiados con sus mismos bytes, y ${v1Copies.length} copia(s) de la v1 enlazadas en adjuntos/${V1_SPACE}/ sin duplicar disco.`,
+    );
+
+    // The service as it starts: its first backup waits for the API of the stack, at the address of
+    // docker-compose.yml. Stopped once it said what it did, or after `seconds`.
+    const started = (seconds, env = {}) =>
+      inBackup(
+        [
+          'sh',
+          '-c',
+          `backup.sh > /tmp/registro 2>&1 & i=0; until grep -q "Respaldo listo" /tmp/registro || [ $i -ge ${seconds} ]; do sleep 1; i=$((i + 1)); done; kill $!; cat /tmp/registro`,
+        ],
+        env,
+      );
+    const waited = started(120);
+    if (!waited.stdout.includes('Respaldo listo')) fail(`Al arrancar, el servicio backup no hizo su primer respaldo con el API respondiendo:\n${waited.stdout.trim()}`);
+    const held = started(8, { BACKUP_API_HEALTH_URL: 'http://api:3000/api/no-existe' });
+    if (held.stdout.includes('Respaldo listo') || !held.stdout.includes('Esperando a que el API responda')) {
+      fail(`Al arrancar, el servicio backup no esperó a un API que no responde:\n${held.stdout.trim()}`);
+    }
+    log('Al arrancar, el servicio backup espera a que el API responda antes de su primer respaldo, y respalda en cuanto responde.');
   } finally {
     clean();
     rmSync(BACKUP_CHECK_DIR, { recursive: true, force: true });

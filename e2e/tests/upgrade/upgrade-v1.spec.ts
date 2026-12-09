@@ -6,9 +6,9 @@ import { login, loginStatus } from '../../support/api';
 import type { Role } from '../../support/api';
 import { E2E_DIR } from '../../support/env';
 import { expect, test } from '../../support/fixtures';
-import { caseRow, openCase } from '../../support/ui';
-import { currentInvariants, fixtureAdmin, snapshotFixture, upgradeSnapshot, usersAfterStart } from '../../support/upgrade';
-import type { Fixture, Invariants, UpgradeSnapshot } from '../../support/upgrade';
+import { caseRow, openCase, search } from '../../support/ui';
+import { caseCode, currentInvariants, fixtureAdmin, snapshotFixture, upgradeSnapshot, usersAfterStart } from '../../support/upgrade';
+import type { Fixture, Invariants, UpgradeSnapshot, VariantEffect } from '../../support/upgrade';
 
 // The suite "upgrade": a backup of the v1, restored by `npm run stack:upgrade:v1` (scripts/stack.mjs
 // upgrade) and updated by the API of this checkout, as an installation is updated. Compares the
@@ -74,6 +74,26 @@ async function adminJson<T>(request: APIRequestContext, path: string): Promise<T
 const MS_PER_ATTACHMENT = 250;
 const MS_PER_MEGABYTE = 100;
 
+/** What the variant of the snapshot did to the backup, as fixture-v1.mjs measured it (variantEffects); nothing without a variant. */
+function variantEffect(fixture: Fixture, variant: string | null): VariantEffect {
+  if (!variant) return { added: {}, sequences: fixture.sequences };
+  const effect = fixture.variantEffects?.[variant];
+  if (!effect) throw new Error(`fixture.json no dice qué hace la variante "${variant}": se escribe de nuevo con "npm run fixture:v1 -- --variants".`);
+  return effect;
+}
+
+/**
+ * The codes of the cases a variant added: one after another from the next one the sequence of the
+ * backup gave, as inserts number them, so never the code of a deleted case.
+ */
+function addedCodes(fixture: Fixture, effect: VariantEffect): string[] {
+  if (!effect.newCases) return [];
+  const first = fixture.tickets.lastSequenceValue + 1;
+  const codes = Array.from({ length: effect.newCases.count }, (_, index) => caseCode(first + index));
+  expect([codes[0], codes.at(-1)]).toEqual([effect.newCases.first, effect.newCases.last]);
+  return codes;
+}
+
 /** The migrations of this checkout (api/prisma/migrations): the update must have applied every one. */
 function checkoutMigrations(): string[] {
   return readdirSync(join(E2E_DIR, '..', 'api', 'prisma', 'migrations'), { withFileTypes: true })
@@ -97,6 +117,8 @@ const ENV_ADMIN_AFTER: Record<string, { logsIn: false } | { logsIn: true; role: 
   'env-admin-agent': { logsIn: true, role: 'AGENT' },
   // No administrator could log in: the start-up makes it one again, active, with its own password.
   'no-active-admin': { logsIn: true, role: 'ADMIN' },
+  // Thousands of cases more and the users as they were: as without a variant.
+  'many-cases': { logsIn: true, role: 'ADMIN' },
 };
 
 test.describe('actualización de una instalación v1', () => {
@@ -105,19 +127,22 @@ test.describe('actualización de una instalación v1', () => {
     test.skip(!fixture, 'Copia de una instalación real: no hay fixture con qué compararla.');
     if (!fixture) return;
     const before = snapshot.invariants;
+    // The rows and the cases the variant added to the backup, if any; the rest is the fixture's as it is.
+    const effect = variantEffect(fixture, snapshot.variant);
 
     expect(snapshot.dump.sha256).toBe(fixture.dump.sha256);
     const { _prisma_migrations: migrationRows, ...counts } = fixture.counts;
-    expect(before.counts).toEqual(counts);
+    expect(Object.keys(effect.added).filter((table) => !(table in counts)), 'tablas a las que la variante agrega filas y que el fixture no cuenta').toEqual([]);
+    expect(before.counts).toEqual(Object.fromEntries(Object.entries(counts).map(([table, rows]) => [table, rows + (effect.added[table] ?? 0)])));
     expect(before.migrations).toEqual(fixture.migrations);
     expect(migrationRows).toBe(fixture.migrations.length);
-    expect(before.tickets).toEqual(fixture.tickets.codes);
+    expect(before.tickets).toEqual([...fixture.tickets.codes, ...addedCodes(fixture, effect)]);
     expect(before.archived).toEqual(fixture.tickets.archived);
     // The timer the fixture left running, which the fingerprint of each case then follows through the update.
     expect(before.cases.filter((item) => item.timerRunning).map((item) => item.code)).toEqual(fixture.tickets.runningTimer);
     for (const code of fixture.tickets.deletedCodes) expect(before.tickets).not.toContain(code);
-    expect(before.sequences).toEqual(fixture.sequences);
-    expect(before.sequences.Ticket_id_seq).toBe(fixture.tickets.lastSequenceValue);
+    expect(before.sequences).toEqual(effect.sequences);
+    expect(before.sequences.Ticket_id_seq).toBe(fixture.tickets.lastSequenceValue + (effect.newCases?.count ?? 0));
     expect(before.sla).toEqual(fixture.sla);
     expect(before.preferences).toEqual(fixture.preferences.map(({ username, key, value }) => ({ user: username, key, value })));
     expect(before.attachments).toEqual(
@@ -244,10 +269,22 @@ test.describe('actualización de una instalación v1', () => {
       await expect(page.getByRole('heading', { name: 'Casos de soporte' })).toBeVisible();
 
       // The list of every day: the cases that are not archived, by the code they had. Neither the
-      // archived nor the deleted ones.
+      // archived nor the deleted ones. Each one looked up by its code in the search box, as a person
+      // would: the list shows 50 cases a page, and with the variant many-cases thousands come first.
       const archived = new Set(fixture.tickets.archived);
-      for (const code of fixture.tickets.codes.filter((item) => !archived.has(item))) await expect(caseRow(page, code), code).toBeVisible();
-      for (const code of [...fixture.tickets.archived, ...fixture.tickets.deletedCodes]) await expect(caseRow(page, code), code).toHaveCount(0);
+      const listed = fixture.tickets.codes.filter((item) => !archived.has(item));
+      for (const code of listed) {
+        await search(page, code);
+        await expect(caseRow(page, code), code).toBeVisible();
+      }
+      for (const code of [...fixture.tickets.archived, ...fixture.tickets.deletedCodes]) {
+        // Each one after a code the list shows: the empty list it then waits for is the answer to its own search.
+        await search(page, listed[0]);
+        await expect(caseRow(page, listed[0])).toBeVisible();
+        await search(page, code);
+        await expect(page.getByText('Ningún caso coincide con los filtros.'), code).toBeVisible();
+        await expect(caseRow(page, code), code).toHaveCount(0);
+      }
 
       // A file that is not an image downloads as it is, with its name (UTF-8, ñ included).
       const text = fixture.attachments.find((attachment) => attachment.mime === 'text/plain');

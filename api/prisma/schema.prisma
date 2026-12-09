@@ -13,6 +13,18 @@ datasource db {
   directUrl = env("DIRECT_DATABASE_URL")
 }
 
+// Spaces (docs/multi-tenant.md, 2 and 3.7). Every model of a team's data has `spaceId`, the space it
+// belongs to: Assignee, TicketAssignee, Company, SupportType, TicketSupportType, SystemModule,
+// SlaPolicy, Ticket, TicketNote, Attachment, TicketHistory, Setting, UserPreference and
+// AiProviderConfig. `spaceId` defaults to 1, the space the migration 20261209120000_spaces makes,
+// until phase 1C takes it from the space of the request. What it says that this file cannot, and
+// `prisma migrate diff` does not compare, is checked by src/database/spaces.db-spec.ts:
+//  - no row changes space: a trigger of that migration refuses an UPDATE that changes `spaceId`;
+//  - a row points only at rows of its own space: each relation to a model of a space goes through
+//    the pair (id, spaceId), `spaceId` included in `fields`. Writes give the ids as scalars
+//    (`companyId`), never `connect`: with these relations `connect` copies the `spaceId` of the row
+//    it connects (docs/multi-tenant.md 3.2).
+
 enum TicketStatus {
   UNRESOLVED
   PENDING
@@ -31,6 +43,58 @@ enum Priority {
 enum Role {
   ADMIN
   AGENT
+}
+
+/// ACTIVE: its members work in it. SUSPENDED: kept, but nobody works in it (phase 3).
+enum SpaceStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+/// A space: one team's cases, catalogs and settings, apart from those of any other ("Espacio"). Users
+/// are global. An installation of v1 becomes space 1 when it updates, and has only that one.
+model Space {
+  id               Int         @id @default(autoincrement())
+  /// What names it in the URL from the second space on (`/o/<slug>/casos`).
+  slug             String      @unique
+  name             String
+  status           SpaceStatus @default(ACTIVE)
+  /// Last number given to a case of this space (docs/multi-tenant.md 3.9). Null: the space numbers
+  /// its cases by id (a new case takes the id the sequence of Ticket gives it as its number), which
+  /// only works while the installation has one space. Not null: the next case takes this plus one.
+  lastTicketNumber Int?
+  /// The version of the logo of the space (`Logo.version`, the first 16 hex of its sha256), filled in
+  /// by the API when it starts and with each new logo: the public route of the logo finds the space by
+  /// it (`/branding/logo?v=<hash>`).
+  logoHash         String?
+  createdAt        DateTime    @default(now())
+  suspendedAt      DateTime?
+  deletedAt        DateTime?
+
+  assignees          Assignee[]
+  ticketAssignees    TicketAssignee[]
+  companies          Company[]
+  supportTypes       SupportType[]
+  ticketSupportTypes TicketSupportType[]
+  modules            SystemModule[]
+  slaPolicies        SlaPolicy[]
+  tickets            Ticket[]
+  notes              TicketNote[]
+  attachments        Attachment[]
+  history            TicketHistory[]
+  settings           Setting[]
+  preferences        UserPreference[]
+  aiProviders        AiProviderConfig[]
+
+  @@index([logoHash])
+}
+
+/// Settings of the whole installation, not of a space, one row per key. `defaultSpaceId` (a number) is
+/// the space the API works in while there is one, the one the seed and the public routes use
+/// (src/spaces/default-space.ts).
+model InstanceSetting {
+  key   String @id
+  value Json
 }
 
 model User {
@@ -57,24 +121,32 @@ model User {
 /// the app: a name is all a responsible has. A case has zero or more (`TicketAssignee`).
 model Assignee {
   id        Int      @id @default(autoincrement())
+  spaceId   Int      @default(1)
+  space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   name      String
-  /// `searchKey(name)`. Unique: two responsibles cannot have names that differ only in case,
-  /// accents or spaces. No default on purpose, as `Company.sortKey`: written next to the name.
-  nameKey   String   @unique
+  /// `searchKey(name)`. Unique in its space: two responsibles cannot have names that differ only in
+  /// case, accents or spaces. No default on purpose, as `Company.sortKey`: written next to the name.
+  nameKey   String
   /// False keeps the cases they have and takes them out of the lists for new ones.
   active    Boolean  @default(true)
   createdAt DateTime @default(now())
 
   tickets TicketAssignee[]
+
+  @@unique([spaceId, nameKey])
+  /// What the relations to it point at: an id of this space (see the top of this file).
+  @@unique([id, spaceId])
 }
 
 /// One responsible of one case. A case has zero or more, as it has support types.
 model TicketAssignee {
   ticketId   Int
   assigneeId Int
-  ticket     Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  spaceId    Int      @default(1)
+  space      Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  ticket     Ticket   @relation(fields: [ticketId, spaceId], references: [id, spaceId], onDelete: Cascade)
   /// Restrict, as a support type: a responsible with cases is not deleted (see `NamedCatalogService.remove`).
-  assignee   Assignee @relation(fields: [assigneeId], references: [id], onDelete: Restrict)
+  assignee   Assignee @relation(fields: [assigneeId, spaceId], references: [id, spaceId], onDelete: Restrict)
 
   @@id([ticketId, assigneeId])
   @@index([assigneeId])
@@ -83,27 +155,35 @@ model TicketAssignee {
 /// Client companies that report cases. Managed from the UI.
 model Company {
   id        Int      @id @default(autoincrement())
+  spaceId   Int      @default(1)
+  space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   name      String
   /// `searchKey(name)`: what the list of cases orders by when it orders by company. The database
   /// orders text by code point ("Óptica" and "acme" after "Zapatería"); this, the way people
   /// read the names ('Ñ' as 'n', since the accent goes). No default on purpose: a company created
-  /// without it must not compile; a rename writes it next to the name. Unique: it is also what
-  /// tells two companies apart, so two names that differ only in case, accents or spaces cannot be.
-  sortKey   String   @unique
+  /// without it must not compile; a rename writes it next to the name. Unique in its space: it is
+  /// also what tells two companies apart, so two names that differ only in case, accents or spaces
+  /// cannot be.
+  sortKey   String
   /// False keeps its cases and takes it out of the lists for new ones.
   active    Boolean  @default(true)
   createdAt DateTime @default(now())
 
   tickets Ticket[]
+
+  @@unique([spaceId, sortKey])
+  @@unique([id, spaceId])
 }
 
 /// "Tipos de soporte": labels a case can carry (a failure of the system, the user did not know
 /// how...). Managed from the UI. A case has zero or more.
 model SupportType {
   id        Int      @id @default(autoincrement())
+  spaceId   Int      @default(1)
+  space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   name      String
-  /// `searchKey(name)`, unique: as `Assignee.nameKey`.
-  nameKey   String   @unique
+  /// `searchKey(name)`, unique in its space: as `Assignee.nameKey`.
+  nameKey   String
   /// "#rrggbb", lowercase.
   color     String   @db.VarChar(7)
   /// False keeps it on the cases that carry it and stops offering it for new ones.
@@ -111,14 +191,19 @@ model SupportType {
   createdAt DateTime @default(now())
 
   tickets TicketSupportType[]
+
+  @@unique([spaceId, nameKey])
+  @@unique([id, spaceId])
 }
 
 /// One support type of one case.
 model TicketSupportType {
   ticketId      Int
   supportTypeId Int
-  ticket        Ticket      @relation(fields: [ticketId], references: [id], onDelete: Cascade)
-  supportType   SupportType @relation(fields: [supportTypeId], references: [id], onDelete: Restrict)
+  spaceId       Int         @default(1)
+  space         Space       @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  ticket        Ticket      @relation(fields: [ticketId, spaceId], references: [id, spaceId], onDelete: Cascade)
+  supportType   SupportType @relation(fields: [supportTypeId, spaceId], references: [id, spaceId], onDelete: Restrict)
 
   @@id([ticketId, supportTypeId])
   @@index([supportTypeId])
@@ -127,36 +212,52 @@ model TicketSupportType {
 /// Catalog of the supported software's modules. Managed from the UI.
 model SystemModule {
   id       Int            @id @default(autoincrement())
+  spaceId  Int            @default(1)
+  space    Space          @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   name     String
   /// `searchKey(name)`. No two modules in the same place have the same one: see the unique index.
   nameKey  String
   parentId Int?
-  parent   SystemModule?  @relation("ModuleTree", fields: [parentId], references: [id], onDelete: SetNull)
+  /// Restrict, not SetNull: with the pair (parentId, spaceId), SetNull would empty `spaceId` too. A
+  /// module is deactivated, never deleted, so one with submodules is not.
+  parent   SystemModule?  @relation("ModuleTree", fields: [parentId, spaceId], references: [id, spaceId], onDelete: Restrict)
   children SystemModule[] @relation("ModuleTree")
   active   Boolean        @default(true)
   tickets  Ticket[]
 
-  /// No two submodules of one module, and no two main modules, with the same name. The migration
-  /// creates this index NULLS NOT DISTINCT, which Prisma cannot write here: without it PostgreSQL
-  /// takes two null parents for different ones, and the main modules could repeat a name. An index
-  /// made again from this line would lose it (see 20261114120000_unique_catalog_names).
-  @@unique([parentId, nameKey])
+  /// No two submodules of one module, and no two main modules of a space, with the same name. The
+  /// migration creates this index NULLS NOT DISTINCT, which Prisma cannot write here: without it
+  /// PostgreSQL takes two null parents for different ones, and the main modules could repeat a name.
+  /// An index made again from this line would lose it (see 20261209120000_spaces).
+  @@unique([spaceId, parentId, nameKey])
+  @@unique([id, spaceId])
 }
 
-/// Hours allowed to resolve a ticket, per priority.
+/// Hours allowed to resolve a ticket, per priority, in each space.
 model SlaPolicy {
-  priority Priority @id
+  spaceId  Int      @default(1)
+  space    Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  priority Priority
   hours    Int
+
+  @@id([spaceId, priority])
 }
 
 model Ticket {
+  /// Global: what the routes, the relations and the sequence go by. People see `number`.
   id               Int           @id @default(autoincrement())
+  spaceId          Int           @default(1)
+  space            Space         @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  /// What the code of the case is made of (`ticketCode`, SOP-00012), unique in its space. No default
+  /// on purpose: the API gives it in the transaction that creates the case (`allocateTicketNumbers`,
+  /// src/spaces/ticket-numbers.ts). While its space numbers by id, it is the id.
+  number           Int
   date             DateTime      @db.Date
   /// Time of day the client reported the problem, "HH:mm" as their clock showed it. Optional: many
   /// cases only have a day. Kept apart from `date`, which stays a calendar day with no time zone.
   time             String?       @db.VarChar(5)
   companyId        Int
-  company          Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  company          Company       @relation(fields: [companyId, spaceId], references: [id, spaceId], onDelete: Restrict)
   description      String
   /// Name of the company and description in lowercase without accents. The search box matches
   /// against this. No default on purpose: a write that forgets it must not compile. See `ticketSearchKey`.
@@ -167,7 +268,8 @@ model Ticket {
   spentMinutes     Int           @default(0)
   timerStartedAt   DateTime?
   moduleId         Int?
-  module           SystemModule? @relation(fields: [moduleId], references: [id], onDelete: SetNull)
+  /// Restrict, not SetNull: as `SystemModule.parent`. A module in use is not deleted.
+  module           SystemModule? @relation(fields: [moduleId, spaceId], references: [id, spaceId], onDelete: Restrict)
   dueAt            DateTime?
   /// "Promesa de entrega": day the team promised the client to have the case resolved. Null = no promise.
   promisedDate     DateTime?     @db.Date
@@ -192,30 +294,35 @@ model Ticket {
   supportTypes TicketSupportType[]
   assignees    TicketAssignee[]
 
+  @@unique([spaceId, number])
+  @@unique([id, spaceId])
   /// One for each column a list, an export or the bell filters or orders the cases by: the guard in
-  /// tickets.service.spec.ts walks those queries and fails on a column without one.
-  @@index([status])
-  @@index([date])
+  /// tickets.service.spec.ts walks those queries and fails on a column without one. The lists look at
+  /// the cases of one space, so those indexes start with it.
+  @@index([spaceId, status])
+  @@index([spaceId, date])
   @@index([companyId])
   @@index([moduleId])
   @@index([createdById])
-  @@index([dueAt])
-  @@index([lastActivityAt])
-  @@index([promisedDate])
-  @@index([archivedAt])
+  @@index([spaceId, dueAt])
+  @@index([spaceId, lastActivityAt])
+  @@index([spaceId, promisedDate])
+  @@index([spaceId, archivedAt])
 }
 
 /// "Observación" entries. One ticket has many, each with date and author.
 model TicketNote {
-  id        Int      @id @default(autoincrement())
-  ticketId  Int
-  ticket    Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
-  text      String
+  id         Int      @id @default(autoincrement())
+  ticketId   Int
+  spaceId    Int      @default(1)
+  space      Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  ticket     Ticket   @relation(fields: [ticketId, spaceId], references: [id, spaceId], onDelete: Cascade)
+  text       String
   /// Text in lowercase without accents, for the search box. No default: see `noteSearchKey`.
   searchText String
-  authorId  Int?
-  author    User?    @relation(fields: [authorId], references: [id], onDelete: SetNull)
-  createdAt DateTime @default(now())
+  authorId   Int?
+  author     User?    @relation(fields: [authorId], references: [id], onDelete: SetNull)
+  createdAt  DateTime @default(now())
 
   @@index([ticketId])
 }
@@ -223,9 +330,12 @@ model TicketNote {
 model Attachment {
   id         Int      @id @default(autoincrement())
   ticketId   Int
-  ticket     Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  spaceId    Int      @default(1)
+  space      Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  ticket     Ticket   @relation(fields: [ticketId, spaceId], references: [id, spaceId], onDelete: Cascade)
   filename   String
   /// Name of its file in the folder of the attachments (`storedName()`): one file per attachment.
+  /// Unique in the whole installation, not only in its space.
   storedName String   @unique
   mime       String
   size       Int
@@ -237,7 +347,9 @@ model Attachment {
 model TicketHistory {
   id        Int      @id @default(autoincrement())
   ticketId  Int
-  ticket    Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  spaceId   Int      @default(1)
+  space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  ticket    Ticket   @relation(fields: [ticketId, spaceId], references: [id, spaceId], onDelete: Cascade)
   userId    Int?
   user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
   field     String
@@ -248,17 +360,24 @@ model TicketHistory {
   @@index([ticketId])
 }
 
-/// Small app-wide settings edited from Configuración, one row per key.
+/// Small settings of a space edited from Configuración, one row per key in each space.
 model Setting {
-  key       String   @id
+  spaceId   Int      @default(1)
+  space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  key       String
   value     String
   updatedAt DateTime @updatedAt
+
+  @@id([spaceId, key])
 }
 
 /// Small settings of the web that belong to one user (which columns of the case list to show...),
-/// one row per user and key. Never shared between users: what is app-wide lives in `Setting`.
+/// one row per user, space and key. Never shared between users: what is for the whole space lives in
+/// `Setting`.
 model UserPreference {
   userId    Int
+  spaceId   Int      @default(1)
+  space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   key       String
   /// Any JSON value, kept as it was sent: PostgreSQL `json`, not `jsonb`, which orders the keys
   /// of an object its own way and refuses a text with a NUL character. The API writes the JSON
@@ -267,15 +386,19 @@ model UserPreference {
   updatedAt DateTime @updatedAt
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@id([userId, key])
+  @@id([userId, spaceId, key])
 }
 
-/// One row per AI provider. The API key is stored encrypted with APP_SECRET.
+/// One row per AI provider in each space. The API key is stored encrypted with APP_SECRET.
 model AiProviderConfig {
-  provider  String   @id
+  spaceId   Int      @default(1)
+  space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  provider  String
   apiKeyEnc String?
   baseUrl   String?
   model     String?
   active    Boolean  @default(false)
   updatedAt DateTime @updatedAt
+
+  @@id([spaceId, provider])
 }

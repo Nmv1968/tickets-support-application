@@ -1,41 +1,18 @@
 import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
-import { Priority, Role } from '@prisma/client';
+import { Role } from '@prisma/client';
 import { compare } from 'bcryptjs';
-import { searchKey } from './common/labels';
 import { END_SESSIONS } from './common/session-token';
 import { EventsService } from './events/events.service';
 import { PrismaService } from './prisma.service';
+import { readDefaultSpaceId } from './spaces/default-space';
+import { SpaceProvisioner } from './spaces/space-provisioner';
 import { WORKING_ADMIN } from './users/admins';
 import { hashPassword, seededUsernames } from './users/credentials';
 
-/** Starting point only. The team edits the catalog from Configuración > Módulos. */
-const INITIAL_MODULES = [
-  'Ventas',
-  'Compras',
-  'Inventario',
-  'Órdenes de trabajo',
-  'Servicios',
-  'Clientes y proveedores',
-  'Contabilidad y finanzas',
-  'Caja y bancos',
-  'Impuestos',
-  'Facturación electrónica',
-  'Recursos humanos / Nómina',
-  'Manufactura',
-  'Proyectos',
-  'Reportes',
-  'Cargas masivas (Excel)',
-  'Impresión de documentos',
-  'Configuración y permisos',
-  'Acceso y sesión',
-  'Otros',
-];
-
-const INITIAL_SLA: Record<Priority, number> = { CRITICAL: 4, HIGH: 8, MEDIUM: 24, LOW: 72 };
-
 /**
  * Fills empty tables on first start. Of the data that exists it only touches the assistant user
- * (see `seedAssistantUser`), and the first user when nobody is left who can administer.
+ * (see `seedAssistantUser`), the first user when nobody is left who can administer, and the hours
+ * of the SLA a space lacks (`SpaceProvisioner`).
  */
 @Injectable()
 export class SeedService implements OnApplicationBootstrap {
@@ -48,23 +25,35 @@ export class SeedService implements OnApplicationBootstrap {
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: EventsService,
+    private readonly spaces: SpaceProvisioner,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
+    // An installation without users is a new one (docs/multi-tenant.md 6.1). Its modules go in before
+    // any user is made: a first start cut short after that would leave the next one with users, no new
+    // installation to see, and the installation without its modules for ever. Cut short before, the
+    // next start is a new installation again, and gives the default space only what it lacks.
+    if ((await this.prisma.user.count()) === 0) await this.seedModules();
+
     // The assistant first: making it an agent may leave nobody who administers, and the next step
     // is the one that sees to that.
     await this.seedAssistantUser();
     await this.seedAdmin();
 
-    if ((await this.prisma.slaPolicy.count()) === 0) {
-      await this.prisma.slaPolicy.createMany({
-        data: Object.entries(INITIAL_SLA).map(([priority, hours]) => ({ priority: priority as Priority, hours })),
-      });
-    }
+    await this.spaces.provisionAll();
+  }
 
-    if ((await this.prisma.systemModule.count()) === 0) {
-      await this.prisma.systemModule.createMany({ data: INITIAL_MODULES.map((name) => ({ name, nameKey: searchKey(name) })) });
+  /**
+   * The initial modules, in the default space of a new installation, as v1 did on its first start.
+   * No other start adds modules, to the default space or to any other.
+   */
+  private async seedModules(): Promise<void> {
+    const spaceId = await readDefaultSpaceId(this.prisma);
+    if (spaceId === null) {
+      this.logger.warn('No hay espacio por defecto: la instalación nueva arranca sin los módulos iniciales.');
+      return;
     }
+    await this.spaces.provision(spaceId, { modules: true });
   }
 
   /**

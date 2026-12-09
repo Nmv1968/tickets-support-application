@@ -133,8 +133,11 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `src/common/dto-messages.spec.ts`: esa prueba carga todo `src/`, recorre cada DTO con valores que
   rompen cada regla de cada campo y falla si una respuesta trae un texto de `class-validator` en
   inglés. Un id de la URL se lee con `IdPipe` (`src/common/id.pipe.ts`), nunca con `ParseIntPipe`,
-  cuyo 400 está en inglés. Un 401 de una sesión que no vale se lanza con `sessionOver()`
-  (`src/common/auth.ts`), nunca con `new UnauthorizedException()`, cuyo texto es `Unauthorized`. Lo que
+  cuyo 400 está en inglés. El código de un caso en la URL (`GET /tickets/by-code/:code`) no es un
+  id: lo lee el servicio con `parseTicketCode` (`src/common/labels.ts`), que acepta `SOP-00012`,
+  `sop-12` o `12`, y un texto que no es un código recibe el mismo 404 que un caso que no existe.
+  Un 401 de una sesión que no vale se lanza con `sessionOver()` (`src/common/auth.ts`), nunca con
+  `new UnauthorizedException()`, cuyo texto es `Unauthorized`. Lo que
   Nest y Express responden antes de llegar a una ruta también sale en español: la ruta que no existe
   y el parámetro de la URL mal codificado (`RouteErrorsFilter`, `src/common/route-errors.filter.ts`),
   y lo que rechaza body-parser, por tamaño, codificación o JSON inválido (`bodyErrorsInSpanish`, en
@@ -149,8 +152,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   códigos de los casos (con sus huecos) o el del siguiente, si cambia algo de lo que lee
   `e2e/scripts/upgrade-invariants.sql` antes y después de las migraciones (lo que dice cada caso:
   descripción, fechas, respuesta al cliente, creador; el texto, el autor y la fecha de sus notas;
-  su historial, los usuarios, los catálogos y la configuración), o si el resultado no es lo que
-  dice `schema.prisma`.
+  su historial, los usuarios, los catálogos y la configuración), si una fila de la v1 no queda en el
+  espacio 1 o un caso no queda con su id como número, o si el resultado no es lo que dice
+  `schema.prisma`.
 - El API se conecta a PostgreSQL con un rol propio, sin SUPERUSER ni BYPASSRLS, que no es dueño de
   ninguna tabla ([docs/multi-tenant.md](docs/multi-tenant.md), 3.6), también en desarrollo. `api/.env`
   (copiado de `api/.env.example`) tiene dos URLs: `DIRECT_DATABASE_URL`, la de `support`, el dueño
@@ -186,7 +190,11 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   los 30 s y una transacción inactiva a los 60 s; una tarea que necesite más sube su
   `statement_timeout` solo dentro de su transacción, como la importación
   (`IMPORT_STATEMENT_TIMEOUT` de `src/transfer/sheet-import.ts`, con `set_config(…, true)`, que
-  equivale a `SET LOCAL`).
+  equivale a `SET LOCAL`). Una transacción interactiva nueva (`$transaction(async (tx) => …)`)
+  lleva `maxWait: transactionMaxWait()` (`src/prisma.service.ts`), lo que una consulta suelta
+  espera una conexión libre: el `pool_timeout` de `DATABASE_URL` (10 s si no lo trae;
+  `DB_POOL_TIMEOUT` en `docker-compose.yml`). Con los 2 s de Prisma fallaría con un 503 cuando el
+  pool está ocupado, mientras la consulta suelta todavía espera.
 - `db-roles` deja al rol del API con exactamente sus permisos, no solo con ellos. Antes de tocarlo,
   rechaza un rol que no sirve: SUPERUSER, BYPASSRLS, REPLICATION, CREATEROLE o CREATEDB; dueño de la
   base, del esquema o de una tabla, o miembro (directo o heredado, `pg_has_role(…, 'MEMBER')`) de
@@ -241,22 +249,30 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `e2e/scripts/upgrade-invariants.sql`, una consulta que no recibe ningún valor, y apaga la regla
   en esa línea de la misma forma.
 - Toda columna de `Ticket` por la que la lista, las exportaciones, el dashboard o la campana filtran
-  u ordenan los casos tiene un índice en `schema.prisma`. `src/tickets/tickets.service.spec.ts`
-  recorre las consultas de la lista con cada filtro y cada orden, y las de la campana, y falla si
-  una columna queda sin índice. Las que no lo llevan a propósito están en su lista `UNINDEXED`, con
-  el motivo: la prioridad, de cuatro valores, y el texto de la búsqueda, que se busca con `contains`.
-- Las empresas, los tipos de soporte y los responsables no repiten nombre, comparado sin mayúsculas,
-  tildes ni espacios (`searchKey`), y un módulo no repite el de otro del mismo lugar (los submódulos
-  de un módulo, o los módulos principales). Lo asegura la base de datos: cada catálogo guarda la
-  clave del nombre (`Company.sortKey`, `nameKey` en los demás) con un índice único, y el API
-  convierte su rechazo (P2002, `violatesUnique` en `src/common/prisma-exception.filter.ts`) en el
-  409 de cada catálogo, también para un cambio de nombre y para dos peticiones simultáneas. Toda
-  escritura de un nombre escribe su clave al lado; sin ella, la creación no compila. La importación
-  agrega lo que falta con `skipDuplicates` y toma la entrada que alguien registró mientras tanto.
+  u ordenan los casos tiene un índice en `schema.prisma`, que empieza por `spaceId`: la lista mira
+  los casos de un espacio, así que `@@index([spaceId, status])` sirve al estado y
+  `@@unique([spaceId, number])` al número. Para eso la consulta tiene que nombrar el espacio:
+  PostgreSQL 17 no aprovecha un índice que empieza por `spaceId` en una consulta sin él, y lee y
+  ordena toda la tabla. Por eso la lista, la campana, las exportaciones y el dashboard arman su
+  consulta con `spaceWhere` (`src/tickets/ticket-filters.ts`), que agrega `spaceId` a la de los
+  filtros (`buildWhere`). `src/tickets/tickets.service.spec.ts` recorre las consultas de la lista
+  con cada filtro y cada orden, y las de la campana, y falla si una no nombra el espacio o si una
+  columna queda sin índice. Las que no lo llevan a propósito están en su lista `UNINDEXED`, con el
+  motivo: la prioridad, de cuatro valores, y el texto de la búsqueda, que se busca con `contains`.
+- Las empresas, los tipos de soporte y los responsables no repiten nombre dentro de un espacio,
+  comparado sin mayúsculas, tildes ni espacios (`searchKey`), y un módulo no repite el de otro del
+  mismo lugar (los submódulos de un módulo, o los módulos principales). Lo asegura la base de datos:
+  cada catálogo guarda la clave del nombre (`Company.sortKey`, `nameKey` en los demás) con un
+  índice único junto a `spaceId`, y el API convierte su rechazo (P2002, `violatesUnique` en
+  `src/common/prisma-exception.filter.ts`) en el 409 de cada catálogo, también para un cambio de
+  nombre y para dos peticiones simultáneas. Toda escritura de un nombre escribe su clave al lado;
+  sin ella, la creación no compila. La importación agrega lo que falta con `skipDuplicates` y toma
+  la entrada que alguien registró mientras tanto.
 - El índice de los módulos es `NULLS NOT DISTINCT`, para que los módulos principales (sin padre)
   tampoco repitan nombre. Prisma no sabe escribirlo en `schema.prisma` ni lo compara, así que solo
-  está en la migración `20261114120000_unique_catalog_names`: una migración que rehaga ese índice
-  tiene que conservarlo a mano.
+  está en las migraciones (`20261114120000_unique_catalog_names`, y `20261209120000_spaces`, que
+  lo rehízo con `spaceId`): una migración que rehaga ese índice tiene que conservarlo a mano.
+  `src/database/spaces.db-spec.ts` lo comprueba.
 - Esos tres son un mismo catálogo de nombres: `NamedCatalogService` (`src/common/named-catalog.ts`)
   lista, crea, edita y elimina las entradas de cualquiera de ellos (el orden, los espacios del
   nombre, el nombre repetido, el nombre reservado, la entrada que no se elimina mientras tiene
@@ -266,10 +282,72 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   importación agrega lo que falta con el `newEntry` de esas mismas reglas. Un cambio en cómo se
   guarda o se compara un nombre se hace ahí, una vez; los módulos usan de ahí el nombre reservado
   y el nombre obligatorio.
-- Lo que es de todo el equipo se guarda en `settings`. Lo que cada persona elige para su propia
-  vista (las columnas de la lista de casos, por ejemplo) va en `preferences`, que siempre trabaja
-  sobre el usuario de la sesión: una preferencia nunca es global. Su valor es una columna `json`
-  (no `jsonb`, que reordena las claves de un objeto): vuelve tal como se envió.
+- Los datos de un equipo son de un espacio ([docs/multi-tenant.md](docs/multi-tenant.md), fase 1B).
+  Las 14 tablas de los casos, los catálogos y la configuración llevan `spaceId`; `User`, `Space` e
+  `InstanceSetting` son de toda la instalación. Por ahora hay un solo espacio, el que nombra la fila
+  `defaultSpaceId` de `InstanceSetting`, y `currentSpaceId()` (`src/spaces/current-space.ts`) lo
+  devuelve: `DefaultSpaceLoader` lo lee una vez al arrancar, y la fase 1C cambiará el cuerpo de la
+  función por el espacio de la solicitud, con la misma firma. Se puede llamar en una solicitud y
+  desde un `onApplicationBootstrap` (el seed), no desde un `onModuleInit`, que puede correr antes de
+  esa lectura: lo que corre ahí, como el paso de los adjuntos a su carpeta, lee el espacio con
+  `readDefaultSpaceId` (`src/spaces/default-space.ts`). Nada da por hecho el id 1. Sin espacio por
+  defecto, el API arranca y lo registra como error, y `currentSpaceId()` lanza un error en cada
+  llamada. Una prueba de un servicio que la llama pone `setCurrentSpaceId(1)` en `beforeEach` y
+  `setCurrentSpaceId(undefined)` en `afterEach`.
+- Las claves únicas son de cada espacio, y una búsqueda por una de ellas nombra el espacio:
+  `spaceId_key` (configuración), `spaceId_priority` (SLA), `spaceId_provider` (IA),
+  `userId_spaceId_key` (preferencias), `spaceId_number` (casos) y, en los catálogos,
+  `spaceId_sortKey` o `spaceId_nameKey`. Hasta la fase 1C, la columna `spaceId` tiene `DEFAULT 1`,
+  pero el API no cuenta con él, porque el espacio por defecto puede no ser el 1: toda escritura de
+  primer nivel da su `spaceId`, el de `currentSpaceId()` o el de la fila de la que cuelga. Los
+  creates anidados en un caso (sus notas, su historial) toman el del caso.
+- Una fila solo apunta a filas de su espacio: las claves foráneas entre tablas de un espacio son de
+  dos columnas, `(xId, spaceId)` hacia `(id, spaceId)`, así que una referencia a una fila de otro
+  espacio falla igual que una a una fila que no existe (P2003, el 400 de `PrismaExceptionFilter`), y
+  un trigger rechaza todo cambio del `spaceId` de una fila (SQLSTATE 23514). Por eso una escritura
+  da los ids de sus relaciones (`companyId`, no `company: { connect }`): `npm run lint` falla con
+  `connect` y `connectOrCreate` en `src/` (`no-restricted-syntax`, en `eslint.config.mjs`), que
+  copiarían el `spaceId` de la fila conectada, aunque sea de otro espacio. Tampoco `disconnect`, que
+  pondría `NULL` también en `spaceId` (P2011): se escribe `moduleId: null` o `parentId: null`. El
+  módulo de un caso y el padre de un módulo son `Restrict`, como los demás catálogos: un módulo en
+  uso o con submódulos no se borra (el API los desactiva). `prisma migrate diff` no ve el trigger
+  ni el `NULLS NOT DISTINCT`; los prueba `src/database/spaces.db-spec.ts`, con las claves foráneas
+  y sus acciones.
+- El código de un caso (`SOP-00012`) sale de su número dentro del espacio, `Ticket.number`, nunca de
+  su id: `ticketCode(number)` de `src/common/labels.ts`. La lista se ordena por `number` y un código
+  en la búsqueda se busca por él; las rutas siguen yendo por el id. El número se asigna con
+  `allocateTicketNumbers(tx, spaceId, cantidad)` (`src/spaces/ticket-numbers.ts`), dentro de la
+  transacción que crea los casos: `Ticket.number` no tiene default, así que un create sin él no
+  compila. Mientras el espacio numera por id (`Space.lastTicketNumber` nulo, el único modo por
+  ahora), cada caso recibe un id de la secuencia de `Ticket` y ese mismo número, y se crea con los
+  dos (`{ ...slot, ... }`): así los códigos siguen siendo los de siempre, también con altas a la
+  vez desde la web, el MCP y una importación. Con un contador (fase 2), el número sale de
+  `lastTicketNumber` y el id, de la secuencia; la importación, que mantiene abierta su transacción
+  hasta 120 s, reserva antes su bloque de números en una transacción corta. Las asignaciones toman
+  `pg_advisory_xact_lock_shared(7312, spaceId)` (`TICKET_NUMBERING_LOCK`), y el paso al contador
+  lo toma en exclusivo. `src/database/numbering.db-spec.ts` prueba las altas simultáneas en los dos
+  modos, y que el historial, las observaciones de un caso y el SLA de una importación quedan en el
+  espacio del caso.
+- El archivo de un adjunto va en la carpeta de su espacio, `UPLOAD_DIR/<spaceId>/` (`api/uploads/1/`
+  en desarrollo, `/data/uploads/1/` en Docker); las subidas en curso siguen en `.incoming`, en la
+  raíz. Sus rutas salen de `src/tickets/upload-dir.ts`, nunca de unir a mano la carpeta y el nombre:
+  `storedFilePath` rechaza todo nombre que no sea de los que genera `storedName()` o el
+  `dup-<id>-<nombre>` que dejó la migración `20261114130000`, así que nada se lee ni se borra fuera
+  de su carpeta; `locateStoredFile` busca también en la raíz, donde la v1 dejaba los archivos, y
+  `removeStoredFiles` borra en los dos lugares. Al arrancar, `AttachmentsService` pasa a la carpeta
+  del espacio por defecto los archivos que siguen en la raíz (`relocateFlatFiles`): borra de la raíz
+  una copia que ya estaba en la carpeta con los mismos bytes, y uno distinto con el mismo nombre lo
+  deja donde está y lo dice en el log. `src/database/attachments.db-spec.ts` lo prueba con archivos
+  de verdad.
+- El logo de cada espacio tiene su versión en `Space.logoHash` (`Logo.version`, el `?v=` que la web
+  pone en su dirección), que `GET /api/branding/logo?v=<versión>` usa para encontrarlo sin sesión.
+  `BrandingService` la completa al arrancar, y cambiar o quitar el logo la escribe en la misma
+  transacción (`src/database/branding.db-spec.ts`).
+- Lo que es de todo el equipo se guarda en `settings`, una fila por clave en cada espacio. Lo que
+  cada persona elige para su propia vista (las columnas de la lista de casos, por ejemplo) va en
+  `preferences`, que siempre trabaja sobre el usuario de la sesión: una preferencia nunca es global.
+  Su valor es una columna `json` (no `jsonb`, que reordena las claves de un objeto): vuelve tal como
+  se envió.
 - Toda ruta cuenta para el límite general de `src/common/throttle.ts`, sin hacer nada: por usuario
   cuando la solicitud trae un token válido (se revisan la firma y la caducidad, sin leer la base de
   datos) y por dirección IP cuando no. La dirección es `req.ip`, que sale del `X-Forwarded-For` de
@@ -314,14 +392,20 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   pasa a CommonJS (los paquetes que convierte están en `transformIgnorePatterns` de
   `package.json`). `@nestjs/config` se sustituye siempre en las pruebas, para que nunca lean un
   `.env`.
-- Lo que solo se ve en un PostgreSQL de verdad (las migraciones sobre los datos de una instalación y
-  el rol del API, por ahora) va en un `*.db-spec.ts`, que solo corre `npm run test:db`: el
-  `testRegex` de `npm test` busca `.spec.ts`, y `.db-spec.ts` no lo cumple. Cada archivo envuelve sus pruebas en
-  `describeDatabase(__filename, ...)`: `src/common/dto-messages.spec.ts` carga todo `src/` para
+- Lo que solo se ve en un PostgreSQL de verdad va en un `*.db-spec.ts` de `src/database/`, que solo
+  corre `npm run test:db`: las migraciones sobre los datos de una instalación (`migrations`), el rol
+  del API (`db-roles`), las claves y el trigger de los espacios (`spaces`), el nombre repetido de un
+  catálogo, que solo una base de verdad rechaza (`named-catalog`), la numeración de los casos con
+  altas a la vez (`numbering`), los archivos de los adjuntos por espacio (`attachments`) y el logo
+  de cada espacio (`branding`). El `testRegex` de `npm test` busca `.spec.ts`, y `.db-spec.ts` no
+  lo cumple. Cada archivo envuelve sus pruebas en `describeDatabase(__filename, ...)`:
+  `src/common/dto-messages.spec.ts` carga todo `src/` para
   encontrar los DTO, y sin esa guarda sus pruebas correrían dentro de `npm test`, que no tiene base
   de datos. Cada uno trabaja en bases propias, que crea con `createTestDatabase('<etiqueta>')` (una
-  etiqueta distinta por archivo, solo minúsculas y dígitos) y borra al terminar. Lo que comparten
-  (el CLI de Prisma contra una base, `pg_restore`, un cliente que se cierra solo) está en
+  etiqueta distinta por archivo, solo minúsculas y dígitos; las que ya se usan son `empty`, `v1`,
+  las que empiezan por `roles`, `spaces`, `catalogs`, `numbering`, `attachments` y `branding`) y
+  borra al terminar. Lo que comparten (el CLI de Prisma contra una base, `pg_restore`, un cliente
+  que se cierra solo) está en
   `src/database/testing.ts`. Para correrlas basta un PostgreSQL 17 desechable en un puerto libre,
   creado como el de `docker-compose.yml`, y Docker:
 
@@ -611,6 +695,15 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `skills/soporte-casos/SKILL.md`.
 - Un nombre que no está en un catálogo nunca se resuelve en el servidor, ni creando la entrada ni
   eligiendo la más parecida: el error le dice al asistente qué preguntarle a la persona.
+- Un caso se busca siempre por su código, con `findCase` (`GET /tickets/by-code/<código>`), y su
+  `id` sale de esa respuesta para las rutas que siguen (editar, observaciones, adjuntos): los dígitos
+  del código son el número del caso en su espacio, no su id (`caseNumber` solo los lee). `findCase`
+  rechaza una respuesta con otro código. Contra un API v1.0.0, sin esa ruta (404 «La ruta no
+  existe.»), lee `GET /tickets/<número>`, que ahí es el id, con la misma comprobación. Toda petición,
+  el ingreso incluido, lleva la cabecera `X-Soporte-Client: mcp/2` (`CLIENT`): desde la fase 2, el
+  API la exigirá a los asistentes en un espacio que ya no numere por id. En
+  `mcp/test/fake-api.mjs` el id y el número de cada caso son distintos (`SOP-00007` tiene el id
+  107), para que una prueba falle si el servidor los confunde.
 - `cd mcp && npm test` prueba sus herramientas con `node:test`, sin dependencias nuevas: el
   servidor se arranca como lo haría un asistente y habla con un API simulado
   (`mcp/test/fake-api.mjs`) que anota cada petición; `startMcpOn(api)` de `mcp/test/mcp-client.mjs`
@@ -630,8 +723,14 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   proyecto con contenedores o volúmenes sin la etiqueta `soporte.e2e=true` (la que
   `docker-compose.e2e.yml` pone a todo lo de una pila de pruebas), y `stack:up` no toma un proyecto
   que Docker ya tenga. El servicio `backup` nunca queda encendido: solo `npm run stack:backup-check`
-  lo corre, una vez, hacia una carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que
-  borra al terminar.
+  lo corre, hacia una carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que borra al
+  terminar. Antes de correrlo deja en esa carpeta, sueltas en `adjuntos/`, copias como las que
+  dejaban los respaldos de la v1; después comprueba el dump, que `adjuntos/<espacio>/` tenga cada
+  archivo de la carpeta de ese espacio en el volumen, con sus bytes, que cada copia de la v1 siga
+  ahí y aparezca en `adjuntos/1/` como enlace del mismo archivo, sin ocupar el doble, y que, al
+  arrancar, el servicio espere a que el API responda antes de su primer respaldo. Para ver que espera,
+  lo arranca con `BACKUP_API_HEALTH_URL` apuntando a una dirección que no responde: esa variable es
+  solo para las pruebas, `docker-compose.yml` no se la pasa al servicio y el README no la ofrece.
 - Las pruebas se reparten en los proyectos de `playwright.config.ts`, y cada suite corre sola sobre
   una pila hecha para ella:
   - `setup` entra una vez como el administrador de la pila y guarda la sesión en
@@ -646,9 +745,13 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     (`npm run stack:upgrade:v1`). Compara la base y lo que responde el API con lo que había antes
     de arrancarlo (`.upgrade-<proyecto>.json`, con lo que imprime `scripts/upgrade-invariants.sql`)
     y con `fixture.json`. Solo lee. Con `npm run stack:upgrade:v1 -- --variant <nombre>`, antes de
-    arrancar el API se aplica al respaldo una de las variantes de `fixture.json`
-    (`env-admin-inactive`, `env-admin-agent`, `no-active-admin`), que cambian a los
-    administradores; la integración continua corre el respaldo tal cual y `env-admin-inactive`.
+    arrancar el API se aplica al respaldo una de las variantes de `fixture.json`:
+    `env-admin-inactive`, `env-admin-agent` o `no-active-admin`, que cambian a los administradores,
+    o `many-cases`, que agrega 20 000 casos con sus observaciones, historial, responsables y tipos
+    de soporte, para medir la duración de la actualización frente al healthcheck del api. Con ella,
+    la suite espera los conteos de `fixture.json` más lo que agrega la variante (su
+    `variantEffects`), y los códigos nuevos después de los del respaldo. La integración continua
+    corre el respaldo tal cual, `env-admin-inactive` y `many-cases`.
 
   ```bash
   cd e2e
@@ -661,12 +764,21 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   npm run stack:down
   npm run stack:upgrade:v1          # upgrade
   npm run test:upgrade
-  npm run stack:backup-check        # el servicio backup, una vez, sobre la base actualizada
+  npm run stack:backup-check        # el servicio backup sobre la base actualizada
   npm run stack:down
   npm run stack:upgrade:v1 -- --variant env-admin-inactive
   npm run test:upgrade
   npm run stack:down
+  npm run stack:upgrade:v1 -- --variant many-cases   # la actualización de una instalación grande
+  npm run test:upgrade
+  npm run stack:down
   ```
+
+  `stack:upgrade` dice cuánto tardó el API en quedar en marcha sobre la base restaurada, frente a
+  lo que le da el healthcheck del servicio `api` (lo lee del contenedor: `start_period` más
+  `retries` × `interval`, unos 150 s con el `docker-compose.yml` de hoy). Si pasa de dos tercios,
+  avisa que hay que subir `start_period`; si el API no queda healthy, falla y dice si se pasó de
+  ese tiempo. Con `many-cases`, la actualización tardó en local unos 9 s.
 
   `stack:upgrade` se niega si el proyecto ya existe: primero `npm run stack:down`. Para tener varias
   pilas a la vez, cada una lleva su `E2E_PROJECT` y su `E2E_PORT` al crearla
@@ -731,6 +843,12 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   código. Un caso nuevo que el fixture deba cubrir se agrega al script, con datos inventados, y se
   regenera. `.gitattributes` guarda la carpeta byte por byte (`-text`): `fixture.json` tiene el
   sha256 del dump y de cada adjunto.
+- `npm run fixture:v1 -- --variants` escribe de nuevo solo las variantes de `fixture.json` y lo que
+  hace cada una (`variantEffects`: las filas que agrega por tabla, las secuencias que deja y, si
+  agrega casos, sus códigos). Las prueba sobre el dump que ya está, en un contenedor desechable de
+  PostgreSQL sin puerto (`<proyecto>-variants`), y no cambia el dump, los adjuntos ni el resto de
+  `fixture.json`. Sirve para cambiar o agregar una variante sin datos nuevos. `FIXTURE_V1_PROJECT`
+  cambia el nombre del proyecto (por defecto `support-fixture-v1`).
 - La prueba de una actualización contra una copia de una base real, antes de pasar `develop` a
   `main` ([Ramas y versiones](#ramas-y-versiones)), se hace solo en la máquina de quien mantiene el
   proyecto, con la copia, sus adjuntos y su `APP_SECRET` fuera del repositorio (ver
@@ -826,7 +944,9 @@ hasta que llegue ahí (ver la pregunta 19 de [docs/multi-tenant.md](docs/multi-t
 - **End-to-end**: un job por suite (`main`, que es el proyecto `chromium`, `fresh` y `upgrade`),
   cada uno con su pila (`support-e2e-<suite>`), que comprueba el rol con el que se conecta su API
   al levantarla. El de `fresh`, después de sus pruebas, corre además
-  `node scripts/stack.mjs entrypoint-check`. Uno que falla no cancela los otros. Si falla,
+  `node scripts/stack.mjs entrypoint-check`. El de `upgrade` hace tres pasadas, cada una en una
+  pila nueva: el respaldo tal cual (con `stack:backup-check`), `env-admin-inactive` y `many-cases`;
+  tiene 40 minutos, y los demás 30. Uno que falla no cancela los otros. Si falla,
   descarga el artefacto `playwright-report-<suite>` de la ejecución y ábrelo con
   `npx playwright show-report` (las trazas, con `npx playwright show-trace`).
 - **Dependencias e imágenes**: `npm audit --audit-level=high --omit=dev` en `api/`, `web/` y

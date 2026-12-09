@@ -3,8 +3,10 @@ import { Prisma } from '@prisma/client';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ADMIN_USER, day } from '../common/testing';
+import { transactionMaxWait } from '../prisma.service';
 import type { PrismaService } from '../prisma.service';
 import type { SettingsService } from '../settings/settings.service';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { ANA, CLIENT, FAILURE, LUIS, NOW, TODAY, TRAINING, USER_ERROR, assignedTo, carrying, stored } from './testing';
 import type { TicketFilters } from './ticket-filters';
 import { TicketInput } from './ticket-input';
@@ -19,6 +21,8 @@ describe('TicketsService', () => {
   /** What every list asks for unless the filter says otherwise: the cases that are not archived. */
   const active = { archivedAt: null };
   const COMPANY_NAMES: Record<number, string> = { 2: 'ACME', 5: 'Corporación Ñandú' };
+  /** The space of the requests of these tests. */
+  const SPACE = 1;
 
   /**
    * A TicketsService over a fake database: an object with only the Prisma calls the test expects.
@@ -42,28 +46,56 @@ describe('TicketsService', () => {
     _count: { notes: 0, attachments: 0 },
   });
 
-  /** A fake database that holds one case and records what is written to it. */
-  const caseDb = (found: Record<string, unknown> | null = row()) => ({
-    $transaction: jest.fn((queries: unknown[]) => Promise.all(queries)),
-    ticket: {
-      findUnique: jest.fn().mockResolvedValue(found),
-      create: jest.fn().mockResolvedValue({ id: 7 }),
-      update: jest.fn().mockResolvedValue({}),
-      updateMany: jest.fn().mockResolvedValue({ count: found ? 1 : 0 }),
-    },
-    ticketNote: { create: jest.fn().mockResolvedValue({}), deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
-    ticketHistory: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
-    // The catalogs: the companies 2 and 5, the three responsibles and the three support types of testing.ts.
-    company: { findUnique: jest.fn(({ where }: { where: { id: number } }) => Promise.resolve(where.id in COMPANY_NAMES ? { name: COMPANY_NAMES[where.id] } : null)) },
-    assignee: {
-      findMany: jest.fn(({ where }: { where: { id: { in: number[] } } }) => Promise.resolve([LUIS, ANA, CLIENT].filter((person) => where.id.in.includes(person.id)))),
-    },
-    supportType: {
-      findMany: jest.fn(({ where }: { where: { id: { in: number[] } } }) =>
-        Promise.resolve([FAILURE, TRAINING, USER_ERROR].filter((type) => where.id.in.includes(type.id)).map(({ id, name }) => ({ id, name }))),
-      ),
-    },
+  /** Where the next case goes: `id`, the next id of the sequence of the cases; `counter`, the counter of a space that has one. */
+  type NextCase = { id: number; counter?: number };
+
+  /**
+   * What the raw SQL of the numbering of the cases (src/spaces/ticket-numbers.ts) answers: a space that
+   * numbers by id, or, with `next.counter`, one that numbers by its counter. Each reservation moves them on.
+   */
+  const numbering = (next: NextCase) => ({
+    // The lock of the numbering of the space.
+    $executeRaw: jest.fn().mockResolvedValue(1),
+    $queryRaw: jest.fn((sql: TemplateStringsArray, count: number) => {
+      if (sql.join('').includes('nextval')) return Promise.resolve(Array.from({ length: count }, () => ({ id: next.id++ })));
+      if (next.counter === undefined) return Promise.resolve([{ last: null, exists: true }]);
+      next.counter += count;
+      return Promise.resolve([{ last: next.counter, exists: true }]);
+    }),
   });
+
+  /**
+   * A fake database that holds one case and records what is written to it. Its space numbers by id,
+   * and the next case gets the id 7, unless `next` says otherwise.
+   */
+  const caseDb = (found: Record<string, unknown> | null = row(), next: NextCase = { id: 7 }) => {
+    const db = {
+      // A transaction of queries runs them; one of work does it with the database itself as its client.
+      $transaction: jest.fn((work: Promise<unknown>[] | ((tx: unknown) => Promise<unknown>)): Promise<unknown> => (typeof work === 'function' ? work(db) : Promise.all(work))),
+      ...numbering(next),
+      ticket: {
+        findUnique: jest.fn().mockResolvedValue(found),
+        create: jest.fn().mockResolvedValue({ id: 7 }),
+        update: jest.fn().mockResolvedValue({}),
+        updateMany: jest.fn().mockResolvedValue({ count: found ? 1 : 0 }),
+      },
+      ticketNote: { create: jest.fn().mockResolvedValue({}), deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      ticketHistory: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      // The catalogs: the companies 2 and 5, the three responsibles and the three support types of testing.ts.
+      company: { findUnique: jest.fn(({ where }: { where: { id: number } }) => Promise.resolve(where.id in COMPANY_NAMES ? { name: COMPANY_NAMES[where.id] } : null)) },
+      assignee: {
+        findMany: jest.fn(({ where }: { where: { id: { in: number[] } } }) => Promise.resolve([LUIS, ANA, CLIENT].filter((person) => where.id.in.includes(person.id)))),
+      },
+      supportType: {
+        findMany: jest.fn(({ where }: { where: { id: { in: number[] } } }) =>
+          Promise.resolve([FAILURE, TRAINING, USER_ERROR].filter((type) => where.id.in.includes(type.id)).map(({ id, name }) => ({ id, name }))),
+        ),
+      },
+      // Every priority gives 8 hours.
+      slaPolicy: { findUnique: jest.fn().mockResolvedValue({ hours: 8 }) },
+    };
+    return db;
+  };
 
   /** A fake database whose list of cases is `rows`. */
   const listDb = (rows: Record<string, unknown>[], total = rows.length) => ({
@@ -73,15 +105,19 @@ describe('TicketsService', () => {
 
   beforeAll(() => jest.useFakeTimers({ now: NOW }));
   afterAll(() => jest.useRealTimers());
+  // The space of the request: the default one, while the installation has one (docs/multi-tenant.md, phase 1B).
+  beforeEach(() => setCurrentSpaceId(SPACE));
+  afterEach(() => setCurrentSpaceId(undefined));
 
   describe('list', () => {
     it('asks for the page requested and says which one it answered', async () => {
       const db = listDb([], 120);
 
       expect(await serviceOn(db).list({ page: 3, pageSize: 25 })).toEqual({ items: [], total: 120, page: 3, pageSize: 25 });
-      // Counted with the same filter as the page: the archived cases are in neither.
-      const where = { AND: [active] };
-      expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where, orderBy: [{ id: 'desc' }], skip: 50, take: 25 }));
+      // Counted with the same filter as the page: the archived cases are in neither. Both in the
+      // space of the request, which the indexes of the cases start with.
+      const where = { spaceId: SPACE, AND: [active] };
+      expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where, orderBy: [{ number: 'desc' }], skip: 50, take: 25 }));
       expect(db.ticket.count).toHaveBeenLastCalledWith({ where });
     });
 
@@ -92,17 +128,17 @@ describe('TicketsService', () => {
 
       await serviceOn(db).list({ sort: 'company', dir: 'asc' });
 
-      expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ orderBy: [{ company: { sortKey: 'asc' } }, { id: 'asc' }] }));
+      expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ orderBy: [{ company: { sortKey: 'asc' } }, { number: 'asc' }] }));
     });
 
     it('lists the archived cases only when the filter asks for them', async () => {
       const db = listDb([]);
 
       await serviceOn(db).list({ archived: 'only' });
-      expect(db.ticket.count).toHaveBeenLastCalledWith({ where: { AND: [{ archivedAt: { not: null } }] } });
+      expect(db.ticket.count).toHaveBeenLastCalledWith({ where: { spaceId: SPACE, AND: [{ archivedAt: { not: null } }] } });
 
       await serviceOn(db).list({ archived: 'all' });
-      expect(db.ticket.count).toHaveBeenLastCalledWith({ where: {} });
+      expect(db.ticket.count).toHaveBeenLastCalledWith({ where: { spaceId: SPACE } });
     });
 
     it('shows each case with its company, its responsibles and its support types by name, and whether it is archived', async () => {
@@ -129,6 +165,14 @@ describe('TicketsService', () => {
       // The one responsible a case used to have is not answered any more.
       expect(items[0]).not.toHaveProperty('assigneeId');
       expect(items[0]).not.toHaveProperty('assigneeName');
+    });
+
+    // The id is what the routes go by; people know the case by its code, made of its number in its
+    // space, which is the id only while the space numbers by id (docs/multi-tenant.md 3.9).
+    it('answers the number of each case, and its code made of the number, not of the id', async () => {
+      const { items } = await serviceOn(listDb([row({ id: 31, number: 12 })])).list({});
+
+      expect(items[0]).toMatchObject({ id: 31, number: 12, code: 'SOP-00012' });
     });
 
     it('answers the first 50 cases when no page is asked for', async () => {
@@ -176,11 +220,11 @@ describe('TicketsService', () => {
       const [promises, forgotten, overdue] = db.ticket.findMany.mock.calls.map(([query]) => query as Record<string, unknown>);
       // "Due" is overdue, today or within the 3 days of advance notice: up to 14/11/2026.
       expect(promises).toMatchObject({
-        where: { AND: [active, { ...open, promisedDate: { lte: day('2026-11-14') } }] },
-        orderBy: [{ promisedDate: 'asc' }, { id: 'asc' }],
+        where: { spaceId: SPACE, AND: [active, { ...open, promisedDate: { lte: day('2026-11-14') } }] },
+        orderBy: [{ promisedDate: 'asc' }, { number: 'asc' }],
       });
-      expect(forgotten).toMatchObject({ where: { AND: [active, { ...open, lastActivityAt: { lt: CUTOFF } }] }, orderBy: { lastActivityAt: 'asc' } });
-      expect(overdue).toMatchObject({ where: { AND: [active, { ...open, dueAt: { lt: NOW } }] }, orderBy: { dueAt: 'asc' } });
+      expect(forgotten).toMatchObject({ where: { spaceId: SPACE, AND: [active, { ...open, lastActivityAt: { lt: CUTOFF } }] }, orderBy: { lastActivityAt: 'asc' } });
+      expect(overdue).toMatchObject({ where: { spaceId: SPACE, AND: [active, { ...open, dueAt: { lt: NOW } }] }, orderBy: { dueAt: 'asc' } });
       expect(result).toMatchObject({
         staleHours: 48,
         promiseSoonDays: 3,
@@ -212,6 +256,19 @@ describe('TicketsService', () => {
     });
   });
 
+  describe('an observation', () => {
+    // Never the default of the column, space 1: an observation of another space could not point at the case.
+    it('goes in the current space', async () => {
+      setCurrentSpaceId(3);
+      const db = caseDb(row({ spaceId: 3 }));
+
+      await serviceOn(db).addNote(7, 'Se reinició el servicio', user);
+
+      const [{ data }] = db.ticketNote.create.mock.calls[0] as [{ data: Record<string, unknown> }];
+      expect(data).toMatchObject({ ticketId: 7, spaceId: 3 });
+    });
+  });
+
   // Only the writes that are someone working on the case move `lastActivityAt`: see `activityStamp`.
   describe('last activity of a case', () => {
     it('moves when an observation is added', async () => {
@@ -220,7 +277,7 @@ describe('TicketsService', () => {
       await serviceOn(db).addNote(7, '  Se REINICIÓ el servicio ', user);
 
       expect(db.ticketNote.create).toHaveBeenCalledWith({
-        data: { ticketId: 7, text: 'Se REINICIÓ el servicio', searchText: 'se reinicio el servicio', authorId: 1 },
+        data: { ticketId: 7, spaceId: SPACE, text: 'Se REINICIÓ el servicio', searchText: 'se reinicio el servicio', authorId: 1 },
       });
       expect(db.ticket.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { lastActivityAt: NOW } });
     });
@@ -373,12 +430,83 @@ describe('TicketsService', () => {
     });
   });
 
+  // What the MCP server looks a case up by: the digits of a code are the id only while the space
+  // numbers by id (docs/multi-tenant.md 3.9).
+  describe('a case by its code', () => {
+    it('is the case of the current space whose number the code is made of, with the answer a case has by its id', async () => {
+      const db = caseDb(row({ id: 31, number: 12 }));
+
+      const answer = await serviceOn(db).getByCode('SOP-00012');
+
+      expect(db.ticket.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { spaceId_number: { spaceId: SPACE, number: 12 } } }));
+      expect(answer).toEqual(await serviceOn(caseDb(row({ id: 31, number: 12 }))).get(31));
+      expect(answer).toMatchObject({ id: 31, number: 12, code: 'SOP-00012' });
+    });
+
+    it('is read the way people write a code', async () => {
+      for (const code of ['sop-12', 'SOP12', '12', ' SOP-00012 ']) {
+        const db = caseDb(row({ number: 12 }));
+        await serviceOn(db).getByCode(code);
+        expect(db.ticket.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { spaceId_number: { spaceId: SPACE, number: 12 } } }));
+      }
+    });
+
+    it('answers 404 "El caso no existe" for a code no case has', async () => {
+      const failure = await serviceOn(caseDb(null)).getByCode('SOP-00099').catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(NotFoundException);
+      expect(failure).toHaveProperty('message', 'El caso no existe');
+    });
+
+    it('answers the same 404 for a text that is not a code, without looking for it', async () => {
+      for (const text of ['abc', 'SOP-', 'SOP-00000', 'SOP-12x', '1234567890', '../7']) {
+        const db = caseDb();
+        const failure = await serviceOn(db).getByCode(text).catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(NotFoundException);
+        expect(failure).toHaveProperty('message', 'El caso no existe');
+        expect(db.ticket.findUnique).not.toHaveBeenCalled();
+      }
+    });
+  });
+
   describe('create', () => {
     /** What the service stores for this input. */
     const created = async (db: ReturnType<typeof caseDb>, input: Partial<TicketInput>): Promise<Record<string, unknown>> => {
       await serviceOn(db).create({ companyId: 2, description: 'No abre', ...input }, user);
       return (db.ticket.create.mock.calls[0] as [{ data: Record<string, unknown> }])[0].data;
     };
+
+    // docs/multi-tenant.md 3.9. By id, `number = id` holds whatever is registered at the same time,
+    // and an MCP server of v1, which reads the id from the digits of the code, finds the right case.
+    it('gives the case, in its space, the number taken in the transaction that inserts it: by id, the id it is created with', async () => {
+      const db = caseDb(row(), { id: 7 });
+
+      expect(await created(db, {})).toMatchObject({ id: 7, number: 7, spaceId: SPACE });
+      expect(db.$transaction).toHaveBeenCalledTimes(1);
+      // It waits for a connection as long as a single query would: Prisma's 2 s would turn a busy pool into a 503.
+      expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), { maxWait: transactionMaxWait() });
+      // The lock of the numbering first, then the numbers, then the case: all in that one transaction.
+      const moment = (mock: jest.Mock): number => mock.mock.invocationCallOrder[0];
+      expect(moment(db.$transaction)).toBeLessThan(moment(db.$executeRaw));
+      expect(moment(db.$executeRaw)).toBeLessThan(moment(db.$queryRaw));
+      expect(moment(db.$queryRaw)).toBeLessThan(moment(db.ticket.create));
+    });
+
+    it('in a space with a counter, gives the case the number after it and leaves its id to the sequence', async () => {
+      const db = caseDb(row(), { id: 40, counter: 11 });
+
+      const data = await created(db, {});
+
+      expect(data).toMatchObject({ number: 12, spaceId: SPACE });
+      expect(data).not.toHaveProperty('id');
+    });
+
+    it('takes the deadline from the SLA of the priority in its own space', async () => {
+      const db = caseDb();
+
+      expect(await created(db, { priority: 'HIGH' })).toMatchObject({ priority: 'HIGH', dueAt: new Date(NOW.getTime() + 8 * 3_600_000) });
+      expect(db.slaPolicy.findUnique).toHaveBeenCalledWith({ where: { spaceId_priority: { spaceId: SPACE, priority: 'HIGH' } } });
+    });
 
     it('reads a null as "not sent" in the fields a case cannot be left without', async () => {
       const db = caseDb();
@@ -533,9 +661,18 @@ describe('TicketsService', () => {
         },
       });
       expect(written(db).history).toEqual([
-        { field: 'Empresa', oldValue: 'ACME', newValue: 'Corporación Ñandú', ticketId: 7, userId: 1 },
-        { field: 'Responsables', oldValue: 'Ana', newValue: 'Luis', ticketId: 7, userId: 1 },
+        { field: 'Empresa', oldValue: 'ACME', newValue: 'Corporación Ñandú', ticketId: 7, spaceId: 1, userId: 1 },
+        { field: 'Responsables', oldValue: 'Ana', newValue: 'Luis', ticketId: 7, spaceId: 1, userId: 1 },
       ]);
+    });
+
+    // Never the default of the column, space 1: a line of another space could not point at the case.
+    it('writes the history lines in the space of the case', async () => {
+      const db = caseDb(row({ spaceId: 3 }));
+
+      await serviceOn(db).update(7, { companyId: 5 }, user);
+
+      expect(written(db).history).toEqual([{ field: 'Empresa', oldValue: 'ACME', newValue: 'Corporación Ñandú', ticketId: 7, spaceId: 3, userId: 1 }]);
     });
 
     it('replaces the responsibles of the case with the ones sent, a repeated id counting once', async () => {
@@ -544,14 +681,14 @@ describe('TicketsService', () => {
       await serviceOn(db).update(7, { assigneeIds: [5, 3, 5] }, user);
 
       expect(written(db).data.assignees).toEqual({ deleteMany: { assigneeId: { in: [8] } }, createMany: { data: [{ assigneeId: 5 }] } });
-      expect(written(db).history).toEqual([{ field: 'Responsables', oldValue: 'Ana, Cliente', newValue: 'Ana, Luis', ticketId: 7, userId: 1 }]);
+      expect(written(db).history).toEqual([{ field: 'Responsables', oldValue: 'Ana, Cliente', newValue: 'Ana, Luis', ticketId: 7, spaceId: 1, userId: 1 }]);
     });
 
     it('leaves the case without responsibles with an empty list, and keeps them when the list is not sent', async () => {
       const emptied = caseDb(row({ assignees: assignedTo(ANA, LUIS) }));
       await serviceOn(emptied).update(7, { assigneeIds: [] }, user);
       expect(written(emptied).data.assignees).toEqual({ deleteMany: { assigneeId: { in: [3, 5] } }, createMany: undefined });
-      expect(written(emptied).history).toEqual([{ field: 'Responsables', oldValue: 'Ana, Luis', newValue: null, ticketId: 7, userId: 1 }]);
+      expect(written(emptied).history).toEqual([{ field: 'Responsables', oldValue: 'Ana, Luis', newValue: null, ticketId: 7, spaceId: 1, userId: 1 }]);
 
       const kept = caseDb(row({ assignees: assignedTo(ANA, LUIS) }));
       await serviceOn(kept).update(7, { status: 'RESOLVED' }, user);
@@ -566,7 +703,7 @@ describe('TicketsService', () => {
 
       expect(written(db).data.supportTypes).toEqual({ deleteMany: { supportTypeId: { in: [1] } }, createMany: { data: [{ supportTypeId: 3 }] } });
       expect(written(db).history).toEqual([
-        { field: 'Tipos de soporte', oldValue: 'Capacitación, Falla del sistema', newValue: 'Error de usuario, Falla del sistema', ticketId: 7, userId: 1 },
+        { field: 'Tipos de soporte', oldValue: 'Capacitación, Falla del sistema', newValue: 'Error de usuario, Falla del sistema', ticketId: 7, spaceId: 1, userId: 1 },
       ]);
     });
 
@@ -576,7 +713,7 @@ describe('TicketsService', () => {
       await serviceOn(db).update(7, { supportTypeIds: [] }, user);
 
       expect(written(db).data.supportTypes).toEqual({ deleteMany: { supportTypeId: { in: [1, 2] } }, createMany: undefined });
-      expect(written(db).history).toEqual([{ field: 'Tipos de soporte', oldValue: 'Capacitación, Falla del sistema', newValue: null, ticketId: 7, userId: 1 }]);
+      expect(written(db).history).toEqual([{ field: 'Tipos de soporte', oldValue: 'Capacitación, Falla del sistema', newValue: null, ticketId: 7, spaceId: 1, userId: 1 }]);
     });
 
     it('leaves the types as they are when the list is not sent', async () => {
@@ -609,7 +746,7 @@ describe('TicketsService', () => {
       await serviceOn(db).update(7, { archived: true }, user);
 
       expect(db.ticket.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { archivedAt: NOW } });
-      expect(written(db).history).toEqual([{ field: 'Archivado', oldValue: 'No', newValue: 'Sí', ticketId: 7, userId: 1 }]);
+      expect(written(db).history).toEqual([{ field: 'Archivado', oldValue: 'No', newValue: 'Sí', ticketId: 7, spaceId: 1, userId: 1 }]);
     });
 
     it('answers 404 "El caso no existe" for a case that is not there', async () => {
@@ -639,17 +776,25 @@ describe('TicketsService', () => {
       'TicketNote.searchText',
     ];
 
-    /** The models of prisma/schema.prisma: the type of each field, and the fields an index starts with. */
+    /**
+     * The models of prisma/schema.prisma: the type of each field, and the fields an index starts with.
+     * The lists and the bell look at the cases of one space and name it (`spaceWhere`; from phase 1C
+     * every query of a table of a space does, docs/multi-tenant.md 3.2): an index that starts with the
+     * space serves the field after it, as `@@index([spaceId, status])` serves the status and
+     * `@@unique([spaceId, number])` the number. The test below checks that they name it.
+     */
     function schemaModels(): Map<string, Model> {
       const schema = readFileSync(join(__dirname, '../../prisma/schema.prisma'), 'utf8');
       const models = new Map<string, Model>();
       for (const [, name, body] of schema.matchAll(/^model (\w+) \{\r?\n([\s\S]*?)^\}/gm)) {
         const model: Model = { fields: new Map(), indexed: new Set() };
         for (const line of body.split(/\r?\n/).map((text) => text.trim())) {
-          const index = /^@@(?:id|index|unique)\(\[(\w+)/.exec(line);
+          const index = /^@@(?:id|index|unique)\(\[(\w+)(?:\s*,\s*(\w+))?/.exec(line);
           const field = /^(\w+)\s+(\w+)/.exec(line);
-          if (index) model.indexed.add(index[1]);
-          else if (field) {
+          if (index) {
+            model.indexed.add(index[1]);
+            if (index[1] === 'spaceId' && index[2]) model.indexed.add(index[2]);
+          } else if (field) {
             model.fields.set(field[1], field[2]);
             if (/\s@(?:id|unique)\b/.test(line)) model.indexed.add(field[1]);
           }
@@ -713,6 +858,9 @@ describe('TicketsService', () => {
       const models = schemaModels();
       const used = new Set<string>();
       for (const { where, orderBy } of await queries()) {
+        // PostgreSQL 17 has no skip scan: for a query that does not name the space, an index that
+        // starts with it serves neither the filter nor the order, and the whole table is read and sorted.
+        expect(where).toMatchObject({ spaceId: SPACE });
         filtered(models, 'Ticket', where, used);
         used.add(orderedBy(models, 'Ticket', orderBy));
       }
@@ -723,6 +871,20 @@ describe('TicketsService', () => {
       });
       // Both ways: a column left out on purpose that is no longer used, or got an index, leaves the list too.
       expect(unindexed.sort()).toEqual([...UNINDEXED].sort());
+      // A code in the search box and the default order go by the number of the case, which the
+      // unique index of its space serves; the id is what the routes go by.
+      expect(used).toContain('Ticket.number');
+      expect(models.get('Ticket')?.indexed.has('number')).toBe(true);
+    });
+
+    it('reads an index that starts with the space as one of the field after it, and only that one', () => {
+      const ticket = schemaModels().get('Ticket');
+      for (const field of ['id', 'spaceId', 'number', 'status', 'date', 'dueAt', 'lastActivityAt', 'promisedDate', 'archivedAt', 'companyId', 'moduleId']) {
+        expect(ticket?.indexed.has(field)).toBe(true);
+      }
+      // `@@unique([id, spaceId])` starts with the id: it says nothing of the space alone, which `@@index([spaceId, ...])` covers.
+      expect(ticket?.indexed.has('priority')).toBe(false);
+      expect(ticket?.indexed.has('time')).toBe(false);
     });
   });
 });

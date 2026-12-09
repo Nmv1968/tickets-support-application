@@ -1,13 +1,12 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { unlink } from 'node:fs/promises';
-import { join } from 'node:path';
 import type { AuthUser } from '../common/auth';
-import { noteSearchKey, parseDateOnly, ticketSearchKey, todayDateOnly } from '../common/labels';
-import { PrismaService } from '../prisma.service';
+import { noteSearchKey, parseDateOnly, parseTicketCode, ticketSearchKey, todayDateOnly } from '../common/labels';
+import { PrismaService, transactionMaxWait } from '../prisma.service';
 import { SettingsService } from '../settings/settings.service';
-import { uploadDir } from './attachment-files';
-import { DEFAULT_PAGE_SIZE, buildWhere, ticketOrder } from './ticket-filters';
+import { currentSpaceId } from '../spaces/current-space';
+import { allocateTicketNumbers } from '../spaces/ticket-numbers';
+import { DEFAULT_PAGE_SIZE, spaceWhere, ticketOrder } from './ticket-filters';
 import type { TicketFilters } from './ticket-filters';
 import { EMPTY_NOTE, MISSING_ENTRY } from './ticket-input';
 import type { TicketInput } from './ticket-input';
@@ -15,6 +14,7 @@ import { baseInclude, detailDto, detailInclude, listDto, listInclude, moduleName
 import type { TicketDetailDto, TicketListDto } from './ticket-mappers';
 import { activityStamp, assertReportDate, cleanReply, elapsedMinutes, planTicketUpdate, slaDueAt } from './ticket-update';
 import type { TicketUpdateContext } from './ticket-update';
+import { removeStoredFiles } from './upload-dir';
 
 // The reads and writes of the cases in the database. What a case is answered as (ticket-mappers.ts),
 // which cases a list holds (ticket-filters.ts) and what an edit writes (ticket-update.ts) are
@@ -32,7 +32,7 @@ export class TicketsService {
 
   async list(filters: TicketFilters): Promise<{ items: TicketListDto[]; total: number; page: number; pageSize: number }> {
     const rules = await this.settings.reminderRules();
-    const where = buildWhere(filters, rules);
+    const where = spaceWhere(filters, rules);
     const pageSize = filters.pageSize ?? DEFAULT_PAGE_SIZE;
     const page = filters.page ?? 1;
 
@@ -67,21 +67,21 @@ export class TicketsService {
     const rules = await this.settings.reminderRules();
     const [promises, stale, overdue] = await Promise.all([
       this.prisma.ticket.findMany({
-        where: buildWhere({ promise: 'due' }, rules),
+        where: spaceWhere({ promise: 'due' }, rules),
         include: listInclude,
-        orderBy: [{ promisedDate: 'asc' }, { id: 'asc' }],
+        orderBy: [{ promisedDate: 'asc' }, { number: 'asc' }],
         take: 100,
       }),
       rules.staleBefore
         ? this.prisma.ticket.findMany({
-            where: buildWhere({ stale: true }, rules),
+            where: spaceWhere({ stale: true }, rules),
             include: listInclude,
             orderBy: { lastActivityAt: 'asc' },
             take: 100,
           })
         : [],
       this.prisma.ticket.findMany({
-        where: buildWhere({ overdue: true }),
+        where: spaceWhere({ overdue: true }),
         include: listInclude,
         orderBy: { dueAt: 'asc' },
         take: 100,
@@ -102,6 +102,23 @@ export class TicketsService {
     return detailDto(ticket, await this.settings.reminderRules());
   }
 
+  /**
+   * A case by its code ("SOP-00012", as `parseTicketCode` reads it), in the current space: the case
+   * whose number the code is made of, the same answer as `get` by its id. What the MCP server looks a
+   * case up by, since the digits of a code are the id only while the space numbers by id
+   * (docs/multi-tenant.md 3.9). A text that is not a code is answered as a case that is not there.
+   */
+  async getByCode(code: string): Promise<TicketDetailDto> {
+    const number = parseTicketCode(code);
+    if (number === null) throw new NotFoundException(TICKET_NOT_FOUND);
+    const ticket = await this.prisma.ticket.findUnique({
+      where: { spaceId_number: { spaceId: currentSpaceId(), number } },
+      include: detailInclude,
+    });
+    if (!ticket) throw new NotFoundException(TICKET_NOT_FOUND);
+    return detailDto(ticket, await this.settings.reminderRules());
+  }
+
   async create(dto: TicketInput, user: AuthUser): Promise<TicketDetailDto> {
     const description = dto.description?.trim();
     if (dto.companyId == null) throw new BadRequestException('La empresa es obligatoria');
@@ -114,33 +131,46 @@ export class TicketsService {
     assertReportDate(dto.date, now);
     const status = dto.status ?? 'PENDING';
     const note = dto.note?.trim();
+    const spaceId = currentSpaceId();
 
-    const ticket = await this.prisma.ticket.create({
-      data: {
-        date: dto.date ? parseDateOnly(dto.date) : todayDateOnly(now),
-        time: dto.time ?? null,
-        companyId: dto.companyId,
-        description,
-        searchText: ticketSearchKey(companyName, description),
-        status,
-        // Nobody unless they are chosen: registering a case does not make a person responsible for it.
-        assignees: assignees?.length ? { create: assignees.map((person) => ({ assigneeId: person.id })) } : undefined,
-        supportTypes: supportTypes?.length ? { create: supportTypes.map((type) => ({ supportTypeId: type.id })) } : undefined,
-        archivedAt: dto.archived ? now : null,
-        priority: dto.priority ?? null,
-        estimatedMinutes: dto.estimatedMinutes ?? null,
-        spentMinutes: dto.spentMinutes ?? 0,
-        moduleId: dto.moduleId ?? null,
-        dueAt: slaDueAt(now, slaHours),
-        promisedDate: dto.promisedDate ? parseDateOnly(dto.promisedDate) : null,
-        resolvedAt: status === 'RESOLVED' ? now : null,
-        aiGenerated: dto.aiGenerated ?? false,
-        createdById: user.id,
-        createdAt: now,
-        ...activityStamp(now),
-        notes: note ? { create: { text: note, searchText: noteSearchKey(note), authorId: user.id } } : undefined,
+    const data = {
+      spaceId,
+      date: dto.date ? parseDateOnly(dto.date) : todayDateOnly(now),
+      time: dto.time ?? null,
+      companyId: dto.companyId,
+      description,
+      searchText: ticketSearchKey(companyName, description),
+      status,
+      // Nobody unless they are chosen: registering a case does not make a person responsible for it.
+      // What is created with the case (responsibles, types, observation) takes its space from it.
+      assignees: assignees?.length ? { create: assignees.map((person) => ({ assigneeId: person.id })) } : undefined,
+      supportTypes: supportTypes?.length ? { create: supportTypes.map((type) => ({ supportTypeId: type.id })) } : undefined,
+      archivedAt: dto.archived ? now : null,
+      priority: dto.priority ?? null,
+      estimatedMinutes: dto.estimatedMinutes ?? null,
+      spentMinutes: dto.spentMinutes ?? 0,
+      moduleId: dto.moduleId ?? null,
+      dueAt: slaDueAt(now, slaHours),
+      promisedDate: dto.promisedDate ? parseDateOnly(dto.promisedDate) : null,
+      resolvedAt: status === 'RESOLVED' ? now : null,
+      aiGenerated: dto.aiGenerated ?? false,
+      createdById: user.id,
+      createdAt: now,
+      ...activityStamp(now),
+      notes: note ? { create: { text: note, searchText: noteSearchKey(note), authorId: user.id } } : undefined,
+    } satisfies Omit<Prisma.TicketUncheckedCreateInput, 'number'>;
+
+    // The number of the case is given in the transaction that inserts it (docs/multi-tenant.md 3.9).
+    // By id, the case is created with the id the number was taken from, so the two stay the same
+    // whatever is registered at the same time. With a counter, the row of the space stays locked
+    // until the case is in: two cases registered at once never get the same number.
+    const ticket = await this.prisma.$transaction(
+      async (tx) => {
+        const [slot] = await allocateTicketNumbers(tx, spaceId, 1);
+        return tx.ticket.create({ data: { ...data, ...slot }, select: { id: true } });
       },
-    });
+      { maxWait: transactionMaxWait() },
+    );
     return this.get(ticket.id);
   }
 
@@ -151,7 +181,8 @@ export class TicketsService {
     const { data, history } = planTicketUpdate(before, dto, { now: new Date(), ...(await this.lookups(dto)) });
     await this.prisma.$transaction([
       this.prisma.ticket.update({ where: { id }, data }),
-      this.prisma.ticketHistory.createMany({ data: history.map((change) => ({ ...change, ticketId: id, userId: user.id })) }),
+      // In the space of the case: a line of its history can only point at it there (docs/multi-tenant.md 3.7).
+      this.prisma.ticketHistory.createMany({ data: history.map((change) => ({ ...change, ticketId: id, spaceId: before.spaceId, userId: user.id })) }),
     ]);
     return this.get(id);
   }
@@ -167,7 +198,7 @@ export class TicketsService {
       }
       throw error;
     }
-    await Promise.all(attachments.map((a) => unlink(join(uploadDir(), a.storedName)).catch(() => undefined)));
+    await removeStoredFiles(attachments);
   }
 
   async addNote(id: number, text: string, user: AuthUser): Promise<TicketDetailDto> {
@@ -175,7 +206,7 @@ export class TicketsService {
     if (!clean) throw new BadRequestException(EMPTY_NOTE);
     await this.get(id);
     await this.prisma.$transaction([
-      this.prisma.ticketNote.create({ data: { ticketId: id, text: clean, searchText: noteSearchKey(clean), authorId: user.id } }),
+      this.prisma.ticketNote.create({ data: { ticketId: id, spaceId: currentSpaceId(), text: clean, searchText: noteSearchKey(clean), authorId: user.id } }),
       this.prisma.ticket.update({ where: { id }, data: activityStamp() }),
     ]);
     return this.get(id);
@@ -243,7 +274,7 @@ export class TicketsService {
       personIds?.length ? this.prisma.assignee.findMany({ where: { id: { in: personIds } }, select: { id: true, name: true } }) : [],
       dto.moduleId != null ? this.prisma.systemModule.findUnique({ where: { id: dto.moduleId }, select: baseInclude.module.select }) : null,
       typeIds?.length ? this.prisma.supportType.findMany({ where: { id: { in: typeIds } }, select: { id: true, name: true } }) : [],
-      dto.priority ? this.prisma.slaPolicy.findUnique({ where: { priority: dto.priority } }) : null,
+      dto.priority ? this.prisma.slaPolicy.findUnique({ where: { spaceId_priority: { spaceId: currentSpaceId(), priority: dto.priority } } }) : null,
     ]);
     if (dto.companyId != null && !company) throw new BadRequestException(MISSING_ENTRY.company);
     if (personIds && assignees.length !== personIds.length) throw new BadRequestException(MISSING_ENTRY.assignee);

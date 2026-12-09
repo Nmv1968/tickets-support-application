@@ -52,7 +52,7 @@ export async function xlsxExport(prisma: PrismaService, filters: TicketFilters, 
   const statusFill: Record<TicketStatus, string> = { RESOLVED: 'FFA9D08E', PENDING: 'FFFFD966', UNRESOLVED: 'FFF4B183' };
   for (const t of rows) {
     const row = sheet.addRow({
-      code: ticketCode(t.id),
+      code: ticketCode(t.number),
       date: t.date,
       time: t.time ?? '',
       registered: excelMoment(t.createdAt),

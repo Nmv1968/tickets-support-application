@@ -59,4 +59,25 @@ export default tseslint.config(
       ],
     },
   },
+  {
+    // The checked inputs of Prisma's relations write the space of the row they connect: with the
+    // composite foreign keys of docs/multi-tenant.md (3.7), "spaceId" is one of the fields of each
+    // relation, so a `connect` copies it from the connected row, even one of another space, and on an
+    // update it moves the row, and its children with it, to that space (spike S2). Their nested lookup
+    // also skips the filter of the space. Writes give the ids themselves (`companyId`, not
+    // `company: { connect }`), as the code always did (multi-tenant.md 3.2 and 6.1). A write of a
+    // global model (User, Space) that some day needs one turns the rule off for that line and says why.
+    files: ['src/**/*.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...['connect', 'connectOrCreate'].flatMap((key) =>
+          [`Property[key.name="${key}"]`, `Property[key.value="${key}"]`].map((selector) => ({
+            selector,
+            message: `The checked input ${key} copies the space of the row it connects (docs/multi-tenant.md 3.2): give the id of the relation (companyId, not company: { ${key} }).`,
+          })),
+        ),
+      ],
+    },
+  },
 );

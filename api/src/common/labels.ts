@@ -72,8 +72,24 @@ export function namesText(entries: { name: string }[]): string {
     .join(', ');
 }
 
-export function ticketCode(id: number): string {
-  return `SOP-${String(id).padStart(5, '0')}`;
+/**
+ * The code people know a case by: "SOP-00012" for the case number 12 of its space. Made of
+ * `Ticket.number`, never of the id: while a space numbers its cases by id the two are the same, and
+ * from the second space on they are not (docs/multi-tenant.md 3.9).
+ */
+export function ticketCode(number: number): string {
+  return `SOP-${String(number).padStart(5, '0')}`;
+}
+
+/**
+ * The case number a code names, or null for a text that is not a code. Reads it the way people write
+ * it: "SOP-00012", "sop-12", "SOP12", "00012" or "12", with spaces around. The search box and the
+ * route of a case by its code (`GET /tickets/by-code/:code`) read it so. No case has the number 0.
+ */
+export function parseTicketCode(text: string): number | null {
+  const match = /^(?:sop-?)?0*(\d{1,9})$/i.exec(text.trim());
+  const number = match ? Number(match[1]) : 0;
+  return number > 0 ? number : null;
 }
 
 /** Case dates are calendar dates: stored at UTC midnight and exchanged as `YYYY-MM-DD`. */

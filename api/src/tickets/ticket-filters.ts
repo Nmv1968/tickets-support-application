@@ -1,7 +1,8 @@
 import { BadRequestException } from '@nestjs/common';
 import type { Priority, Prisma, TicketStatus } from '@prisma/client';
-import { PRIORITIES, STATUSES, isDateOnly, parseDateOnly, searchKey, todayDateOnly } from '../common/labels';
+import { PRIORITIES, STATUSES, isDateOnly, parseDateOnly, parseTicketCode, searchKey, todayDateOnly } from '../common/labels';
 import type { ReminderRules } from '../settings/settings.service';
+import { currentSpaceId } from '../spaces/current-space';
 
 // Which cases a list shows and in what order: the query string read into `TicketFilters`, and the
 // filters turned into a query. The list, the exports, the reminders and the dashboard all go
@@ -118,6 +119,18 @@ export function parseTicketFilters(query: TicketQuery): TicketFilters {
   };
 }
 
+/**
+ * The query of the cases of the current space the filters choose: what the list, the bell, the
+ * exports and the dashboard run, never `buildWhere` alone. The space comes with it so that the
+ * indexes of Ticket, which all start with it (`@@index([spaceId, status])`,
+ * `@@unique([spaceId, number])`...), serve the filters and the default order by number. From phase
+ * 1C every query names the space anyway (docs/multi-tenant.md 3.2), and this one says it twice with
+ * the same result.
+ */
+export function spaceWhere(filters: TicketFilters, rules?: ReminderRules): Prisma.TicketWhereInput {
+  return { spaceId: currentSpaceId(), ...buildWhere(filters, rules) };
+}
+
 /** `rules` (see SettingsService.reminderRules) are needed only for the `stale` and `promise` filters. */
 export function buildWhere(filters: TicketFilters, rules: ReminderRules = { staleBefore: null, promiseSoonDays: 0 }): Prisma.TicketWhereInput {
   const and: Prisma.TicketWhereInput[] = [];
@@ -166,8 +179,9 @@ export function buildWhere(filters: TicketFilters, rules: ReminderRules = { stal
       { searchText: { contains: text } },
       { notes: { some: { searchText: { contains: text } } } },
     ];
-    const code = /^(?:sop-?)?0*(\d{1,9})$/i.exec(text);
-    if (code) or.push({ id: Number(code[1]) });
+    // A code finds the case by its number, the one the code is made of, not by its id.
+    const number = parseTicketCode(text);
+    if (number !== null) or.push({ number });
     and.push({ OR: or });
   }
 
@@ -175,17 +189,18 @@ export function buildWhere(filters: TicketFilters, rules: ReminderRules = { stal
 }
 
 /**
- * Order of a list of cases. By default the ticket number, highest first: the newest ticket on top.
- * `dir=asc` reverses it; `sort=date|company|status` orders by that field instead.
+ * Order of a list of cases. By default the case number (`Ticket.number`, the one of its code),
+ * highest first: the newest case on top. `dir=asc` reverses it; `sort=date|company|status` orders by
+ * that field instead, and the cases that field does not tell apart by their number.
  */
 export function ticketOrder(filters: TicketFilters): Prisma.TicketOrderByWithRelationInput[] {
   const dir = filters.dir ?? 'desc';
-  if (!filters.sort) return [{ id: dir }];
+  if (!filters.sort) return [{ number: dir }];
   // Within a day, the cases that have a time go by it; the ones without it come after them.
-  if (filters.sort === 'date') return [{ date: dir }, { time: { sort: dir, nulls: 'last' } }, { id: 'asc' }];
+  if (filters.sort === 'date') return [{ date: dir }, { time: { sort: dir, nulls: 'last' } }, { number: 'asc' }];
   // By the name of the company, which is what the list shows; its id says nothing to a person. By
   // its key, not by the name itself: the database compares text by code point, and would put
   // "Óptica" and "acme" after "Zapatería". See `Company.sortKey`.
-  if (filters.sort === 'company') return [{ company: { sortKey: dir } }, { id: 'asc' }];
-  return [{ [filters.sort]: dir }, { id: 'asc' }];
+  if (filters.sort === 'company') return [{ company: { sortKey: dir } }, { number: 'asc' }];
+  return [{ [filters.sort]: dir }, { number: 'asc' }];
 }

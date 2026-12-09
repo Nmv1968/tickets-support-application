@@ -11,6 +11,10 @@
 -- Version v1: the tables and columns of the v1. A phase that changes one of them changes this file
 -- in the same pull request, so that it reads the v1 value from both schemas (the case code from its
 -- new number, the role from the membership...), and says here what it changed. Only reads.
+-- Changed since, by phase (docs/multi-tenant.md):
+--   1B: the code of a case comes from its number (Ticket.number), through `code` below. Every table
+--       of a space got "spaceId", and Ticket "number": no column this file names changed, so the
+--       lists of columns of contentMd5, notesMd5 and historyMd5 stay as they were.
 --
 -- What it does not compare, on purpose:
 --   - the number of rows of _prisma_migrations: an update adds its own. `migrations` lists the
@@ -19,6 +23,16 @@
 --     says so (api/src/seed.service.ts); the suite checks the users against what it does;
 --   - the AI keys themselves: they are encrypted with a random IV. `hasKey` says whether there is
 --     one, and the snapshot keeps what Configuración > IA shows of it, to compare with the API.
+WITH code AS (
+  -- The code of each case, as the app shows it (api/src/common/labels.ts, ticketCode): SOP- and its
+  -- number, in 5 digits or more. Since 1B the number is a column of its own, equal to the id after
+  -- the update (docs/multi-tenant.md 3.9); the v1 has none, and its code is the id. The column is
+  -- read through to_jsonb(t), which only has the key "number" where the column exists, so the same
+  -- query answers on both schemas.
+  SELECT t.id, 'SOP-' || lpad(k.num::text, greatest(5, length(k.num::text)), '0') AS code
+  FROM "Ticket" t
+  CROSS JOIN LATERAL (SELECT coalesce((to_jsonb(t) ->> 'number')::int, t.id) AS num) k
+)
 SELECT json_build_object(
   -- Rows of every table of the v1 but _prisma_migrations.
   'counts', json_build_object(
@@ -38,9 +52,13 @@ SELECT json_build_object(
     'User', (SELECT count(*) FROM "User"),
     'UserPreference', (SELECT count(*) FROM "UserPreference")
   ),
-  -- The code of each case, as the v1 shows it (api/src/common/labels.ts: SOP- and the id in 5 digits).
-  'tickets', (SELECT coalesce(json_agg('SOP-' || lpad(id::text, 5, '0') ORDER BY id), '[]') FROM "Ticket"),
-  'archived', (SELECT coalesce(json_agg('SOP-' || lpad(id::text, 5, '0') ORDER BY id), '[]') FROM "Ticket" WHERE "archivedAt" IS NOT NULL),
+  -- The code of each case (`code` above), in the order of their ids.
+  'tickets', (SELECT coalesce(json_agg(code.code ORDER BY code.id), '[]') FROM code),
+  'archived', (
+    SELECT coalesce(json_agg(code.code ORDER BY code.id), '[]')
+    FROM code JOIN "Ticket" t ON t.id = code.id
+    WHERE t."archivedAt" IS NOT NULL
+  ),
   -- A fingerprint of each case, by its code: what it says, the catalog entries it names, and the rows
   -- that hang from it. The counts above would not see a row of TicketAssignee, TicketSupportType,
   -- TicketNote or TicketHistory moved to another case, nor a timer left running that stopped; nor a
@@ -49,13 +67,13 @@ SELECT json_build_object(
   -- The rest goes as an md5 per case of a JSON array of the columns it names, in order: JSON writes
   -- dates and timestamps in ISO 8601 whatever the DateStyle of the session, so psql (the suite) and
   -- Prisma (the db-spec) get the same. The columns go one by one, never row(t.*): a column a phase
-  -- adds (spaceId, 1B) must not change them. A phase that changes or moves one of them (1B with
-  -- Ticket, 1D with the users) changes these lines in its pull request. People go by username, as
-  -- the users below. Left out: updatedAt, which any write moves, and searchText, derived from other
+  -- adds (spaceId and number, 1B) must not change them. A phase that changes or moves one of them
+  -- (1D with the users) changes these lines in its pull request. People go by username, as the
+  -- users below. Left out: updatedAt, which any write moves, and searchText, derived from other
   -- columns and free to be computed again.
   'cases', (
     SELECT coalesce(json_agg(json_build_object(
-      'code', 'SOP-' || lpad(t.id::text, 5, '0'),
+      'code', code.code,
       'status', t.status,
       'priority', t.priority,
       'company', c.name,
@@ -98,13 +116,15 @@ SELECT json_build_object(
       'archived', t."archivedAt" IS NOT NULL
     ) ORDER BY t.id), '[]')
     FROM "Ticket" t
+    JOIN code ON code.id = t.id
     JOIN "Company" c ON c.id = t."companyId"
     LEFT JOIN "SystemModule" m ON m.id = t."moduleId"
     LEFT JOIN "SystemModule" p ON p.id = m."parentId"
     LEFT JOIN "User" creator ON creator.id = t."createdById"
   ),
   -- The last value given by each sequence of the v1: Ticket_id_seq says the code of the next case,
-  -- which is never one of a deleted case.
+  -- which is never one of a deleted case (space 1 numbers by id after the update: its next case takes
+  -- the next id as its number).
   'sequences', (
     SELECT coalesce(json_object_agg(sequencename, last_value ORDER BY sequencename), '{}')
     FROM pg_sequences
@@ -117,13 +137,14 @@ SELECT json_build_object(
   'attachments', (
     SELECT coalesce(json_agg(json_build_object(
       'id', a.id,
-      'case', 'SOP-' || lpad(a."ticketId"::text, 5, '0'),
+      'case', code.code,
       'filename', a.filename,
       'storedName', a."storedName",
       'mime', a.mime,
       'size', a.size
     ) ORDER BY a.id), '[]')
     FROM "Attachment" a
+    JOIN code ON code.id = a."ticketId"
   ),
   -- Applied and finished; a migration rolled back does not count.
   'migrations', (

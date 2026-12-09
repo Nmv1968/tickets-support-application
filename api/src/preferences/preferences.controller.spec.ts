@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client';
 import type { AuthUser } from '../common/auth';
 import { sqlText } from '../common/testing';
 import type { PrismaService } from '../prisma.service';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { PreferenceKeyPipe, PreferencesController } from './preferences.controller';
 import { PREFERENCE_DEPTH_MAX, PREFERENCE_VALUE_MAX, PreferencesService } from './preferences.service';
 
@@ -11,38 +12,44 @@ describe('preferences of a user', () => {
   const ana: AuthUser = { id: 1, username: 'ana', name: 'Ana Torres', role: 'AGENT' };
   const jose: AuthUser = { id: 2, username: 'jose', name: 'José Pérez', role: 'AGENT' };
 
+  beforeEach(() => setCurrentSpaceId(1));
+  afterEach(() => setCurrentSpaceId(undefined));
+
   interface Row {
     userId: number;
+    spaceId: number;
     key: string;
     /** What the `json` column holds: the JSON text, as it was written. */
     text: string;
   }
   interface RowKey {
-    where: { userId_key: { userId: number; key: string } };
+    where: { userId_spaceId_key: { userId: number; spaceId: number; key: string } };
   }
-  /** The statement that saves a preference: the row of the user and key, added or with its value replaced. */
-  const UPSERT = /^INSERT INTO "UserPreference" \("userId", "key", "value", "updatedAt"\) VALUES \(\?, \?, \?::json, now\(\) AT TIME ZONE 'UTC'\) ON CONFLICT \("userId", "key"\) DO UPDATE SET "value" = EXCLUDED\."value", "updatedAt" = EXCLUDED\."updatedAt"$/;
+  /** The statement that saves a preference: the row of the user, space and key, added or with its value replaced. */
+  const UPSERT =
+    /^INSERT INTO "UserPreference" \("userId", "spaceId", "key", "value", "updatedAt"\) VALUES \(\?, \?, \?, \?::json, now\(\) AT TIME ZONE 'UTC'\) ON CONFLICT \("userId", "spaceId", "key"\) DO UPDATE SET "value" = EXCLUDED\."value", "updatedAt" = EXCLUDED\."updatedAt"$/;
 
   /**
-   * The controller over a fake table of preferences, kept in memory with one row per user and key
-   * as the real one. A row holds the JSON text it was given, and comes back as Prisma reads a
-   * `json` column: the value of that text.
+   * The controller over a fake table of preferences, kept in memory with one row per user, space
+   * and key as the real one. A row holds the JSON text it was given, and comes back as Prisma reads
+   * a `json` column: the value of that text.
    */
   const setup = (stored: Row[] = []) => {
     const rows = [...stored];
-    const find = ({ userId, key }: RowKey['where']['userId_key']): Row | undefined => rows.find((row) => row.userId === userId && row.key === key);
+    const find = ({ userId, spaceId, key }: RowKey['where']['userId_spaceId_key']): Row | undefined =>
+      rows.find((row) => row.userId === userId && row.spaceId === spaceId && row.key === key);
     const db = {
       userPreference: {
         findUnique: jest.fn(({ where }: RowKey) => {
-          const row = find(where.userId_key);
-          return Promise.resolve(row ? { userId: row.userId, key: row.key, value: JSON.parse(row.text) as unknown } : null);
+          const row = find(where.userId_spaceId_key);
+          return Promise.resolve(row ? { userId: row.userId, spaceId: row.spaceId, key: row.key, value: JSON.parse(row.text) as unknown } : null);
         }),
       },
-      $executeRaw: jest.fn((sql: TemplateStringsArray, userId: number, key: string, text: string) => {
+      $executeRaw: jest.fn((sql: TemplateStringsArray, userId: number, spaceId: number, key: string, text: string) => {
         expect(sqlText(sql)).toMatch(UPSERT);
-        const row = find({ userId, key });
+        const row = find({ userId, spaceId, key });
         if (row) row.text = text;
-        else rows.push({ userId, key, text });
+        else rows.push({ userId, spaceId, key, text });
         return Promise.resolve(1);
       }),
     };
@@ -71,8 +78,8 @@ describe('preferences of a user', () => {
     await controller.save('tickets.filters-open', { value: true }, ana);
 
     expect(rows).toEqual([
-      { userId: 1, key: 'tickets.columns', text: '{"visible":["code","status"]}' },
-      { userId: 1, key: 'tickets.filters-open', text: 'true' },
+      { userId: 1, spaceId: 1, key: 'tickets.columns', text: '{"visible":["code","status"]}' },
+      { userId: 1, spaceId: 1, key: 'tickets.filters-open', text: 'true' },
     ]);
   });
 
@@ -91,15 +98,32 @@ describe('preferences of a user', () => {
     expect(rows.map((row) => row.userId)).toEqual([1, 2]);
   });
 
-  it('reads and writes only the row of the logged-in user', async () => {
+  it('reads and writes only the row of the logged-in user, in the space of the request', async () => {
     const { db, controller } = setup();
 
     await controller.save('tickets.columns', { value: 1 }, jose);
     await controller.get('tickets.columns', jose);
 
-    const where = { userId_key: { userId: 2, key: 'tickets.columns' } };
-    expect(db.$executeRaw).toHaveBeenCalledWith(expect.anything(), 2, 'tickets.columns', '1');
+    const where = { userId_spaceId_key: { userId: 2, spaceId: 1, key: 'tickets.columns' } };
+    expect(db.$executeRaw).toHaveBeenCalledWith(expect.anything(), 2, 1, 'tickets.columns', '1');
     expect(db.userPreference.findUnique).toHaveBeenCalledWith({ where });
+  });
+
+  // A user who works in two spaces chooses the columns of each one apart.
+  it('keeps the preferences a user saves in each space apart', async () => {
+    const { rows, controller } = setup();
+
+    await controller.save('tickets.columns', { value: { visible: ['code'] } }, ana);
+    setCurrentSpaceId(2);
+    expect(await controller.get('tickets.columns', ana)).toEqual({ value: null });
+    await controller.save('tickets.columns', { value: { visible: ['status'] } }, ana);
+
+    setCurrentSpaceId(1);
+    expect(await controller.get('tickets.columns', ana)).toEqual({ value: { visible: ['code'] } });
+    expect(rows.map((row) => [row.spaceId, row.text])).toEqual([
+      [1, '{"visible":["code"]}'],
+      [2, '{"visible":["status"]}'],
+    ]);
   });
 
   // Prisma's own write of a JSON column rounds a number to 16 digits: 0.1 + 0.2 would come back as 0.3.
@@ -146,7 +170,7 @@ describe('preferences of a user', () => {
   });
 
   it('refuses a request without a value, and keeps the one that was saved', async () => {
-    const { db, controller } = setup([{ userId: 1, key: 'tickets.columns', text: '{"visible":["code"]}' }]);
+    const { db, controller } = setup([{ userId: 1, spaceId: 1, key: 'tickets.columns', text: '{"visible":["code"]}' }]);
 
     await expect(controller.save('tickets.columns', {}, ana)).rejects.toThrow('Falta el valor de la preferencia');
 

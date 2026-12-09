@@ -41,6 +41,20 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   arranque; la integración continua lo corre en la suite `fresh`. `npm run stack:up` y
   `npm run stack:upgrade` comprueban además el usuario con el que se conecta el API, y
   `npm run stack:backup-check`, que el respaldo no traiga permisos.
+- Espacios, la base para que una instalación tenga más adelante varios equipos separados
+  ([docs/multi-tenant.md](docs/multi-tenant.md), fase 1B): cada caso, catálogo, configuración y
+  preferencia guarda su espacio (`spaceId`), en la tabla nueva `Space`, y lo que es de toda la
+  instalación va en `InstanceSetting`. Por ahora hay un solo espacio, «Espacio 1», con todos los
+  datos, y nada cambia para quien usa la aplicación.
+- `GET /api/tickets/by-code/:code` responde un caso por su código (`SOP-00012`, `sop-12`, `12`…),
+  igual que `GET /api/tickets/:id`, o el 404 "El caso no existe". Cada caso que responde el API trae
+  además su `number`.
+- `npm run test:db` prueba también los espacios contra PostgreSQL: las claves de dos columnas, el
+  trigger que impide cambiar de espacio, el nombre repetido de un catálogo, la numeración de los
+  casos con altas a la vez, y los archivos de los adjuntos y el logo de cada espacio.
+- Variante `many-cases` del fixture de la v1 (20 000 casos más), con su propia pasada de la suite
+  `upgrade`, también en la CI, y `npm run fixture:v1 -- --variants`, que escribe de nuevo solo las
+  variantes del fixture y lo que agrega cada una.
 
 ### Cambiado
 
@@ -86,6 +100,33 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   en toda conexión. Con un `api/.env` presente, necesita `DIRECT_DATABASE_URL` y `DATABASE_URL`
   de prueba, las dos.
 - El desarrollo en local necesita Node.js 22.9 o posterior (`engines` de `api/package.json`).
+- La migración `20261209120000_spaces` pasa todo lo que hay al espacio 1. Los nombres de los
+  catálogos, los números de los casos y las filas de configuración, SLA, IA y preferencias pasan a
+  ser únicos dentro de cada espacio, y una fila solo puede apuntar a otra de su espacio. En la base
+  de datos, un módulo en uso o con submódulos ya no se puede borrar (antes los casos y los
+  submódulos quedaban sin él); el API nunca borra un módulo, así que en la aplicación no cambia.
+- El código de un caso sale de su número dentro del espacio (`Ticket.number`), no de su id.
+  Mientras haya un solo espacio, el número es el id: los códigos no cambian.
+- Los adjuntos se guardan en una carpeta por espacio, `UPLOAD_DIR/<espacio>/` (`/data/uploads/1/`
+  en Docker, `api/uploads/1/` en desarrollo). Al arrancar, el API pasa ahí los que siguen sueltos
+  en la carpeta de adjuntos; mientras tanto, la aplicación los encuentra igual.
+- El servicio de respaldos copia los adjuntos a `backups/adjuntos/<espacio>/` y conserva las copias
+  sueltas de antes en `adjuntos/`, enlazadas en `adjuntos/1/` sin ocupar el doble de disco (o
+  copiadas, con un aviso, si la carpeta no admite enlaces). Antes de su primer respaldo espera a que
+  el API responda. **Restaurar** del README copia la carpeta `adjuntos/1`.
+- El servidor MCP busca los casos por su código (`GET /api/tickets/by-code/:code`) en lugar de leer
+  los dígitos del código como id, no hace nada si el API responde con otro caso, y envía
+  `X-Soporte-Client: mcp/2` en cada petición. Sigue funcionando con un API v1.0.0, y un servidor MCP
+  anterior sigue funcionando con este.
+- `GET /api/branding/logo?v=<versión>` busca el logo por su versión (`Space.logoHash`), que el API
+  completa al arrancar.
+- `npm run stack:upgrade` dice cuánto tardó la actualización frente al tiempo que da el healthcheck
+  del api, avisa si pasa de dos tercios y, si el API no arranca, dice si se pasó.
+  `npm run stack:backup-check` comprueba además las carpetas por espacio, los enlaces a las copias
+  de antes y que el servicio espere al API. El job `upgrade` de la CI tiene 40 minutos.
+- "Pasar a Docker los datos de la base de desarrollo", en el README, carga los datos con
+  `pg_dump --inserts --on-conflict-do-nothing`: las migraciones ya crean el espacio de la
+  instalación, y sin esas opciones la carga se detendría en él.
 
 ### Seguridad
 
@@ -95,6 +136,12 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   la siguiente rama estable de nginx, que sale cada abril, como tampoco la versión mayor de Node.
 - Una regla de ESLint en `api/` rechaza `$queryRawUnsafe`, `$executeRawUnsafe` y `Prisma.raw`: el
   SQL escrito a mano pasa siempre sus valores como parámetros.
+- Otra regla de ESLint en `api/` rechaza `connect` y `connectOrCreate` de Prisma, que con las claves
+  de dos columnas copiarían el espacio de la fila conectada, aunque sea de otro. La base de datos
+  rechaza además una referencia a una fila de otro espacio, y todo cambio del espacio de una fila.
+- El API solo lee, mueve o borra el archivo de un adjunto si su nombre es uno de los que él mismo
+  genera: un nombre con `..` o con una ruta, que solo una edición a mano de la base de datos podría
+  dejar, nunca sale de la carpeta de su espacio.
 - Dependencias con vulnerabilidades altas o críticas conocidas, actualizadas: en `api/`,
   `deepmerge-ts` y `effect` (del CLI de Prisma) y `unzipper` (de exceljs), con `overrides` en
   `package.json` mientras los paquetes que los traen no pidan la versión corregida; en `mcp/`,

@@ -238,6 +238,17 @@ el CLI de Prisma ya no corre con una sola de las dos URLs (error P1012). Para ap
 migraciones a mano, sin iniciar el API, el comando es `sh docker-entrypoint.sh --migrate-only`
 (`docker compose run --rm --no-deps api sh docker-entrypoint.sh --migrate-only`).
 
+Al actualizar desde una versión sin espacios, como la v1.0.0, la migración
+`20261209120000_spaces` prepara la base de datos para que una instalación pueda tener más adelante
+varios espacios de trabajo, cada uno con sus casos, sus catálogos y su configuración. Por ahora hay
+uno solo, «Espacio 1», con todos los datos, y en la aplicación nada cambia: cada caso conserva su
+código (`SOP-00012`) y el siguiente sigue la numeración de siempre. La migración vuelve a escribir
+cada caso, así que tarda más cuantos más casos haya (en las pruebas, con 20 000 casos, la
+actualización entera tomó unos segundos). Al arrancar, el API pasa los adjuntos a la carpeta del
+espacio dentro del volumen, `/data/uploads/1/`, y lo dice en su log; desde entonces el servicio de
+respaldos los copia a `backups/adjuntos/1/` (ver [Respaldos](#respaldos)). Un servidor MCP de una
+versión anterior sigue funcionando con este API.
+
 El paso 2 hace un respaldo (ver [Respaldos](#respaldos)) y lo copia, dentro del contenedor, a
 `antes-de-actualizar-AAAA-MM-DD.dump`, con la fecha de hoy, en la misma carpeta de respaldos. La
 copia hace falta porque el respaldo del día, `soporte-AAAA-MM-DD.dump`, se vuelve a escribir cada 6
@@ -347,8 +358,12 @@ el usuario de la base de datos del API como lo hace cada arranque (el primero, u
 restauración, contraseñas con caracteres de todo tipo, dueños que no son superusuarios, varios
 arranques a la vez, permisos de más que quita o que lo detienen y usuarios que rechaza). También
 comprueba que un permiso que la base niega de verdad al API responde 404, y que una consulta de más
-de 30 segundos se corta salvo en la importación de una hoja. Necesita un PostgreSQL 17 desechable que pida contraseña, y Docker; cómo
-levantarlo está en [CONTRIBUTING.md](CONTRIBUTING.md#api-api).
+de 30 segundos se corta salvo en la importación de una hoja. Prueba además lo que depende de los
+espacios: que una fila solo apunte a otras de su espacio y nunca cambie de espacio, que los casos
+registrados a la vez (desde la web, el MCP y una importación) reciban cada uno su número, que un
+nombre repetido en un catálogo responda el aviso de ese catálogo y no un error, y dónde quedan los
+archivos de los adjuntos y el logo de cada espacio. Necesita un PostgreSQL 17 desechable que pida
+contraseña, y Docker; cómo levantarlo está en [CONTRIBUTING.md](CONTRIBUTING.md#api-api).
 
 Las pruebas de extremo a extremo (`e2e/`, con [Playwright](https://playwright.dev/) en Chromium)
 recorren la aplicación como lo haría una persona: ingresar, registrar un caso y crear su empresa,
@@ -361,8 +376,9 @@ campo por campo, lo que no acepta de una solicitud, y vigilan la accesibilidad y
 en un teléfono (ver [Accesibilidad](#accesibilidad)). Corren contra una instalación desechable que se construye con Docker
 Compose desde el código del repositorio, con su propio proyecto (`support-e2e`), sus propios
 volúmenes y su propio puerto (4321). No tocan la instalación con Docker de la máquina ni sus
-respaldos: el servicio `backup` de esa pila solo lo corre `npm run stack:backup-check`, una vez,
-hacia una carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que borra al terminar.
+respaldos: el servicio `backup` de esa pila solo lo corre `npm run stack:backup-check`, mientras
+comprueba lo que deja, hacia una carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que
+borra al terminar.
 
 ```bash
 cd e2e
@@ -403,7 +419,9 @@ servidor MCP, la revisión de tipos, el lint del API y de la web, las migracione
 base de datos del API sobre un PostgreSQL de verdad (`prisma migrate deploy`, `npm run db:roles` y
 `npm run test:db`), que el esquema de la base de datos coincida con sus migraciones, la compilación
 de la web y las tres suites de extremo a extremo (`main`, `fresh` y `upgrade`), en paralelo y cada
-una en su pila; la de `fresh` corre además `entrypoint-check`. Cuando una falla, su
+una en su pila; la de `fresh` corre además `entrypoint-check`, y la de `upgrade` actualiza el
+respaldo de la v1.0.0 tres veces, la última con 20 000 casos más, para ver que la actualización de
+una instalación grande cabe en el tiempo que Docker le da al API para arrancar. Cuando una falla, su
 informe de Playwright y sus trazas quedan como artefacto de la ejecución
 (`playwright-report-<suite>`). Un job aparte, "Dependencias e imágenes", busca vulnerabilidades
 conocidas en los paquetes de npm (`npm audit`) y en las imágenes de Docker que se construyen
@@ -502,7 +520,7 @@ docker compose up -d db
 docker compose run --rm --no-deps api sh docker-entrypoint.sh --migrate-only
 
 # 2. Datos, leídos con un cliente de la versión de la base de desarrollo (PostgreSQL 18)
-docker run --rm postgres:18-alpine pg_dump "postgresql://support:support@host.docker.internal:5433/support" --data-only --disable-triggers --exclude-table-data=_prisma_migrations --no-owner > datos.sql
+docker run --rm postgres:18-alpine pg_dump "postgresql://support:support@host.docker.internal:5433/support" --data-only --disable-triggers --inserts --on-conflict-do-nothing --exclude-table-data=_prisma_migrations --no-owner > datos.sql
 docker compose exec -T db psql -U support -d support -v ON_ERROR_STOP=1 < datos.sql
 
 # 3. El resto de la aplicación, y los adjuntos
@@ -516,9 +534,15 @@ migraciones como el dueño de las tablas (`DIRECT_DATABASE_URL`, o `DATABASE_URL
 `docker-compose.yml` de antes) y termina, sin preparar el usuario del API ni iniciarlo. El CLI de
 Prisma solo no serviría: exige las dos URLs, y el servicio `api` define una. El `psql` del paso 2
 entra como `support`, el superusuario de la base de datos de Docker: los comandos que agrega
-`--disable-triggers` solo los puede ejecutar un superusuario, y con otro usuario la carga falla. El
-`docker compose up -d` del paso 3 inicia el API, cuyo arranque prepara su usuario y le da acceso a
-lo cargado.
+`--disable-triggers` solo los puede ejecutar un superusuario, y con otro usuario la carga falla. Las
+migraciones del paso 1 ya crean el espacio de la instalación («Espacio 1»), que la base de
+desarrollo también tiene: con `--inserts --on-conflict-do-nothing`, cada fila va en un `INSERT` que
+se omite si ya existe, en lugar de detener la carga. Las demás tablas están vacías, así que no se
+omite nada más. El `docker compose up -d` del paso 3 inicia el API, cuyo arranque prepara su
+usuario y le da acceso a lo cargado. Los adjuntos de desarrollo están en `api/uploads/1/`, la
+carpeta del espacio, y el paso 3 los copia a la misma carpeta del volumen. Si alguno sigue suelto en
+`api/uploads/` (de antes de los espacios), la aplicación lo encuentra igual, y el API lo pasa a `1/`
+en su siguiente arranque.
 
 `datos.sql` lleva las contraseñas cifradas de los usuarios: bórralo al terminar. Usa el mismo `.env`
 en ambos lados; con otro `APP_SECRET`, las API keys de IA guardadas no se pueden leer.
@@ -744,14 +768,26 @@ Docker:
 
 - `soporte-AAAA-MM-DD.dump`: la base de datos, un archivo por día. Se vuelve a escribir cada 6 horas,
   así que el de hoy tiene el estado del último respaldo del día.
-- `adjuntos/`: copia de todos los adjuntos. Solo se copian los nuevos. Un adjunto eliminado en la
+- `adjuntos/1/`: copia de todos los adjuntos. Solo se copian los nuevos. Un adjunto eliminado en la
   aplicación se conserva aquí. Los archivos que todavía se están subiendo (la carpeta `.incoming` del
-  volumen) no se copian.
+  volumen) no se copian. La carpeta lleva el número del espacio de la instalación, como la carpeta
+  donde el API guarda los adjuntos dentro del volumen; por ahora hay un solo espacio, el 1.
+- Las copias sueltas en `adjuntos/`, sin carpeta, son las que hacían los respaldos de las versiones
+  anteriores. Se conservan, porque son las que usa la versión anterior si vuelves a ella (ver
+  [Restaurar un respaldo anterior a una actualización](#restaurar-un-respaldo-anterior-a-una-actualización)),
+  y cada una aparece también en `adjuntos/1/` sin ocupar el doble de disco: es el mismo archivo con
+  dos nombres (un enlace duro). Si la carpeta de respaldos no admite enlaces, como algunas carpetas
+  de red, se copian, y el log lo avisa con una línea "AVISO". Si el volumen tiene en su carpeta `1/`
+  otro archivo distinto con el mismo nombre, `adjuntos/1/` guarda ese, el que usa la aplicación.
 
 Hace un respaldo cada vez que arranca (si la máquina estuvo apagada, se pone al día al encender) y
 borra los de más de 14 días, siempre después de guardar uno nuevo. El respaldo de la base de datos
 guarda las tablas y sus datos, sin dueños ni permisos (`pg_dump --no-owner --no-privileges`): al
 restaurarlo, el arranque del API vuelve a dar los permisos a su usuario.
+
+Al arrancar, el servicio espera a que el API responda antes de su primer respaldo: el API aplica las
+migraciones al arrancar, y un respaldo hecho al mismo tiempo las frenaría. Mientras espera, el log lo
+dice cada 10 minutos. `backup.sh once` no espera.
 
 ```bash
 docker compose logs backup                      # una línea "Respaldo listo" por cada respaldo
@@ -774,8 +810,8 @@ docker compose stop api
 # 2. Base de datos (cambia la fecha por la del respaldo que quieres)
 docker compose run --rm backup pg_restore --dbname=support --clean --if-exists --no-owner --no-privileges /backups/soporte-2026-01-31.dump
 
-# 3. Adjuntos
-docker compose cp ./backups/adjuntos/. api:/data/uploads/
+# 3. Adjuntos: la carpeta del espacio, con su número
+docker compose cp ./backups/adjuntos/1 api:/data/uploads/
 docker compose run --rm --no-deps -u root api chown -R node:node /data/uploads
 
 # 4. Encender de nuevo
@@ -788,6 +824,12 @@ docker compose logs --since 10m api
 
 Estos pasos son para un respaldo hecho con la versión de la aplicación que está instalada. Si
 actualizaste después de ese respaldo, sigue los de la sección siguiente.
+
+El paso 3 copia solo `adjuntos/1/`: ahí están todos los adjuntos, también los de las versiones
+anteriores, enlazados desde las copias sueltas de `adjuntos/` (ver [Respaldos](#respaldos)). Si
+`backups/adjuntos/` todavía no tiene la carpeta `1/` (ningún respaldo se hizo con esta versión),
+copia `./backups/adjuntos/.` en su lugar: el API pasa a `/data/uploads/1/` los adjuntos que
+encuentre sueltos al arrancar.
 
 `--no-privileges` hace que `pg_restore` no intente aplicar los permisos que traiga el respaldo (uno
 hecho a mano con `pg_dump`, sin esa opción, los trae): nombran al usuario del API, que el servidor
@@ -841,7 +883,13 @@ docker compose up -d
 - Lo mismo sirve con un `soporte-AAAA-MM-DD.dump` de un día anterior a la actualización.
 - Para recuperar los datos de un respaldo viejo sin dejar la versión nueva, omite el paso 2: al
   arrancar, el API aplica otra vez las migraciones a lo restaurado y le da otra vez los permisos a
-  su usuario.
+  su usuario. El paso 4 deja sueltas en el volumen las copias de la versión anterior; el API las pasa
+  a la carpeta `1/` al arrancar, y borra las que ya estaban ahí con los mismos bytes. Si alguna no
+  se puede pasar porque en `1/` hay otro archivo distinto con su nombre, la deja donde está y lo
+  dice en su log.
+- El paso 4 de una vuelta a la versión anterior lleva al volumen también la carpeta `adjuntos/1/`:
+  esa versión no la usa, y lee las copias sueltas, que el respaldo conserva para esto. Lo que se
+  adjuntó después de actualizar no vuelve, como el resto de lo creado después.
 - Después del paso 3, el usuario del API no tiene acceso a nada (el esquema vacío no tiene
   permisos): el arranque del paso 5 se lo devuelve, sin nada a mano. Compruébalo como en el paso 5
   de [Restaurar](#restaurar). Una versión de antes del usuario propio del API, como la v1.0.0, no
@@ -946,6 +994,12 @@ El servidor se configura con variables de entorno, todas opcionales:
 En desarrollo, el API está en `http://localhost:3300/api`. Si la aplicación corre en otra máquina,
 pon su dirección en `SUPPORT_API_URL` y el usuario asistente en `SUPPORT_USERNAME` y
 `SUPPORT_PASSWORD`.
+
+Cuando el asistente nombra un caso por su código, el servidor lo busca por ese código
+(`GET /api/tickets/by-code/SOP-00012`) y, si el API responde con otro caso, no hace nada y lo
+dice. En cada solicitud, también al ingresar, se identifica con la cabecera
+`X-Soporte-Client: mcp/2`. Funciona también con el API de la v1.0.0, que no tiene esa ruta: ahí lee
+el caso por el número de su código.
 
 El asistente puede tomar la ruta de un archivo de lo que lee, por ejemplo de un mensaje que le pides
 registrar. Si quieres que solo adjunte lo que guardas para eso, define `SUPPORT_ATTACH_DIRS`, por
@@ -1305,6 +1359,7 @@ api/
   src/branding/            logo de la empresa
   src/events/              aviso en vivo de cada cambio (Server-Sent Events)
   src/health/              GET /api/health: el API está en marcha y llega a su base de datos
+  src/spaces/              espacio de la instalación (por ahora uno solo) y numeración de los casos
   src/common/              sesión, límites de solicitudes, validación de la entrada, cifrado, fechas, revisión de la configuración al arrancar, lo común a los catálogos de nombres, a los PDF, a las hojas de Excel y a los archivos que se descargan
 web/
   src/app/core/            cliente del API, sesión, tema, utilidades

@@ -1,11 +1,15 @@
 import type { ExecutionContext } from '@nestjs/common';
-import { of, throwError } from 'rxjs';
-import type { Observable } from 'rxjs';
+import { Observable, of, throwError } from 'rxjs';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { ChangeEventsInterceptor } from './change-events.interceptor';
 import { EventsService } from './events.service';
 import type { ChangeEvent } from './events.service';
 
 describe('ChangeEventsInterceptor', () => {
+  // The space of the requests of these tests, unless one says otherwise.
+  beforeEach(() => setCurrentSpaceId(1));
+  afterEach(() => setCurrentSpaceId(undefined));
+
   interface FakeRequest {
     method: string;
     path: string;
@@ -64,8 +68,8 @@ describe('ChangeEventsInterceptor', () => {
       'PATCH %s announces a change in the catalogs and, for what the cases show of that entry, in the cases too',
       (path) => {
         expect(announced({ method: 'PATCH', path, headers: { 'x-client-id': 'tab-1' } }, { id: 4, name: 'Acme Corp', active: true, tickets: 3 })).toEqual([
-          { scope: 'catalogs', ticketId: null, created: null, clientId: 'tab-1' },
-          { scope: 'tickets', ticketId: null, created: null, clientId: 'tab-1' },
+          { spaceId: 1, scope: 'catalogs', ticketId: null, created: null, clientId: 'tab-1' },
+          { spaceId: 1, scope: 'tickets', ticketId: null, created: null, clientId: 'tab-1' },
         ]);
       },
     );
@@ -129,13 +133,39 @@ describe('ChangeEventsInterceptor', () => {
 
     it('is announced with its code and who registered it', () => {
       expect(announced({ method: 'POST', path: '/api/tickets', user }, ticket)).toEqual([
-        { scope: 'tickets', ticketId: 12, created: { code: 'SOP-00012', by: 'Ana' }, clientId: null },
+        { spaceId: 1, scope: 'tickets', ticketId: 12, created: { code: 'SOP-00012', by: 'Ana' }, clientId: null },
       ]);
     });
 
     it('is not announced by any other write that answers with a case', () => {
       expect(announced({ method: 'PATCH', path: '/api/tickets/12', user }, ticket)[0].created).toBeNull();
       expect(announced({ method: 'POST', path: '/api/tickets/12/notes', user }, ticket)[0].created).toBeNull();
+    });
+  });
+
+  // From phase 1C the space comes from the context of the request, which the way back of the
+  // request may no longer have (spike S5): it is taken as the request comes in, whatever the space
+  // is by the time the answer goes back.
+  describe('the space of the change', () => {
+    it('is the space of the request, taken as it comes in', () => {
+      const late = new Observable<unknown>((subscriber) => {
+        setCurrentSpaceId(2);
+        subscriber.next(ticket);
+        subscriber.complete();
+      });
+
+      expect(announced({ method: 'PATCH', path: '/api/companies/4' }, late).map((event) => [event.scope, event.spaceId])).toEqual([
+        ['catalogs', 1],
+        ['tickets', 1],
+      ]);
+    });
+
+    it('is not asked for by a read, nor by a write that announces nothing', () => {
+      setCurrentSpaceId(undefined);
+
+      expect(announced({ method: 'GET', path: '/api/tickets' }, { items: [] })).toEqual([]);
+      expect(announced({ method: 'POST', path: '/api/auth/login' })).toEqual([]);
+      expect(announced({ method: 'POST', path: '/api/import', query: { dryRun: '1' } })).toEqual([]);
     });
   });
 
@@ -163,8 +193,8 @@ describe('ChangeEventsInterceptor', () => {
       ['support types', added({ supportTypes: ['Consulta'] })],
     ])('also announces a change in the catalogs when it added %s', (_catalog, created) => {
       expect(announced(request, { dryRun: false, createMissing: true, toCreate: 2, created })).toEqual([
-        { scope: 'tickets', ticketId: null, created: null, clientId: 'tab-1' },
-        { scope: 'catalogs', ticketId: null, created: null, clientId: 'tab-1' },
+        { spaceId: 1, scope: 'tickets', ticketId: null, created: null, clientId: 'tab-1' },
+        { spaceId: 1, scope: 'catalogs', ticketId: null, created: null, clientId: 'tab-1' },
       ]);
     });
 

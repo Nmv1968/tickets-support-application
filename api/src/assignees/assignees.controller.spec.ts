@@ -1,8 +1,9 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { catalogTable } from '../common/testing';
+import { TEST_SPACE, catalogTable } from '../common/testing';
 import type { PrismaService } from '../prisma.service';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { AssigneesController } from './assignees.controller';
 import { AssigneeInput, AssigneesService, meansNobody } from './assignees.service';
 
@@ -14,6 +15,9 @@ interface Row {
 }
 
 describe('responsibles catalog', () => {
+  beforeEach(() => setCurrentSpaceId(TEST_SPACE));
+  afterEach(() => setCurrentSpaceId(undefined));
+
   const ana: Row = { id: 1, name: 'Ana', active: true, _count: { tickets: 3 } };
   const jose: Row = { id: 2, name: 'José Pérez', active: true, _count: { tickets: 0 } };
   const zoe: Row = { id: 3, name: 'Zoe', active: false, _count: { tickets: 1 } };
@@ -48,7 +52,7 @@ describe('responsibles catalog', () => {
 
       expect(await controller.create({ name: '  Luis   Ñáñez ' })).toEqual({ id: 9, name: 'Luis Ñáñez', active: true, tickets: 0 });
       // With the key of the name, which no other responsible can have.
-      expect(db.assignee.create).toHaveBeenCalledWith({ data: { name: 'Luis Ñáñez', nameKey: 'luis nanez' }, include: { _count: { select: { tickets: true } } } });
+      expect(db.assignee.create).toHaveBeenCalledWith({ data: { name: 'Luis Ñáñez', nameKey: 'luis nanez', spaceId: 1 }, include: { _count: { select: { tickets: true } } } });
     });
 
     it.each([undefined, null, '', '   '])('needs a name: %p is refused', async (name) => {
@@ -115,7 +119,7 @@ describe('responsibles catalog', () => {
       const { db, controller } = setup();
 
       expect(await controller.update(2, { name: 'Jose Perez' })).toMatchObject({ id: 2, name: 'Jose Perez', tickets: 0 });
-      expect(db.assignee.update.mock.calls[0][0]).toMatchObject({ where: { id: 2 }, data: { name: 'Jose Perez', nameKey: 'jose perez' } });
+      expect(db.assignee.update.mock.calls[0][0]).toMatchObject({ where: { id: 2, spaceId: 1 }, data: { name: 'Jose Perez', nameKey: 'jose perez' } });
     });
 
     // Left as it was, the key would keep the old name from being given to anyone else.
@@ -182,7 +186,7 @@ describe('responsibles catalog', () => {
 
       await controller.remove(2);
 
-      expect(db.assignee.delete).toHaveBeenCalledWith({ where: { id: 2 } });
+      expect(db.assignee.delete).toHaveBeenCalledWith({ where: { id: 2, spaceId: 1 } });
     });
 
     // Deleting them would leave their cases without a responsible, and the history without the name.

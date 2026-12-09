@@ -1,8 +1,9 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { catalogTable, sqlText } from '../common/testing';
+import { TEST_SPACE, catalogTable, sqlText } from '../common/testing';
 import type { PrismaService } from '../prisma.service';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { CompaniesController } from './companies.controller';
 import { CompaniesService, CompanyInput } from './companies.service';
 
@@ -14,6 +15,9 @@ interface Row {
 }
 
 describe('companies catalog', () => {
+  beforeEach(() => setCurrentSpaceId(TEST_SPACE));
+  afterEach(() => setCurrentSpaceId(undefined));
+
   const acme: Row = { id: 1, name: 'Acme', active: true, _count: { tickets: 3 } };
   const nandu: Row = { id: 2, name: 'Corporación Ñandú', active: true, _count: { tickets: 0 } };
   const zeta: Row = { id: 3, name: 'Zeta', active: false, _count: { tickets: 1 } };
@@ -61,7 +65,7 @@ describe('companies catalog', () => {
 
       expect(await controller.create({ name: '  Beta   Sur ' })).toEqual({ id: 9, name: 'Beta Sur', active: true, tickets: 0 });
       // With the key the list of cases orders the companies by.
-      expect(db.company.create).toHaveBeenCalledWith({ data: { name: 'Beta Sur', sortKey: 'beta sur' }, include: { _count: { select: { tickets: true } } } });
+      expect(db.company.create).toHaveBeenCalledWith({ data: { name: 'Beta Sur', sortKey: 'beta sur', spaceId: 1 }, include: { _count: { select: { tickets: true } } } });
     });
 
     it.each([undefined, null, '', '   '])('needs a name: %p is refused', async (name) => {
@@ -118,7 +122,7 @@ describe('companies catalog', () => {
       const { db, controller } = setup();
 
       expect(await controller.update(2, { name: 'Corporacion Nandu' })).toMatchObject({ id: 2, name: 'Corporacion Nandu', tickets: 0 });
-      expect(db.company.update.mock.calls[0][0]).toMatchObject({ where: { id: 2 }, data: { name: 'Corporacion Nandu', sortKey: 'corporacion nandu' } });
+      expect(db.company.update.mock.calls[0][0]).toMatchObject({ where: { id: 2, spaceId: 1 }, data: { name: 'Corporacion Nandu', sortKey: 'corporacion nandu' } });
     });
 
     // The list of cases orders by company by this key: left as it was, the company would keep the
@@ -137,14 +141,14 @@ describe('companies catalog', () => {
 
       expect(await controller.update(1, { name: ' Acme  Ñandú S.A. ' })).toMatchObject({ id: 1, name: 'Acme Ñandú S.A.', tickets: 3 });
 
-      expect(db.ticket.findMany).toHaveBeenCalledWith({ where: { companyId: 1 }, select: { id: true, description: true } });
-      // One statement for all of them, with the key of each case, and only for the cases still of the company.
+      expect(db.ticket.findMany).toHaveBeenCalledWith({ where: { spaceId: 1, companyId: 1 }, select: { id: true, description: true } });
+      // One statement for all of them, with the key of each case, and only for the cases still of the company, in its space.
       expect(statements(db)).toEqual([
         {
           sql:
             'UPDATE "Ticket" SET "searchText" = renamed."searchText", "updatedAt" = now() AT TIME ZONE \'UTC\' ' +
-            'FROM unnest(?::integer[], ?::text[]) AS renamed("id", "searchText") WHERE "Ticket"."id" = renamed."id" AND "Ticket"."companyId" = ?',
-          values: [[7, 9], ['acme nandu s.a. no abre la facturacion', 'acme nandu s.a. no imprime'], 1],
+            'FROM unnest(?::integer[], ?::text[]) AS renamed("id", "searchText") WHERE "Ticket"."id" = renamed."id" AND "Ticket"."spaceId" = ? AND "Ticket"."companyId" = ?',
+          values: [[7, 9], ['acme nandu s.a. no abre la facturacion', 'acme nandu s.a. no imprime'], 1, 1],
         },
       ]);
       expect(db.ticket.update).not.toHaveBeenCalled();
@@ -162,7 +166,7 @@ describe('companies catalog', () => {
 
       const [statement] = statements(db);
       expect(statements(db)).toHaveLength(1);
-      expect(statement.values).toEqual([many.map((ticket) => ticket.id), many.map((ticket) => `acme global caso ${ticket.id}`), 1]);
+      expect(statement.values).toEqual([many.map((ticket) => ticket.id), many.map((ticket) => `acme global caso ${ticket.id}`), 1, 1]);
       expect(db.$transaction.mock.calls[0][0]).toHaveLength(2);
     });
 
@@ -244,7 +248,7 @@ describe('companies catalog', () => {
 
       await controller.remove(2);
 
-      expect(db.company.delete).toHaveBeenCalledWith({ where: { id: 2 } });
+      expect(db.company.delete).toHaveBeenCalledWith({ where: { id: 2, spaceId: 1 } });
     });
 
     // A case always has its company: deleting one with cases would leave them pointing at nothing.
