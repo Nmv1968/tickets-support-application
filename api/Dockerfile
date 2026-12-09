@@ -40,13 +40,18 @@ COPY prisma ./prisma
 COPY --from=build /app/dist ./dist
 # Writing guide for client messages, read at run time.
 COPY assets ./assets
+# The start of the container (see the CMD below).
+COPY docker-entrypoint.sh ./
 # Attachments go to a volume mounted here. The folder exists in the image with the owner the API
-# runs as, and a new volume takes that owner from it.
-RUN mkdir -p /data/uploads && chown node:node /data/uploads
+# runs as, and a new volume takes that owner from it. The script gets LF line ends whatever the
+# checkout gave it: sh does not take CRLF.
+RUN mkdir -p /data/uploads && chown node:node /data/uploads \
+ && sed -i 's/\r$//' docker-entrypoint.sh
 # Not root: the API only reads its code and writes attachments.
 USER node
 EXPOSE 3000
-# Applies pending migrations, then starts the API. The first start also creates the initial user.
-# The Prisma CLI is run with Node directly, since the image has no npx. exec replaces the shell
-# with Node, so the stop signal of `docker stop` reaches the API instead of a shell that ignores it.
-CMD ["sh", "-c", "node node_modules/prisma/build/index.js migrate deploy && exec node dist/main.js"]
+# Applies the pending migrations as the owner of the tables, prepares the role of the database the
+# API connects as, then starts the API as that role (see docker-entrypoint.sh). The first start also
+# creates the initial user. A CMD and not an ENTRYPOINT: `docker compose run --rm api <command>` runs
+# that command and not the API (the README runs the migrations and the chown of the attachments so).
+CMD ["sh", "docker-entrypoint.sh"]

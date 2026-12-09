@@ -81,7 +81,7 @@ function fakeDatabase() {
     company: { findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), update: jest.fn().mockReturnValue({}) },
     ticket: { findMany: jest.fn().mockResolvedValue([]) },
     $transaction: jest.fn(() => Promise.reject(notFound())),
-    // The query of the health check, which reads no table.
+    // The query of the health check, which reads the catalog view pg_roles and no table of the app.
     $queryRaw: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
   };
 }

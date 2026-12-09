@@ -23,8 +23,12 @@ backup() {
   tmp="$file.tmp"
 
   # Written beside its final name and moved there once complete: a dump cut short never takes
-  # the place of a good one.
-  if ! pg_dump --format=custom --no-owner --file="$tmp"; then
+  # the place of a good one. Without owners or grants: they name the roles of this server (the
+  # one the API connects as among them), which the server a backup is restored on may not have.
+  # The start of the API gives that role its grants again (api/src/db-roles.ts). Nor revokes: a
+  # function restored from it lets PUBLIC run it again, so once the schema has functions the start
+  # has to take that away too (docs/multi-tenant.md, 3.6, Permisos).
+  if ! pg_dump --format=custom --no-owner --no-privileges --file="$tmp"; then
     rm -f "$tmp"
     log "ERROR: no se pudo leer la base de datos. Los respaldos anteriores se conservan."
     return 1

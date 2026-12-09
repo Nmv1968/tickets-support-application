@@ -219,6 +219,25 @@ sesiones abiertas antes no se aceptan (el servidor MCP ingresa de nuevo solo). S
 `JWT_SECRET` solo cierra las sesiones; cambiar `APP_SECRET` deja ilegibles las API keys de IA
 guardadas, que hay que ingresar otra vez en **Configuración > IA**.
 
+Al actualizar desde una versión en la que el API se conectaba a la base de datos como el dueño de
+las tablas (el usuario `support` de PostgreSQL), el primer arranque crea un usuario propio para el
+API, `support_app`, que no es superusuario ni dueño de ninguna tabla (ver
+[Base de datos](#base-de-datos)). El arranque aplica las migraciones como `support`, como antes,
+le da a `support_app` lo que el API necesita y solo entonces inicia el API, conectado como
+`support_app`. No hay que cambiar nada en `.env`: su contraseña sale de `APP_SECRET`.
+`docker compose logs api` cuenta lo que hizo en las líneas que empiezan con `[db-roles]`. Desde
+ese arranque, el API usa como máximo 10 conexiones a la base de datos, una consulta suya que tarda
+más de 30 segundos se corta (en una importación, más de 120), una transacción abierta sin
+actividad se cierra a los 60 segundos, y los respaldos ya no guardan permisos (ver
+[Restaurar](#restaurar)). Una instalación con un `docker-compose.yml` propio que le da al API
+`DATABASE_URL` con el usuario `support` sigue funcionando como antes, con un aviso en el log; para
+pasar al usuario propio, cambia el nombre de esa variable a `DIRECT_DATABASE_URL`. Si ese
+`docker-compose.yml` le pone al servicio `api` un `command:` propio, como el
+`migrate deploy && node dist/main.js` de antes, cámbialo por `sh docker-entrypoint.sh`, el arranque:
+el CLI de Prisma ya no corre con una sola de las dos URLs (error P1012). Para aplicar las
+migraciones a mano, sin iniciar el API, el comando es `sh docker-entrypoint.sh --migrate-only`
+(`docker compose run --rm --no-deps api sh docker-entrypoint.sh --migrate-only`).
+
 El paso 2 hace un respaldo (ver [Respaldos](#respaldos)) y lo copia, dentro del contenedor, a
 `antes-de-actualizar-AAAA-MM-DD.dump`, con la fecha de hoy, en la misma carpeta de respaldos. La
 copia hace falta porque el respaldo del día, `soporte-AAAA-MM-DD.dump`, se vuelve a escribir cada 6
@@ -257,7 +276,7 @@ llegan a través del proxy tal como las envía la web.
 Para modificar el código. No necesita Docker ni tener PostgreSQL instalado: `devdb/` descarga y
 arranca uno propio.
 
-**Requisitos:** [Node.js 22](https://nodejs.org/) y Google Chrome (solo para las pruebas de la web).
+**Requisitos:** [Node.js 22.9 o posterior](https://nodejs.org/) y Google Chrome (solo para las pruebas de la web).
 
 1. Configuración, una sola vez:
 
@@ -280,7 +299,7 @@ arranca uno propio.
    cd api
    npm install
    npm run db:migrate      # crea las tablas; repítelo después de cada actualización del código
-   npm run start:dev
+   npm run start:dev       # antes prepara el usuario del API en la base (npm run db:roles)
    ```
 
    ```bash
@@ -294,6 +313,12 @@ arranca uno propio.
 
 La web de desarrollo y la instalación con Docker usan el mismo puerto, 4300. Si tienes las dos en la
 misma máquina, detén una o cambia `WEB_PORT`. Cada una tiene su propia base de datos.
+
+`api/.env` tiene las dos conexiones de una instalación (ver [Base de datos](#base-de-datos)):
+`DIRECT_DATABASE_URL`, la del dueño de las tablas, con la que se aplican las migraciones, y
+`DATABASE_URL`, la del usuario `support_app`, con el que corre el API. Si tu `api/.env` es de antes
+de las dos (solo tiene `DATABASE_URL`), cambia esa línea por las dos de `api/.env.example`: sin
+`DIRECT_DATABASE_URL`, `npm run db:migrate` falla con el error P1012 de Prisma.
 
 ### Pruebas
 
@@ -317,9 +342,13 @@ explican en español, y una señal de detención cierra el API antes de terminar
 regla de cada campo, y falla si alguna respuesta llega en inglés.
 
 Lo que solo se ve en un PostgreSQL de verdad va aparte: `cd api && npm run test:db` aplica todas
-las migraciones sobre una base vacía y sobre el respaldo de una instalación de la v1.0.0. Necesita
-un PostgreSQL 17 desechable y Docker; cómo levantarlo está en
-[CONTRIBUTING.md](CONTRIBUTING.md#api-api).
+las migraciones sobre una base vacía y sobre el respaldo de una instalación de la v1.0.0, y prepara
+el usuario de la base de datos del API como lo hace cada arranque (el primero, un reinicio, una
+restauración, contraseñas con caracteres de todo tipo, dueños que no son superusuarios, varios
+arranques a la vez, permisos de más que quita o que lo detienen y usuarios que rechaza). También
+comprueba que un permiso que la base niega de verdad al API responde 404, y que una consulta de más
+de 30 segundos se corta salvo en la importación de una hoja. Necesita un PostgreSQL 17 desechable que pida contraseña, y Docker; cómo
+levantarlo está en [CONTRIBUTING.md](CONTRIBUTING.md#api-api).
 
 Las pruebas de extremo a extremo (`e2e/`, con [Playwright](https://playwright.dev/) en Chromium)
 recorren la aplicación como lo haría una persona: ingresar, registrar un caso y crear su empresa,
@@ -361,12 +390,20 @@ PowerShell: `$env:E2E_PORT=4322; npm run stack:up`). Se niega a usar el proyecto
 `npm run stack:logs` muestra lo que escribieron sus servicios y `npm run report` abre el informe
 de la última corrida.
 
+`stack:up` y `stack:upgrade` comprueban además que el API de la pila se conecta a la base de datos
+como `support_app`, sin SUPERUSER ni BYPASSRLS, que su proceso no tiene la URL del dueño de las
+tablas y que el arranque no dejó procesos zombi en el contenedor. Sobre una pila ya levantada, `node scripts/stack.mjs entrypoint-check` arranca contenedores
+de su imagen del API con otras variables (solo la URL del dueño, un usuario propio en
+`DATABASE_URL`, `APP_DB_USER` y `APP_DB_PASSWORD`, ninguna URL) y comprueba cada arranque, y el de
+las migraciones a mano (`--migrate-only`) con cada una de las dos URLs.
+
 En GitHub, cada push y cada pull request a `main` o a `develop` pasa por
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml): las pruebas del API, de la web y del
-servidor MCP, la revisión de tipos, el lint del API y de la web, las migraciones sobre un
-PostgreSQL de verdad (`prisma migrate deploy` y `npm run test:db`), que el esquema de la base de
-datos coincida con sus migraciones, la compilación de la web y las tres suites de extremo a
-extremo (`main`, `fresh` y `upgrade`), en paralelo y cada una en su pila. Cuando una falla, su
+servidor MCP, la revisión de tipos, el lint del API y de la web, las migraciones y el usuario de la
+base de datos del API sobre un PostgreSQL de verdad (`prisma migrate deploy`, `npm run db:roles` y
+`npm run test:db`), que el esquema de la base de datos coincida con sus migraciones, la compilación
+de la web y las tres suites de extremo a extremo (`main`, `fresh` y `upgrade`), en paralelo y cada
+una en su pila; la de `fresh` corre además `entrypoint-check`. Cuando una falla, su
 informe de Playwright y sus trazas quedan como artefacto de la ejecución
 (`playwright-report-<suite>`). Un job aparte, "Dependencias e imágenes", busca vulnerabilidades
 conocidas en los paquetes de npm (`npm audit`) y en las imágenes de Docker que se construyen
@@ -448,6 +485,11 @@ cd api && npx prisma migrate dev --name describe_el_cambio
 La integración continua aplica todas las migraciones en una base vacía y falla si el resultado no
 es lo que dice `schema.prisma`: un cambio del esquema sin su migración no pasa.
 
+Si `migrate dev` borra la base para empezar de nuevo (lo pregunta cuando las migraciones no
+coinciden con la base), o si corres `npx prisma migrate reset`, las tablas se crean otra vez sin los
+permisos del usuario del API, y el API responde 404 a todo hasta que se los vuelvan a dar. Corre
+`npm run db:roles` en `api/`, o reinicia `npm run start:dev`, que lo corre antes de iniciar.
+
 <details>
 <summary>Pasar a Docker los datos de la base de desarrollo</summary>
 
@@ -457,7 +499,7 @@ configuración y adjuntos. La base de desarrollo debe estar encendida.
 ```bash
 # 1. Solo la base de datos de Docker, con sus tablas vacías
 docker compose up -d db
-docker compose run --rm --no-deps api node node_modules/prisma/build/index.js migrate deploy
+docker compose run --rm --no-deps api sh docker-entrypoint.sh --migrate-only
 
 # 2. Datos, leídos con un cliente de la versión de la base de desarrollo (PostgreSQL 18)
 docker run --rm postgres:18-alpine pg_dump "postgresql://support:support@host.docker.internal:5433/support" --data-only --disable-triggers --exclude-table-data=_prisma_migrations --no-owner > datos.sql
@@ -468,6 +510,15 @@ docker compose up -d
 docker compose cp ./api/uploads/. api:/data/uploads/
 docker compose exec -u root api chown -R node:node /data/uploads
 ```
+
+En el paso 1, `--migrate-only` hace solo la primera parte del arranque del API: aplica las
+migraciones como el dueño de las tablas (`DIRECT_DATABASE_URL`, o `DATABASE_URL` en un
+`docker-compose.yml` de antes) y termina, sin preparar el usuario del API ni iniciarlo. El CLI de
+Prisma solo no serviría: exige las dos URLs, y el servicio `api` define una. El `psql` del paso 2
+entra como `support`, el superusuario de la base de datos de Docker: los comandos que agrega
+`--disable-triggers` solo los puede ejecutar un superusuario, y con otro usuario la carga falla. El
+`docker compose up -d` del paso 3 inicia el API, cuyo arranque prepara su usuario y le da acceso a
+lo cargado.
 
 `datos.sql` lleva las contraseñas cifradas de los usuarios: bórralo al terminar. Usa el mismo `.env`
 en ambos lados; con otro `APP_SECRET`, las API keys de IA guardadas no se pueden leer.
@@ -480,7 +531,11 @@ Todo va en el archivo `.env` de la raíz, que nunca se sube al repositorio.
 
 | Variable | Para qué sirve | Por defecto |
 | --- | --- | --- |
-| `POSTGRES_PASSWORD` | Contraseña de la base de datos de Docker. Solo letras y números. | obligatoria |
+| `POSTGRES_PASSWORD` | Contraseña de `support`, el usuario dueño de la base de datos de Docker, con el que se aplican las migraciones y se hacen los respaldos (el API se conecta con otro, ver [Base de datos](#base-de-datos)). Solo letras y números. | obligatoria |
+| `APP_DB_USER` | Usuario de PostgreSQL con el que se conecta el API. El arranque lo crea si falta y le da sus permisos. Letras sin tilde, dígitos y `_`, hasta 63 caracteres, sin empezar con un dígito ni con `pg_`. Dos instalaciones sobre un mismo servidor de PostgreSQL necesitan nombres distintos. | `support_app` |
+| `APP_DB_PASSWORD` | Contraseña de ese usuario. Vacía, sale de `APP_SECRET` y cambia con él. El arranque la vuelve a poner cada vez: para cambiarla, cambia este valor (o `APP_SECRET`) y reinicia el API. Si la pones, de 32 caracteres o más y no `change-me` (en producción el arranque la rechaza), y sin caracteres que la preparación de contraseñas de SCRAM (SASLprep) cambia: espacios que no son el espacio común, letras de ancho completo, ligaduras o marcas invisibles. Letras, dígitos y signos ASCII sirven. | vacía |
+| `DB_CONNECTION_LIMIT` | Conexiones a la base de datos que el API usa a la vez, como máximo. Un número entero desde 1. | `10` |
+| `DB_POOL_TIMEOUT` | Segundos que una solicitud espera a que se libere una conexión antes de fallar. Un número entero desde 1: con `0` esperaría sin fin. | `10` |
 | `JWT_SECRET` | Firma las sesiones. Cadena larga y aleatoria, de 32 caracteres o más. | obligatoria |
 | `JWT_EXPIRES_IN` | Cuánto dura una sesión antes de volver a ingresar: un número entero y `s`, `m`, `h` o `d` (segundos, minutos, horas o días), como `8h` o `7d`. | `12h` |
 | `APP_SECRET` | Cifra las API keys de IA guardadas. Cadena larga y aleatoria, de 32 caracteres o más. Si la cambias, hay que ingresar las keys otra vez. | obligatoria |
@@ -501,7 +556,18 @@ o `JWT_SECRET` o `APP_SECRET` tengan menos de 32 caracteres. Tampoco inicia si `
 `API_RATE_LIMIT` no son un número entero desde 1, si `TRUST_PROXY_HOPS` no lo es desde 0, si
 `JWT_EXPIRES_IN` no es un número entero con su unidad (`12h`; un número solo, como `3600`, no vale), o si
 `MCP_USERNAME` y `ADMIN_USERNAME` son el mismo usuario (el del asistente es un agente y el inicial, un
-administrador).
+administrador). Y antes de iniciar el API, el arranque del contenedor se detiene si `APP_DB_USER`
+no sirve como nombre, si es `support`, o si nombra un usuario de PostgreSQL que no sirve para el API:
+con SUPERUSER, BYPASSRLS, REPLICATION (lee por decodificación lógica todos los cambios de todas las
+tablas), CREATEROLE o CREATEDB, dueño de la base, del esquema o de alguna tabla (o miembro del
+usuario que lo es), miembro de un usuario con SUPERUSER, BYPASSRLS, REPLICATION, CREATEROLE o CREATEDB (con `SET ROLE`
+tendría lo mismo), o miembro de `pg_read_all_data`, `pg_write_all_data`, `pg_maintain`,
+`pg_read_server_files`, `pg_write_server_files` o `pg_execute_server_program`. También se detiene
+si, ya aplicados, los permisos de ese usuario no son exactamente los del API (ver
+[Base de datos](#base-de-datos)); si `DB_CONNECTION_LIMIT` o `DB_POOL_TIMEOUT` no son un número
+entero desde 1 (lo comprueba antes de aplicar las migraciones); o si, en producción, la
+contraseña del usuario (`APP_DB_PASSWORD`, o `APP_SECRET` cuando de él sale) sigue en `change-me` o
+tiene menos de 32 caracteres. Lo dice una línea `[db-roles] ERROR: …` de `docker compose logs api`.
 
 Lo demás se configura desde la aplicación, en **Configuración**, que tiene una pestaña para cada
 cosa: Usuarios, Responsables, Empresas, Tipos de soporte, Módulos, SLA (horas por prioridad),
@@ -513,6 +579,137 @@ Eliminar una empresa, un responsable o un tipo de soporte pide confirmación ant
 Esa configuración es de todo el equipo. Lo que cada persona elige para su propia vista (las columnas
 de la lista de casos y si tiene los filtros a la vista) no está ahí: se guarda con su usuario, así
 que no cambia lo que ven los demás.
+
+### Base de datos
+
+El API no se conecta a PostgreSQL como el dueño de las tablas, sino con un usuario propio que solo
+puede leer y escribir filas. Cada vez que arranca su contenedor (`api/docker-entrypoint.sh`):
+
+1. aplica las migraciones pendientes como `support`, el dueño de las tablas y superusuario de la base
+   de datos de Docker, con `DIRECT_DATABASE_URL`, la URL que `docker-compose.yml` arma con
+   `POSTGRES_PASSWORD`, `DB_CONNECTION_LIMIT` y `DB_POOL_TIMEOUT` (antes comprueba, sin conectarse,
+   que esa URL y su pool sirven);
+2. prepara el usuario del API, `support_app` (o el de `APP_DB_USER`): lo crea si falta, sin
+   SUPERUSER, BYPASSRLS, REPLICATION, CREATEDB ni CREATEROLE, le pone su contraseña y le da
+   exactamente lo que el API usa (leer, agregar, cambiar y borrar filas de las tablas, y usar sus
+   secuencias). No es dueño de ninguna tabla, no puede vaciar una con TRUNCATE, ni crear tablas en el
+   esquema de la aplicación ni esquemas en la base de datos, ni leer el historial de las migraciones
+   (sí puede crear tablas temporales, como todo usuario de PostgreSQL: son de su conexión y
+   desaparecen con ella). Si el usuario ya tenía más permisos, de un arranque anterior o puestos a
+   mano, se los quita, también los privilegios por defecto que `support` le hubiera dado para las
+   tablas que cree. Las tablas que creen las migraciones futuras reciben los mismos permisos. Al
+   final, conectado como ese usuario, comprueba que sus permisos son exactamente esos;
+3. inicia el API, que se conecta solo como ese usuario.
+
+Como esos pasos se repiten en cada arranque, una restauración o una migración nueva no necesitan
+nada a mano. `docker compose logs api` cuenta lo que hizo el paso 2, sin contraseñas ni URLs:
+
+```text
+[db-roles] Rol «support_app»: ya existía, contraseña aplicada (derivada de APP_SECRET).
+[db-roles] Tiempos límite de «support_app» en la base «support»: statement_timeout 30s, idle_in_transaction_session_timeout 60s.
+[db-roles] Permisos aplicados en el esquema «public»: SELECT, INSERT, UPDATE y DELETE en … tablas y USAGE en … secuencias; sin TRUNCATE, REFERENCES ni TRIGGER, y sin acceso a _prisma_migrations.
+[db-roles] Verificado: la API se conecta como «support_app», sin SUPERUSER ni BYPASSRLS, sin ser dueño de nada y con exactamente esos permisos.
+```
+
+Si otro usuario de PostgreSQL tiene permisos sobre esas tablas, el log lo avisa en cada arranque con
+una línea `[db-roles] AVISO: además de «support_app», «…» tiene permisos…`. Ese usuario lee o escribe
+los datos sin pasar por el API. Puede ser a propósito (un usuario para informes), pero si es el que
+la instalación usaba antes (ver **Cambiar de usuario**, abajo) o el de otra instalación, quítale los
+permisos.
+
+Y con la primera consulta de `GET /api/health`, que Docker hace desde que el API arranca, el API
+escribe `[HealthService] La API se conecta a la base de datos como «support_app», sin SUPERUSER ni
+BYPASSRLS.` Si se conectara como un superusuario o como un usuario con BYPASSRLS, esa línea es un
+aviso (`WARN`) que lo dice. Si algo falla, el API no se inicia y el log dice por qué: el error de
+Prisma si fue una migración, una línea `[db-roles] ERROR: …` si fue su usuario o el pool de una URL,
+o `[arranque] …` si faltan las URLs.
+
+- **Contraseña.** Sin `APP_DB_PASSWORD`, la de `support_app` se deriva de `APP_SECRET`
+  (HMAC-SHA256). El arranque la vuelve a poner cada vez: cambiar `APP_DB_PASSWORD` o `APP_SECRET` y
+  reiniciar el API (`docker compose up -d api`) basta para cambiarla. A PostgreSQL solo llega un
+  verificador SCRAM-SHA-256 que calcula el arranque, así que la contraseña no queda en sus
+  sentencias ni en sus logs.
+- **Tiempos límite.** Una consulta del API que tarda más de 30 segundos se corta, y una transacción
+  que queda abierta sin actividad más de 60 segundos se cierra: una solicitud colgada devuelve su
+  conexión en vez de retenerla. Una importación de una hoja tiene hasta 120 segundos por consulta,
+  lo que puede durar entera. Valen solo para `support_app` y solo en esta base de datos: `support`,
+  que migra y hace los respaldos, no los tiene.
+- **Conexiones.** El API usa como máximo `DB_CONNECTION_LIMIT` conexiones (10), y una solicitud
+  espera `DB_POOL_TIMEOUT` segundos (10) a que se libere una. 10 deja margen bajo las 100 que acepta
+  PostgreSQL para las migraciones, los respaldos y un `psql`.
+- **Cambiar de usuario.** Si cambias `APP_DB_USER` (o el usuario de `DATABASE_URL`), el arranque
+  prepara el nuevo, pero el anterior sigue existiendo con sus permisos sobre las tablas y sobre las
+  que creen las migraciones futuras, y el log lo avisa. Para quitárselos, como el usuario dueño de las
+  tablas (con Docker, `docker compose exec db psql -U support -d support`), con el nombre del usuario
+  anterior en lugar de `usuario_anterior`:
+
+  ```sql
+  REVOKE ALL ON ALL TABLES IN SCHEMA public FROM usuario_anterior;
+  REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM usuario_anterior;
+  REVOKE ALL ON SCHEMA public FROM usuario_anterior;
+  ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM usuario_anterior;
+  ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM usuario_anterior;
+  ```
+
+  Después puedes borrarlo con `DROP ROLE usuario_anterior;` si ninguna otra base de datos del
+  servidor lo usa.
+- **La URL del dueño.** El proceso del API no la tiene: el arranque le pasa solo la de su usuario, y
+  le quita `APP_DB_PASSWORD`. Pero `docker exec` y `docker inspect` del contenedor `api` siguen
+  mostrando `DIRECT_DATABASE_URL`, con la contraseña de `support`, porque es la configuración del
+  contenedor: quien puede usar Docker en la máquina la puede leer, como puede leer `.env`.
+
+<details>
+<summary>Con un <code>docker-compose.yml</code> propio u otro servidor de PostgreSQL</summary>
+
+Las variables que lee el arranque del API, si las defines tú (en un `docker-compose.yml` propio o en
+un `docker-compose.override.yml`):
+
+- `DIRECT_DATABASE_URL` es la conexión del dueño de las tablas, el que aplica las migraciones y
+  prepara el usuario del API. Sin ella, el arranque usa `DATABASE_URL`.
+- Sin `DATABASE_URL`, el arranque prepara el usuario de `APP_DB_USER`, como en la instalación con
+  Docker. Un usuario de PostgreSQL es de todo el servidor, no de una base de datos: dos
+  instalaciones sobre un mismo servidor necesitan `APP_DB_USER` distintos. Con el mismo, cada
+  arranque de una cambia la contraseña de la otra, que deja de conectarse, y cada una podría leer
+  los datos de la otra. La URL del API sale de `DIRECT_DATABASE_URL`, con ese usuario y su
+  contraseña, y lleva de ella solo el esquema, el pool y cómo llegar al servidor (`host`,
+  `sslmode`, `sslcert`, `sslaccept`, los tiempos de conexión…). No lleva el certificado de cliente
+  del dueño (`sslidentity`, `sslpassword`) ni sus `options`, que pasarían por encima de los tiempos
+  límite del API; el log avisa de los que deja. Si el API necesita los suyos, dale su URL en
+  `DATABASE_URL`.
+- Con `DATABASE_URL`, su usuario es el del API. Si no existe, el arranque lo crea con la contraseña
+  de la URL; en cada arranque le da sus permisos y sus tiempos límite, pero nunca cambia la
+  contraseña de un usuario que ya existe. Si después cambias la contraseña en la URL, el arranque se
+  detiene y pide cambiarla también en PostgreSQL (`ALTER ROLE … PASSWORD`).
+- Si `DATABASE_URL` tiene el mismo usuario dueño de las tablas, como en las instalaciones de antes
+  del usuario propio del API, el arranque no prepara nada, el API se conecta como dueño y el log lo
+  avisa en cada arranque. Tampoco cambia su `connection_limit` ni su `pool_timeout`, y si no son un
+  número entero desde 1 pero Prisma los acepta (como `0`), solo lo avisa. Uno que ni siquiera es un
+  número entero, como `diez`, con el que el API no podría conectarse, detiene el arranque antes de
+  aplicar las migraciones, con una línea `[db-roles] ERROR: …`. Si también está
+  `DIRECT_DATABASE_URL` (la de `docker-compose.yml`, con `DB_CONNECTION_LIMIT` y `DB_POOL_TIMEOUT`),
+  sus `connection_limit` y `pool_timeout` tienen que ser un número entero desde 1, como sin
+  `DATABASE_URL`. Para pasar al usuario propio, cambia el nombre de esa variable a
+  `DIRECT_DATABASE_URL`.
+- Si el servicio `api` lleva un `command:` propio, tiene que ser el arranque,
+  `sh docker-entrypoint.sh`. Para aplicar las migraciones a mano, sin iniciar el API, es
+  `sh docker-entrypoint.sh --migrate-only`, que funciona con `DIRECT_DATABASE_URL` o con
+  `DATABASE_URL`. El CLI de Prisma, solo, exige las dos y se detiene con el error P1012.
+- En un PostgreSQL administrado, donde el dueño de las tablas no es superusuario, el dueño necesita
+  CREATEROLE para crear el usuario del API. Si no lo tiene, el arranque se detiene y lo explica:
+  quien administra el servidor crea el usuario (`CREATE ROLE support_app LOGIN PASSWORD '…'`) y
+  `DATABASE_URL` lo nombra, con esa contraseña. El arranque le da sus permisos, pero no puede fijar
+  sus tiempos límite (el log lo avisa): los fija quien administra el servidor, una vez:
+
+  ```sql
+  ALTER ROLE support_app IN DATABASE support SET statement_timeout = '30s';
+  ALTER ROLE support_app IN DATABASE support SET idle_in_transaction_session_timeout = '60s';
+  ```
+
+  con el nombre de tu base de datos en lugar de `support`, y el del usuario en lugar de
+  `support_app`, entre comillas dobles si tiene mayúsculas (`"Soporte_App"`): sin ellas, PostgreSQL
+  lo lee en minúsculas y nombra a otro usuario.
+
+</details>
 
 ### Personalizar
 
@@ -552,7 +749,9 @@ Docker:
   volumen) no se copian.
 
 Hace un respaldo cada vez que arranca (si la máquina estuvo apagada, se pone al día al encender) y
-borra los de más de 14 días, siempre después de guardar uno nuevo.
+borra los de más de 14 días, siempre después de guardar uno nuevo. El respaldo de la base de datos
+guarda las tablas y sus datos, sin dueños ni permisos (`pg_dump --no-owner --no-privileges`): al
+restaurarlo, el arranque del API vuelve a dar los permisos a su usuario.
 
 ```bash
 docker compose logs backup                      # una línea "Respaldo listo" por cada respaldo
@@ -573,7 +772,7 @@ Restaurar reemplaza todo lo que hay en la base de datos por lo que había el dí
 docker compose stop api
 
 # 2. Base de datos (cambia la fecha por la del respaldo que quieres)
-docker compose run --rm backup pg_restore --dbname=support --clean --if-exists --no-owner /backups/soporte-2026-01-31.dump
+docker compose run --rm backup pg_restore --dbname=support --clean --if-exists --no-owner --no-privileges /backups/soporte-2026-01-31.dump
 
 # 3. Adjuntos
 docker compose cp ./backups/adjuntos/. api:/data/uploads/
@@ -581,10 +780,26 @@ docker compose run --rm --no-deps -u root api chown -R node:node /data/uploads
 
 # 4. Encender de nuevo
 docker compose start api
+
+# 5. Comprobar: el API "healthy", y en su log los permisos que le dio el arranque
+docker compose ps api
+docker compose logs --since 10m api
 ```
 
 Estos pasos son para un respaldo hecho con la versión de la aplicación que está instalada. Si
 actualizaste después de ese respaldo, sigue los de la sección siguiente.
+
+`--no-privileges` hace que `pg_restore` no intente aplicar los permisos que traiga el respaldo (uno
+hecho a mano con `pg_dump`, sin esa opción, los trae): nombran al usuario del API, que el servidor
+donde restauras puede no tener todavía, y entonces la restauración termina con errores. Los
+permisos los da el arranque del paso 4, sin nada a mano.
+
+En el paso 5, `docker compose ps api` dice "healthy" cuando el API ya responde, unos segundos
+después del paso 4; repítelo hasta entonces. En el log de los últimos minutos están las líneas
+`[db-roles]` de ese arranque, con `Permisos aplicados en el esquema «public»: …`, y más abajo
+`[HealthService] La API se conecta a la base de datos como «support_app», sin SUPERUSER ni
+BYPASSRLS.` (ver [Base de datos](#base-de-datos)). Si el API no queda "healthy", ese mismo log dice
+por qué.
 
 En Windows, ejecuta los comandos de restauración en PowerShell. Git Bash convierte las rutas que
 empiezan con `/` (`/backups/...`, `/data/uploads`) en rutas de Windows, y el contenedor no las
@@ -608,7 +823,7 @@ git checkout a1b2c3d
 
 # 3. Vaciar la base de datos y restaurar el respaldo en ella (cambia la fecha por la de tu copia)
 docker compose run --rm backup psql -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;'
-docker compose run --rm backup pg_restore --dbname=support --no-owner /backups/antes-de-actualizar-2026-01-31.dump
+docker compose run --rm backup pg_restore --dbname=support --no-owner --no-privileges /backups/antes-de-actualizar-2026-01-31.dump
 
 # 4. Adjuntos
 docker compose cp ./backups/adjuntos/. api:/data/uploads/
@@ -625,7 +840,12 @@ docker compose up -d
   Para actualizar de nuevo más adelante, vuelve antes a la rama con `git checkout main`.
 - Lo mismo sirve con un `soporte-AAAA-MM-DD.dump` de un día anterior a la actualización.
 - Para recuperar los datos de un respaldo viejo sin dejar la versión nueva, omite el paso 2: al
-  arrancar, el API aplica otra vez las migraciones a lo restaurado.
+  arrancar, el API aplica otra vez las migraciones a lo restaurado y le da otra vez los permisos a
+  su usuario.
+- Después del paso 3, el usuario del API no tiene acceso a nada (el esquema vacío no tiene
+  permisos): el arranque del paso 5 se lo devuelve, sin nada a mano. Compruébalo como en el paso 5
+  de [Restaurar](#restaurar). Una versión de antes del usuario propio del API, como la v1.0.0, no
+  escribe líneas `[db-roles]`: con ella basta que el API quede "healthy".
 
 ## Inteligencia artificial
 
@@ -1068,6 +1288,8 @@ flowchart LR
 api/
   prisma/                  modelo de datos y migraciones
   assets/                  guía de estilo de los mensajes a clientes
+  docker-entrypoint.sh     arranque del contenedor: migraciones como dueño, usuario del API y el API
+  src/db-roles.ts          prepara el usuario de la base de datos con el que se conecta el API
   src/auth/                login con usuario y contraseña (JWT), bloqueo de usuarios e ingresos fallidos por dirección
   src/tickets/             casos, observaciones, adjuntos, cronómetro
   src/companies/           catálogo de empresas
@@ -1173,6 +1395,17 @@ docker-compose.yml
   antes de enviarse.
 - **Contenedores.** El API corre sin privilegios de administrador y la base de datos no publica su
   puerto fuera de Docker.
+- **Base de datos.** El API se conecta a PostgreSQL con un usuario propio, `support_app`, que no es
+  superusuario ni dueño de ninguna tabla: lee y escribe filas, y nada más (ni TRUNCATE, ni tablas
+  nuevas en el esquema de la aplicación, ni el historial de las migraciones; las tablas temporales de
+  su propia conexión, como todo usuario de PostgreSQL, sí). Cada arranque comprueba, conectado como
+  ese usuario, que sus permisos son exactamente esos. Las migraciones las aplica el arranque del contenedor
+  como `support`, cuya URL el proceso del API nunca recibe; `docker exec` y `docker inspect` sí la
+  muestran, porque es la configuración del contenedor. Una consulta del API se corta a los 30
+  segundos, y una transacción abierta sin actividad, a los 60. Si la base de datos le niega un
+  permiso al API, la respuesta es el mismo 404 de un registro que no existe, que no dice si la fila
+  está ahí, y el log del API lo registra como error, con la ruta. Si el API se conectara como
+  superusuario o con BYPASSRLS, su log lo avisa. Ver [Base de datos](#base-de-datos).
 
 Si encuentras una vulnerabilidad, repórtala en privado con **Security > Report a vulnerability** en
 el repositorio de GitHub, no en un issue público.

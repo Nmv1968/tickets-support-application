@@ -117,6 +117,9 @@ export const NEW_SUPPORT_TYPE_COLOR = '#64748b';
  */
 export const IMPORT_TRANSACTION = { maxWait: 10_000, timeout: 120_000 } as const;
 
+/** The `statement_timeout` of the import's own statements: as long as its transaction may last. */
+export const IMPORT_STATEMENT_TIMEOUT = `${IMPORT_TRANSACTION.timeout}ms`;
+
 /** The priorities by the `searchKey` of their label, which is how a sheet writes them: "Crítica", "critica". */
 const PRIORITY_BY_LABEL = new Map(PRIORITIES.map((priority) => [searchKey(PRIORITY_LABEL[priority]), priority]));
 
@@ -401,6 +404,10 @@ export async function importSheet(prisma: PrismaService, file: SheetFile, option
   const lacking = result.created;
   try {
     result.created = await prisma.$transaction(async (tx) => {
+      // The role the API connects as cuts any statement after 30 s (db-roles.ts), and a large sheet
+      // on a slow server may need longer for one: its statements get the time of the whole import
+      // instead, for this transaction only (set_config with true is SET LOCAL, as a parameter).
+      await tx.$executeRaw`SELECT set_config('statement_timeout', ${IMPORT_STATEMENT_TIMEOUT}, true)`;
       // What the catalogs lacked joins them first, so the cases can point at it: one catalog after
       // the other, always in this order (see `addMissing`). The answer says what was really added.
       // The names added here are seen by nobody until the cases are stored too.

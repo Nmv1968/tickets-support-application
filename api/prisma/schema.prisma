@@ -3,9 +3,14 @@ generator client {
   binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
 }
 
+// Two connections (docs/multi-tenant.md, 3.6). DATABASE_URL is the one of the API: a role that owns
+// no table and is held by row-level security. DIRECT_DATABASE_URL is the owner of the tables, the one
+// the Prisma CLI applies the migrations with (`migrate` connects only through directUrl, though it
+// still wants DATABASE_URL set). The client of the API ignores directUrl.
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_DATABASE_URL")
 }
 
 enum TicketStatus {
