@@ -1,19 +1,14 @@
 import { seededUsernames } from '../users/credentials';
+import { MIN_SECRET_LENGTH, PLACEHOLDER } from './secret-rules';
 import { DEFAULT_TOKEN_LIFETIME, tokenLifetimeSeconds } from './session-token';
 import { THROTTLE_ENV, throttleEnvValue } from './throttle';
 import type { ThrottleVariable } from './throttle';
 
-/** Value every secret has in .env.example. */
-const PLACEHOLDER = 'change-me';
+/** Characters each of `REQUIRED` needs at least (secret-rules.ts). */
+export { MIN_SECRET_LENGTH };
 
 /** Login tokens are signed with the first; the stored AI keys are encrypted with the second. */
 const REQUIRED = ['JWT_SECRET', 'APP_SECRET'];
-
-/**
- * Characters each of `REQUIRED` needs at least. Whoever knows JWT_SECRET signs a token for any
- * user, an administrator among them; a short one can be guessed from a single token of the app.
- */
-export const MIN_SECRET_LENGTH = 32;
 
 /**
  * Must not keep the value everyone can read in .env.example. The two passwords are here

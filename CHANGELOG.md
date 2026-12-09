@@ -29,6 +29,18 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   - `npm run stack:psql` abre `psql` en la base de datos de la pila;
   - `npm run stack:backup-check` corre una vez el respaldo de la pila, hacia
     `e2e/.backup-check-<proyecto>/`, y comprueba el dump y los adjuntos que deja.
+- Variables opcionales `APP_DB_USER` y `APP_DB_PASSWORD` (el usuario de PostgreSQL con el que se
+  conecta el API y su contraseña), y `DB_CONNECTION_LIMIT` y `DB_POOL_TIMEOUT` (sus conexiones a la
+  base de datos). Ver **Configuración** y **Base de datos** en el README.
+- `npm run db:roles` en `api/` prepara el usuario de la base de datos del API: lo crea si falta, con
+  la contraseña de su `DATABASE_URL`, y le da sus permisos y sus tiempos límite. `npm run start:dev`
+  y `npm run start:debug` lo corren antes de iniciar el API.
+- `node scripts/stack.mjs entrypoint-check` en `e2e/`: arranca la imagen del API de una pila con
+  otras variables (un comando propio, el `migrate deploy` del README, ninguna URL, un pool que no
+  sirve, solo la del dueño, un usuario propio, `APP_DB_USER` y `APP_DB_PASSWORD`) y comprueba cada
+  arranque; la integración continua lo corre en la suite `fresh`. `npm run stack:up` y
+  `npm run stack:upgrade` comprueban además el usuario con el que se conecta el API, y
+  `npm run stack:backup-check`, que el respaldo no traiga permisos.
 
 ### Cambiado
 
@@ -45,6 +57,35 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   Playwright sino un proyecto `setup` (`support/admin.setup.ts`), del que solo depende `chromium`.
 - `prisma` y `@prisma/client` quedan en la línea 6.19 (`~6.19.3`, antes `^6.19.3`): Prisma 7 saca
   `directUrl` del esquema, y el paso a esa versión se revisa después de la 2.0.0.
+- El API se conecta a PostgreSQL con un usuario propio (`support_app`, o el de `APP_DB_USER`), que
+  no es dueño de ninguna tabla ni tiene SUPERUSER ni BYPASSRLS. El arranque del contenedor
+  (`api/docker-entrypoint.sh`) aplica las migraciones como dueño (`support`), prepara ese usuario en
+  cada inicio y solo entonces inicia el API, conectado como él. Una instalación que se actualiza no
+  cambia su `.env`: la contraseña sale de `APP_SECRET`. Una con un `docker-compose.yml` propio que
+  solo le da al API la `DATABASE_URL` del dueño sigue funcionando así, con un aviso en el log,
+  siempre que el servicio `api` corra el arranque de la imagen: un `command:` propio (como el
+  `migrate deploy && node dist/main.js` de antes) tiene que pasar a `sh docker-entrypoint.sh`,
+  porque el CLI de Prisma ya no corre con una sola de las dos URLs (error P1012).
+- El API usa como máximo 10 conexiones a la base de datos, y una solicitud espera hasta 10 s a que
+  se libere una (antes, Prisma abría hasta el doble de los núcleos de la máquina más una). Una
+  consulta del API se corta a los 30 s y una transacción abierta sin actividad, a los 60 s; una
+  importación tiene hasta 120 s por consulta.
+- Los respaldos ya no guardan permisos (`pg_dump --no-privileges`), y **Restaurar** del README usa
+  `pg_restore --no-privileges` y termina comprobando el API y su log. El `migrate deploy` a mano de
+  "Pasar a Docker" pasa a `docker compose run --rm --no-deps api sh docker-entrypoint.sh --migrate-only`,
+  que aplica las migraciones con el `docker-compose.yml` nuevo y con uno anterior, sin iniciar el API.
+- Si la base de datos le niega un permiso al API (SQLSTATE 42501), la respuesta es el 404 "El
+  registro no existe" y el log del API lo registra como error, con el método y la ruta; antes
+  llegaba como un 500.
+- En desarrollo, `api/.env` lleva dos URLs: `DIRECT_DATABASE_URL`, la del dueño de las tablas, para
+  las migraciones, y `DATABASE_URL`, la de `support_app`, para el API. Un `api/.env` anterior
+  necesita las líneas nuevas de `api/.env.example`: sin `DIRECT_DATABASE_URL`, `npm run db:migrate`
+  falla con P1012.
+- `npm run test:db` necesita un PostgreSQL que pida contraseña y una conexión de superusuario, y el
+  servicio `postgres-test` de la integración continua pide contraseña (SCRAM) en lugar de confiar
+  en toda conexión. Con un `api/.env` presente, necesita `DIRECT_DATABASE_URL` y `DATABASE_URL`
+  de prueba, las dos.
+- El desarrollo en local necesita Node.js 22.9 o posterior (`engines` de `api/package.json`).
 
 ### Seguridad
 
@@ -65,6 +106,23 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   aplica las migraciones con `node node_modules/prisma/build/index.js migrate deploy`; un comando de
   Prisma dentro de su contenedor se corre igual, no con `npx prisma`. La imagen web actualiza sus
   paquetes de Alpine al construirse.
+- El proceso del API no recibe la URL del dueño de las tablas ni `APP_DB_PASSWORD` (`docker exec` y
+  `docker inspect` siguen mostrando la configuración del contenedor), ni el certificado de cliente
+  o las `options` de esa URL; la de su usuario le llega por el entorno, nunca en una línea de
+  comandos. A PostgreSQL solo llega un verificador SCRAM-SHA-256 de la contraseña de su usuario,
+  nunca la contraseña. El log del API avisa si se conecta como superusuario o con BYPASSRLS.
+- El arranque del API se detiene si su usuario de PostgreSQL no sirve: con CREATEROLE, CREATEDB o
+  REPLICATION, dueño de la base, del esquema o de una tabla (o miembro de quien lo es), miembro de un
+  usuario con SUPERUSER, BYPASSRLS, REPLICATION, CREATEROLE o CREATEDB, o miembro de `pg_read_all_data`,
+  `pg_write_all_data`, `pg_maintain`, `pg_read_server_files`, `pg_write_server_files` o
+  `pg_execute_server_program`. Le quita los permisos de más que tuviera (también CREATE en el
+  esquema y en la base de datos, y privilegios por defecto, también los dados para todos los
+  esquemas), comprueba conectado como él que tiene exactamente los del API, y avisa en el log de
+  otros usuarios con permisos sobre las tablas. En producción, su contraseña sigue las reglas de los
+  demás secretos. `DB_CONNECTION_LIMIT` y `DB_POOL_TIMEOUT` tienen que ser un número entero desde
+  1, y se comprueban antes de aplicar las migraciones, también cuando `DATABASE_URL` es la del
+  dueño. En la `DATABASE_URL` del dueño de una instalación de antes, el arranque solo avisa de un
+  valor que Prisma acepta, como `0`, y se detiene con uno que no es un número entero, como `diez`.
 - `docker-compose.yml` baja las imágenes base en cada construcción (`pull: true`), y **Actualizar**
   del README baja también la de PostgreSQL (`docker compose pull db`) y construye las imágenes de
   cero (`docker compose build --pull --no-cache`, luego `docker compose up -d`): una actualización

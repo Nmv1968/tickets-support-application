@@ -13,6 +13,16 @@
 //                                         updated by the API of this checkout, as an installation is updated
 //   node scripts/stack.mjs psql [args]    psql in its database; `-f <file>` reads a file of this machine
 //   node scripts/stack.mjs backup-check   runs the backup service of the stack once and checks what it left
+//   node scripts/stack.mjs entrypoint-check
+//                                         starts containers of its api image with other variables (a command of
+//                                         its own, the migrations of the README with either URL, no URL, a pool
+//                                         Prisma cannot read, only the owner's URL, a role of its own, APP_DB_USER
+//                                         and APP_DB_PASSWORD) and checks each start
+//
+// `up`, `upgrade` and `entrypoint-check` also check the role the API of the stack connects as: its
+// process has the URL of that role and nothing of the owner of the tables, and every connection to
+// the database but the healthcheck of the db service is of that role, which is neither SUPERUSER nor
+// BYPASSRLS (checkApiRole).
 //
 // Each project has files of its own in e2e/, all of them git-ignored: .stack.<project>.env (its
 // secrets and its port, written by `up` and `upgrade`), .auth-<project>/ (the session the tests start
@@ -222,12 +232,14 @@ function composeEnv(fileValues) {
  * Docker Compose on the files of this checkout, always with `-p`: the docker-compose.yml of the
  * repository names the project of the real installation, and only `-p` takes its place. What it
  * prints goes to the terminal unless `capture` asks for it; `input` goes to its standard input.
+ * `env` adds variables to its environment: the values an `-e NAME` without a value takes, so a secret
+ * of a `run` is not on a command line.
  */
-function compose(args, fileValues, { capture = false, input, binary = false } = {}) {
+function compose(args, fileValues, { capture = false, input, binary = false, env = {} } = {}) {
   const fullArgs = ['compose', '-p', project, '--env-file', envFile, '-f', join(repoDir, 'docker-compose.yml'), '-f', join(e2eDir, 'docker-compose.e2e.yml'), ...args];
   const result = spawnSync('docker', fullArgs, {
     cwd: repoDir,
-    env: composeEnv(fileValues),
+    env: { ...composeEnv(fileValues), ...env },
     input,
     stdio: [input !== undefined ? 'pipe' : 'inherit', capture ? 'pipe' : 'inherit', capture ? 'pipe' : 'inherit'],
     encoding: binary ? 'buffer' : 'utf8',
@@ -252,9 +264,14 @@ function docker(args) {
   return result.stdout.trim();
 }
 
-/** Runs SQL in the database of the stack, from stdin; answers what psql printed (unaligned, without headers or command tags). */
-function psqlQuery(values, sql, { singleTransaction = false } = {}) {
-  const args = ['exec', '-T', 'db', 'psql', '-U', DB_USER, '-d', DB_NAME, '-X', '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1', ...(singleTransaction ? ['-1'] : []), '-f', '-'];
+/**
+ * Runs SQL in the database of the stack, from stdin; answers what psql printed (unaligned, without
+ * headers or command tags). `variables` are psql variables: the SQL reads one as `:'name'`, which psql
+ * writes as a quoted literal, so no value is ever joined into the SQL here.
+ */
+function psqlQuery(values, sql, { singleTransaction = false, variables = {} } = {}) {
+  const settings = Object.entries(variables).flatMap(([name, value]) => ['-v', `${name}=${value}`]);
+  const args = ['exec', '-T', 'db', 'psql', '-U', DB_USER, '-d', DB_NAME, '-X', '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1', ...settings, ...(singleTransaction ? ['-1'] : []), '-f', '-'];
   const result = compose(args, values, { capture: true, input: sql });
   if (result.status !== 0) fail(`psql falló:\n${result.stderr.trim()}`);
   return result.stdout.trim();
@@ -285,6 +302,105 @@ async function waitForApi(port) {
   }
   console.error(`[stack] El API no respondió en ${READY_TIMEOUT_MS / 1000} s (último intento: ${last}).`);
   return false;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The role the API connects as: api/docker-entrypoint.sh and api/src/db-roles.ts.
+// ---------------------------------------------------------------------------------------------
+
+/** The role the start of the API prepares when neither APP_DB_USER nor DATABASE_URL names another. */
+const APP_ROLE = 'support_app';
+
+/** The environment of a process as /proc/<pid>/environ holds it, as name → value. Never printed: it holds secrets. */
+function processEnv(environ) {
+  return Object.fromEntries(
+    environ
+      .split('\0')
+      .filter(Boolean)
+      .map((entry) => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)]),
+  );
+}
+
+/** The user of a URL of PostgreSQL, or '' when it has none or is no URL. */
+function urlUser(url) {
+  try {
+    return decodeURIComponent(new URL(url).username);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * What is wrong with the environment of the API process for a role `role`: the start hands it the URL
+ * of that role in DATABASE_URL and DIRECT_DATABASE_URL alike, without APP_DB_PASSWORD, and, unless it
+ * is the owner itself, nothing that holds the password of the owner of the tables. Says what, never a value.
+ */
+function apiEnvProblems(env, role, ownerPassword) {
+  const problems = [];
+  if (urlUser(env.DATABASE_URL) !== role) problems.push(`su DATABASE_URL no es del rol «${role}» (es de «${urlUser(env.DATABASE_URL) || '?'}»)`);
+  if (env.DIRECT_DATABASE_URL !== env.DATABASE_URL) problems.push('su DIRECT_DATABASE_URL no es la URL de su rol');
+  if ('APP_DB_PASSWORD' in env) problems.push('tiene APP_DB_PASSWORD');
+  if (role !== DB_USER && Object.values(env).some((value) => value.includes(ownerPassword))) problems.push('tiene la contraseña del dueño de las tablas');
+  return problems;
+}
+
+/**
+ * The processes of the api container that ended and that nobody waited for (zombies), as "pid (name)".
+ * Node, process 1 there, does not wait for the children of others: a child a command of the start left
+ * behind stays as a zombie until the container stops.
+ */
+function zombies(values) {
+  const stats = composeOk(['exec', '-T', 'api', 'sh', '-c', 'cat /proc/[0-9]*/stat 2>/dev/null; true'], values).stdout;
+  // /proc/<pid>/stat is "pid (name) state …"; the name may hold spaces and parentheses, so the state
+  // is the field after the last ")".
+  return stats
+    .split('\n')
+    .filter((line) => line.slice(line.lastIndexOf(')') + 2, line.lastIndexOf(')') + 3) === 'Z')
+    .map((line) => line.slice(0, line.lastIndexOf(')') + 1));
+}
+
+/** How many times checkApiRole reads the connections to the database before it fails, a second apart. */
+const CONNECTION_READS = 3;
+
+/**
+ * Checks the API of the stack as it runs: its process (the process 1 of the api container, which the
+ * start became with exec) has the URL of support_app and nothing of the owner of the tables, every
+ * connection to the database of the stack but this check's own is of support_app, which is neither
+ * SUPERUSER nor BYPASSRLS, and the start left no zombie process in the container. A request to the API
+ * first, so it has a connection open. Prints no value.
+ *
+ * The healthcheck of the db service (pg_isready, every 5 s, through the socket, where the official
+ * image trusts every connection) logs in as support for a moment: its session is left out by its
+ * application_name, which pg_isready sets to its own name. Anything else as brief is read again, up to
+ * CONNECTION_READS times: a connection the API keeps does not go away.
+ */
+async function checkApiRole(values) {
+  await fetch(`http://localhost:${values.WEB_PORT}/api/health`, { signal: AbortSignal.timeout(5000) }).catch(() => undefined);
+  const env = processEnv(composeOk(['exec', '-T', 'api', 'cat', '/proc/1/environ'], values).stdout);
+  const problems = apiEnvProblems(env, APP_ROLE, values.POSTGRES_PASSWORD);
+  const left = zombies(values);
+  if (left.length) problems.push(`el arranque dejó procesos zombi en el contenedor: ${left.join(', ')}`);
+  let seen;
+  for (let read = 1; read <= CONNECTION_READS; read++) {
+    if (read > 1) await new Promise((done) => setTimeout(done, 1000));
+    seen = JSON.parse(
+      psqlQuery(
+        values,
+        `SELECT json_build_object(
+           'users', (SELECT coalesce(json_agg(DISTINCT usename::text), '[]') FROM pg_stat_activity
+                     WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()
+                       AND application_name IS DISTINCT FROM 'pg_isready'),
+           'role', (SELECT json_build_object('superuser', rolsuper, 'bypassRls', rolbypassrls) FROM pg_roles WHERE rolname = :'role'));`,
+        { variables: { role: APP_ROLE } },
+      ),
+    );
+    if (seen.users.join() === APP_ROLE) break;
+  }
+  if (seen.users.join() !== APP_ROLE) problems.push(`las conexiones a la base son de: ${seen.users.join(', ') || 'nadie'} (se esperaba solo «${APP_ROLE}»)`);
+  if (!seen.role) problems.push(`no existe el rol «${APP_ROLE}»`);
+  else if (seen.role.superuser || seen.role.bypassRls) problems.push(`«${APP_ROLE}» es SUPERUSER o tiene BYPASSRLS`);
+  if (problems.length) fail(`El API de la pila no corre como debe: ${problems.join('; ')}.`);
+  log(`El API corre como «${APP_ROLE}», sin SUPERUSER ni BYPASSRLS, su proceso no tiene la URL del dueño de las tablas ni APP_DB_PASSWORD, y el arranque no dejó procesos zombi.`);
 }
 
 async function up(argv) {
@@ -331,6 +447,7 @@ async function up(argv) {
     compose(['logs', '--tail', '80', 'api', 'web'], values);
     fail('La pila de pruebas no quedó lista.');
   }
+  await checkApiRole(values);
 }
 
 function leftovers() {
@@ -582,8 +699,9 @@ async function waitForDatabase(values) {
  *      sha256 of each attachment and the AI keys as the APP_SECRET opens them, before any code of
  *      this checkout touches the database;
  *   4. copies the attachments into the uploads volume, owned by the user the API runs as;
- *   5. starts api and web: the API applies its pending migrations on start (api/Dockerfile), and the
- *      wait for it is measured against its healthcheck.
+ *   5. starts api and web: the start of the API applies its pending migrations and gives the role it
+ *      connects as its grants on the restored tables (api/docker-entrypoint.sh), and the wait for it
+ *      is measured against its healthcheck.
  */
 async function upgrade(argv) {
   const options = parseOptions(argv, { dump: 'value', uploads: 'value', 'app-secret-file': 'value', variant: 'value' });
@@ -635,13 +753,17 @@ async function upgrade(argv) {
   await waitForDatabase(values);
 
   // 2. pg_restore reads the dump inside the container: `docker cp` takes a path of this machine on
-  // any system (a drive letter included), and the file is removed once restored.
+  // any system (a drive letter included), and the file is removed once restored. Without owners or
+  // grants, as the README restores: a dump with grants names the role of the API, which a new server
+  // does not have yet, and the start of the API gives them again.
   log(`Restaurando ${basename(dump)} con pg_restore…`);
   const db = composeOk(['ps', '-q', 'db'], values).stdout.trim();
   const inContainer = '/tmp/upgrade.dump';
   const copied = spawnSync('docker', ['cp', dump, `${db}:${inContainer}`], { encoding: 'utf8' });
   if (copied.status !== 0) fail(`No se pudo copiar el dump al contenedor:\n${copied.stderr.trim()}\n${left}`);
-  const restored = compose(['exec', '-T', 'db', 'pg_restore', '-U', DB_USER, '--no-owner', '--exit-on-error', '-d', DB_NAME, inContainer], values, { capture: true });
+  const restored = compose(['exec', '-T', 'db', 'pg_restore', '-U', DB_USER, '--no-owner', '--no-privileges', '--exit-on-error', '-d', DB_NAME, inContainer], values, {
+    capture: true,
+  });
   if (restored.status !== 0) fail(`pg_restore falló:\n${restored.stderr.trim()}\n${left}`);
   composeOk(['exec', '-T', 'db', 'rm', '-f', inContainer], values);
   if (variant) {
@@ -717,6 +839,7 @@ async function upgrade(argv) {
   const seconds = Math.round((Date.now() - started) / 1000);
   // docker-compose.yml: start_period 120 s, then 6 failures 5 s apart before the api counts as unhealthy.
   log(`Actualización lista en ${seconds} s (el healthcheck del api espera hasta unos 150 s). Migraciones nuevas: ${applied.length - invariants.migrations.length}; aplicadas en total: ${applied.length}.`);
+  await checkApiRole(values);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -762,7 +885,8 @@ function folderHashes(folder) {
  * The backup service of docker-compose.yml, run once (`backup.sh once`) on this stack: the folder
  * it writes to is e2e/.backup-check-<project> (docker-compose.e2e.yml), never the BACKUP_DIR of an
  * installation. Then checks what it left, as someone who needs it would:
- *   - one dump, soporte-YYYY-MM-DD.dump, that pg_restore --list reads, with the data of the tables;
+ *   - one dump, soporte-YYYY-MM-DD.dump, that pg_restore --list reads, with the data of the tables
+ *     and without grants;
  *   - in adjuntos/, every file of the uploads volume with the same bytes;
  * and removes the folder.
  */
@@ -797,6 +921,10 @@ function backupCheck() {
     const tables = ['Ticket', 'Attachment', 'User', '_prisma_migrations'];
     const withoutData = tables.filter((table) => !new RegExp(`TABLE DATA public "?${table}"?(\\s|$)`, 'm').test(list.stdout));
     if (withoutData.length) fail(`${dumps[0]} no tiene los datos de: ${withoutData.join(', ')}.`);
+    // Without grants (pg_dump --no-privileges): they name the role of the API, and a dump with them
+    // fails to restore on a server that does not have that role yet.
+    const grants = list.stdout.split('\n').filter((line) => /^\d+; \d+ \d+ (?:DEFAULT )?ACL /.test(line));
+    if (grants.length) fail(`${dumps[0]} trae permisos (GRANT) que pg_restore intentaría aplicar: ${grants.length} entrada(s) ACL.`);
 
     const listed = compose(['run', '--rm', '--no-deps', '-T', 'backup', 'sh', '-c', SHA256_OF_FILES.replace('%s', '/data/uploads')], values, { capture: true, input: '' });
     if (listed.status !== 0) fail(`No se pudo leer el volumen de adjuntos:\n${listed.stderr.trim()}`);
@@ -811,6 +939,215 @@ function backupCheck() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// entrypoint-check: the start of the api image (api/docker-entrypoint.sh) with other variables.
+// ---------------------------------------------------------------------------------------------
+
+/** The roles the cases of entrypoint-check make on the server of the stack, dropped when it ends. */
+const ENTRY_ROLES = { own: 'entrada_propia', managed: 'entrada_gestionada' };
+
+/** The text a container of the api image prints when a command of its own runs in place of the start. */
+const OWN_COMMAND_MARK = 'orden-propia-ejecutada';
+
+/**
+ * `docker compose run` of the api service, with the variables `env` over the ones of
+ * docker-compose.yml: an empty one on the command line (`-e NAME=`, it holds nothing), any other by
+ * name only, its value in the environment of docker, so no secret is on a command line. `name`
+ * starts it in the background under that name and answers at once; without it, it waits for the end
+ * and removes the container.
+ */
+function runApi(values, args, env = {}, name) {
+  const flags = Object.entries(env).flatMap(([key, value]) => ['-e', value === '' ? `${key}=` : key]);
+  const given = Object.fromEntries(Object.entries(env).filter(([, value]) => value !== ''));
+  const how = name ? ['-d', '--name', name] : ['--rm'];
+  return compose(['run', ...how, '--no-deps', '-T', ...flags, 'api', ...args], values, { capture: true, input: '', env: given });
+}
+
+/** What a container wrote, stdout and stderr: what the start printed before it became the API. */
+function containerLogs(name) {
+  const result = spawnSync('docker', ['logs', name], { encoding: 'utf8' });
+  return `${result.stdout ?? ''}${result.stderr ?? ''}`;
+}
+
+/** Waits until the API of the container `name` answers its health check; false if it stops or the time runs out. */
+async function waitForContainerApi(name) {
+  const started = Date.now();
+  while (Date.now() - started < READY_TIMEOUT_MS) {
+    if (docker(['inspect', '--format', '{{.State.Running}}', name]) !== 'true') return false;
+    const health = spawnSync('docker', ['exec', name, 'wget', '-q', '-O', '-', 'http://127.0.0.1:3000/api/health'], { encoding: 'utf8' });
+    if (health.status === 0 && health.stdout.trim() === HEALTHY) return true;
+    await new Promise((done) => setTimeout(done, 1000));
+  }
+  return false;
+}
+
+/**
+ * A container of the api image that starts with `env` until its API answers, as a start of an
+ * installation with those variables. Then checks its API process connects as `role` (apiEnvProblems)
+ * and that the start printed `printed`. The container is removed in every case.
+ */
+async function startedApi(values, label, env, role, printed) {
+  const name = `${project}-entrada-${label}`;
+  spawnSync('docker', ['rm', '-f', '-v', name], { encoding: 'utf8' });
+  try {
+    const run = runApi(values, [], env, name);
+    if (run.status !== 0) fail(`No se pudo arrancar el contenedor del caso "${label}":\n${String(run.stderr).trim()}`);
+    if (!(await waitForContainerApi(name))) fail(`El API del caso "${label}" no arrancó. Lo que escribió:\n${containerLogs(name).trim().split('\n').slice(-40).join('\n')}`);
+    const problems = apiEnvProblems(processEnv(docker(['exec', name, 'cat', '/proc/1/environ'])), role, values.POSTGRES_PASSWORD);
+    if (!containerLogs(name).includes(printed)) problems.push(`el arranque no escribió «${printed}»`);
+    if (problems.length) fail(`Caso "${label}": ${problems.join('; ')}.`);
+  } finally {
+    spawnSync('docker', ['rm', '-f', '-v', name], { encoding: 'utf8' });
+  }
+}
+
+/**
+ * A run of the api image that must end with `status`, having printed `printed` and, when given, not
+ * `absent`, and never the password of the database.
+ */
+function expectRun(values, label, args, env, status, printed, absent) {
+  const run = runApi(values, args, env);
+  const output = `${run.stdout}${run.stderr}`;
+  // Checked first, and without showing the output: it would show the password.
+  if (output.includes(values.POSTGRES_PASSWORD)) fail(`Caso "${label}": el arranque escribió la contraseña de la base de datos.`);
+  if (run.status !== status || !output.includes(printed) || (absent && output.includes(absent))) {
+    fail(
+      `Caso "${label}": se esperaba el código de salida ${status} y «${printed}»${absent ? `, sin «${absent}»` : ''}; ` +
+        `terminó con ${run.status} y escribió:\n${output.trim().split('\n').slice(-30).join('\n')}`,
+    );
+  }
+  log(`Caso "${label}": correcto.`);
+}
+
+/**
+ * The start of the api image of the stack (api/docker-entrypoint.sh), each case in a container of its
+ * own, on the database of the stack:
+ *   - a command after the service name (`docker compose run --rm --no-deps api <command>`) runs in
+ *     place of the start: neither migrations nor db-roles;
+ *   - the migrations as the README runs them by hand (`sh docker-entrypoint.sh --migrate-only`), with
+ *     the DIRECT_DATABASE_URL of docker-compose.yml and with only the DATABASE_URL of an older one:
+ *     they run, and nothing else does; an option the start does not know stops it before anything;
+ *   - with no URL at all, the start ends with what is missing and the API does not start;
+ *   - a parameter of the pool that is not a whole number from 1 (connection_limit=diez in the URL, or
+ *     a DB_POOL_TIMEOUT of -5 in the migrations by hand) stops the start before the migrations, with
+ *     the parameter and its variable and without the password, and so does a DB_CONNECTION_LIMIT=diez
+ *     with a DATABASE_URL of the owner besides it, and a connection_limit=diez in a DATABASE_URL of
+ *     the owner, alone or besides the DIRECT_DATABASE_URL of docker-compose.yml;
+ *   - only DATABASE_URL, of the owner of the tables (an installation from before the two URLs), with
+ *     pool_timeout=0: the API starts as the owner, with the warning;
+ *   - DATABASE_URL with a role of its own: the start creates it with that password and the API
+ *     connects as it; with another password in the URL, the start refuses, through the network of
+ *     the stack, where PostgreSQL checks passwords;
+ *   - APP_DB_USER and an APP_DB_PASSWORD with characters of every kind SASLprep leaves as they are:
+ *     the API connects as that role with that password, and its process does not keep APP_DB_PASSWORD;
+ * and last, a restart of the api service of the stack, which finds its role made and connects as it.
+ * Then drops the roles of the cases.
+ */
+async function entrypointCheck() {
+  const values = existingStack();
+  const ownerUrl = `postgresql://${DB_USER}:${values.POSTGRES_PASSWORD}@db:5432/${DB_NAME}?schema=public`;
+  const ownPassword = secret(12);
+  const ownUrl = (password) => `postgresql://${ENTRY_ROLES.own}:${password}@db:5432/${DB_NAME}?schema=public`;
+  // At least 32 characters: the stack runs with NODE_ENV=production, where db-roles refuses a shorter one.
+  const managedPassword = `p@ss:w/rd#%25?&= ñ ${secret(8)}`;
+  try {
+    const own = runApi(values, ['node', '-e', `console.log(${JSON.stringify(OWN_COMMAND_MARK)})`]);
+    if (own.status !== 0 || own.stdout.trim() !== OWN_COMMAND_MARK) fail(`Caso "orden propia": no corrió la orden dada (código ${own.status}):\n${`${own.stdout}${own.stderr}`.trim()}`);
+    log('Caso "orden propia": correcto.');
+
+    // With the URL of docker-compose.yml, and with only the DATABASE_URL of the owner, as an older
+    // docker-compose.yml of an installation gives it: neither prepares the role nor starts the API.
+    const migrateOnly = ['sh', 'docker-entrypoint.sh', '--migrate-only'];
+    expectRun(values, 'migraciones del README', migrateOnly, {}, 0, 'No pending migrations to apply', '[db-roles]');
+    expectRun(values, 'migraciones del README con solo DATABASE_URL', migrateOnly, { DIRECT_DATABASE_URL: '', DATABASE_URL: ownerUrl }, 0, 'No pending migrations to apply', '[db-roles]');
+    expectRun(values, 'opción desconocida', ['sh', 'docker-entrypoint.sh', '--migrar'], {}, 1, '[arranque] Opción no reconocida: --migrar.', 'Prisma schema loaded');
+    expectRun(values, 'sin URL', [], { DIRECT_DATABASE_URL: '', DATABASE_URL: '' }, 1, '[arranque] Falta DIRECT_DATABASE_URL (o DATABASE_URL)');
+    // A pool parameter Prisma cannot read stops the start before the migrations, which would stop with
+    // a P1013 that names neither the parameter nor its variable. The second as an installation gets it:
+    // DB_POOL_TIMEOUT, which Docker Compose writes into the DIRECT_DATABASE_URL of docker-compose.yml.
+    expectRun(
+      values,
+      'connection_limit que no es un número',
+      [],
+      { DIRECT_DATABASE_URL: `${ownerUrl}&connection_limit=diez` },
+      1,
+      '[db-roles] ERROR: connection_limit de DIRECT_DATABASE_URL («diez») no sirve: tiene que ser un número entero desde 1. En docker-compose.yml sale de DB_CONNECTION_LIMIT.',
+      'Prisma schema loaded',
+    );
+    expectRun(
+      values,
+      'DB_POOL_TIMEOUT negativo, en las migraciones del README',
+      migrateOnly,
+      { DB_POOL_TIMEOUT: '-5' },
+      1,
+      '[db-roles] ERROR: pool_timeout de DIRECT_DATABASE_URL («-5») no sirve: tiene que ser un número entero desde 1. En docker-compose.yml sale de DB_POOL_TIMEOUT.',
+      'Prisma schema loaded',
+    );
+    // The same with a DATABASE_URL of the owner besides it, as a docker-compose.override.yml adds one:
+    // `migrate deploy` still connects through the DIRECT_DATABASE_URL of docker-compose.yml.
+    expectRun(
+      values,
+      'DB_CONNECTION_LIMIT que no es un número, con la DATABASE_URL del dueño',
+      [],
+      { DATABASE_URL: ownerUrl, DB_CONNECTION_LIMIT: 'diez' },
+      1,
+      '[db-roles] ERROR: connection_limit de DIRECT_DATABASE_URL («diez») no sirve: tiene que ser un número entero desde 1. En docker-compose.yml sale de DB_CONNECTION_LIMIT.',
+      'Prisma schema loaded',
+    );
+    // In a DATABASE_URL of the owner, a value Prisma cannot read, with which that installation never
+    // started, alone (the migrations by hand) and besides the DIRECT_DATABASE_URL of docker-compose.yml.
+    const ownerNotANumber = '[db-roles] ERROR: connection_limit de DATABASE_URL («diez») no sirve: tiene que ser un número entero desde 1.';
+    expectRun(
+      values,
+      'connection_limit que no es un número en la DATABASE_URL del dueño, en las migraciones del README',
+      migrateOnly,
+      { DIRECT_DATABASE_URL: '', DATABASE_URL: `${ownerUrl}&connection_limit=diez` },
+      1,
+      ownerNotANumber,
+      'Prisma schema loaded',
+    );
+    expectRun(
+      values,
+      'connection_limit que no es un número en la DATABASE_URL del dueño, con DIRECT_DATABASE_URL',
+      [],
+      { DATABASE_URL: `${ownerUrl}&connection_limit=diez` },
+      1,
+      ownerNotANumber,
+      'Prisma schema loaded',
+    );
+
+    // With pool_timeout=0, which Prisma takes (no limit) and db-roles refuses in a URL it makes: an
+    // installation from before db-roles may have it, and must still start.
+    await startedApi(
+      values,
+      'antigua',
+      { DIRECT_DATABASE_URL: '', DATABASE_URL: `${ownerUrl}&pool_timeout=0` },
+      DB_USER,
+      `AVISO: DATABASE_URL usa el usuario dueño de las tablas («${DB_USER}»)`,
+    );
+    log('Caso "solo DATABASE_URL del dueño": correcto.');
+    await startedApi(values, 'propia', { DATABASE_URL: ownUrl(ownPassword) }, ENTRY_ROLES.own, `Rol «${ENTRY_ROLES.own}»: creado, contraseña aplicada (la de DATABASE_URL).`);
+    log('Caso "DATABASE_URL con un rol propio": correcto.');
+    expectRun(values, 'otra contraseña en DATABASE_URL', [], { DATABASE_URL: ownUrl(secret(12)) }, 1, `La API no podría conectarse como «${ENTRY_ROLES.own}»`);
+    await startedApi(
+      values,
+      'gestionada',
+      { APP_DB_USER: ENTRY_ROLES.managed, APP_DB_PASSWORD: managedPassword },
+      ENTRY_ROLES.managed,
+      `Rol «${ENTRY_ROLES.managed}»: creado, contraseña aplicada (la de APP_DB_PASSWORD).`,
+    );
+    log('Caso "APP_DB_USER y APP_DB_PASSWORD": correcto.');
+
+    log('Reiniciando el api de la pila…');
+    composeOk(['restart', 'api'], values, { input: '' });
+    if (!(await waitForApi(Number(values.WEB_PORT)))) fail('El API de la pila no volvió después de reiniciarlo.');
+    await checkApiRole(values);
+  } finally {
+    psqlQuery(values, `SELECT format('DROP OWNED BY %I; DROP ROLE %I', rolname, rolname) FROM pg_roles WHERE rolname IN (:'own', :'managed') \\gexec`, { variables: ENTRY_ROLES });
+  }
+  log('El arranque del api se comporta como debe en todos los casos.');
+}
+
 const [command, ...rest] = process.argv.slice(2);
 try {
   adoptLegacyFiles();
@@ -820,7 +1157,8 @@ try {
   else if (command === 'upgrade') await upgrade(rest);
   else if (command === 'psql') psql(rest);
   else if (command === 'backup-check') backupCheck();
-  else fail('Uso: node scripts/stack.mjs up|down|logs|upgrade|psql|backup-check');
+  else if (command === 'entrypoint-check') await entrypointCheck();
+  else fail('Uso: node scripts/stack.mjs up|down|logs|upgrade|psql|backup-check|entrypoint-check');
 } catch (error) {
   if (!(error instanceof StackError)) throw error;
   console.error(`\n[stack] ${error.message}`);

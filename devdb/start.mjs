@@ -23,7 +23,16 @@ if (firstRun) await pg.initialise();
 await pg.start();
 if (firstRun) await pg.createDatabase('support');
 
-console.log('PostgreSQL de desarrollo listo en localhost:5433 (base "support"). Ctrl+C para detener.');
+// The two connections of api/.env.example: the owner of the tables (user of this server, a
+// superuser) migrates and creates the role of the API, which `npm run db:roles` prepares with the
+// password of its URL. Only development values, the same in every checkout.
+console.log(
+  [
+    'PostgreSQL de desarrollo listo en localhost:5433 (base "support"). Ctrl+C para detener.',
+    '  Dueño de las tablas (DIRECT_DATABASE_URL): postgresql://support:support@localhost:5433/support?schema=public',
+    '  Rol de la API (DATABASE_URL), lo prepara npm run db:roles: postgresql://support_app:support_app@localhost:5433/support?schema=public',
+  ].join('\n'),
+);
 
 const shutdown = async () => {
   await pg.stop();
