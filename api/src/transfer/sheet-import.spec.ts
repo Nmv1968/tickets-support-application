@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import ExcelJS from 'exceljs';
 import { searchKey } from '../common/labels';
 import { ADMIN_USER, day } from '../common/testing';
-import { IMPORT_TRANSACTION } from './sheet-import';
+import { IMPORT_STATEMENT_TIMEOUT, IMPORT_TRANSACTION } from './sheet-import';
 import { MAX_CSV_ROWS, MAX_IMPORT_ROWS } from './sheet-reading';
 import { serviceOn } from './testing';
 
@@ -54,6 +54,8 @@ describe('spreadsheet import', () => {
       $transaction: jest.fn((work: (tx: unknown) => Promise<unknown>): Promise<unknown> => work(db)),
       /** The ids of the cases, taken from the sequence of the table: from 100 on here. */
       $queryRaw: jest.fn((_sql: TemplateStringsArray, count: number) => Promise.resolve(Array.from({ length: count }, (_, index) => ({ id: 100 + index })))),
+      /** The statement_timeout of the transaction of the import. */
+      $executeRaw: jest.fn().mockResolvedValue(1),
       ticket: { findMany: jest.fn().mockResolvedValue(cases), createMany: jest.fn().mockResolvedValue({ count: 0 }) },
       ticketAssignee: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
       ticketSupportType: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
@@ -788,6 +790,11 @@ describe('spreadsheet import', () => {
         });
         return {
           $queryRaw: (_sql: TemplateStringsArray, count: number) => Promise.resolve(Array.from({ length: count }, () => ({ id: nextCase++ }))),
+          // The only statement of the import through $executeRaw: the statement_timeout of its transaction.
+          $executeRaw: (_sql: TemplateStringsArray, timeout: string) => {
+            events.push(`${where}: statement_timeout ${timeout}`);
+            return Promise.resolve(1);
+          },
           company: catalog('company'),
           assignee: catalog('assignee'),
           supportType: catalog('supportType'),
@@ -854,6 +861,8 @@ describe('spreadsheet import', () => {
       expect(result).toMatchObject({ toCreate: 5, rejected: 0, created: { companies: ['Beta Sur'], assignees: ['José Pérez'], supportTypes: ['Consulta'] } });
       expect(events).toEqual([
         'begin',
+        // Before any write: the 30 s of the role would cut a long statement of a large sheet.
+        `in: statement_timeout ${IMPORT_STATEMENT_TIMEOUT}`,
         'in: company',
         'in: assignee',
         'in: supportType',

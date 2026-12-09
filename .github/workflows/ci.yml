@@ -50,16 +50,18 @@ jobs:
           --health-timeout 3s
           --health-retries 20
       # The server of `npm run test:db`, created like the one of docker-compose.yml too: the db-specs
-      # create their own databases on it (support_empty_test, support_v1_test), which is why it is not
-      # the one above, whose database `migrate diff` empties. Its user is the superuser of the image,
-      # so it may create and drop them. The name of the database ends in _test, or the db-specs refuse
-      # to run (api/src/database/testing.ts).
+      # create their own databases on it (support_empty_test, support_v1_test, support_roles_test…)
+      # and roles, which is why it is not the one above, whose database `migrate diff` empties. Its
+      # user is the superuser of the image, so it may create and drop them. The name of the database
+      # ends in _test, or the db-specs refuse to run (api/src/database/testing.ts). With a password and
+      # not trust: through the port, PostgreSQL checks it (SCRAM), as it does in an installation, so
+      # the db-spec of the role of the API sees a wrong one refused. Invented, only for this job.
       postgres-test:
         image: postgres:17-alpine
         env:
           POSTGRES_USER: support
+          POSTGRES_PASSWORD: clave-de-prueba-ci
           POSTGRES_DB: support_test
-          POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8"
         ports:
           - 5433:5432
@@ -85,23 +87,29 @@ jobs:
       # $queryRawUnsafe or $executeRawUnsafe (docs/multi-tenant.md, 10.6).
       - run: npm run lint
       - run: npm test
-      # The command the API container runs when it starts (api/Dockerfile), with the variables it
-      # gets: the migrations apply one after another on a real PostgreSQL. DIRECT_DATABASE_URL is
-      # the connection of the owner of the tables, the one `migrate` uses once the schema has a
-      # directUrl (docs/multi-tenant.md, 1A); until then Prisma ignores it.
-      - name: Migrations on postgres-test
+      # What the API container does when it starts (api/docker-entrypoint.sh), with the two
+      # connections of an installation: the migrations apply one after another on a real
+      # PostgreSQL, through DIRECT_DATABASE_URL, the owner of the tables (the `directUrl` of the
+      # schema; Prisma still wants a DATABASE_URL), and then db-roles prepares the role of
+      # DATABASE_URL, the one the API connects as: it creates it with the password of that URL and
+      # gives it its grants and time limits (docs/multi-tenant.md, 1A). Passwords invented, as above.
+      - name: Migrations and the role of the API on postgres-test
         env:
-          DATABASE_URL: postgresql://support@localhost:5433/support_test?schema=public
-          DIRECT_DATABASE_URL: postgresql://support@localhost:5433/support_test?schema=public
-        run: npx prisma migrate deploy
+          DIRECT_DATABASE_URL: postgresql://support:clave-de-prueba-ci@localhost:5433/support_test?schema=public&connection_limit=10&pool_timeout=10
+          DATABASE_URL: postgresql://support_app:clave-del-rol-ci@localhost:5433/support_test?schema=public&connection_limit=10&pool_timeout=10
+        run: |
+          npx prisma migrate deploy
+          npm run db:roles
       # The *.db-spec.ts, which plain `npm test` leaves out: the migrations over an empty database
-      # and over the backup of a v1 installation. pg_restore runs with Docker, in the image the dump
-      # was made with (the postgres:17-alpine of the services, already pulled): the PostgreSQL of
-      # the runner is older than the pg_dump of the backup and refuses to read it.
+      # and over the backup of a v1 installation, and the role of the API (db-roles.ts) in every case
+      # of a start. They work on the server of DIRECT_DATABASE_URL, as its superuser. pg_restore runs
+      # with Docker, in the image the dump was made with (the postgres:17-alpine of the services,
+      # already pulled): the PostgreSQL of the runner is older than the pg_dump of the backup and
+      # refuses to read it.
       - name: Database tests (npm run test:db)
         env:
-          DATABASE_URL: postgresql://support@localhost:5433/support_test?schema=public
-          DIRECT_DATABASE_URL: postgresql://support@localhost:5433/support_test?schema=public
+          DIRECT_DATABASE_URL: postgresql://support:clave-de-prueba-ci@localhost:5433/support_test?schema=public&connection_limit=10&pool_timeout=10
+          DATABASE_URL: postgresql://support_app:clave-del-rol-ci@localhost:5433/support_test?schema=public&connection_limit=10&pool_timeout=10
         run: npm run test:db
       # A change to prisma/schema.prisma without its migration, or a migration the schema does not
       # say, fails here (exit code 2) and prints what differs.
@@ -195,7 +203,9 @@ jobs:
 
       # main: the application, every test with data of its own. Builds db, api and web from this
       # checkout, with random secrets, and waits until GET /api/health says the API and its database
-      # answer. Only the project "chromium" depends on "setup", the login it starts with.
+      # answer; then checks the API connects as support_app and not as the owner of the tables (as
+      # stack:up does in every suite, and the upgrade after updating). Only the project "chromium"
+      # depends on "setup", the login it starts with.
       - name: Start the stack
         if: matrix.suite == 'main'
         run: npm run stack:up
@@ -211,6 +221,13 @@ jobs:
       - name: Tests (fresh)
         if: matrix.suite == 'fresh'
         run: npx playwright test --project=fresh
+      # The start of the api image with other variables, each in a container of its own on this
+      # stack: a command of its own, the migrations of the README, no URL, only the owner's URL (an
+      # installation from before the two URLs), a role of its own in DATABASE_URL, APP_DB_USER with
+      # APP_DB_PASSWORD, and a restart. After the tests: it adds roles to the server, and drops them.
+      - name: Start of the API with each set of variables
+        if: matrix.suite == 'fresh'
+        run: node scripts/stack.mjs entrypoint-check
 
       # upgrade: the v1 backup of e2e/fixtures/v1, restored and updated by the API of this checkout,
       # as an installation is updated. Twice, on a new stack each time: as it is, and with the admin

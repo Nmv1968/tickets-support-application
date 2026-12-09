@@ -123,10 +123,10 @@ Hay dos clientes extendidos, que comparten el pool del cliente raíz. El spike S
   - `TenantPrisma` no expone `$transaction`, ni en el tipo ni en tiempo de ejecución (3.2).
   - `maxWait` es igual al `pool_timeout` de la URL (10 000 ms por defecto, 1A). Con el default de Prisma 6, 2 000 ms, una transacción interactiva falla con P2028 bajo presión, 8 s antes de que una consulta suelta agote su `pool_timeout` (P2024). `timeout` se fija por uso: 5 000 ms por defecto, y la importación conserva sus 120 s. El API responde P2024 y P2028 con un 503 en español (S4).
   - Una petición con varias consultas usa una sola `tenantTransaction` (los `Promise.all` agrupados de 1C): con 5 consultas le gana a 5 lotes (p95 de 6,96 contra 9,95 ms en serie) y ocupa una conexión en lugar de hasta 5. Una consulta suelta no se envuelve en su propia transacción interactiva, el modo más lento (S4).
-- **Transacciones a convertir:** `tickets.service.ts:39,152,177`, `attachments.service.ts:41`, `sla.service.ts:30`, `named-catalog.ts:192`, `ai.service.ts:124`, `users.service.ts:107` y `sheet-import.ts:403`.
+- **Transacciones a convertir:** `tickets.service.ts:39,152,177`, `attachments.service.ts:41`, `sla.service.ts:30`, `named-catalog.ts:192`, `ai.service.ts:124`, `users.service.ts:107` y `sheet-import.ts:406`.
 - **Funciones que reciben el cliente por parámetro.** Pasan a tiparse con `ScopedClient` o `ScopedTx`:
   - `named-catalog.ts:114` (`namedTable(table: Prisma.TransactionClient[...])`), `:121` (`rules.table(db: Prisma.TransactionClient)`) y `:139` (`renameWrites(db: PrismaService)`)
-  - `sheet-import.ts:163` (`storeCases(tx)`) y `:210` (`importSheet(prisma)`)
+  - `sheet-import.ts:166` (`storeCases(tx)`) y `:213` (`importSheet(prisma)`)
   - `export-cases.ts:23`
   - `xlsx-export.ts:14` (`xlsxExport(prisma)`)
   - `import-template.ts:297` (`templateFile(prisma)`)
@@ -136,7 +136,7 @@ Hay dos clientes extendidos, que comparten el pool del cliente raíz. El spike S
 - **SQL crudo.**
   - `companies.service.ts:48` y `preferences.service.ts:60` llevan `spaceId` explícito y corren dentro de `tenantTransaction`.
   - `users.service.ts:108` usa un candado por espacio, `pg_advisory_xact_lock(7310, spaceId)`.
-  - `sheet-import.ts:164` (`nextval`) y `health.service.ts:20` no cambian.
+  - `sheet-import.ts:167` (`nextval`) y `health.service.ts:57` no cambian. Desde 1A, la consulta del health lee el rol actual en `pg_roles` (3.6) en lugar de `SELECT 1`: sigue siendo SQL crudo con el cliente raíz, sin contexto de espacio, sobre un catálogo sin datos de los espacios que PUBLIC puede leer. Si un clúster le quitara ese permiso a PUBLIC, el health respondería 503.
 - **Guarda de tipos.** Un test o regla de lint falla si `PrismaService`, `PrismaClient` o `Prisma.TransactionClient` aparecen fuera de los archivos permitidos. Además de evitar filtraciones, evita agotar el pool: una llamada con el cliente raíz dentro de `tenantTransaction` espera otra conexión, y con pocas conexiones falla con P2024 (S1 lo midió con `connection_limit=1`).
 
 ### 3.4 Defaults que fallan cerrados
@@ -188,29 +188,32 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
 
 **Roles:**
 - `support`: superusuario y dueño, que es `POSTGRES_USER`. Aplica las migraciones mediante `directUrl = env("DIRECT_DATABASE_URL")` y hace los respaldos.
-- `support_app`: es el rol con el que se conecta la aplicación. Tiene LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEDB y NOCREATEROLE, y no es dueño de nada. Su nombre se cambia con `APP_DB_USER` (Q15).
+- `support_app`: es el rol con el que se conecta la aplicación. Tiene LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE y NOREPLICATION, y no es dueño de nada. Su nombre se cambia con `APP_DB_USER` (Q15).
 
 **Arranque** (`api/docker-entrypoint.sh`, nuevo). El prototipo del spike S6 funcionó con estos pasos ([`docs/multi-tenant-spikes.md`](multi-tenant-spikes.md)).
 - `api/Dockerfile:52` pasa a `CMD ["sh", "docker-entrypoint.sh"]`, no a `ENTRYPOINT`: con `ENTRYPOINT`, `docker compose run api <comando>` arranca el API en lugar del comando (README "Pasar a Docker", `README.md:451`, y los `chown` de "Restaurar", `:571` y `:606`, que además correrían el API como root).
 - La imagen no trae npm ni npx (10.8): el entrypoint llama a Prisma con `node node_modules/prisma/build/index.js`, como el CMD actual.
+- `sh docker-entrypoint.sh --migrate-only` hace los pasos 1 y 2 y termina: es el `migrate deploy` a mano del README ("Pasar a Docker"). Con el CLI de Prisma solo, cualquier comando que lea el esquema exige las dos URLs (P1012), y un compose define una: el de 1A, `DIRECT_DATABASE_URL`; uno propio de antes, `DATABASE_URL`. Un `sh -c 'DATABASE_URL="$DIRECT_DATABASE_URL" …'` deja vacía `DATABASE_URL` con un compose de antes. Por lo mismo, un `command:` propio del servicio `api` (el `migrate deploy && node dist/main.js` de la v1) tiene que pasar a `sh docker-entrypoint.sh`: el CHANGELOG y el README lo avisan.
 
 1. Si falta `DIRECT_DATABASE_URL`, toma el valor de `DATABASE_URL`, lo que evita el error P1012 en despliegues propios. Si faltan las dos, termina con un mensaje en español.
-2. Corre `DATABASE_URL="${DATABASE_URL:-$DIRECT_DATABASE_URL}" node node_modules/prisma/build/index.js migrate deploy`. `migrate deploy` solo se conecta por `directUrl`, pero exige que `DATABASE_URL` esté definida y no vacía (P1012). Sin ese valor, limitado a este comando, el primer arranque con el compose de 1A (solo `DIRECT_DATABASE_URL`) falla.
+2. Corre `DATABASE_URL="${DATABASE_URL:-$DIRECT_DATABASE_URL}" node node_modules/prisma/build/index.js migrate deploy`. `migrate deploy` solo se conecta por `directUrl`, pero exige que `DATABASE_URL` esté definida y no vacía (P1012). Sin ese valor, limitado a este comando, el primer arranque con el compose de 1A (solo `DIRECT_DATABASE_URL`) falla. Antes, `node dist/db-roles.js --check-urls` (`checkUrls`) comprueba sin conectarse las URLs y los parámetros del pool, con las reglas de `db-roles` (paso 3): Prisma también los lee, y `migrate deploy` se detendría con un `connection_limit=diez` con un P1013 que no dice ni el parámetro ni la variable de la que sale. Así el arranque, y también `--migrate-only`, termina con un `[db-roles] ERROR: …` en español que nombra los dos, sin la URL.
 3. Corre `APP_DATABASE_URL="$(node dist/db-roles.js)"` (`ensureDbRoles`), un script aparte que no forma parte de `main.ts`. Prepara el rol (Permisos, abajo) y escribe la URL de la app en stdout; sus logs van a stderr.
-   - Si `DATABASE_URL` viene definido, toma el rol y la contraseña de esa URL y no aplica la contraseña de Q15, para no pisar la del operador. Si su usuario es el dueño, no gestiona ningún rol y avisa que la RLS no protege.
-   - Si no, usa `APP_DB_USER` (default `support_app`) con la contraseña de Q15. La deriva en Node y arma la URL desde `DIRECT_DATABASE_URL`, con `encodeURIComponent` en el usuario y la contraseña; la URL conserva sus parámetros (`schema`, `connection_limit`, `pool_timeout`). Nada se deriva en shell: `openssl dgst -hmac` pondría `APP_SECRET` en argv.
-4. Termina con `exec env -u APP_DB_PASSWORD DATABASE_URL="$APP_DATABASE_URL" DIRECT_DATABASE_URL="$APP_DATABASE_URL" node dist/main.js`. La URL del dueño nunca llega al entorno del proceso Node. El cliente de Prisma ignora `directUrl`; esa variable queda solo para que `env()` resuelva si algún comando del CLI corre en ejecución. `docker exec` y `docker inspect` siguen mostrando la URL del dueño, porque es la configuración del contenedor: se documenta.
+   - Si `DATABASE_URL` viene definido, toma el rol y la contraseña de esa URL y no aplica la contraseña de Q15, para no pisar la del operador: la de la URL se pone solo al crear el rol, y si después no coincide, la verificación final falla y pide `ALTER ROLE … PASSWORD`. Si su usuario es el dueño, no gestiona ningún rol y avisa que la RLS no protege. En ese caso tampoco rechaza los parámetros del pool de esa URL que Prisma acepta (un `pool_timeout=0`, con el que una instalación de antes arrancaba): solo avisa. Sí rechaza, desde `--check-urls`, uno que no es un número entero (`connection_limit=diez`): con él Prisma no lee la URL, y esa instalación nunca arrancó. Y si `DIRECT_DATABASE_URL` es otra URL (la de `docker-compose.yml` con la `DATABASE_URL` del dueño de un `docker-compose.override.yml`), su pool tiene las reglas de siempre: es la que usa `migrate deploy`, y lleva `DB_CONNECTION_LIMIT` y `DB_POOL_TIMEOUT`.
+   - Si no, usa `APP_DB_USER` (default `support_app`) con la contraseña de Q15. La deriva en Node y arma la URL desde `DIRECT_DATABASE_URL`, con `encodeURIComponent` en el usuario y la contraseña. La URL conserva solo los parámetros de una lista (`APP_URL_PARAMETERS`): `schema`, `connection_limit`, `pool_timeout` y los demás del pool, `host`, `sslmode`, `sslcert` (en Prisma, el certificado contra el que se comprueba el del servidor), `sslaccept`, `channel_binding`, los tiempos de conexión, `pgbouncer`, `statement_cache_size` y `application_name`. Deja con el dueño `sslidentity` y `sslpassword` (su certificado de cliente y la contraseña del archivo), `options` (las opciones de arranque de la sesión ganan sobre `ALTER ROLE … IN DATABASE … SET`: un `-c statement_timeout=0` del dueño dejaría al API sin su límite) y cualquier otro, y el log nombra los que dejó. Nada se deriva en shell: `openssl dgst -hmac` pondría `APP_SECRET` en argv.
+4. Termina con `DATABASE_URL="$APP_DATABASE_URL"; DIRECT_DATABASE_URL="$APP_DATABASE_URL"; export DATABASE_URL DIRECT_DATABASE_URL; unset APP_DB_PASSWORD APP_DATABASE_URL; exec node dist/main.js`. La URL del dueño nunca llega al entorno del proceso Node. Las variables se asignan y se exportan en el shell, no como argumentos de `env`: mientras `env` corre, sus argumentos están en `/proc/<pid>/cmdline`, que cualquier usuario del host puede leer, y la URL lleva la contraseña del rol. El cliente de Prisma ignora `directUrl`; esa variable queda solo para que `env()` resuelva si algún comando del CLI corre en ejecución. `docker exec` y `docker inspect` siguen mostrando la URL del dueño, porque es la configuración del contenedor: se documenta.
 
 **Permisos** (`ensureDbRoles`, idempotente, se ejecuta en cada arranque; así cubre restauraciones y migraciones futuras):
-- `GRANT USAGE ON SCHEMA public`. Es necesario porque el `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` del README ("Restaurar un respaldo anterior a una actualización", README.md:581) deja el esquema sin permisos.
-- `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES`, y `REVOKE TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES`. TRUNCATE no pasa por RLS.
-- `GRANT USAGE, SELECT ON ALL SEQUENCES`.
+- `REVOKE ALL ON SCHEMA public` y después `GRANT USAGE ON SCHEMA public`: quita un CREATE en el esquema que el rol tuviera de antes. El `GRANT USAGE` es necesario porque el `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` del README ("Restaurar un respaldo anterior a una actualización", README.md:581) deja el esquema sin permisos.
+- `REVOKE CREATE ON DATABASE` de la base actual: con CREATE, el rol crearía esquemas propios, y en ellos tablas y funciones que estos GRANT no alcanzan. CONNECT y TEMPORARY quedan como los tiene PUBLIC. Un usuario de `DIRECT_DATABASE_URL` que no es dueño de la base solo quita lo que él dio, y PostgreSQL da un WARNING, no un error, porque tiene CONNECT.
+- `REVOKE ALL ON ALL TABLES` y después `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES`: así no sobrevive un TRUNCATE, REFERENCES, TRIGGER ni MAINTAIN (PostgreSQL 17) que el rol tuviera de antes. TRUNCATE no pasa por RLS.
+- `REVOKE ALL ON ALL SEQUENCES` y `GRANT USAGE, SELECT ON ALL SEQUENCES` (sin UPDATE, que permitiría `setval`).
 - `REVOKE UPDATE, DELETE, TRUNCATE ON "AuditLog"` (1E) y `REVOKE ALL ON "_prisma_migrations"`.
-- `GRANT EXECUTE` sobre las funciones `app_*` y `audit_insert_global`.
-- `ALTER DEFAULT PRIVILEGES IN SCHEMA public …` con los mismos permisos, sin `FOR ROLE support`: toma el rol actual, el que migra, y funciona con cualquier `POSTGRES_USER`.
-- **El rol.** `CREATE ROLE … LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE` si falta. Esos atributos van solo en el `CREATE`: PostgreSQL rechaza `ALTER ROLE … NOSUPERUSER` de un dueño que no es superusuario, aunque no cambie nada. En cada arranque, `ALTER ROLE … WITH LOGIN PASSWORD …` y los tiempos límite (10.5), dentro de `EXCEPTION WHEN insufficient_privilege`. Después verifica `rolsuper` y `rolbypassrls`, y aborta si alguno es verdadero.
+- `GRANT EXECUTE` sobre las funciones `app_*` y `audit_insert_global` (1E y 1F; en 1A todavía no hay funciones). Antes, en cada arranque, `REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC` y `ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`. No basta con el `REVOKE EXECUTE … FROM PUBLIC` de la migración: los respaldos van con `--no-privileges` (1A), que no guarda ni un GRANT ni un REVOKE, y al restaurarse cada función vuelve a dar EXECUTE a PUBLIC. En PostgreSQL 17, PUBLIC tiene USAGE en el esquema public que crea initdb, y `pg_restore --clean` (Restaurar, README) lo conserva, así que otro rol del clúster con CONNECT en la base podría llamar a `audit_insert_global` o a `app_user_other_spaces` (SECURITY DEFINER) y escribir filas globales de AuditLog o contar membresías. `checkAppRole` comprueba también que PUBLIC no tenga EXECUTE sobre ninguna función del esquema, y el db-spec lo prueba después de una restauración.
+- `ALTER DEFAULT PRIVILEGES IN SCHEMA public …` con los mismos permisos, sin `FOR ROLE support`: toma el rol actual, el que migra, y funciona con cualquier `POSTGRES_USER`. Antes, `ALTER DEFAULT PRIVILEGES … REVOKE ALL ON TABLES` y `… ON SEQUENCES`, para que no sobreviva un privilegio por defecto más amplio: primero sin `IN SCHEMA`, porque uno para todos los esquemas se suma en cada tabla nueva al del esquema y el `REVOKE … IN SCHEMA` no lo alcanza; después en el esquema. Donde no hay nada que quitar, PostgreSQL no agrega filas a `pg_default_acl`.
+- Otros roles con permisos sobre tablas o secuencias del esquema, o con privilegios por defecto (el rol que la instalación usaba antes de cambiar `APP_DB_USER`, el de otra instalación), no se tocan: el log los nombra en un AVISO en cada arranque, y el README da los `REVOKE` para quitárselos.
+- **El rol.** Antes de tocar nada, aborta si el rol ya existe con `rolsuper` o `rolbypassrls` (un `APP_DB_USER=postgres` no le cambia la contraseña a ese superusuario), y también si `APP_DB_USER` es el dueño de `DIRECT_DATABASE_URL`. También si tiene CREATEROLE, CREATEDB o REPLICATION (con REPLICATION lee por decodificación lógica todos los cambios de todas las tablas, sin GRANT ni RLS), si es dueño de la base, del esquema o de alguna de sus tablas o miembro (`pg_has_role(…, 'MEMBER')`, también heredado) de quien lo es, si es miembro de otro rol con `rolsuper`, `rolbypassrls`, `rolreplication`, `rolcreaterole` o `rolcreatedb` (un atributo no se hereda; antes de PostgreSQL 16, CREATEROLE además da cualquier rol que no sea superusuario, también los predefinidos, pero `SET ROLE` lo toma entero: con una inyección SQL bastaría `SET ROLE` para saltarse la RLS de 1F), o si es miembro de `pg_read_all_data`, `pg_write_all_data` o `pg_maintain`, que saltan los GRANT, o de `pg_read_server_files`, `pg_write_server_files` o `pg_execute_server_program`, que leen o escriben los archivos del servidor o ejecutan programas en él (`COPY … TO PROGRAM` da un shell como el usuario de PostgreSQL, y en la imagen oficial el socket local entra como superusuario sin contraseña). Un SQL que un mensaje pida correr (`CREATE ROLE …` para quien administra el servidor) nombra al rol con `quote_ident`: `APP_DB_USER` admite mayúsculas, y sin comillas PostgreSQL crearía otro rol, en minúsculas. En producción, la contraseña de Q15 sigue las reglas de los secretos (no `change-me`, 32 caracteres o más), y una que SASLprep cambiaría se rechaza. `CREATE ROLE … LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION` si falta. Esos atributos van solo en el `CREATE`: PostgreSQL rechaza `ALTER ROLE … NOSUPERUSER` de un dueño que no es superusuario, aunque no cambie nada. `ALTER ROLE … WITH LOGIN PASSWORD …` en cada arranque sin `DATABASE_URL` (el rol de `APP_DB_USER`), y solo al crearlo con una `DATABASE_URL` propia; los tiempos límite (10.5), en cada arranque. Ambos dentro de `EXCEPTION WHEN insufficient_privilege`: sin privilegio, el log da un AVISO y el arranque sigue. Al final se conecta con la URL de la app y comprueba `current_user`, los mismos atributos y membresías, y sus permisos efectivos (`has_table_privilege`, `has_sequence_privilege`, `has_schema_privilege`, `has_database_privilege`): exactamente SELECT, INSERT, UPDATE y DELETE en cada tabla salvo `_prisma_migrations`, USAGE y SELECT en cada secuencia, USAGE sin CREATE en el esquema, y sin CREATE en la base (un CREATE de PUBLIC en la base detiene el arranque con el `REVOKE` que lo quita). Lo que el REVOKE no quita (un permiso de `PUBLIC`, de otro rol o de otro otorgante) y lo que el GRANT no dio (un `DIRECT_DATABASE_URL` que no es el dueño: PostgreSQL solo avisa con un WARNING) detienen el arranque antes del API, igual que una contraseña equivocada.
 - **Cómo corre.** Todo va en una sola transacción:
-  - `pg_advisory_xact_lock`: sin el candado, 4 de 6 arranques simultáneos fallaron con duplicate key en `pg_authid`;
+  - `pg_advisory_xact_lock(7311)` (el 7310 es el de `users.service.ts`): sin el candado, 4 de 6 arranques simultáneos fallaron con duplicate key en `pg_authid`;
   - `set_config(…, true)` con el nombre del rol y un verificador SCRAM-SHA-256 de la contraseña, calculado en Node;
   - un bloque `DO` sin parámetros, que arma las sentencias con `format(%I, %L)`. `CREATE ROLE`, `ALTER ROLE` y `GRANT` no aceptan parámetros; así no hace falta `$executeRawUnsafe` (10.6) y la contraseña no aparece en el SQL ni en los logs.
   - El bloque devuelve un estado para el log: Prisma descarta los `RAISE NOTICE` y `WARNING`, y el log diría "listo" aunque la contraseña no haya cambiado.
@@ -218,7 +221,7 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
 **Otras reglas:**
 - Los roles no se crean en las migraciones: son del clúster, y la base sombra de `migrate diff` los duplicaría.
 - Como el rol es del clúster, dos instalaciones sobre el mismo PostgreSQL necesitan `APP_DB_USER` distintos. Con el mismo nombre, cada arranque pisa la contraseña de la otra, y cada una puede leer los datos de la otra (S6). El candado consultivo es por base y no lo evita. Los tiempos límite van con `ALTER ROLE … IN DATABASE … SET`, que no alcanza a otras bases del clúster.
-- `health.service.ts` avisa si `current_user` tiene `rolsuper` o `rolbypassrls`. Desde la fase 2, con más de un espacio, el API no arranca en esa situación, y la consola no deja crear un segundo espacio mientras dure.
+- `health.service.ts` avisa si `current_user` tiene `rolsuper` o `rolbypassrls`. Lo lee en cada chequeo, con la misma consulta que prueba la conexión, y lo registra en el primero y cada vez que cambia (un log informativo con un rol normal, un aviso con esos atributos); no en el arranque, para que `GET /api/health` siga haciendo una sola consulta. El healthcheck de Compose lo llama cada 5 s desde el inicio. Se miran los dos: en PostgreSQL 17, el superusuario de arranque de la imagen oficial (`POSTGRES_USER`) reporta `rolsuper` y `rolbypassrls` verdaderos (S6 anotó `rolbypassrls=false` para un superusuario), pero un rol creado con `CREATE ROLE … SUPERUSER` a secas reporta `rolbypassrls=false`. Desde la fase 2, con más de un espacio, el API no arranca en esa situación, y la consola no deja crear un segundo espacio mientras dure.
 
 ### 3.7 Integridad referencial entre espacios
 
@@ -249,13 +252,13 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
 ### 3.9 Numeración de casos
 
 - **Modo por id** (`Space.lastTicketNumber` NULL):
-  - Se usa `number := id`, con ids reservados por `nextval`, como ya hace `sheet-import.ts:164`.
+  - Se usa `number := id`, con ids reservados por `nextval`, como ya hace `sheet-import.ts:167`.
   - Solo es posible mientras la instalación tiene un único espacio. Espacio 1, sea migrado o nuevo, empieza así.
   - Garantiza que `id = number` aunque haya altas concurrentes (web y MCP) o una importación en curso. Un servidor MCP v1, que usa los dígitos del código como id, sigue operando sobre el caso correcto.
 - **Modo contador** (valor no nulo):
   - `allocateTicketNumbers(tx, spaceId, n)` ejecuta `UPDATE "Space" SET "lastTicketNumber" = "lastTicketNumber" + n WHERE id = $1 RETURNING`.
   - En el alta de un caso corre dentro de la misma transacción del INSERT.
-  - La importación reserva su bloque en una transacción corta antes de la larga (`sheet-import.ts:403`, que dura hasta 120 s), para no bloquear la fila de Space.
+  - La importación reserva su bloque en una transacción corta antes de la larga (`sheet-import.ts:406`, que dura hasta 120 s), para no bloquear la fila de Space.
   - Los huecos en la numeración se aceptan.
 - **Cambio de modo.** Ocurre al crear el segundo espacio (fase 2, bajo candado consultivo): `lastTicketNumber = GREATEST(MAX(number), pg_sequence_last_value(...))`. No hay vuelta atrás. En modo contador, el API rechaza a los MCP v1 (fase 2).
 
@@ -579,42 +582,45 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 - **Arranque.**
   - `api/docker-entrypoint.sh` y `api/src/db-roles.ts` (`ensureDbRoles`), según la sección 3.6.
   - `api/Dockerfile:52` pasa a `CMD ["sh", "docker-entrypoint.sh"]`, no a `ENTRYPOINT` (3.6). La imagen no trae npx: el entrypoint llama a Prisma con `node node_modules/prisma/build/index.js` (10.8).
-  - El modo de desarrollo corre `db-roles` antes de arrancar (`devdb/start.mjs` y el script `prestart:dev`).
+  - El modo de desarrollo corre `db-roles` antes de arrancar: `npm run db:roles`, desde los scripts `prestart:dev` y `prestart:debug`. `devdb/start.mjs` no lo corre; solo muestra las dos URLs.
 - **Infraestructura.**
   - `docker-compose.yml` (`environment` del servicio `api`) reemplaza `DATABASE_URL` por `DIRECT_DATABASE_URL=postgresql://support:${POSTGRES_PASSWORD}@db…` y agrega `APP_DB_USER: ${APP_DB_USER:-}` y `APP_DB_PASSWORD: ${APP_DB_PASSWORD:-}` (Q15). El entrypoint arma `DATABASE_URL`.
   - `api/.env.example:5`, `devdb/start.mjs`, `ci.yml` y `e2e/scripts/stack.mjs` reciben las dos URLs, así el desarrollo también corre bajo RLS.
   - **Pool** (S4). Las URLs de `docker-compose.yml` (la pila e2e la hereda), `api/.env.example` y `ci.yml` llevan `connection_limit` y `pool_timeout` explícitos. Solo `docker-compose.yml` los toma de variables, porque solo Docker Compose expande `${VAR:-default}`: `…?schema=public&connection_limit=${DB_CONNECTION_LIMIT:-10}&pool_timeout=${DB_POOL_TIMEOUT:-10}`. `api/.env.example` y `ci.yml` llevan los valores escritos, `…?schema=public&connection_limit=10&pool_timeout=10`: ni el `env:` de GitHub Actions, ni el `ConfigModule` del API (`app.module.ts:34`, sin `expandVariables`), ni Prisma al leer `api/.env` entienden esa forma, y Prisma rechazaría la URL con el texto tal cual. La URL de la app que arma `db-roles` conserva esos parámetros.
     - Sin ellos, Prisma usa `núcleos físicos × 2 + 1` conexiones: 41 en una máquina de desarrollo, 3 a 5 en un VPS de 1 o 2 vCPU.
     - Con 5, 10 o 20 conexiones, el pool nunca fue el cuello de botella; 10 nunca fue peor que 20 y fue algo mejor que 5. Deja margen bajo `max_connections=100` para la migración, los respaldos y `psql`.
-    - `pool_timeout=0` no se usa: las peticiones esperarían sin fin.
-  - `backup/backup.sh:27` ya usa `--no-owner`; se agrega `--no-privileges`, porque el arranque vuelve a conceder los permisos.
+    - `pool_timeout=0` no se usa: las peticiones esperarían sin fin. `db-roles` lo rechaza, antes de las migraciones (`--check-urls`, 3.6), en `DIRECT_DATABASE_URL` y en una `DATABASE_URL` con un rol propio; en la `DATABASE_URL` del dueño de un despliegue de antes solo avisa, porque Prisma lo acepta y esa instalación arrancaba con él (3.6).
+  - `backup/backup.sh:27` ya usa `--no-owner`; se agrega `--no-privileges`, porque el arranque vuelve a conceder los permisos. Para las funciones de 1E y 1F, eso incluye quitarle EXECUTE a PUBLIC en cada arranque (3.6, Permisos): `--no-privileges` también pierde los `REVOKE`.
 - **API**
-  - `health.service.ts`: aviso si `rolsuper` o `rolbypassrls`.
-  - `prisma-exception.filter.ts:48`: `@Catch` también captura `PrismaClientUnknownRequestError`, y en P2010 (SQL crudo) se lee el SQLSTATE. El código 42501 se responde como un 404 y se registra como error.
+  - `health.service.ts`: aviso si `rolsuper` o `rolbypassrls`, en el primer chequeo de salud y cuando cambia (3.6).
+  - `prisma-exception.filter.ts:80`: `@Catch` también captura `PrismaClientUnknownRequestError`. El código 42501 se responde como el 404 de P2025 y se registra como error. En Prisma 6.19.3, P2010 no es un error desconocido: un `$queryRaw` o `$executeRaw` rechazado es un `PrismaClientKnownRequestError` con `code: 'P2010'` y el SQLSTATE en `meta.code`. Las consultas de modelos, los lotes de `$transaction([...])`, las transacciones interactivas y un INSERT rechazado por el `WITH CHECK` de una política RLS fallan con `PrismaClientUnknownRequestError`, sin `code` ni `meta`: el SQLSTATE solo está en el mensaje (`PostgresError { code: "42501", … }`). El filtro lee las dos vías.
 - **Pruebas** (db-spec):
   - `ensureDbRoles` es idempotente en dos arranques seguidos.
   - Después de `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` más `pg_restore`, `support_app` lee y escribe (USAGE).
   - `has_table_privilege` confirma que no hay TRUNCATE, REFERENCES ni TRIGGER.
   - `current_user` no es superusuario.
-  - Un 42501 real (sobre `_prisma_migrations`) responde 404.
-  - El entrypoint funciona con y sin `DIRECT_DATABASE_URL`, y con solo `DIRECT_DATABASE_URL` (el compose de 1A).
+  - Un 42501 real (sobre `_prisma_migrations` y sobre una tabla sin GRANT), por cada vía de Prisma (SQL crudo, modelo, lote y transacción interactiva), pasa por `PrismaExceptionFilter` en una app de Nest y responde 404.
+  - Los permisos de más (TRUNCATE, REFERENCES, TRIGGER, CREATE en el esquema y en la base, privilegios por defecto amplios, también los dados para todos los esquemas) desaparecen en el arranque siguiente, sin filas de más en `pg_default_acl`; uno de `PUBLIC` lo detiene (también CREATE en la base), y también un `DIRECT_DATABASE_URL` que no es dueño.
+  - Se rechazan un rol con CREATEDB, CREATEROLE o REPLICATION, miembro de `pg_write_all_data`, de `pg_execute_server_program`, del dueño o de un rol con BYPASSRLS, REPLICATION o CREATEROLE, y el dueño como usuario de `DATABASE_URL`.
+  - La URL de la app no lleva las `options` de la del dueño, y con un `-c statement_timeout=0` en ellas el rol de la app sigue cortando a los 30 s. Sin CREATEROLE, el `CREATE ROLE` que pide el mensaje nombra entre comillas un `APP_DB_USER` con mayúsculas.
+  - El entrypoint funciona con y sin `DIRECT_DATABASE_URL`, y con solo `DIRECT_DATABASE_URL` (el compose de 1A). `--migrate-only` aplica las migraciones con cualquiera de las dos URLs, sin preparar el rol ni iniciar el API. Un despliegue viejo con `pool_timeout=0` en su `DATABASE_URL` arranca. Un `connection_limit=diez` (en cualquiera de las dos URLs, también en la `DATABASE_URL` del dueño) o un `DB_POOL_TIMEOUT=-5` (también con la `DATABASE_URL` del dueño aparte) detienen el arranque y `--migrate-only` antes de migrar, con un `[db-roles] ERROR: …` y sin la contraseña.
   - Los casos del prototipo de S6: primer arranque, reinicio, restauración con `DROP SCHEMA`, despliegue viejo solo con `DATABASE_URL` del dueño, `DATABASE_URL` explícita con un rol propio, un dueño con CREATEROLE que no es superusuario y varios `db-roles` simultáneos.
   - Las pruebas de contraseñas se conectan por la red de Docker o por el puerto publicado: dentro del contenedor, `127.0.0.1` es `trust` en la imagen oficial de postgres.
   - `docker compose run --rm --no-deps api <comando>` corre el comando, no el API.
   - Todas las pruebas e2e existentes pasan.
 - **Documentación.** README:
-  - "Pasar a Docker": `--disable-triggers` necesita un superusuario. `README.md:451` (`docker compose run --rm --no-deps api node node_modules/prisma/build/index.js migrate deploy`; la fase 0 le quitó `npx`, que la imagen ya no trae) fallaría con P1012 cuando el compose solo pase `DIRECT_DATABASE_URL`. Pasa a `docker compose run --rm --no-deps api sh -c 'DATABASE_URL="$DIRECT_DATABASE_URL" node node_modules/prisma/build/index.js migrate deploy'`, con una prueba que lo cubra.
+  - "Pasar a Docker": `--disable-triggers` necesita un superusuario. `README.md:451` (`docker compose run --rm --no-deps api node node_modules/prisma/build/index.js migrate deploy`; la fase 0 le quitó `npx`, que la imagen ya no trae) fallaría con P1012 cuando el compose solo pase `DIRECT_DATABASE_URL`. Pasa a `docker compose run --rm --no-deps api sh docker-entrypoint.sh --migrate-only` (3.6), que también funciona con un compose de antes, solo con `DATABASE_URL`, con una prueba que cubre los dos. Un `command:` propio del servicio `api` tiene que llamar a `sh docker-entrypoint.sh` (README y CHANGELOG).
   - Configuración del pool (`DB_CONNECTION_LIMIT` y `DB_POOL_TIMEOUT`).
   - Restaurar: un paso de verificación (el API queda healthy y el log muestra los permisos aplicados), y `--no-privileges` también en el `pg_restore` del README. Un dump con GRANTs, restaurado en un clúster sin el rol de la app, da 27 errores y exit 1.
   - Variables `DIRECT_DATABASE_URL`, `APP_DB_USER` y `APP_DB_PASSWORD`. Dos instalaciones en el mismo clúster de PostgreSQL necesitan `APP_DB_USER` distintos (3.6).
   - `docker exec` y `docker inspect` muestran la URL del dueño; el proceso Node no la tiene.
-- **Tiempos límite** (10.5): `ensureDbRoles` fija `statement_timeout = '30s'` e `idle_in_transaction_session_timeout = '60s'` para `support_app`, con `ALTER ROLE … IN DATABASE … SET`; la importación usa `SET LOCAL statement_timeout` acorde a sus 120 s (`sheet-import.ts:118`).
+- **Tiempos límite** (10.5): `ensureDbRoles` fija `statement_timeout = '30s'` e `idle_in_transaction_session_timeout = '60s'` para `support_app`, con `ALTER ROLE … IN DATABASE … SET`; la importación sube el suyo a sus 120 s como primera sentencia de su transacción, con `set_config('statement_timeout', IMPORT_STATEMENT_TIMEOUT, true)` (`sheet-import.ts:121`): con `true` equivale a `SET LOCAL`, y el valor va como parámetro (10.6).
 
 **Criterios de aceptación**
-- [ ] En la pila e2e, el API reporta `current_user=support_app, rolsuper=false`, y el proceso Node no tiene la URL del dueño en su entorno.
-- [ ] Una consulta de más de 30 s como `support_app` se corta, y una importación grande sigue funcionando.
-- [ ] Reiniciar es idempotente, y una restauración con `DROP SCHEMA` vuelve a arrancar sin pasos manuales.
-- [ ] Todas las pruebas e2e y la suite upgrade están en verde.
+- [x] En la pila e2e, el API reporta `current_user=support_app, rolsuper=false`, y el proceso Node no tiene la URL del dueño en su entorno.
+- [x] Una consulta de más de 30 s como `support_app` se corta, y una importación grande sigue funcionando. (`db-roles.db-spec.ts` corta un `pg_sleep(31)` y, a la vez, deja terminar otro dentro de una transacción con `IMPORT_TRANSACTION` y `IMPORT_STATEMENT_TIMEOUT`, como la importación; en una pila e2e, con el API como `support_app`, `POST /api/import` de una hoja de 20 000 casos los creó todos.)
+- [x] Reiniciar es idempotente, y una restauración con `DROP SCHEMA` vuelve a arrancar sin pasos manuales.
+- [ ] Todas las pruebas e2e y la suite upgrade están en verde. (En local, después de los arreglos de la revisión: `chromium`, `fresh` con `entrypoint-check`, `upgrade` con `stack:backup-check` y la variante `env-admin-inactive`; falta la CI.)
 
 **Riesgos.**
 - Un despliegue propio que solo define `DATABASE_URL` con el dueño sigue funcionando, pero sin RLS efectivo. Health lo avisa, el README lo explica y desde la fase 2 eso impide tener más de un espacio.
@@ -641,7 +647,7 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
   - **Numeración** (sección 3.9):
     - `allocateTicketNumbers` con modo por id y modo contador.
     - `tickets.service.ts:118` asigna el número dentro de la transacción del INSERT.
-    - `sheet-import.ts:164` usa `number = id` en modo por id, y en modo contador reserva el bloque en una transacción corta antes de la de `:403`.
+    - `sheet-import.ts:167` usa `number = id` en modo por id, y en modo contador reserva el bloque en una transacción corta antes de la de `:406`.
   - **`ticketCode(number)`** en `labels.ts:75`, con sus llamadores:
     - `ticket-mappers.ts:60` (el DTO gana `number`)
     - `pdf-export.ts:55`
@@ -726,13 +732,13 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
   - **`@Uploads()`** con `SpaceContextInterceptor` en las 4 rutas multipart, en la forma de suscripción de la sección 3.1.
   - **Rutas públicas.** `/branding` y `/branding/logo` resuelven su espacio como dice la sección 3.1.
   - **Helpers:** `withSpace`, `allSpaces`, `forUser`, `asConsole`, `currentSpaceId` y `tenantTransaction`, este último abierto sobre `ScopedPrisma` y con redirección (3.2 y 3.3). `currentSpaceId()` y la extensión lanzan un error sin store.
-  - **Pool y errores** (S4): `maxWait` de las transacciones interactivas igual a `pool_timeout` (3.3). `prisma-exception.filter.ts` agrega P2024 al 503 que ya da P2028 (`:24-25`), y registra P2011 como error (3.4).
+  - **Pool y errores** (S4): `maxWait` de las transacciones interactivas igual a `pool_timeout` (3.3). `prisma-exception.filter.ts` agrega P2024 al 503 que ya da P2028 (`:25-26`), y registra P2011 como error (3.4).
   - **Conversiones:** las 9 transacciones, el SQL crudo y las firmas por parámetro de la sección 3.3.
   - **`Promise.all` agrupados**, uno por `tenantTransaction`:
     - `tickets.service.ts:68-89` y `:241-247`
     - `import-template.ts:299-304`
     - `pdf-export.ts:99-110`
-    - `sheet-import.ts:232-243`
+    - `sheet-import.ts:235-246`
   - **Cliente acotado inyectado** en:
     - `companies.service.ts:67`
     - `assignees.service.ts:61`
@@ -853,7 +859,7 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 
 #### 1E: AuditLog, escritura (M)
 
-- **Base de datos.** Migración `*_audit_log` (6.1, paso 4). `ensureDbRoles` revoca UPDATE, DELETE y TRUNCATE sobre la tabla.
+- **Base de datos.** Migración `*_audit_log` (6.1, paso 4). `ensureDbRoles` revoca UPDATE, DELETE y TRUNCATE sobre la tabla. También, en cada arranque y antes del `GRANT EXECUTE` al rol de la app, `REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC` y `ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC` (3.6, Permisos): un respaldo con `--no-privileges` restaurado le devuelve EXECUTE a PUBLIC sobre `audit_insert_global`, y otro rol del clúster podría escribir filas globales de AuditLog. `checkAppRole` falla si PUBLIC tiene EXECUTE sobre una función del esquema.
 - **API**
   - `AuditModule`, con `AuditService.record(tx, …)` y `recordDetached(…)`. El actor sale del store de ALS. Los detalles se sanean.
   - Las filas globales van por `audit_insert_global`.
@@ -880,7 +886,8 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
   - db-spec:
     - UPDATE, DELETE y TRUNCATE se rechazan para `support_app` **y** para el dueño;
     - con `session_replication_role=replica` siguen bloqueados (`ENABLE ALWAYS`);
-    - `support_app` no puede insertar filas globales fuera de la función.
+    - `support_app` no puede insertar filas globales fuera de la función;
+    - después de restaurar un respaldo con `--no-privileges` y de un arranque, PUBLIC no tiene EXECUTE sobre `audit_insert_global`, y un rol del clúster que no es el de la app no puede llamarla.
   - Unitarias:
     - una escritura que falla (por ejemplo, un 409) no deja fila de auditoría;
     - las filas de IA no contienen la clave ni `keyHint`;
@@ -901,12 +908,13 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 
 #### 1F: Row-Level Security (M)
 
-- **Base de datos.** Migración `*_row_level_security` (sección 3.5): las funciones `STABLE`, las políticas por comando, la RLS de User, las ramas extra de Membership y SpaceRole solo en SELECT, `app_user_other_spaces` y el trigger de banderas de User.
+- **Base de datos.** Migración `*_row_level_security` (sección 3.5): las funciones `STABLE`, las políticas por comando, la RLS de User, las ramas extra de Membership y SpaceRole solo en SELECT, `app_user_other_spaces` y el trigger de banderas de User. Las funciones `app_*` y `app_user_other_spaces` (SECURITY DEFINER) quedan bajo el `REVOKE … FROM PUBLIC` de cada arranque y su `GRANT EXECUTE` al rol de la app (3.6, Permisos; 1E): la migración no basta, porque un respaldo con `--no-privileges` no guarda sus REVOKE.
 - **API**
   - Con las políticas, `allSpaces()` pasa a ser de solo lectura en la base, y `forUser` y `asConsole` (creados en 1C) habilitan sus ramas de RLS. El test de llamadores permitidos (3.5) pasa a ser obligatorio.
   - Verificar que BrandingService siga sin usar `allSpaces`.
 - **Pruebas** (db-spec como `support_app`, generadas desde la lista de tablas):
   - un control de catálogo: toda tabla con `spaceId`, y también User, tiene `relrowsecurity`, `relforcerowsecurity` y sus políticas;
+  - después de restaurar un respaldo con `--no-privileges` y de un arranque, PUBLIC no tiene EXECUTE sobre ninguna función del esquema, y el rol de la app sí sobre las suyas;
   - sin GUC se ven 0 filas y el INSERT falla;
   - el espacio A no puede leer, actualizar ni borrar filas del espacio B;
   - `WITH CHECK` rechaza un `spaceId` ajeno;
@@ -1126,7 +1134,7 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 - **Usuarios globales:** listar, crear, fijar contraseña, desactivar globalmente (`END_SESSIONS`) y gestionar membresías entre espacios.
   - Cuando el superadmin fija una contraseña, se marca `mustChangePassword`, se aplica `END_SESSIONS` y el evento se copia en cada espacio del usuario.
   - Con `mustChangePassword`, el login entrega un token restringido a `/auth/me` y `/auth/password`.
-- Otorgar o revocar superadmin, bajo un candado de último superadmin (7311).
+- Otorgar o revocar superadmin, bajo un candado de último superadmin (7312; el 7311 lo usa `db-roles` desde 1A).
 - **Un usuario asistente por espacio:**
   - `isAssistant`, con el rol fijo en Agente (el API responde 409 a cualquier otro rol, desde el espacio y desde la consola) y como máximo una membresía.
   - Una contraseña aleatoria que se muestra una sola vez.
@@ -1477,7 +1485,7 @@ Cada pregunta abierta trae el default que asume el plan; el trabajo avanza con �
     - (decidido) El dueño etiqueta el `main` actual como `v1.0.0` en la fase 0 y publica el tag (`git push origin v1.0.0`), porque lo necesitan la reversión y el fixture, también en otro clon. `api` y `web` pasan a 2.0.0 con la publicación, igual que el tag.
     - ¿La GitHub Release se crea sola al empujar el tag o a mano? **Default: a mano.**
 15. **Contraseña de `support_app`.**
-    - **Default nuevo:** una contraseña propia. `APP_DB_PASSWORD` es opcional; si está vacía, `db-roles` la deriva de `APP_SECRET` (HMAC-SHA256, en Node; 3.6). No hay variable nueva obligatoria y la actualización es transparente.
+    - **Default nuevo:** una contraseña propia. `APP_DB_PASSWORD` es opcional; si está vacía, `db-roles` la deriva de `APP_SECRET` (HMAC-SHA256 de la etiqueta `support-tickets-db-app-password` con `APP_SECRET` como clave, en hex y en Node; 3.6). Se vuelve a aplicar en cada arranque: cambiar `APP_SECRET` o `APP_DB_PASSWORD` y reiniciar la cambia. No hay variable nueva obligatoria y la actualización es transparente.
     - El nombre del rol también es opcional: `APP_DB_USER`, con default `support_app`. Dos instalaciones en el mismo clúster de PostgreSQL necesitan nombres distintos: el rol es del clúster, y con el mismo nombre se pisan la contraseña y cada una puede leer los datos de la otra (S6).
     - Si `DATABASE_URL` viene definida, el rol y la contraseña salen de ella, y esta contraseña no se aplica.
     - Alternativa descartada: reutilizar `POSTGRES_PASSWORD`, porque ata el rol de la app al superusuario.
@@ -1561,7 +1569,7 @@ Hoy la web guarda el token en `localStorage` (`web/src/app/core/auth.ts:62-68`):
   - `client_max_body_size` de 1 MB por defecto; los 151 MB de hoy (`nginx.conf:21`) quedan solo para las rutas de subida de adjuntos y de importación.
   - `client_body_timeout` y `client_header_timeout` cortos, contra conexiones lentas.
 - **SSE:** como máximo N flujos abiertos por usuario (default 10, configurable). El que pasa el tope recibe 429 y el más viejo no se corta.
-- **PostgreSQL** (`ensureDbRoles`, 1A): `ALTER ROLE support_app IN DATABASE <base> SET statement_timeout = '30s'` y `idle_in_transaction_session_timeout = '60s'`. `IN DATABASE` limita el ajuste a esta base: sin él, valdría en todo el clúster (3.6). La importación (`IMPORT_TRANSACTION`, `sheet-import.ts:118`, 120 s) usa `SET LOCAL statement_timeout` acorde dentro de su transacción.
+- **PostgreSQL** (`ensureDbRoles`, 1A): `ALTER ROLE support_app IN DATABASE <base> SET statement_timeout = '30s'` y `idle_in_transaction_session_timeout = '60s'`. `IN DATABASE` limita el ajuste a esta base: sin él, valdría en todo el clúster (3.6). La importación (`IMPORT_TRANSACTION`, `sheet-import.ts:118`, 120 s) sube el suyo a 120 s dentro de su transacción: `set_config('statement_timeout', IMPORT_STATEMENT_TIMEOUT, true)` (`:121`), que equivale a `SET LOCAL` con el valor como parámetro (10.6).
 - Se mantienen el límite general por usuario o IP (`throttle.ts`), el bloqueo por intentos fallidos y el límite de logins fallidos por IP.
 - **Fuera del alcance del código:** un DDoS de volumen se frena antes de llegar al servidor (no exponerlo a internet, o un servicio de mitigación delante). Se documenta en Seguridad (fase 8).
 

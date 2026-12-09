@@ -19,7 +19,8 @@ vulnerability** en el repositorio.
 ## Preparar el entorno
 
 Sigue la sección [Desarrollo en local](README.md#desarrollo-en-local) del README. En resumen: Node.js
-22, `devdb/` para la base de datos, `api/` y `web/` cada uno en su terminal.
+22.9 o posterior (`npm run db:roles` usa `--env-file-if-exists`, que llegó en esa versión),
+`devdb/` para la base de datos, `api/` y `web/` cada uno en su terminal.
 
 ## Enviar cambios
 
@@ -40,7 +41,9 @@ Sigue la sección [Desarrollo en local](README.md#desarrollo-en-local) del READM
    [Pruebas](README.md#pruebas)): `cd e2e && npm run stack:up && npm test`, y al terminar
    `npm run stack:down`. Si toca el arranque del API, una migración o lo que se guarda, corre además
    las suites `fresh` y `upgrade` (ver
-   [Pruebas de extremo a extremo](#pruebas-de-extremo-a-extremo-e2e)).
+   [Pruebas de extremo a extremo](#pruebas-de-extremo-a-extremo-e2e)); si toca el arranque del
+   contenedor (`api/docker-entrypoint.sh`, `api/src/db-roles.ts`, `api/Dockerfile`), también
+   `node scripts/stack.mjs entrypoint-check` en `e2e/`.
 
 4. Actualiza la documentación que el cambio toca (`README.md`, `CONTRIBUTING.md`, `mcp/GUIA.md`,
    `docs/`) y agrega su línea a [`CHANGELOG.md`](CHANGELOG.md), bajo "Sin publicar": van en el
@@ -148,15 +151,91 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   descripción, fechas, respuesta al cliente, creador; el texto, el autor y la fecha de sus notas;
   su historial, los usuarios, los catálogos y la configuración), o si el resultado no es lo que
   dice `schema.prisma`.
+- El API se conecta a PostgreSQL con un rol propio, sin SUPERUSER ni BYPASSRLS, que no es dueño de
+  ninguna tabla ([docs/multi-tenant.md](docs/multi-tenant.md), 3.6), también en desarrollo. `api/.env`
+  (copiado de `api/.env.example`) tiene dos URLs: `DIRECT_DATABASE_URL`, la de `support`, el dueño
+  de las tablas, con la que el CLI de Prisma aplica las migraciones (el `directUrl` del esquema), y
+  `DATABASE_URL`, la de `support_app`, con la que corre el API. Sin `DIRECT_DATABASE_URL`,
+  `prisma migrate dev` y `prisma migrate deploy` fallan con P1012: un `api/.env` copiado antes de
+  las dos URLs necesita las líneas nuevas. `npm run start:dev` y `npm run start:debug` corren antes
+  `npm run db:roles` (`prestart:dev` y `prestart:debug`), que lee el `.env` de la raíz y `api/.env`
+  y, con la conexión del dueño, crea `support_app` con la contraseña de su URL si no existe y, en
+  cada corrida, le da sus permisos y sus tiempos límite; su log va a la terminal, con el prefijo
+  `[db-roles]`. `devdb` muestra las dos URLs al arrancar. En Docker lo mismo lo hace `api/docker-entrypoint.sh`, el `CMD` de la imagen:
+  comprueba sin conectarse las URLs y su pool (`node dist/db-roles.js --check-urls`, para que un
+  `connection_limit` que no sirve se diga en español y no con el P1013 de Prisma), aplica las
+  migraciones como dueño, corre `node dist/db-roles.js`, que prepara el rol y escribe su
+  URL por la salida estándar, e inicia el API solo con esa URL (`DATABASE_URL` y
+  `DIRECT_DATABASE_URL` iguales, sin `APP_DB_PASSWORD`), que le pasa por el entorno y nunca como
+  argumento de un comando: un argumento se ve en la lista de procesos. Es un `CMD` y no un
+  `ENTRYPOINT` para que `docker compose run --rm api <comando>` corra el comando y no el API. Con
+  `--migrate-only` (`sh docker-entrypoint.sh --migrate-only`), solo aplica las migraciones: es la
+  forma de correrlas a mano con cualquiera de las dos URLs, la que el `docker-compose.yml` le dé al
+  servicio `api`, ya que el CLI de Prisma solo exige las dos.
+- La URL del API que arma `db-roles` toma de `DIRECT_DATABASE_URL` solo los parámetros de
+  `APP_URL_PARAMETERS` (`src/db-roles.ts`): el esquema, el pool y cómo llegar al servidor. El
+  certificado de cliente del dueño (`sslidentity`, `sslpassword`) y sus `options`, que pasarían por
+  encima de los tiempos límite del rol, se quedan con el dueño, y el log avisa de los que dejó. En
+  Prisma, `sslcert` es el certificado contra el que se comprueba el del servidor, no uno de cliente,
+  y sí pasa. Los parámetros del pool de una `DATABASE_URL` del dueño (una instalación de antes de
+  las dos URLs) no se rechazan: solo se avisan.
+- Una tabla o una secuencia nueva no lleva GRANT en su migración: los privilegios por defecto del
+  dueño (`ALTER DEFAULT PRIVILEGES`, que pone `db-roles`) se los dan al crearla, y cada arranque
+  vuelve a aplicar los permisos de todas. Los roles no se crean en una migración: son de todo el
+  servidor, y la base sombra de `migrate diff` los repetiría. El rol del API corta una consulta a
+  los 30 s y una transacción inactiva a los 60 s; una tarea que necesite más sube su
+  `statement_timeout` solo dentro de su transacción, como la importación
+  (`IMPORT_STATEMENT_TIMEOUT` de `src/transfer/sheet-import.ts`, con `set_config(…, true)`, que
+  equivale a `SET LOCAL`).
+- `db-roles` deja al rol del API con exactamente sus permisos, no solo con ellos. Antes de tocarlo,
+  rechaza un rol que no sirve: SUPERUSER, BYPASSRLS, REPLICATION, CREATEROLE o CREATEDB; dueño de la
+  base, del esquema o de una tabla, o miembro (directo o heredado, `pg_has_role(…, 'MEMBER')`) de
+  quien lo es; miembro de un rol con SUPERUSER, BYPASSRLS, REPLICATION, CREATEROLE o CREATEDB (con
+  `SET ROLE` los tendría: un atributo no se hereda, pero `SET ROLE` lo toma entero); miembro de
+  `pg_read_all_data`, `pg_write_all_data`, `pg_maintain`,
+  `pg_read_server_files`, `pg_write_server_files` o `pg_execute_server_program`. Un SQL que su
+  mensaje pida correr nombra al rol con `quote_ident` del servidor, entre comillas dobles si tiene
+  mayúsculas. Al dar los permisos, quita
+  antes todos los del rol sobre el esquema, sus tablas, sus secuencias, los privilegios por defecto
+  (del esquema y globales, sin `IN SCHEMA`) y CREATE en la base de datos (`REVOKE ALL`), y avisa en
+  el log de cualquier otro rol con permisos o privilegios por defecto en el esquema (el usuario que
+  la instalación usaba antes, el de otra instalación). Después se conecta con la URL del API y
+  comprueba, con `has_table_privilege`, `has_sequence_privilege`, `has_schema_privilege` y
+  `has_database_privilege` (sin CREATE en la base), que no le falta ni le sobra nada: un permiso que viene de `PUBLIC`, de
+  otro rol o de otro otorgante (que el `REVOKE` no quita), o un `GRANT` del usuario de
+  `DIRECT_DATABASE_URL` que no es dueño de las tablas (PostgreSQL solo avisa con un WARNING, que
+  Prisma no muestra), detienen el arranque. La contraseña del rol, en producción, sigue las reglas de
+  los secretos de `src/common/env-check.ts` (`src/common/secret-rules.ts`), y no puede tener
+  caracteres que SASLprep cambia: `saslPrep` de `src/db-roles.ts` no implementa las tablas de
+  Unicode 3.2 que usa PostgreSQL, y una contraseña que no queda igual podría no coincidir.
+- Si `prisma migrate dev` borra la base de desarrollo, o corres `prisma migrate reset`, el esquema
+  se crea de nuevo sin los permisos ni los privilegios por defecto del rol del API, y el API
+  responde 404 a todo (sus consultas reciben 42501) hasta que `npm run db:roles` los vuelve a dar.
+  `npm run start:dev` lo corre al iniciar: basta reiniciarlo.
+- Si la base de datos le niega un permiso al API (SQLSTATE 42501: una tabla sin GRANT o, con RLS,
+  una escritura que la política rechaza), `PrismaExceptionFilter` responde el mismo 404 que P2025,
+  para no decir que la fila existe, y lo registra como error con el método, la ruta sin su query
+  string y el stack de Prisma, que nombra la tabla. Prisma 6.19 lo da de dos formas: el SQL crudo
+  falla con P2010 y el SQLSTATE en `meta.code`; una consulta de un modelo o un lote de
+  `$transaction([...])` o de una transacción interactiva, con un `PrismaClientUnknownRequestError`
+  que solo lo trae en el texto del mensaje (`PostgresError { code: "42501", … }`).
+  `src/database/db-roles.db-spec.ts` pasa por el filtro los errores reales de cada forma, así que
+  una versión de Prisma que los escriba de otro modo falla ahí. `HealthService` lee en cada chequeo con qué rol se
+  conecta el API y lo escribe en el log la primera vez y cada vez que cambia; si ese rol tiene
+  SUPERUSER o BYPASSRLS, como aviso.
 - El SQL escrito a mano va con las plantillas de Prisma (`` $queryRaw`…` `` y
   `` $executeRaw`…` ``), que envían cada valor como un parámetro de la sentencia, nunca unido a su
   texto. `npm run lint` falla con `$queryRawUnsafe` y `$executeRawUnsafe` sobre cualquier objeto, en
   el código y en las pruebas (`no-restricted-properties`, en `eslint.config.mjs`): reciben el SQL
   como texto, y un valor unido a ese texto es la puerta de una inyección. Por la misma razón falla
-  con `Prisma.raw`, que mete su texto tal cual dentro de una plantilla. Lo único que una sentencia
-  no recibe como parámetro es un identificador (el nombre de una base de datos en
-  `src/database/testing.ts`): se revisa contra una lista de caracteres permitidos antes de
-  escribirlo con `Prisma.raw`, y esa sola línea apaga la regla con
+  con `Prisma.raw`, que mete su texto tal cual dentro de una plantilla. Las sentencias que no reciben
+  parámetros (`CREATE ROLE`, `ALTER ROLE`, `GRANT`) toman sus valores (el nombre de un rol, el
+  verificador de una contraseña) de `set_config('<prefijo>.<nombre>', ${valor}, true)`, donde van
+  como parámetros, y se arman dentro de un bloque `DO` sin parámetros con `format(%I, %L)`, que pone
+  las comillas: así lo hacen `src/db-roles.ts` y `withSettings` de `src/database/testing.ts`, y en
+  JS nada se une al texto. La excepción es el nombre de una base de datos de prueba en
+  `src/database/testing.ts`: se revisa contra una lista de caracteres permitidos antes de escribirlo
+  con `Prisma.raw`, y esa sola línea apaga la regla con
   `// eslint-disable-next-line no-restricted-properties` y su motivo. La otra excepción es
   `src/database/migrations.db-spec.ts`: corre con `$queryRawUnsafe` el archivo del repositorio
   `e2e/scripts/upgrade-invariants.sql`, una consulta que no recibe ningún valor, y apaga la regla
@@ -235,9 +314,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   pasa a CommonJS (los paquetes que convierte están en `transformIgnorePatterns` de
   `package.json`). `@nestjs/config` se sustituye siempre en las pruebas, para que nunca lean un
   `.env`.
-- Lo que solo se ve en un PostgreSQL de verdad (las migraciones sobre los datos de una instalación,
-  por ahora) va en un `*.db-spec.ts`, que solo corre `npm run test:db`: el `testRegex` de `npm test`
-  busca `.spec.ts`, y `.db-spec.ts` no lo cumple. Cada archivo envuelve sus pruebas en
+- Lo que solo se ve en un PostgreSQL de verdad (las migraciones sobre los datos de una instalación y
+  el rol del API, por ahora) va en un `*.db-spec.ts`, que solo corre `npm run test:db`: el
+  `testRegex` de `npm test` busca `.spec.ts`, y `.db-spec.ts` no lo cumple. Cada archivo envuelve sus pruebas en
   `describeDatabase(__filename, ...)`: `src/common/dto-messages.spec.ts` carga todo `src/` para
   encontrar los DTO, y sin esa guarda sus pruebas correrían dentro de `npm test`, que no tiene base
   de datos. Cada uno trabaja en bases propias, que crea con `createTestDatabase('<etiqueta>')` (una
@@ -252,20 +331,55 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     -e POSTGRES_INITDB_ARGS="--encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8" \
     postgres:17-alpine
   cd api
-  DATABASE_URL=postgresql://support:support@localhost:55430/support_test npm run test:db
+  export DIRECT_DATABASE_URL=postgresql://support:support@127.0.0.1:55430/support_test
+  DATABASE_URL=$DIRECT_DATABASE_URL npm run test:db
   docker rm -f -v soporte-testdb    # al terminar: borra el contenedor y su volumen de datos
   ```
 
-  En PowerShell, la variable va antes: `$env:DATABASE_URL="postgresql://..."; npm run test:db`.
-  Crean y borran bases con los permisos de esa conexión, así que se niegan a correr si el nombre de
-  la base de `DATABASE_URL`, y el de `DIRECT_DATABASE_URL` si está, no termina en `_test`: una URL
-  que quedó de desarrollo, o peor, de una instalación, perdería una base de verdad. En ese servidor
-  crean `<base sin _test>_<etiqueta>_test` (`support_empty_test`, `support_v1_test`); si una corrida
-  interrumpida dejó una, la borran antes de empezar. El respaldo de la v1 se restaura con el
-  `pg_restore` de la imagen de PostgreSQL que lo creó (la de `fixture.json`), en un contenedor que
-  lo recibe por la entrada estándar: el `pg_restore` de la máquina puede ser de una versión anterior
-  a la del respaldo, que no lo lee. Con Docker Desktop (Windows, macOS), ese contenedor llega a una
-  base de `localhost` como `host.docker.internal`.
+  En PowerShell, las variables van antes:
+
+  ```powershell
+  $env:DIRECT_DATABASE_URL = "postgresql://support:support@127.0.0.1:55430/support_test"
+  $env:DATABASE_URL = $env:DIRECT_DATABASE_URL
+  npm run test:db
+  ```
+
+  Las dos: si existe `api/.env` (el de desarrollo), el cliente de Prisma lo carga al importarse y
+  pone en el proceso cada variable que este no tenga; la que faltara llegaría de ahí con la URL de
+  desarrollo, y la corrida se detiene (ver abajo). Usan el servidor de
+  `DIRECT_DATABASE_URL`, o el de `DATABASE_URL` si la primera no está; `DATABASE_URL` tiene que
+  estar siempre. Crean y borran bases con los permisos de esa
+  conexión, así que se niegan a correr si el nombre de la base de `DATABASE_URL`, y el de
+  `DIRECT_DATABASE_URL` si está, no termina en `_test`: una URL que quedó de desarrollo, o peor, de
+  una instalación, perdería una base de verdad. En ese servidor crean `<base sin _test>_<etiqueta>_test`
+  (`support_empty_test`, `support_v1_test`); si una corrida interrumpida dejó una, la borran antes de
+  empezar. El respaldo de la v1 se restaura con el `pg_restore` de la imagen de PostgreSQL que lo
+  creó (la de `fixture.json`), en un contenedor que lo recibe por la entrada estándar: el
+  `pg_restore` de la máquina puede ser de una versión anterior a la del respaldo, que no lo lee. Con
+  Docker Desktop (Windows, macOS), ese contenedor llega a una base de `localhost` o `127.0.0.1` como
+  `host.docker.internal`.
+
+  Las del rol del API (`src/database/db-roles.db-spec.ts`) piden además:
+  - que esa conexión sea de un superusuario, como el `POSTGRES_USER` de la imagen: crean roles, entre
+    ellos dueños sin superusuario, con y sin CREATEROLE, y le dan y le quitan atributos y membresías
+    (CREATEDB, REPLICATION, `pg_write_all_data`, `pg_execute_server_program`, un rol con BYPASSRLS,
+    otro con REPLICATION y otro con CREATEROLE) al rol del API, y CREATE en la base de datos a PUBLIC;
+  - un servidor que pida la contraseña. La imagen oficial con `POSTGRES_PASSWORD` la pide a quien
+    llega por el puerto publicado, como en el ejemplo (dentro de su contenedor no la pide). Nunca
+    con `POSTGRES_HOST_AUTH_METHOD=trust`: dejaría entrar una contraseña equivocada, y la prueba que
+    la rechaza no probaría nada;
+  - en Windows, `127.0.0.1` y no `localhost` en las URLs: con `localhost`, una corrida medida tardó
+    312 s en lugar de 43 s.
+
+  Los roles son de todo el servidor, no de una base: crean `<base sin _test>_roles…_test`
+  (`support_rolesapp_test` y otros, con el mismo final) y las bases `support_roles_test`,
+  `support_rolesowner_test` y `support_rolesplain_test`, y borran todo al terminar, o al empezar la
+  corrida siguiente si una quedó a medias. Una de ellas espera a que `pg_sleep(31)` se corte por el
+  `statement_timeout` de 30 s mientras, a la vez, otro `pg_sleep(31)` termina dentro de una
+  transacción con el límite de la importación, así que la corrida dura al menos medio minuto más.
+  Otras pasan por `PrismaExceptionFilter`, en una aplicación de Nest, los errores 42501 reales de
+  Prisma (SQL crudo, consulta de un modelo, lote y transacción interactiva) sobre una tabla sin
+  permisos: si una versión nueva de Prisma los informa de otra forma, fallan ahí.
 
 ### Web (`web/`)
 
@@ -543,6 +657,7 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   npm run stack:down
   npm run stack:up -- --mcp         # fresh
   npm run test:fresh
+  node scripts/stack.mjs entrypoint-check   # el arranque del api con cada juego de variables
   npm run stack:down
   npm run stack:upgrade:v1          # upgrade
   npm run test:upgrade
@@ -564,6 +679,44 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   hay que borrarla a mano con `docker`. `npm run stack:psql` abre `psql` en la base de la pila;
   `node scripts/stack.mjs psql -qAt -f scripts/upgrade-invariants.sql` imprime los invariantes que
   comparan la suite `upgrade` y `npm run test:db` de `api/`.
+- Después de levantar la pila, `stack:up` y `stack:upgrade` comprueban el rol con el que se conecta
+  su API (`checkApiRole` de `scripts/stack.mjs`), y fallan si algo de esto no se cumple: el entorno del proceso 1 del
+  contenedor `api` (`/proc/1/environ`) tiene la URL de `support_app` en `DATABASE_URL` y en
+  `DIRECT_DATABASE_URL`, sin `APP_DB_PASSWORD` ni la contraseña del dueño de las tablas; las
+  conexiones a la base de la pila (`pg_stat_activity`) son todas de `support_app`, y ese rol no tiene
+  SUPERUSER ni BYPASSRLS; y ningún proceso del contenedor es un zombi (`/proc/*/stat`). De las
+  conexiones deja fuera la del healthcheck del servicio `db` (`pg_isready`, cada 5 s, que entra un
+  instante como `support` y se reconoce por su `application_name`), y si ve otra, vuelve a mirar
+  hasta 3 veces, con un segundo entre cada una, antes de fallar: una conexión del API no se va. Node, el
+  proceso 1 tras el `exec` del arranque, no espera a los hijos de otros: el `migrate deploy` del
+  arranque corre con `CHECKPOINT_DISABLE=1` porque el CLI de Prisma dejaba un hijo (el que busca
+  versiones nuevas) que quedaba como zombi en cada arranque. No escriben ningún valor del entorno.
+- `node scripts/stack.mjs entrypoint-check` (sin alias de npm) prueba el arranque de la imagen del
+  API de una pila ya levantada (`api/docker-entrypoint.sh`), cada caso en un contenedor propio
+  (`docker compose run`) sobre la base de la pila:
+  - un comando después del nombre del servicio corre en lugar del arranque;
+  - las migraciones a mano del README ("Pasar a Docker", `sh docker-entrypoint.sh --migrate-only`)
+    corren con la `DIRECT_DATABASE_URL` de `docker-compose.yml` y con solo la `DATABASE_URL` del
+    dueño (la de un `docker-compose.yml` de antes), sin preparar el rol ni iniciar el API; una
+    opción que el arranque no conoce lo detiene antes de migrar;
+  - sin ninguna URL, el arranque termina con código 1 y un mensaje en español;
+  - un `connection_limit=diez` en `DIRECT_DATABASE_URL`, un `DB_POOL_TIMEOUT=-5` en las
+    migraciones a mano, un `DB_CONNECTION_LIMIT=diez` con la `DATABASE_URL` del dueño aparte (la de
+    un `docker-compose.override.yml`), o un `connection_limit=diez` en la `DATABASE_URL` del dueño,
+    sola o con `DIRECT_DATABASE_URL`, detienen el arranque antes de migrar, con una línea
+    `[db-roles] ERROR: …` que nombra el parámetro y su variable, sin la contraseña;
+  - con solo la `DATABASE_URL` del dueño (una instalación de antes de las dos URLs), con
+    `pool_timeout=0`, el API arranca como dueño, con el aviso;
+  - con un rol propio en `DATABASE_URL`, el arranque lo crea con esa contraseña; con otra contraseña
+    en la URL después, se niega, por la red de la pila, donde PostgreSQL pide contraseñas;
+  - con `APP_DB_USER` y un `APP_DB_PASSWORD` de 32 caracteres o más (la imagen corre con
+    `NODE_ENV=production`, que rechaza uno más corto) con caracteres de todo tipo que SASLprep deja
+    como están, el API se conecta como ese rol y su proceso no conserva `APP_DB_PASSWORD`;
+
+  y al final reinicia el `api` de la pila y vuelve a comprobar su rol. Las contraseñas de los casos
+  llegan a Docker por el entorno, nunca en la línea de comandos. Crea en el servidor de la pila los
+  roles `entrada_propia` y `entrada_gestionada`, que borra al terminar, y reinicia el API: córrelo
+  después de las pruebas, como la integración continua, que lo corre en la pila de `fresh`.
 - El fixture de `upgrade` (`fixtures/v1/`: `soporte-v1.dump`, `adjuntos/` y `fixture.json`) se
   regenera con `npm run fixture:v1` (`scripts/fixture-v1.mjs`), nunca a mano ni desde otra base.
   Saca el tag `v1.0.0` en un worktree temporal, fuera del repositorio (el tag tiene que estar en tu
@@ -661,13 +814,19 @@ pero GitHub solo lo ofrece cuando el `ci.yml` de `main`, la rama por defecto, ti
 hasta que llegue ahí (ver la pregunta 19 de [docs/multi-tenant.md](docs/multi-tenant.md)), la CI de
 `develop` corre solo con un push o un pull request. Sus jobs corren en paralelo:
 
-- **API**: tipos, lint, Jest, `prisma migrate deploy` y `npm run test:db` sobre un PostgreSQL 17
-  propio del job (el servicio `postgres-test`, con la base `support_test`), y que `schema.prisma`
-  coincida con las migraciones.
+- **API**: tipos, lint, Jest, `prisma migrate deploy`, `npm run db:roles` y `npm run test:db`
+  sobre un PostgreSQL 17 propio del job (el servicio `postgres-test`, con la base `support_test`),
+  y que `schema.prisma` coincida con las migraciones. Los pasos sobre `postgres-test` tienen las dos
+  URLs de una instalación: `DIRECT_DATABASE_URL`, la de `support`, y `DATABASE_URL`, la de
+  `support_app`, con el pool explícito (`connection_limit=10&pool_timeout=10`). `postgres-test`
+  pide contraseña (SCRAM) y no confía en toda conexión, para que las pruebas del rol del API vean
+  rechazada una contraseña equivocada; las de la CI son inventadas y solo de ese job.
 - **Web**: tipos, lint, Karma y compilación.
 - **Servidor MCP**: sus pruebas.
 - **End-to-end**: un job por suite (`main`, que es el proyecto `chromium`, `fresh` y `upgrade`),
-  cada uno con su pila (`support-e2e-<suite>`). Uno que falla no cancela los otros. Si falla,
+  cada uno con su pila (`support-e2e-<suite>`), que comprueba el rol con el que se conecta su API
+  al levantarla. El de `fresh`, después de sus pruebas, corre además
+  `node scripts/stack.mjs entrypoint-check`. Uno que falla no cancela los otros. Si falla,
   descarga el artefacto `playwright-report-<suite>` de la ejecución y ábrelo con
   `npx playwright show-report` (las trazas, con `npx playwright show-trace`).
 - **Dependencias e imágenes**: `npm audit --audit-level=high --omit=dev` en `api/`, `web/` y

@@ -1,6 +1,7 @@
-import { ArgumentsHost, BadRequestException, Catch, ConflictException, HttpException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { ArgumentsHost, BadRequestException, Catch, ConflictException, HttpException, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { BaseExceptionFilter } from '@nestjs/core';
 import { Prisma } from '@prisma/client';
+import type { Request } from 'express';
 
 /** The 404 of a record that is not there, said by whatever cannot tell which kind of record it is. */
 export const NO_RECORD_MESSAGE = 'El registro no existe';
@@ -39,15 +40,55 @@ export function violatesUnique(error: unknown, ...fields: string[]): boolean {
   return (Array.isArray(target) || typeof target === 'string') && fields.every((field) => target.includes(field));
 }
 
+/** The errors of a request that reached the database: the ones Prisma names with a code, and the ones it does not. */
+type PrismaRequestError = Prisma.PrismaClientKnownRequestError | Prisma.PrismaClientUnknownRequestError;
+
+/**
+ * SQLSTATE `insufficient_privilege`: the role the API connects as may not do what a statement
+ * asked, such as reading a table it was granted nothing on.
+ */
+const INSUFFICIENT_PRIVILEGE = '42501';
+
+/**
+ * The SQLSTATE of a failure that PostgreSQL raised and Prisma has no code of its own for, null for
+ * any other error. Prisma 6 says it in one of two ways: a raw query fails with P2010 and the
+ * SQLSTATE in `meta.code`; a query of a model fails with an unknown request error, and the
+ * SQLSTATE is only in the text of its message (`PostgresError { code: "42501", … }`).
+ */
+function sqlState(error: PrismaRequestError): string | null {
+  if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    const code: unknown = error.meta?.code;
+    return error.code === 'P2010' && typeof code === 'string' ? code : null;
+  }
+  return /PostgresError \{ code: "([0-9A-Z]{5})"/.exec(error.message)?.[1] ?? null;
+}
+
 /**
  * Without it a wrong id or a duplicate reaches Nest as an unknown error and the client gets
- * a 500. Only Prisma's known request errors are caught: HttpExceptions never pass through
- * here, and both the translated errors and the codes left untranslated are answered by
- * Nest's default handler, so the body stays `{ message, error, statusCode }`.
+ * a 500. Only Prisma's request errors are caught: HttpExceptions never pass through here, and
+ * both the translated errors and the ones left untranslated are answered by Nest's default
+ * handler, so the body stays `{ message, error, statusCode }` and an untranslated one is still
+ * the 500 that Nest logs.
+ *
+ * A statement the database refused for lack of privilege (42501) is answered with the 404 of a
+ * record that is not there. It is how PostgreSQL refuses a statement on a table the role was
+ * granted nothing on and, under row-level security, a write that would leave a row where the role
+ * may not see it: the answer must not tell that such a row exists. Either way it is a fault of the
+ * installation, not something the request could fix, so it is logged as an error with the
+ * statement Prisma names, for whoever runs the installation.
  */
-@Catch(Prisma.PrismaClientKnownRequestError)
+@Catch(Prisma.PrismaClientKnownRequestError, Prisma.PrismaClientUnknownRequestError)
 export class PrismaExceptionFilter extends BaseExceptionFilter {
-  catch(error: Prisma.PrismaClientKnownRequestError, host: ArgumentsHost): void {
-    super.catch(toHttpException(error) ?? error, host);
+  private readonly logger = new Logger(PrismaExceptionFilter.name);
+
+  catch(error: PrismaRequestError, host: ArgumentsHost): void {
+    if (sqlState(error) === INSUFFICIENT_PRIVILEGE) {
+      // The path without its query string, which may carry what someone searched for.
+      const { method, path } = host.switchToHttp().getRequest<Request>();
+      this.logger.error(`La base de datos le negó un permiso a la API en ${method} ${path} (SQLSTATE 42501); se respondió 404.`, error.stack);
+      super.catch(new NotFoundException(NO_RECORD_MESSAGE), host);
+      return;
+    }
+    super.catch((error instanceof Prisma.PrismaClientKnownRequestError ? toHttpException(error) : null) ?? error, host);
   }
 }

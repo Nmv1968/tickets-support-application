@@ -5,11 +5,16 @@
   "author": "",
   "private": true,
   "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22.9"
+  },
   "scripts": {
     "build": "nest build",
     "format": "prettier --write \"src/**/*.ts\"",
     "start": "nest start",
+    "prestart:dev": "npm run db:roles",
     "start:dev": "nest start --watch",
+    "prestart:debug": "npm run db:roles",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\"",
@@ -19,6 +24,7 @@
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:db": "jest --testRegex \".*\\.db-spec\\.ts$\" --runInBand",
     "db:migrate": "prisma migrate deploy",
+    "db:roles": "node --env-file-if-exists=../.env --env-file-if-exists=.env -r ts-node/register/transpile-only src/db-roles.ts --no-url",
     "postinstall": "prisma generate"
   },
   "dependencies": {

@@ -33,7 +33,19 @@ services:
       db:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql://support:${POSTGRES_PASSWORD}@db:5432/support?schema=public
+      # The owner of the tables, the superuser of the db service: it applies the migrations and
+      # prepares the role the API connects as (api/docker-entrypoint.sh). The API never gets this URL:
+      # it connects as that role, which owns nothing and is held by row-level security, with a URL
+      # the start makes from this one, these parameters included. The pool of the API: at most
+      # DB_CONNECTION_LIMIT connections, and a request waits DB_POOL_TIMEOUT seconds for a free one
+      # (never 0, which waits for ever). 10 leaves room under the 100 connections of PostgreSQL for
+      # the migrations, the backups and a psql.
+      DIRECT_DATABASE_URL: postgresql://support:${POSTGRES_PASSWORD}@db:5432/support?schema=public&connection_limit=${DB_CONNECTION_LIMIT:-10}&pool_timeout=${DB_POOL_TIMEOUT:-10}
+      # The role of the API. Empty: support_app, with a password derived from APP_SECRET. A role is
+      # of the whole PostgreSQL server: two installations on one server need different names, or each
+      # start of one changes the password of the other, and each could read the data of the other.
+      APP_DB_USER: ${APP_DB_USER:-}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-}
       JWT_SECRET: ${JWT_SECRET}
       # How long a session lasts. Empty: the default of the API (see .env.example).
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-}

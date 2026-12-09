@@ -253,3 +253,5 @@ Además:
 - Nota para la CI: después de 1A, un paso de `prisma validate` necesita las dos variables; el `migrate diff --to-schema-datamodel` del job api, ninguna.
 
 **En el plan:** secciones 3.6 y 10.5, Q15, fase 0 y 1A.
+
+**Nota (2026-12-08).** El entrypoint final de 1A no es el de esta recomendación: ver `api/docker-entrypoint.sh` y la sección 3.6 de [`docs/multi-tenant.md`](multi-tenant.md). Además, "Un superusuario reporta `rolbypassrls=false`" no vale para el `POSTGRES_USER` de la imagen oficial `postgres:17`, que tiene `rolbypassrls=true`; sí para un rol creado con `CREATE ROLE … SUPERUSER` a secas.
