@@ -3,12 +3,18 @@ import { Prisma } from '@prisma/client';
 import ExcelJS from 'exceljs';
 import { searchKey } from '../common/labels';
 import { ADMIN_USER, day } from '../common/testing';
+import { transactionMaxWait } from '../prisma.service';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { IMPORT_STATEMENT_TIMEOUT, IMPORT_TRANSACTION } from './sheet-import';
 import { MAX_CSV_ROWS, MAX_IMPORT_ROWS } from './sheet-reading';
 import { serviceOn } from './testing';
 
 describe('spreadsheet import', () => {
   const user = ADMIN_USER;
+  /** The space of the requests of these tests: everything the import writes goes in it. */
+  const SPACE = 1;
+  beforeEach(() => setCurrentSpaceId(SPACE));
+  afterEach(() => setCurrentSpaceId(undefined));
   const people = [{ id: 3, name: 'Ana' }];
   const companies = [
     { id: 2, name: 'ACME' },
@@ -47,15 +53,30 @@ describe('spreadsheet import', () => {
         Promise.resolve(data.filter((entry) => !taken.has(searchKey(entry.name))).map((entry) => ({ id: id++, name: entry.name }))),
       );
   };
-  /** A fake database with the catalogs above and the cases given, which records what the import writes. */
-  const database = (cases: Record<string, unknown>[] = [], sla: Record<string, unknown>[] = []) => {
+  /**
+   * What the raw SQL of the numbering of the cases (src/spaces/ticket-numbers.ts) and of the ids of an
+   * import answers: `next.id` is the next id of the sequence of the cases, and `next.counter` the
+   * counter of a space that has one; without it, the space numbers by id. Each reservation moves them on.
+   */
+  const numberingSql = (next: { id: number; counter: number | null }) => (sql: TemplateStringsArray, count: number) => {
+    if (sql.join('').includes('nextval')) return Promise.resolve(Array.from({ length: count }, () => ({ id: next.id++ })));
+    if (next.counter === null) return Promise.resolve([{ last: null, exists: true }]);
+    next.counter += count;
+    return Promise.resolve([{ last: next.counter, exists: true }]);
+  };
+  /**
+   * A fake database with the catalogs above and the cases given, which records what the import writes.
+   * Its space numbers by id, unless `counter` gives the counter it numbers by.
+   */
+  const database = (cases: Record<string, unknown>[] = [], sla: Record<string, unknown>[] = [], counter: number | null = null) => {
     const db = {
       // The work of a transaction is done at once, with the database itself as its client.
       $transaction: jest.fn((work: (tx: unknown) => Promise<unknown>): Promise<unknown> => work(db)),
-      /** The ids of the cases, taken from the sequence of the table: from 100 on here. */
-      $queryRaw: jest.fn((_sql: TemplateStringsArray, count: number) => Promise.resolve(Array.from({ length: count }, (_, index) => ({ id: 100 + index })))),
-      /** The statement_timeout of the transaction of the import. */
+      /** The numbers and the ids of the cases: the ids from 100 on here. */
+      $queryRaw: jest.fn(numberingSql({ id: 100, counter })),
+      /** The statement_timeout of the transaction of the import, and the lock of the numbering. */
       $executeRaw: jest.fn().mockResolvedValue(1),
+      space: { findUnique: jest.fn().mockResolvedValue({ lastTicketNumber: counter }) },
       ticket: { findMany: jest.fn().mockResolvedValue(cases), createMany: jest.fn().mockResolvedValue({ count: 0 }) },
       ticketAssignee: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
       ticketSupportType: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
@@ -108,7 +129,10 @@ describe('spreadsheet import', () => {
     expect(db.ticket.createMany).toHaveBeenCalledWith({
       data: [
         {
+          // In a space that numbers by id, the number of the case is the id it got from the sequence.
           id: 100,
+          spaceId: SPACE,
+          number: 100,
           date: day('2023-07-27'),
           time: null,
           companyId: 5,
@@ -123,13 +147,71 @@ describe('spreadsheet import', () => {
         },
       ],
     });
-    // The responsible and the observation point at the case by the id the case got from the sequence.
-    expect(db.ticketAssignee.createMany).toHaveBeenCalledWith({ data: [{ ticketId: 100, assigneeId: 3 }] });
+    // The responsible and the observation point at the case by the id the case got from the sequence, in its space.
+    expect(db.ticketAssignee.createMany).toHaveBeenCalledWith({ data: [{ spaceId: SPACE, ticketId: 100, assigneeId: 3 }] });
     expect(db.ticketNote.createMany).toHaveBeenCalledWith({
-      data: [{ ticketId: 100, text: 'Se REINICIÓ el servicio', searchText: 'se reinicio el servicio', createdAt: midday }],
+      data: [{ spaceId: SPACE, ticketId: 100, text: 'Se REINICIÓ el servicio', searchText: 'se reinicio el servicio', createdAt: midday }],
     });
     expect(db.ticketSupportType.createMany).not.toHaveBeenCalled();
     nothingAdded(db);
+  });
+
+  // docs/multi-tenant.md 3.9.
+  describe('the numbers of the cases', () => {
+    const sheet = csv(HEADERS, '7/27/2023,ACME,Uno,,Ana,', '7/27/2023,ACME,Dos,,,Una nota', '7/27/2023,ACME,Tres,,Ana,');
+
+    it('by id: gives each case, in the order of the sheet, the id it is created with as its number, in the transaction that stores them', async () => {
+      const db = database();
+
+      await serviceOn(db).import(sheet, plain, user);
+
+      expect(stored(db, 'id', 'number', 'description', 'assignees', 'note')).toEqual([
+        [100, 100, 'Uno', [3], null],
+        [101, 101, 'Dos', [], 'Una nota'],
+        [102, 102, 'Tres', [3], null],
+      ]);
+      // One transaction, the one of the import: the lock of the numbering lasts until the cases are in.
+      expect(db.$transaction).toHaveBeenCalledTimes(1);
+      expect(db.space.findUnique).toHaveBeenCalledWith({ where: { id: SPACE }, select: { lastTicketNumber: true } });
+      const moment = (mock: jest.Mock, call = 0): number => mock.mock.invocationCallOrder[call];
+      expect(moment(db.$transaction)).toBeLessThan(moment(db.$queryRaw));
+      expect(moment(db.$queryRaw, 1)).toBeLessThan(moment(db.ticket.createMany));
+    });
+
+    it('with a counter: reserves the block in a short transaction of its own before the one that stores the cases, whose ids come from the sequence', async () => {
+      const db = database([], [], 41);
+
+      await serviceOn(db).import(sheet, plain, user);
+
+      expect(stored(db, 'id', 'number', 'description', 'assignees', 'note')).toEqual([
+        [100, 42, 'Uno', [3], null],
+        [101, 43, 'Dos', [], 'Una nota'],
+        [102, 44, 'Tres', [3], null],
+      ]);
+      // The block first, alone: the row of the space is not held while the import stores its cases.
+      expect(db.$transaction).toHaveBeenCalledTimes(2);
+      const transactions = db.$transaction.mock.calls as unknown[][];
+      expect(transactions[0]).toEqual([expect.any(Function), { maxWait: transactionMaxWait() }]);
+      expect(transactions[1][1]).toBe(IMPORT_TRANSACTION);
+      const sql = db.$queryRaw.mock.calls.map(([text]) => (text.join('').includes('nextval') ? 'ids' : 'numbers'));
+      expect(sql).toEqual(['numbers', 'ids']);
+      const moment = (mock: jest.Mock, call = 0): number => mock.mock.invocationCallOrder[call];
+      expect(moment(db.$queryRaw, 0)).toBeLessThan(moment(db.$transaction, 1));
+      expect(moment(db.$transaction, 1)).toBeLessThan(moment(db.$queryRaw, 1));
+    });
+
+    it('reserves no number for a dry run, nor for a sheet without a case to store', async () => {
+      for (const [file, options] of [
+        [sheet, { ...plain, dryRun: true }],
+        [csv(HEADERS, '7/27/2023,Nadie,Uno,,,'), plain],
+      ] as const) {
+        const db = database([], [], 41);
+        await serviceOn(db).import(file, options, user);
+        expect(db.$queryRaw).not.toHaveBeenCalled();
+        expect(db.$transaction).not.toHaveBeenCalled();
+        expect(db.space.findUnique).not.toHaveBeenCalled();
+      }
+    });
   });
 
   // A case points at entries of the catalogs. The sheet only has names, typed as each person types them.
@@ -197,10 +279,10 @@ describe('spreadsheet import', () => {
       expect(result.created).toEqual({ companies: ['Beta Sur'], assignees: ['José Pérez'], supportTypes: ['Consulta'] });
       // Each one once, under its first spelling, tidied as the catalogs tidy a name.
       // With the key the list of cases orders the companies by.
-      expect(db.company.createManyAndReturn.mock.calls).toEqual([[{ data: [{ name: 'Beta Sur', sortKey: 'beta sur' }], ...adds }]]);
+      expect(db.company.createManyAndReturn.mock.calls).toEqual([[{ data: [{ name: 'Beta Sur', sortKey: 'beta sur', spaceId: SPACE }], ...adds }]]);
       // A name is all a responsible has, with its key: nobody becomes a user of the app by being named in a sheet.
-      expect(db.assignee.createManyAndReturn.mock.calls).toEqual([[{ data: [{ name: 'José Pérez', nameKey: 'jose perez' }], ...adds }]]);
-      expect(db.supportType.createManyAndReturn.mock.calls).toEqual([[{ data: [{ name: 'Consulta', nameKey: 'consulta', color: '#64748b' }], ...adds }]]);
+      expect(db.assignee.createManyAndReturn.mock.calls).toEqual([[{ data: [{ name: 'José Pérez', nameKey: 'jose perez', spaceId: SPACE }], ...adds }]]);
+      expect(db.supportType.createManyAndReturn.mock.calls).toEqual([[{ data: [{ name: 'Consulta', nameKey: 'consulta', color: '#64748b', spaceId: SPACE }], ...adds }]]);
       expect(stored(db, 'description', 'companyId', 'assignees', 'supportTypes')).toEqual([
         ['Uno', 2, [3], [11]],
         ['Dos', 80, [3], []],
@@ -309,7 +391,7 @@ describe('spreadsheet import', () => {
       // It is not a value the system lacks: it is one it cannot have.
       expect(result.unknown.supportTypes).toEqual(['Consulta']);
       expect(result.created.supportTypes).toEqual(['Consulta']);
-      expect(db.supportType.createManyAndReturn.mock.calls).toEqual([[{ data: [{ name: 'Consulta', nameKey: 'consulta', color: '#64748b' }], ...adds }]]);
+      expect(db.supportType.createManyAndReturn.mock.calls).toEqual([[{ data: [{ name: 'Consulta', nameKey: 'consulta', color: '#64748b', spaceId: SPACE }], ...adds }]]);
       expect(stored(db, 'description')).toEqual([['Tres']]);
       // Asked to add nothing, the import gives the same reason: the name is not missing, it cannot be.
       expect(withoutAdding.rejectedSample.map((row) => row.reasons)).toEqual([[refused('Sin tipo')], [refused('SIN TIPO')], ['El tipo de soporte «Consulta» no existe']]);
@@ -327,7 +409,7 @@ describe('spreadsheet import', () => {
 
       const result = await serviceOn(db).import(sheet, adding, user);
 
-      expect(db.company.createManyAndReturn.mock.calls).toEqual([[{ data: [{ name: 'Beta Sur', sortKey: 'beta sur' }], ...adds }]]);
+      expect(db.company.createManyAndReturn.mock.calls).toEqual([[{ data: [{ name: 'Beta Sur', sortKey: 'beta sur', spaceId: SPACE }], ...adds }]]);
       // The answer says what this import added.
       expect(result.created).toEqual({ companies: [], assignees: ['José Pérez'], supportTypes: ['Consulta'] });
       expect(stored(db, 'description', 'companyId')).toEqual([
@@ -503,7 +585,7 @@ describe('spreadsheet import', () => {
 
       expect(result).toMatchObject({ toCreate: 2, rejected: 0, created: { assignees: ['Marta Ríos', 'Pedro Sol'] } });
       expect(db.assignee.createManyAndReturn.mock.calls).toEqual([
-        [{ data: [{ name: 'Marta Ríos', nameKey: 'marta rios' }, { name: 'Pedro Sol', nameKey: 'pedro sol' }], ...adds }],
+        [{ data: [{ name: 'Marta Ríos', nameKey: 'marta rios', spaceId: SPACE }, { name: 'Pedro Sol', nameKey: 'pedro sol', spaceId: SPACE }], ...adds }],
       ]);
       expect(stored(db, 'description', 'assignees')).toEqual([
         ['Uno', [3, 90, 91]],
@@ -624,6 +706,8 @@ describe('spreadsheet import', () => {
       // No hours set for "Alta": no deadline, as in a case registered by hand.
       expect(high).toBeNull();
       expect(none).toBeNull();
+      // The hours of the space of the import: each space has its own for each priority.
+      expect(db.slaPolicy.findMany).toHaveBeenCalledWith({ where: { spaceId: SPACE } });
     });
 
     it('does not read the SLA for a sheet without priorities', async () => {
@@ -757,14 +841,17 @@ describe('spreadsheet import', () => {
      * A database that keeps what is written, as PostgreSQL does: a write outside a transaction is in
      * at once, and the writes of a transaction are in when its work ends well, none of them when it
      * fails. `failing` makes the write of that row of that table fail, counted from 1 across the
-     * import: the fourth case of the sheet, say. `events` says where each write was.
+     * import: the fourth case of the sheet, say. `events` says where each write was, and where the
+     * numbers and the ids of the cases were reserved. The space numbers by id, unless `counter` gives
+     * the counter it numbers by. Neither the sequence nor the counter goes back when a transaction
+     * fails: a block of a counter is reserved in a transaction of its own, which has ended by then.
      */
-    const keeping = (failing?: { table: Table; row: number }) => {
+    const keeping = (failing?: { table: Table; row: number }, counter: number | null = null) => {
       const kept: Tables = { company: [...companies], assignee: [...people], supportType: [...types], ticket: [], ticketAssignee: [], ticketSupportType: [], ticketNote: [] };
       const events: string[] = [];
       const written: Partial<Record<Table, number>> = {};
       let nextEntry = 80;
-      let nextCase = 100;
+      const numbering = numberingSql({ id: 100, counter });
       const insert = (tables: Tables, table: Table, rows: Row[], where: string): void => {
         events.push(`${where}: ${table}`);
         for (const row of rows) {
@@ -789,12 +876,16 @@ describe('spreadsheet import', () => {
           },
         });
         return {
-          $queryRaw: (_sql: TemplateStringsArray, count: number) => Promise.resolve(Array.from({ length: count }, () => ({ id: nextCase++ }))),
-          // The only statement of the import through $executeRaw: the statement_timeout of its transaction.
-          $executeRaw: (_sql: TemplateStringsArray, timeout: string) => {
-            events.push(`${where}: statement_timeout ${timeout}`);
+          $queryRaw: (sql: TemplateStringsArray, count: number) => {
+            events.push(`${where}: ${sql.join('').includes('nextval') ? 'ids' : 'numbers'}`);
+            return numbering(sql, count);
+          },
+          // The statement_timeout of the transaction of the import, and the lock of the numbering.
+          $executeRaw: (sql: TemplateStringsArray, timeout: string) => {
+            events.push(sql.join('').includes('statement_timeout') ? `${where}: statement_timeout ${timeout}` : `${where}: lock of the numbering`);
             return Promise.resolve(1);
           },
+          space: { findUnique: () => Promise.resolve({ lastTicketNumber: counter }) },
           company: catalog('company'),
           assignee: catalog('assignee'),
           supportType: catalog('supportType'),
@@ -866,6 +957,11 @@ describe('spreadsheet import', () => {
         'in: company',
         'in: assignee',
         'in: supportType',
+        // By id, the numbers are the ids, reserved right before the cases and in their transaction:
+        // the lock of the numbering lasts until they are in (docs/multi-tenant.md 3.9).
+        'in: lock of the numbering',
+        'in: numbers',
+        'in: ids',
         'in: ticket',
         'in: ticketAssignee',
         'in: ticketSupportType',
@@ -875,29 +971,73 @@ describe('spreadsheet import', () => {
       expect(db.$transaction).toHaveBeenCalledTimes(1);
       expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), IMPORT_TRANSACTION);
       // In the order of the sheet, each with the ids of what it names and its rows in the other tables.
-      expect(kept.ticket.map((row) => [row.id, row.description, row.companyId])).toEqual([
-        [100, 'Uno', 2],
-        [101, 'Dos', 80],
-        [102, 'Tres', 2],
-        [103, 'Cuatro', 80],
-        [104, 'Cinco', 2],
+      expect(kept.ticket.map((row) => [row.id, row.number, row.spaceId, row.description, row.companyId])).toEqual([
+        [100, 100, SPACE, 'Uno', 2],
+        [101, 101, SPACE, 'Dos', 80],
+        [102, 102, SPACE, 'Tres', 2],
+        [103, 103, SPACE, 'Cuatro', 80],
+        [104, 104, SPACE, 'Cinco', 2],
       ]);
       expect(kept.ticketAssignee).toEqual([
-        { ticketId: 100, assigneeId: 3 },
-        { ticketId: 101, assigneeId: 81 },
-        { ticketId: 103, assigneeId: 3 },
-        { ticketId: 104, assigneeId: 81 },
+        { spaceId: SPACE, ticketId: 100, assigneeId: 3 },
+        { spaceId: SPACE, ticketId: 101, assigneeId: 81 },
+        { spaceId: SPACE, ticketId: 103, assigneeId: 3 },
+        { spaceId: SPACE, ticketId: 104, assigneeId: 81 },
       ]);
       expect(kept.ticketSupportType).toEqual([
-        { ticketId: 100, supportTypeId: 11 },
-        { ticketId: 101, supportTypeId: 82 },
-        { ticketId: 104, supportTypeId: 82 },
+        { spaceId: SPACE, ticketId: 100, supportTypeId: 11 },
+        { spaceId: SPACE, ticketId: 101, supportTypeId: 82 },
+        { spaceId: SPACE, ticketId: 104, supportTypeId: 82 },
       ]);
       expect(kept.ticketNote.map((note) => [note.ticketId, note.text])).toEqual([
         [100, 'Se llamó al cliente'],
         [102, 'Espera respuesta'],
       ]);
-      expect(kept.company.at(-1)).toEqual({ id: 80, name: 'Beta Sur', sortKey: 'beta sur' });
+      expect(kept.company.at(-1)).toEqual({ id: 80, name: 'Beta Sur', sortKey: 'beta sur', spaceId: SPACE });
+    });
+
+    // The transaction of the import may last minutes, and a block reserved in it would hold the row
+    // of the space all that time: every case registered meanwhile would wait (docs/multi-tenant.md 3.9).
+    it('with a counter, reserves the block of numbers in a transaction of its own, ended before the one of the import begins', async () => {
+      const { db, kept, events } = keeping(undefined, 41);
+
+      await serviceOn(db).import(sheet, adding, user);
+
+      expect(events).toEqual([
+        'begin',
+        'in: lock of the numbering',
+        'in: numbers',
+        'commit',
+        'begin',
+        `in: statement_timeout ${IMPORT_STATEMENT_TIMEOUT}`,
+        'in: company',
+        'in: assignee',
+        'in: supportType',
+        // The ids the rows of the other tables point at, from the sequence.
+        'in: ids',
+        'in: ticket',
+        'in: ticketAssignee',
+        'in: ticketSupportType',
+        'in: ticketNote',
+        'commit',
+      ]);
+      expect(kept.ticket.map((row) => [row.id, row.number, row.description])).toEqual([
+        [100, 42, 'Uno'],
+        [101, 43, 'Dos'],
+        [102, 44, 'Tres'],
+        [103, 45, 'Cuatro'],
+        [104, 46, 'Cinco'],
+      ]);
+    });
+
+    it('with a counter, stores nothing when a case fails, and leaves the numbers of its block unused', async () => {
+      const { db, kept, events } = keeping({ table: 'ticket', row: 4 }, 41);
+
+      await expect(serviceOn(db).import(sheet, adding, user)).rejects.toThrow('The database refused row 4 of ticket');
+
+      untouched(kept);
+      expect(events.slice(0, 4)).toEqual(['begin', 'in: lock of the numbering', 'in: numbers', 'commit']);
+      expect(events.at(-1)).toBe('rollback');
     });
 
     // Prisma gives an interactive transaction 5 s unless told otherwise: a sheet of thousands of rows

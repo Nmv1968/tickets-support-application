@@ -5,6 +5,7 @@ import { NO_MODULE, moduleFullName, searchKey } from '../common/labels';
 import { labelOfNone, requiredName, usableName } from '../common/named-catalog';
 import { violatesUnique } from '../common/prisma-exception.filter';
 import { PrismaService } from '../prisma.service';
+import { currentSpaceId } from '../spaces/current-space';
 
 export const MODULE_NAME_MAX = 80;
 
@@ -45,14 +46,14 @@ export function moduleNameTaken(taken: { active: boolean; parent: { name: string
   return taken.active ? where : `${where}, pero está inactivo. Actívalo en Configuración > Módulos.`;
 }
 
-/** The modules of the system a case is about, in two levels: "Ventas", and "Ventas > Facturas". */
+/** The modules of the system a case is about, in two levels: "Ventas", and "Ventas > Facturas". Each space has its own. */
 @Injectable()
 export class ModulesService {
   constructor(private readonly prisma: PrismaService) {}
 
   /** The active modules, or all of them (for the settings screen), by full name. */
   async list(all: boolean): Promise<ModuleDto[]> {
-    const rows = await this.prisma.systemModule.findMany({ orderBy: { name: 'asc' } });
+    const rows = await this.prisma.systemModule.findMany({ where: { spaceId: currentSpaceId() }, orderBy: { name: 'asc' } });
     const byId = new Map(rows.map((r) => [r.id, r]));
     return rows
       .filter((r) => all || r.active)
@@ -64,44 +65,53 @@ export class ModulesService {
   }
 
   async create(dto: ModuleInput): Promise<{ id: number }> {
+    const spaceId = currentSpaceId();
     const name = requiredName(dto.name, NO_MODULE_NAME, trimmed);
     const parentId = dto.parentId ?? null;
-    await this.assertValidParent(parentId, null);
+    await this.assertValidParent(spaceId, parentId, null);
     const nameKey = searchKey(name);
-    const row = await this.unlessTaken({ id: null, parentId, nameKey }, () => this.prisma.systemModule.create({ data: { name, nameKey, parentId } }));
+    const row = await this.unlessTaken(spaceId, { id: null, parentId, nameKey }, () =>
+      this.prisma.systemModule.create({ data: { spaceId, name, nameKey, parentId } }),
+    );
     return { id: row.id };
   }
 
   /** A rename, a move to another place, or both, can meet a module with the same name there. */
   async update(id: number, dto: ModuleInput): Promise<void> {
+    const spaceId = currentSpaceId();
     const name = usableName(dto.name, NO_MODULE_NAME, trimmed);
-    if (dto.parentId !== undefined) await this.assertValidParent(dto.parentId, id);
+    if (dto.parentId !== undefined) await this.assertValidParent(spaceId, dto.parentId, id);
     const nameKey = name === null ? undefined : searchKey(name);
-    await this.unlessTaken({ id, parentId: dto.parentId, nameKey }, () =>
+    await this.unlessTaken(spaceId, { id, parentId: dto.parentId, nameKey }, () =>
       this.prisma.systemModule.update({
-        where: { id },
+        // A module of another space is not there: the answer is the 404 of a module that does not exist.
+        where: { id, spaceId },
         // `@IsOptional()` lets a null through. `active` cannot be empty in the database, so for it null
-        // means "not sent"; for `parentId` null is a real value: no parent.
+        // means "not sent"; for `parentId` null is a real value: no parent. The column itself, never
+        // `parent: { disconnect }`, which would empty `spaceId` too (see schema.prisma).
         data: { name: name ?? undefined, nameKey, parentId: dto.parentId, active: dto.active ?? undefined },
       }),
     );
   }
 
   /**
-   * Does `write`, which gives a module (`wanted.id`, null for a new one) a place and the key of its
-   * name: those of `wanted`, or the ones it has for what `wanted` leaves out. Two modules with the
-   * same name in the same place, however it is written (`searchKey`), are refused by the unique
-   * index of the table, and the answer says where the other one is.
+   * Does `write`, which gives a module of `spaceId` (`wanted.id`, null for a new one) a place and
+   * the key of its name: those of `wanted`, or the ones it has for what `wanted` leaves out. Two
+   * modules of a space with the same name in the same place, however it is written (`searchKey`),
+   * are refused by the unique index of the table, and the answer says where the other one is.
    */
-  private async unlessTaken<T>(wanted: { id: number | null; parentId?: number | null; nameKey?: string }, write: () => Promise<T>): Promise<T> {
+  private async unlessTaken<T>(spaceId: number, wanted: { id: number | null; parentId?: number | null; nameKey?: string }, write: () => Promise<T>): Promise<T> {
     try {
       return await write();
     } catch (error) {
       if (!violatesUnique(error, 'parentId', 'nameKey')) throw error;
       // The write was refused: the module still has what it had.
-      const own = wanted.id === null ? null : await this.prisma.systemModule.findUnique({ where: { id: wanted.id }, select: { parentId: true, nameKey: true } });
+      const own =
+        wanted.id === null ? null : await this.prisma.systemModule.findUnique({ where: { id: wanted.id, spaceId }, select: { parentId: true, nameKey: true } });
+      // The other module is in the same space: the index is per space.
       const taken = await this.prisma.systemModule.findFirst({
         where: {
+          spaceId,
           parentId: wanted.parentId === undefined ? (own?.parentId ?? null) : wanted.parentId,
           nameKey: wanted.nameKey ?? own?.nameKey,
           id: wanted.id === null ? undefined : { not: wanted.id },
@@ -112,14 +122,15 @@ export class ModulesService {
     }
   }
 
-  /** Only two levels: a submodule's parent must be a top-level module. */
-  private async assertValidParent(parentId: number | null, selfId: number | null): Promise<void> {
+  /** Only two levels: a submodule's parent must be a top-level module of its space. */
+  private async assertValidParent(spaceId: number, parentId: number | null, selfId: number | null): Promise<void> {
     if (parentId === null) return;
     if (parentId === selfId) throw new BadRequestException('Un módulo no puede ser su propio padre');
-    const parent = await this.prisma.systemModule.findUnique({ where: { id: parentId } });
+    // A module of another space is not there, as one that does not exist.
+    const parent = await this.prisma.systemModule.findUnique({ where: { id: parentId, spaceId } });
     if (!parent) throw new BadRequestException(noParent.message);
     if (parent.parentId !== null) throw new BadRequestException('Solo se permiten dos niveles de módulos');
-    if (selfId !== null && (await this.prisma.systemModule.count({ where: { parentId: selfId } })) > 0) {
+    if (selfId !== null && (await this.prisma.systemModule.count({ where: { spaceId, parentId: selfId } })) > 0) {
       throw new BadRequestException('Este módulo tiene submódulos; no puede convertirse en submódulo');
     }
   }

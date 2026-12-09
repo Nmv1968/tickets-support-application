@@ -87,8 +87,24 @@ export interface Fixture {
   logo: { mime: string; version: string; bytes: number; sha256: string };
   ai: { provider: string; apiKey: string; baseUrl: string | null; model: string | null; active: boolean }[];
   attachments: { id: number; ticketId: number; filename: string; storedName: string; mime: string; size: number; code: string; sha256: string }[];
+  /** The SQL of each variant, which `stack.mjs upgrade --variant` applies to the restored backup. */
   variants: Record<string, string>;
+  /** What each variant does to the backup, measured by fixture-v1.mjs on a restored copy (tryVariants). */
+  variantEffects: Record<string, VariantEffect>;
 }
+
+/** What a variant of the fixture does to the backup. */
+export interface VariantEffect {
+  /** Rows it adds, by table; a table it does not add to is not here. */
+  added: Record<string, number>;
+  /** The last value of each sequence once it is applied, as `sequences` of the fixture. */
+  sequences: Record<string, number>;
+  /** The cases it adds, numbered one after another from `first` to `last`; absent when it adds none. */
+  newCases?: { count: number; first: string; last: string };
+}
+
+/** The code of a case by its number, as the app writes it (api/src/common/labels.ts, ticketCode): SOP- and 5 digits or more. */
+export const caseCode = (number: number): string => `SOP-${String(number).padStart(5, '0')}`;
 
 /** The snapshot of this project, or null when the stack was not made by `npm run stack:upgrade`. */
 export function readSnapshot(): UpgradeSnapshot | null {

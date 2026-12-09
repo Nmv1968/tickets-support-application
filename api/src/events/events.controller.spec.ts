@@ -65,7 +65,9 @@ describe('the stream of events', () => {
     return { seen, ended: () => ended, close: () => subscription.unsubscribe() };
   }
 
-  const change: ChangeEvent = { scope: 'tickets', ticketId: 7, created: null, clientId: null };
+  const change: ChangeEvent = { spaceId: 1, scope: 'tickets', ticketId: 7, created: null, clientId: null };
+  /** The change as the browsers get it: the space stays on the server. */
+  const sent: MessageEvent = { type: 'change', data: { scope: 'tickets', ticketId: 7, created: null, clientId: null } };
   const PING: MessageEvent = { type: 'ping', data: '' };
 
   /** Lets the clock run, and the reads of the database it starts answer. */
@@ -78,7 +80,9 @@ describe('the stream of events', () => {
     await pass(HEARTBEAT_MS);
     await pass(HEARTBEAT_MS);
 
-    expect(stream.seen).toEqual([{ type: 'change', data: change }, PING, PING]);
+    expect(stream.seen).toEqual([sent, PING, PING]);
+    // As the browsers always got it, field by field.
+    expect(JSON.stringify(stream.seen[0].data)).toBe('{"scope":"tickets","ticketId":7,"created":null,"clientId":null}');
     expect(stream.ended()).toBe(false);
     stream.close();
   });
@@ -125,7 +129,7 @@ describe('the stream of events', () => {
     expect(otherAna.ended()).toBe(true);
     expect(ana.seen).toEqual([]);
     expect(luis.ended()).toBe(false);
-    expect(luis.seen).toEqual([{ type: 'change', data: change }]);
+    expect(luis.seen).toEqual([sent]);
     luis.close();
   });
 

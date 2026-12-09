@@ -1,7 +1,8 @@
 import { BadRequestException } from '@nestjs/common';
-import { day } from '../common/testing';
+import { TEST_SPACE, day } from '../common/testing';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import { NOW, TODAY } from './testing';
-import { buildWhere, parseTicketFilters, ticketOrder } from './ticket-filters';
+import { buildWhere, parseTicketFilters, spaceWhere, ticketOrder } from './ticket-filters';
 
 describe('ticket list filters', () => {
   describe('parseTicketFilters', () => {
@@ -131,16 +132,17 @@ describe('ticket list filters', () => {
   });
 
   describe('ticketOrder', () => {
-    it('orders by ticket number, newest first, unless a field is chosen', () => {
-      expect(ticketOrder({})).toEqual([{ id: 'desc' }]);
-      expect(ticketOrder({ dir: 'asc' })).toEqual([{ id: 'asc' }]);
-      expect(ticketOrder({ sort: 'status', dir: 'asc' })).toEqual([{ status: 'asc' }, { id: 'asc' }]);
+    it('orders by case number, newest first, unless a field is chosen, and by number the cases that field does not tell apart', () => {
+      // The number of the case in its space, the one of its code: not its id, which is that number only while the space numbers by id.
+      expect(ticketOrder({})).toEqual([{ number: 'desc' }]);
+      expect(ticketOrder({ dir: 'asc' })).toEqual([{ number: 'asc' }]);
+      expect(ticketOrder({ sort: 'status', dir: 'asc' })).toEqual([{ status: 'asc' }, { number: 'asc' }]);
       // By company is by the key of its name, the text the list shows, so that accents and capitals do not move it.
-      expect(ticketOrder({ sort: 'company', dir: 'asc' })).toEqual([{ company: { sortKey: 'asc' } }, { id: 'asc' }]);
-      expect(ticketOrder({ sort: 'company' })).toEqual([{ company: { sortKey: 'desc' } }, { id: 'asc' }]);
+      expect(ticketOrder({ sort: 'company', dir: 'asc' })).toEqual([{ company: { sortKey: 'asc' } }, { number: 'asc' }]);
+      expect(ticketOrder({ sort: 'company' })).toEqual([{ company: { sortKey: 'desc' } }, { number: 'asc' }]);
       // By date, the time of the case orders the cases of one day; the ones without a time go after them.
-      expect(ticketOrder({ sort: 'date' })).toEqual([{ date: 'desc' }, { time: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }]);
-      expect(ticketOrder({ sort: 'date', dir: 'asc' })).toEqual([{ date: 'asc' }, { time: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }]);
+      expect(ticketOrder({ sort: 'date' })).toEqual([{ date: 'desc' }, { time: { sort: 'desc', nulls: 'last' } }, { number: 'asc' }]);
+      expect(ticketOrder({ sort: 'date', dir: 'asc' })).toEqual([{ date: 'asc' }, { time: { sort: 'asc', nulls: 'last' } }, { number: 'asc' }]);
     });
   });
 
@@ -206,10 +208,47 @@ describe('ticket list filters', () => {
       expect(buildWhere({ promise: 'due' }, rules)).toEqual({ AND: [active, { ...open, promisedDate: { lte: soonLimit } }] });
     });
 
+    it('searches the text of the case and of its observations, without accents or case', () => {
+      const text = { searchText: { contains: 'facturacion' } };
+      const notes = { notes: { some: { searchText: { contains: 'facturacion' } } } };
+      expect(buildWhere({ q: '  FACTURACIÓN ' })).toEqual({ AND: [active, { OR: [text, notes] }] });
+      expect(buildWhere({ q: '   ' })).toEqual({ AND: [active] });
+    });
+
+    // The code is made of the number of the case in its space, which is its id only while the space
+    // numbers by id (docs/multi-tenant.md 3.9): a code that searched the id would find another case.
+    it('finds the case a code names by its number, never by its id, besides the text that says it', () => {
+      const or = (q: string): unknown[] => (buildWhere({ q }).AND as { OR?: unknown[] }[])[1].OR ?? [];
+      for (const q of ['SOP-00012', 'sop-12', 'SOP12', '00012', '12']) {
+        const key = q.toLowerCase();
+        expect(or(q)).toEqual([{ searchText: { contains: key } }, { notes: { some: { searchText: { contains: key } } } }, { number: 12 }]);
+      }
+      expect(JSON.stringify(buildWhere({ q: 'SOP-00012' }))).not.toContain('"id"');
+      // Not a code: only the text.
+      expect(or('SOP-12 caja')).toHaveLength(2);
+      expect(or('SOP-00000')).toHaveLength(2);
+    });
+
     it('has no "soon" promises without advance notice, and "due" then ends today', () => {
       const rules = { staleBefore: null, promiseSoonDays: 0 };
       expect(buildWhere({ promise: 'soon' }, rules)).toEqual({ AND: [active, none] });
       expect(buildWhere({ promise: 'due' }, rules)).toEqual({ AND: [active, { ...open, promisedDate: { lte: TODAY } }] });
+    });
+  });
+
+  // The indexes of the cases all start with the space: without it in the query, none of them serves it.
+  describe('spaceWhere', () => {
+    afterEach(() => setCurrentSpaceId(undefined));
+
+    it('asks for the cases of the current space that the filters choose', () => {
+      setCurrentSpaceId(TEST_SPACE);
+
+      expect(spaceWhere({ companyId: 9 })).toEqual({ spaceId: TEST_SPACE, ...buildWhere({ companyId: 9 }) });
+      expect(spaceWhere({ archived: 'all' })).toEqual({ spaceId: TEST_SPACE });
+    });
+
+    it('asks for nothing while the space is not known', () => {
+      expect(() => spaceWhere({})).toThrow('Todavía no se leyó el espacio por defecto');
     });
   });
 });

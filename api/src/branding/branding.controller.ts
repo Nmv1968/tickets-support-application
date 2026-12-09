@@ -7,6 +7,7 @@ import {
   HttpStatus,
   NotFoundException,
   Put,
+  Query,
   Res,
   StreamableFile,
   UploadedFile,
@@ -39,12 +40,13 @@ export class BrandingController {
   /**
    * The logo itself. Public: the login page and the browser tab icon ask for it without a session.
    * The web asks with the version in the address, so a browser may keep the answer for good; a new
-   * logo has a new address.
+   * logo has a new address. The version is also what finds the space of the logo (`Space.logoHash`):
+   * a person who has not logged in has no space yet.
    */
   @Public()
   @Get('logo')
-  async logo(@Res({ passthrough: true }) res: Response): Promise<StreamableFile> {
-    const logo = await this.branding.logo();
+  async logo(@Res({ passthrough: true }) res: Response, @Query('v') version?: unknown): Promise<StreamableFile> {
+    const logo = await this.branding.logoByHash(version);
     if (!logo) throw new NotFoundException('No hay un logo configurado');
     res.set({
       'Content-Type': logo.mime,

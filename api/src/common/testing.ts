@@ -64,41 +64,55 @@ export interface CatalogRow {
   _count: { tickets: number };
 }
 
+/** The space every row of the fake tables of the catalogs is in, and the one the tests set as the space of the request. */
+export const TEST_SPACE = 1;
+
 /**
  * The table of a catalog of names (`company`, `assignee`, `supportType`) over `rows`, kept in
- * memory, with the calls `NamedCatalogService` makes. Like the database, it holds the key of each
- * name in the column `key`, and its unique index: a create or an update that would give a second
- * entry the key of another one fails as Prisma fails then (P2002), and stores nothing. A new
- * entry gets the id 9, then 10... Every call is a mock, to see what was asked.
+ * memory, with the calls `NamedCatalogService` makes. Every row is in space `TEST_SPACE`, and
+ * like the database a query finds rows only in the space it names: one that names no space, or
+ * another one, finds nothing. Like the database, it holds the key of each name in the column `key`,
+ * and its unique index, per space: a create or an update that would give a second entry the key of
+ * another one fails as Prisma fails then (P2002, with the columns of the index), and stores
+ * nothing. A new entry gets the id 9, then 10... Every call is a mock, to see what was asked.
  */
 export function catalogTable<Row extends CatalogRow>(modelName: string, key: NameKeyColumn, rows: Row[]) {
   type Stored = Row & Record<NameKeyColumn, string>;
   const table = rows.map((row) => ({ ...row, [key]: searchKey(row.name) }) as unknown as Stored);
   let nextId = 9;
+  const inSpace = (where: { spaceId?: unknown }): boolean => where.spaceId === TEST_SPACE;
   /** The refusal of the index for a write of `data` to the row `selfId` (null: a new row), or null when it lets it through. */
   const refusal = (data: Record<string, unknown>, selfId: number | null): Prisma.PrismaClientKnownRequestError | null =>
-    data[key] !== undefined && table.some((row) => row.id !== selfId && row[key] === data[key]) ? uniqueViolation(modelName, key) : null;
+    data[key] !== undefined && table.some((row) => row.id !== selfId && row[key] === data[key]) ? uniqueViolation(modelName, 'spaceId', key) : null;
   const sent = (data: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(data).filter(([, value]) => value !== undefined));
+  /** The row `where` names by its id, in its space. */
+  const byId = (where: { id: number; spaceId?: unknown }): Stored | undefined => (inSpace(where) ? table.find((row) => row.id === where.id) : undefined);
 
   return {
     /** What the table holds, as the database would: changed by every write that went through. */
     rows: table,
-    findMany: jest.fn(() => Promise.resolve(table.map((row) => ({ ...row })))),
-    findUnique: jest.fn(({ where }: { where: Partial<Record<'id' | NameKeyColumn, unknown>> }) => {
-      const found = table.find((row) => (where.id !== undefined ? row.id === where.id : row[key] === where[key]));
+    findMany: jest.fn(({ where }: { where: { spaceId?: unknown } }) => Promise.resolve(inSpace(where) ? table.map((row) => ({ ...row })) : [])),
+    findUnique: jest.fn(({ where }: { where: { id: number; spaceId?: unknown } }) => {
+      const found = byId(where);
+      return Promise.resolve(found ? { ...found } : null);
+    }),
+    findFirst: jest.fn(({ where }: { where: Partial<Record<'spaceId' | NameKeyColumn, unknown>> }) => {
+      const found = inSpace(where) ? table.find((row) => row[key] === where[key]) : undefined;
       return Promise.resolve(found ? { ...found } : null);
     }),
     create: jest.fn(({ data }: { data: Record<string, unknown> }) => {
-      // A column without a default cannot be left out: the database refuses the row.
+      // A column without a default cannot be left out: the database refuses the row. `spaceId` has
+      // one until phase 1C, but nothing may count on it.
       if (typeof data[key] !== 'string') return Promise.reject(new Error(`The new entry has no ${key}`));
+      if (!inSpace(data)) return Promise.reject(new Error(`The new entry is not in space ${TEST_SPACE}`));
       const refused = refusal(data, null);
       if (refused) return Promise.reject(refused);
       const row = { ...data, id: nextId++, active: true, _count: { tickets: 0 } } as unknown as Stored;
       table.push(row);
       return Promise.resolve({ ...row });
     }),
-    update: jest.fn(({ where, data }: { where: { id: number }; data: Record<string, unknown> }) => {
-      const row = table.find((each) => each.id === where.id);
+    update: jest.fn(({ where, data }: { where: { id: number; spaceId?: unknown }; data: Record<string, unknown> }) => {
+      const row = byId(where);
       if (!row) return Promise.reject(missingRow(modelName));
       const refused = refusal(data, row.id);
       if (refused) return Promise.reject(refused);

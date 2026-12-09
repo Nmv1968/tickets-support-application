@@ -2,6 +2,7 @@ import { CallHandler, ExecutionContext, Injectable, NestInterceptor } from '@nes
 import type { Request } from 'express';
 import { Observable, tap } from 'rxjs';
 import type { AuthUser } from '../common/auth';
+import { currentSpaceId } from '../spaces/current-space';
 import { EventsService } from './events.service';
 import type { ChangeEvent } from './events.service';
 
@@ -17,7 +18,7 @@ const ENTRY_SHOWN_ON_CASES = /^\/api\/(companies|support-types|assignees|modules
 /**
  * Announces every successful write. Working from the request (method and path) keeps
  * controllers and services free of event code: a new write endpoint under one of the
- * paths above is announced without further work.
+ * paths above is announced without further work. Each event carries the space of its request.
  */
 @Injectable()
 export class ChangeEventsInterceptor implements NestInterceptor {
@@ -28,6 +29,9 @@ export class ChangeEventsInterceptor implements NestInterceptor {
     const scope = req.method === 'GET' ? undefined : SCOPES.find((entry) => entry.pattern.test(req.path))?.scope;
     // An import preview writes nothing.
     if (!scope || req.query.dryRun === '1') return next.handle();
+    // Taken now, as the request comes in, and never inside `tap`: the way back of the request may run
+    // without the context of the request, from phase 1C on, where the space comes from (spike S5).
+    const spaceId = currentSpaceId();
 
     return next.handle().pipe(
       tap((body: unknown) => {
@@ -36,6 +40,7 @@ export class ChangeEventsInterceptor implements NestInterceptor {
         const sentClientId = req.headers['x-client-id'];
         const clientId = typeof sentClientId === 'string' ? sentClientId : null;
         this.events.emit({
+          spaceId,
           scope,
           ticketId: ticket?.id ?? (idInPath ? Number(idInPath[1]) : null),
           created: ticket && req.method === 'POST' && req.path === '/api/tickets' ? { code: ticket.code, by: req.user?.name ?? '' } : null,
@@ -47,14 +52,14 @@ export class ChangeEventsInterceptor implements NestInterceptor {
         // too, or the new cases show there without their company, responsible or types.
         const added = body && typeof body === 'object' && 'created' in body ? body.created : null;
         const addedAny = !!added && typeof added === 'object' && Object.values(added).some((names) => Array.isArray(names) && names.length > 0);
-        if (addedAny) this.events.emit({ scope: 'catalogs', ticketId: null, created: null, clientId });
+        if (addedAny) this.events.emit({ spaceId, scope: 'catalogs', ticketId: null, created: null, clientId });
         // And the other way round: an edit of a company, a support type, a responsible or a module
         // can rename it, or give a type another colour. Each case carries the name and the colour
         // as they were when it was read, so the lists, the board and the bell of the other browsers
         // have to read their cases again, or they keep showing the old ones next to selects that
         // already offer the new.
         if (req.method === 'PATCH' && ENTRY_SHOWN_ON_CASES.test(req.path)) {
-          this.events.emit({ scope: 'tickets', ticketId: null, created: null, clientId });
+          this.events.emit({ spaceId, scope: 'tickets', ticketId: null, created: null, clientId });
         }
       }),
     );

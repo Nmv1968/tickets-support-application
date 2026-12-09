@@ -4,7 +4,7 @@ import { ASSIGNEE_NAME_MAX } from '../assignees/assignees.service';
 import { MODULE_NAME_MAX } from '../catalog/modules.service';
 import { COMPANY_NAME_MAX } from '../companies/companies.service';
 import { SUPPORT_TYPE_NAME_MAX } from '../support-types/support-types.service';
-import { byName, noteSearchKey, searchKey, namesText, ticketSearchKey } from './labels';
+import { byName, noteSearchKey, parseTicketCode, searchKey, namesText, ticketCode, ticketSearchKey } from './labels';
 
 /** Every character of the basic plane, one by one. The halves of a pair are not characters by themselves. */
 function* characters(): Generator<string> {
@@ -56,6 +56,26 @@ describe('namesText', () => {
     expect(byName(types).map((type) => type.id)).toEqual([1, 2]);
     expect(types.map((type) => type.id)).toEqual([2, 1]);
     expect(namesText(types)).toBe(byName(types).map((type) => type.name).join(', '));
+  });
+});
+
+// The code of a case is made of its number in its space, which is its id only while the space numbers
+// its cases by id (docs/multi-tenant.md 3.9).
+describe('the code of a case', () => {
+  it('is SOP- and the number of the case, with at least five digits', () => {
+    expect(ticketCode(12)).toBe('SOP-00012');
+    expect(ticketCode(1)).toBe('SOP-00001');
+    expect(ticketCode(123456)).toBe('SOP-123456');
+  });
+
+  it('is read back as the number it was made of, however people write it', () => {
+    for (const code of ['SOP-00012', 'sop-00012', 'SOP-12', 'SOP12', 'sop12', '00012', '12', '  SOP-00012 ']) expect(parseTicketCode(code)).toBe(12);
+    for (const number of [1, 99_999, 100_000, 999_999_999]) expect(parseTicketCode(ticketCode(number))).toBe(number);
+  });
+
+  it('is not read from a text that is not a code, nor from the number 0, which no case has', () => {
+    const notCodes = ['', 'SOP-', 'SOP', 'SOP-00012x', 'SOP 12', 'SOP--12', 'ABC-12', '12.5', '-12', '1e3', 'SOP-00000', '0', '1234567890'];
+    for (const text of notCodes) expect(parseTicketCode(text)).toBeNull();
   });
 });
 

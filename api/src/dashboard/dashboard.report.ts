@@ -41,7 +41,7 @@ export const summarySelect = {
 /** What the "Datos" sheet adds: the rest of what a person may want to group or filter the cases by. */
 export const reportSelect = {
   ...summarySelect,
-  id: true,
+  number: true,
   time: true,
   description: true,
   promisedDate: true,
@@ -227,7 +227,7 @@ function excelTime(time: string | null): number | null {
  * kind (a date is a date, a number a number), which is what a pivot table or Power BI works with.
  */
 const DATA_COLUMNS: { name: string; width: number; numFmt?: string; value: (t: ReportRow, now: Date) => string | number | Date | null }[] = [
-  { name: 'Código', width: 12, value: (t) => ticketCode(t.id) },
+  { name: 'Código', width: 12, value: (t) => ticketCode(t.number) },
   { name: 'Fecha del caso', width: 15, numFmt: EXCEL_FORMAT.day, value: (t) => t.date },
   { name: 'Hora', width: 8, numFmt: EXCEL_FORMAT.time, value: (t) => excelTime(t.time) },
   // Text, so that a pivot table groups by it as it is and orders the months without help.

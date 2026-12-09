@@ -77,6 +77,9 @@ function fakeDatabase() {
         return Promise.resolve({ ...user });
       }),
     },
+    // The default space, which the API reads as it starts (DefaultSpaceLoader): space 1.
+    instanceSetting: { findUnique: jest.fn().mockResolvedValue({ key: 'defaultSpaceId', value: 1 }) },
+    space: { findFirst: jest.fn().mockResolvedValue({ id: 1 }) },
     setting: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn().mockResolvedValue({}) },
     company: { findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), update: jest.fn().mockReturnValue({}) },
     ticket: { findMany: jest.fn().mockResolvedValue([]) },

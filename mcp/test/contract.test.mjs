@@ -35,7 +35,13 @@ function block(text, start, end) {
 const all = (text, regex) => [...text.matchAll(regex)].map((m) => m[1]);
 const sorted = (values) => [...new Set(values)].sort();
 
-/** "METHOD path" of every route of the API, e.g. "POST tickets/:id/notes". */
+/**
+ * A route with its parameters unnamed, so that routes written in different places compare: the
+ * "tickets/by-code/:code" of the API is the "tickets/by-code/${encodeURIComponent(code)}" of server.mjs.
+ */
+const unnamed = (route) => route.replace(/\$\{[^}]+\}|:\w+/g, ':param');
+
+/** "METHOD path" of every route of the API with its parameters unnamed, e.g. "POST tickets/:param/notes". */
 function apiRoutes() {
   const routes = new Set();
   const files = readdirSync(API_SRC, { recursive: true }).filter((file) => String(file).endsWith('.controller.ts'));
@@ -44,7 +50,7 @@ function apiRoutes() {
     for (const part of source.split('@Controller(').slice(1)) {
       const prefix = /^\s*(?:'([^']*)')?\s*\)/.exec(part)?.[1] ?? '';
       for (const [, method, sub = ''] of part.matchAll(/@(Get|Post|Patch|Put|Delete)\(\s*(?:'([^']*)')?\s*\)/g)) {
-        routes.add(`${method.toUpperCase()} ${[prefix, sub].filter(Boolean).join('/')}`);
+        routes.add(`${method.toUpperCase()} ${unnamed([prefix, sub].filter(Boolean).join('/'))}`);
       }
     }
   }
@@ -73,7 +79,7 @@ describe('routes', () => {
   test('every route server.mjs calls exists in the API', () => {
     const used = all(SERVER, /api\('(\w+',\s*['`][^'`]+)['`]/g).map((call) => {
       const [method, path] = call.split(/',\s*['`]/);
-      return `${method} ${path.replace(/\$\{[^}]+\}/g, ':id')}`;
+      return `${method} ${unnamed(path)}`;
     });
     const login = /request\(`\$\{API_URL\}\/([^`]+)`,\s*\{\s*method: '(\w+)'/.exec(SERVER);
     used.push(`${login[2]} ${login[1]}`);
@@ -83,8 +89,39 @@ describe('routes', () => {
 
   test('every route the fake API answers exists in the API', () => {
     const answered = all(FAKE, /case '((?:GET|POST|PATCH|PUT|DELETE) [^']+)'/g);
-    assert.ok(answered.length >= 14);
-    for (const route of answered) assert.ok(routes.has(route), `the fake answers ${route}, which is not in api/src`);
+    assert.ok(answered.length >= 15);
+    for (const route of answered) assert.ok(routes.has(unnamed(route)), `the fake answers ${route}, which is not in api/src`);
+  });
+
+  test('a case is looked up by its code, with the answer of GET /tickets/:id', () => {
+    assert.ok(routes.has('GET tickets/by-code/:param'));
+    const controller = read('api', 'src', 'tickets', 'tickets.controller.ts');
+    assert.match(controller, /@Get\('by-code\/:code'\)\s+getByCode\(.*\): Promise<TicketDetailDto> \{/);
+    assert.match(controller, /@Get\(':id'\)\s+get\(.*\): Promise<TicketDetailDto> \{/);
+    assert.match(SERVER, /api\('GET', `tickets\/by-code\/\$\{encodeURIComponent\(code\)\}`\)/);
+  });
+
+  test('server.mjs writes a code as the API does, and knows the 404 of a route the API does not have', () => {
+    /** The template literal a function `name(number)` of `source` returns. */
+    const template = (source, name) => {
+      const found = new RegExp(`function ${name}\\(number(?:: number)?\\)(?:: string)? \\{\\s*return (\`[^\`]+\`);`).exec(source)?.[1];
+      assert.ok(found, `${name} not found`);
+      return found;
+    };
+    const labels = read('api', 'src', 'common', 'labels.ts');
+    const api = template(labels, 'ticketCode');
+    assert.equal(template(SERVER, 'caseCode'), api);
+    assert.equal(template(FAKE, 'ticketCode'), api);
+    // The fake reads a code as the route by code does.
+    const parser = (source) => /function parseTicketCode\(text(?:: string)?\)(?:: number \| null)? \{\s*const match = (\/.+\/\w*)\.exec\(/.exec(source)?.[1];
+    assert.ok(parser(labels), 'parseTicketCode not found');
+    assert.equal(parser(FAKE), parser(labels));
+
+    // An API from before spaces answers it for the route by code: server.mjs then reads the case by its id.
+    const noRoute = /export const NO_ROUTE_MESSAGE = ('[^']+');/.exec(read('api', 'src', 'common', 'route-errors.filter.ts'))?.[1];
+    assert.ok(noRoute, 'NO_ROUTE_MESSAGE not found');
+    assert.ok(SERVER.includes(`const NO_ROUTE = ${noRoute};`));
+    assert.ok(FAKE.includes(`const NO_ROUTE_MESSAGE = ${noRoute};`));
   });
 });
 
@@ -182,6 +219,17 @@ describe('answers of the fake API', () => {
   test('a case has the fields of detailDto, and in a list those of listDto', () => {
     assert.deepEqual(sorted(Object.keys(detail)), sorted([...dtoKeys('baseDto'), ...dtoKeys('detailDto')]));
     assert.deepEqual(sorted(Object.keys(listItem(detail))), sorted([...dtoKeys('baseDto'), ...dtoKeys('listDto')]));
+  });
+
+  // The routes go by the id, people by the code: the tests of the tools would not tell one from the
+  // other if they were the same.
+  test('a case has a number apart from its id, and its code is made of the number', () => {
+    assert.match(block(TICKETS, 'function baseDto(', '\n}\n'), /number: t\.number,\s+(?:\/\*\*.*\*\/\s+)?code: ticketCode\(t\.number\),/);
+    for (const t of data.tickets) {
+      assert.notEqual(t.id, t.number);
+      assert.equal(t.code, `SOP-${String(t.number).padStart(5, '0')}`);
+    }
+    assert.notEqual(data.nextId, data.nextNumber);
   });
 
   // As its support types: the server sends their ids, and reads their names.

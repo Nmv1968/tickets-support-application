@@ -8,6 +8,7 @@ import { sessionStands, verifiedPayload } from '../common/session-token';
 import type { TokenPayload } from '../common/session-token';
 import { PrismaService } from '../prisma.service';
 import { EventsService } from './events.service';
+import type { ChangeEvent } from './events.service';
 
 export const HEARTBEAT_MS = 25_000;
 
@@ -15,6 +16,11 @@ export const HEARTBEAT_MS = 25_000;
 const LONGEST_TIMER_MS = 2 ** 31 - 1;
 
 const PING: MessageEvent = { type: 'ping', data: '' };
+
+/** A change as a stream sends it: what the browsers read, without the space, which only the server uses. */
+export function changeMessage({ scope, ticketId, created, clientId }: ChangeEvent): MessageEvent {
+  return { type: 'change', data: { scope, ticketId, created, clientId } };
+}
 
 /** Emits once, when the clock reaches `time` (milliseconds since 1970), however far ahead it is. */
 function at(time: number): Observable<unknown> {
@@ -63,7 +69,7 @@ export class EventsController {
       exhaustMap(() => this.stands(token)),
       map((stands) => (stands ? PING : null)),
     );
-    return merge(this.events.changes$.pipe(map((event): MessageEvent => ({ type: 'change', data: event }))), heartbeat).pipe(
+    return merge(this.events.changes$.pipe(map(changeMessage)), heartbeat).pipe(
       takeWhile((message): message is MessageEvent => message !== null),
       takeUntil(ended),
     );

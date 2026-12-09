@@ -7,20 +7,20 @@ import { expect, test } from '../../support/fixtures';
 // The suite "fresh": an installation that has just started for the first time, on a stack of its
 // own (`npm run stack:up -- --mcp`) that no other test touched. Only reads: it can run more than once.
 
-/** The strings of the array `name` of api/src/seed.service.ts, what the first start writes. */
+/** The strings of the array `name` of api/src/spaces/space-provisioner.ts, what the first start writes. */
 function seedList(name: string): string[] {
-  const source = repoFile('api', 'src', 'seed.service.ts');
+  const source = repoFile('api', 'src', 'spaces', 'space-provisioner.ts');
   const start = source.indexOf(`const ${name} = [`);
-  expect(start, `${name} en api/src/seed.service.ts`).toBeGreaterThan(-1);
+  expect(start, `${name} en api/src/spaces/space-provisioner.ts`).toBeGreaterThan(-1);
   return [...source.slice(start, source.indexOf('];', start)).matchAll(/'([^']*)'/g)].map((match) => match[1]);
 }
 
-/** The hours of INITIAL_SLA of api/src/seed.service.ts, by priority. */
+/** The hours of INITIAL_SLA of api/src/spaces/space-provisioner.ts, by priority. */
 function seedSla(): Record<string, number> {
-  const line = repoFile('api', 'src', 'seed.service.ts')
+  const line = repoFile('api', 'src', 'spaces', 'space-provisioner.ts')
     .split('\n')
-    .find((text) => text.startsWith('const INITIAL_SLA'));
-  expect(line, 'INITIAL_SLA en api/src/seed.service.ts').toBeTruthy();
+    .find((text) => /^(export )?const INITIAL_SLA\b/.test(text));
+  expect(line, 'INITIAL_SLA en api/src/spaces/space-provisioner.ts').toBeTruthy();
   return Object.fromEntries([...(line ?? '').matchAll(/([A-Z]+): (\d+)/g)].map((match) => [match[1], Number(match[2])]));
 }
 

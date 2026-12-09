@@ -1,6 +1,7 @@
 import { NotFoundException } from '@nestjs/common';
 import { decryptSecret, encryptSecret } from '../common/crypto';
 import type { PrismaService } from '../prisma.service';
+import { setCurrentSpaceId } from '../spaces/current-space';
 import type { TicketsService } from '../tickets/tickets.service';
 import { AiService, draftFromAnswer } from './ai.service';
 import type { SaveConfigInput } from './ai.service';
@@ -10,7 +11,12 @@ import type { ProviderId } from './types';
 // The key that encrypts the stored API keys. A value for these tests only.
 process.env.APP_SECRET = 'solo-para-las-pruebas';
 
+// The space of the requests of these tests, unless one says otherwise.
+beforeEach(() => setCurrentSpaceId(1));
+afterEach(() => setCurrentSpaceId(undefined));
+
 interface ConfigRow {
+  spaceId: number;
   provider: string;
   apiKeyEnc: string | null;
   baseUrl: string | null;
@@ -22,6 +28,8 @@ type ConfigData = Partial<ConfigRow>;
 
 interface StoredCase {
   id: number;
+  spaceId: number;
+  number: number;
   company: { name: string };
   date: Date;
   status: 'UNRESOLVED' | 'PENDING' | 'RESOLVED';
@@ -35,40 +43,62 @@ function written(data: ConfigData): ConfigData {
   return Object.fromEntries(Object.entries(data).filter(([, value]) => value !== undefined));
 }
 
-/** The part of PrismaService the AI service uses, kept in memory. */
+/** A row of the AI providers by its primary key, the pair of space and provider. */
+interface ConfigKey {
+  spaceId_provider: { spaceId: number; provider: string };
+}
+const at = ({ spaceId, provider }: { spaceId: number; provider: string }): string => `${spaceId}/${provider}`;
+
+/**
+ * The part of PrismaService the AI service uses, kept in memory. Like the database, a query finds
+ * rows only in the space it names: one that names none finds nothing.
+ */
 class FakePrisma {
+  /** The rows of the providers, each under "<space>/<provider>". */
   readonly rows = new Map<string, ConfigRow>();
   cases: StoredCase[] = [];
   modules: { id: number; name: string; parent: { name: string } | null }[] = [];
 
+  /** The row of `provider` in space 1, the space of the requests of these tests. */
+  row(provider: string): ConfigRow | undefined {
+    return this.rows.get(at({ spaceId: 1, provider }));
+  }
+
+  private inSpace(where: { spaceId?: number }): ConfigRow[] {
+    return [...this.rows.values()].filter((row) => row.spaceId === where.spaceId);
+  }
+
   readonly aiProviderConfig = {
-    findMany: (): Promise<ConfigRow[]> => Promise.resolve([...this.rows.values()]),
-    findUnique: (args: { where: { provider: string } }): Promise<ConfigRow | null> => Promise.resolve(this.rows.get(args.where.provider) ?? null),
-    findFirst: (): Promise<ConfigRow | null> => Promise.resolve([...this.rows.values()].find((row) => row.active) ?? null),
-    updateMany: (args: { data: { active: boolean } }): Promise<void> => {
-      for (const row of this.rows.values()) row.active = args.data.active;
+    findMany: (args: { where: { spaceId: number } }): Promise<ConfigRow[]> => Promise.resolve(this.inSpace(args.where)),
+    findUnique: (args: { where: ConfigKey }): Promise<ConfigRow | null> => Promise.resolve(this.rows.get(at(args.where.spaceId_provider)) ?? null),
+    findFirst: (args: { where: { spaceId: number; active: true } }): Promise<ConfigRow | null> =>
+      Promise.resolve(this.inSpace(args.where).find((row) => row.active) ?? null),
+    updateMany: (args: { where: { spaceId: number }; data: { active: boolean } }): Promise<void> => {
+      for (const row of this.inSpace(args.where)) row.active = args.data.active;
       return Promise.resolve();
     },
-    upsert: (args: { where: { provider: string }; create: ConfigData; update: ConfigData }): Promise<void> => {
-      const { provider } = args.where;
-      const existing = this.rows.get(provider);
+    upsert: (args: { where: ConfigKey; create: ConfigData; update: ConfigData }): Promise<void> => {
+      const key = at(args.where.spaceId_provider);
+      const existing = this.rows.get(key);
+      // The new row is created where it is looked for.
+      if (!existing) expect(at(args.create as ConfigRow)).toBe(key);
       this.rows.set(
-        provider,
+        key,
         existing
           ? { ...existing, ...written(args.update) }
-          : { apiKeyEnc: null, baseUrl: null, model: null, active: false, ...written(args.create), provider },
+          : { apiKeyEnc: null, baseUrl: null, model: null, active: false, ...(written(args.create) as Pick<ConfigRow, 'spaceId' | 'provider'>) },
       );
       return Promise.resolve();
     },
   };
 
   readonly ticket = {
-    findUnique: (args: { where: { id: number } }): Promise<StoredCase | null> =>
-      Promise.resolve(this.cases.find((stored) => stored.id === args.where.id) ?? null),
+    findUnique: (args: { where: { id: number; spaceId: number } }): Promise<StoredCase | null> =>
+      Promise.resolve(this.cases.find((stored) => stored.id === args.where.id && stored.spaceId === args.where.spaceId) ?? null),
   };
 
   readonly systemModule = {
-    findMany: (): Promise<FakePrisma['modules']> => Promise.resolve(this.modules),
+    findMany: (args: { where: { spaceId: number } }): Promise<FakePrisma['modules']> => Promise.resolve(args.where.spaceId === 1 ? this.modules : []),
   };
 
   /**
@@ -99,9 +129,10 @@ const TYPED_KEY = 'sk-escrita-1111';
 const HOME = 'https://ia.example/api/v1';
 const ELSEWHERE = 'https://otro.example/v1';
 
-/** A stored provider row. `apiKey` is stored encrypted, as the service does. */
-function stored(provider: ProviderId, values: { apiKey?: string; baseUrl?: string; model?: string; active?: boolean } = {}): ConfigRow {
+/** A stored provider row, of space 1 unless `values` says otherwise. `apiKey` is stored encrypted, as the service does. */
+function stored(provider: ProviderId, values: { apiKey?: string; baseUrl?: string; model?: string; active?: boolean; spaceId?: number } = {}): ConfigRow {
   return {
+    spaceId: values.spaceId ?? 1,
     provider,
     apiKeyEnc: values.apiKey ? encryptSecret(values.apiKey) : null,
     baseUrl: values.baseUrl ?? null,
@@ -112,7 +143,7 @@ function stored(provider: ProviderId, values: { apiKey?: string; baseUrl?: strin
 
 function setup(...rows: ConfigRow[]) {
   const prisma = new FakePrisma();
-  for (const row of rows) prisma.rows.set(row.provider, row);
+  for (const row of rows) prisma.rows.set(at(row), row);
   const savedReplies: { id: number; reply: string | null }[] = [];
   const tickets = {
     saveCustomerReply: (id: number, reply: string | null): Promise<void> => {
@@ -319,7 +350,7 @@ describe('saving a provider', () => {
 
     await service.save('openai', { baseUrl: 'https://tercero.example/v1', model: 'modelo-a' });
 
-    expect(prisma.rows.get('openai')?.baseUrl).toBeNull();
+    expect(prisma.row('openai')?.baseUrl).toBeNull();
     expect((await service.config()).find((p) => p.id === 'openai')).toMatchObject({ hasKey: true, keyHint: '…0000', baseUrl: null });
   });
 
@@ -340,12 +371,35 @@ describe('saving a provider', () => {
     expect(active).toEqual(['compatible']);
   });
 
+  // Each space has its AI: activating a provider in one turns off the others of that space only,
+  // and a key saved in one is never read, shown or sent in another.
+  it('keeps the providers of each space apart', async () => {
+    const { prisma, service } = setup(
+      stored('openai', { apiKey: STORED_KEY, model: 'modelo-a', active: true, spaceId: 2 }),
+      stored('compatible', { baseUrl: HOME, model: 'modelo-b' }),
+    );
+
+    await service.save('compatible', { active: true });
+
+    expect(prisma.rows.get('2/openai')?.active).toBe(true);
+    expect((await service.config()).filter((p) => p.hasKey || p.active).map((p) => p.id)).toEqual(['compatible']);
+    await expect(service.test('openai')).rejects.toThrow('Falta la API key de este proveedor.');
+    expect(sent).toEqual([]);
+
+    setCurrentSpaceId(2);
+    expect((await service.config()).filter((p) => p.active).map((p) => p.id)).toEqual(['openai']);
+    expect(await service.ready()).toBe(true);
+    await service.save('gemini', { model: 'modelo-c' });
+    expect(prisma.rows.get('2/gemini')).toMatchObject({ spaceId: 2, provider: 'gemini', model: 'modelo-c', active: false });
+    expect(prisma.rows.has('1/gemini')).toBe(false);
+  });
+
   it('reads a null "active" as not sent: the provider stays as it was', async () => {
     const { prisma, service } = setup(stored('compatible', { apiKey: STORED_KEY, baseUrl: HOME, active: true }));
 
     await service.save('compatible', { model: 'modelo-b', active: null as unknown as undefined });
 
-    expect(prisma.rows.get('compatible')?.active).toBe(true);
+    expect(prisma.row('compatible')?.active).toBe(true);
     expect(await compatible(service)).toMatchObject({ active: true, model: 'modelo-b', hasKey: true });
   });
 });
@@ -359,7 +413,7 @@ describe('two saves of the same provider at the same moment', () => {
 
   /** What the row holds when its key sits next to a URL that key was not sent with. Null when all is well. */
   const mispaired = (prisma: FakePrisma): string | null => {
-    const row = prisma.rows.get('compatible');
+    const row = prisma.row('compatible');
     if (!row?.apiKeyEnc) return null;
     const key = decryptSecret(row.apiKeyEnc);
     return row.baseUrl === sentWith[key] ? null : `${key} con ${row.baseUrl}`;
@@ -392,7 +446,7 @@ describe('two saves of the same provider at the same moment', () => {
 
     await overlapped(context, { baseUrl: ELSEWHERE }, { apiKey: STORED_KEY, baseUrl: HOME, model: 'modelo-a', active: true });
 
-    expect(context.prisma.rows.get('compatible')?.baseUrl).toBe(HOME);
+    expect(context.prisma.row('compatible')?.baseUrl).toBe(HOME);
     await context.service.models('compatible', {});
     expect(sent).toEqual([{ url: `${HOME}/models`, authorization: `Bearer ${STORED_KEY}`, body: undefined }]);
   });
@@ -649,6 +703,8 @@ describe('drafting with the active provider', () => {
   describe('message for the client', () => {
     const resolvedCase: StoredCase = {
       id: 7,
+      spaceId: 1,
+      number: 7,
       company: { name: 'ACME' },
       // A case date is a calendar day, stored at UTC midnight.
       date: new Date('2026-11-09T00:00:00.000Z'),
@@ -673,6 +729,18 @@ describe('drafting with the active provider', () => {
       const text = userText(sent[0]);
       expect(text).toContain('Fecha en que el cliente lo reportó: 09/11/2026');
       expect(text).toContain('- 10/11/2026: Se revisó la impresora\n- 10/11/2026: Se reinstaló el controlador');
+    });
+
+    // The code people know the case by is made of its number, which is its id only while its
+    // space numbers by id.
+    it('tells the model the code of the case, made of its number', async () => {
+      const { prisma, service } = setup(active);
+      prisma.cases = [{ ...resolvedCase, number: 12 }];
+      answer = () => chatAnswer('Buen día. El caso quedó resuelto.');
+
+      await service.reply(7);
+
+      expect(userText(sent[0])).toContain('Código: SOP-00012\n');
     });
 
     // A case points at a company of the catalog: what the model reads is its name.
@@ -705,10 +773,15 @@ describe('drafting with the active provider', () => {
       expect(savedReplies).toEqual([]);
     });
 
-    it('answers "not found" for a case that does not exist, and calls no provider', async () => {
-      const { savedReplies, service } = setup(active);
+    // A case of another space is not there either.
+    it.each([
+      ['does not exist', 99],
+      ['is of another space', 8],
+    ])('answers "not found" for a case that %s, and calls no provider', async (_what, id) => {
+      const { prisma, savedReplies, service } = setup(active);
+      prisma.cases = [{ ...resolvedCase, id: 8, number: 8, spaceId: 2 }];
 
-      const error = await service.reply(99).catch((caught: unknown) => caught);
+      const error = await service.reply(id).catch((caught: unknown) => caught);
 
       // A 404 like the rest of the API, not the 422 of a problem with the provider.
       expect(error).toBeInstanceOf(NotFoundException);

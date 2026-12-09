@@ -6,7 +6,11 @@ import type { AuthUser } from '../common/auth';
 import { PRIORITIES, PRIORITY_LABEL, formatDateOnly, noteSearchKey, parseDateOnly, searchKey, ticketSearchKey, todayDateOnly } from '../common/labels';
 import { tidyName } from '../common/named-catalog';
 import { COMPANIES, COMPANY_NAME_MAX } from '../companies/companies.service';
+import { transactionMaxWait } from '../prisma.service';
 import type { PrismaService } from '../prisma.service';
+import { currentSpaceId } from '../spaces/current-space';
+import { allocateTicketNumbers } from '../spaces/ticket-numbers';
+import type { TicketSlot } from '../spaces/ticket-numbers';
 import { SUPPORT_TYPES, SUPPORT_TYPE_NAME_MAX, meansNoType } from '../support-types/support-types.service';
 import { MAX_ASSIGNEES, MAX_SUPPORT_TYPES, TEXT_MAX } from '../tickets/ticket-input';
 import { activityStamp, slaDueAt } from '../tickets/ticket-update';
@@ -113,9 +117,15 @@ export const NEW_SUPPORT_TYPE_COLOR = '#64748b';
  * (see `storeCases`); one `create` per case took 5 s for 2,000. The limit is some twenty times
  * that, for a slow disk or a busy server. Whoever adds by hand, meanwhile, a name that the import
  * has just added waits that long at most: the unique index of the catalog holds the name until the
- * import ends. `maxWait` is the wait for a free connection of the pool.
+ * import ends. `maxWait` is the wait for a free connection of the pool, as for every transaction, read
+ * on each use (`transactionMaxWait`).
  */
-export const IMPORT_TRANSACTION = { maxWait: 10_000, timeout: 120_000 } as const;
+export const IMPORT_TRANSACTION: { readonly maxWait: number; readonly timeout: number } = {
+  get maxWait(): number {
+    return transactionMaxWait();
+  },
+  timeout: 120_000,
+};
 
 /** The `statement_timeout` of the import's own statements: as long as its transaction may last. */
 export const IMPORT_STATEMENT_TIMEOUT = `${IMPORT_TRANSACTION.timeout}ms`;
@@ -156,18 +166,51 @@ interface CaseLinks {
 }
 
 /**
- * Stores the cases of an import in `tx`: four statements for the whole sheet, the cases, their
- * responsibles, their support types and their observations, where one `create` per case took
- * several for each. A case with any of those cannot go in a `createMany` with them, so its rows in those
- * tables point at it by an id it gets beforehand: one taken from the sequence of the table, in a
- * single query, the same way the database numbers a case it is given without one. The ids go to
- * the cases in the order of the sheet, so their codes follow it, as they did case by case.
+ * The numbers of the cases of a real import, reserved before the transaction that stores it when the
+ * space `spaceId` numbers its cases with a counter (docs/multi-tenant.md 3.9). The reservation holds
+ * the row of the space until its transaction ends, and the one that stores the import may last
+ * minutes (`IMPORT_TRANSACTION`): every case registered meanwhile, from the web or the MCP server,
+ * would wait for the import. In a short transaction of its own, the row is held only for the
+ * reservation. If the import fails after it, its numbers are left unused: gaps are accepted.
+ *
+ * Null when the space numbers by id: there the numbers are the ids of the cases, and they are
+ * reserved in the transaction that stores them (`storeCases`), which holds the lock of the numbering
+ * from the reservation to the insert, so that `number = id` holds for what is registered at the same
+ * time. A space that leaves the numbering by id between this read and that transaction (phase 2)
+ * gets its block there, from its counter: right too, only with its row held longer.
  */
-async function storeCases(tx: Prisma.TransactionClient, rows: ParsedRow[], createdById: number, links: CaseLinks): Promise<void> {
-  const reserved = await tx.$queryRaw<{ id: number }[]>`
-    SELECT nextval(pg_get_serial_sequence('"Ticket"', 'id'))::int AS id FROM generate_series(1, ${rows.length}::int)`;
-  const ids = reserved.map((row) => row.id).sort((a, b) => a - b);
-  if (ids.length !== rows.length) throw new Error(`The import reserved ${ids.length} ids for ${rows.length} cases`);
+async function reserveCounterBlock(prisma: PrismaService, spaceId: number, count: number): Promise<TicketSlot[] | null> {
+  const space = await prisma.space.findUnique({ where: { id: spaceId }, select: { lastTicketNumber: true } });
+  if (space?.lastTicketNumber == null) return null;
+  return prisma.$transaction((tx) => allocateTicketNumbers(tx, spaceId, count), { maxWait: transactionMaxWait() });
+}
+
+/**
+ * Stores the cases of an import in `tx`, in the space `spaceId`: four statements for the whole
+ * sheet, the cases, their responsibles, their support types and their observations, where one
+ * `create` per case took several for each. The cases take their numbers in the order of the sheet,
+ * so their codes follow it, as they did case by case: the block `counterBlock` reserved for them,
+ * or, in a space that numbers by id, the ids reserved here (`allocateTicketNumbers`).
+ *
+ * A case with responsibles, types or an observation cannot go in a `createMany` with them, so its
+ * rows in those tables point at it by an id it gets beforehand: by id, the one its number is; with a
+ * counter, one taken from the sequence of the table, in a single query, the same way the database
+ * numbers a case it is given without one.
+ */
+async function storeCases(
+  tx: Prisma.TransactionClient,
+  spaceId: number,
+  rows: ParsedRow[],
+  counterBlock: TicketSlot[] | null,
+  createdById: number,
+  links: CaseLinks,
+): Promise<void> {
+  const slots = counterBlock ?? (await allocateTicketNumbers(tx, spaceId, rows.length));
+  const slotIds = slots.flatMap((slot) => (slot.id === undefined ? [] : [slot.id]));
+  const ids = slotIds.length === slots.length ? slotIds : await reserveCaseIds(tx, rows.length);
+  if (slots.length !== rows.length || ids.length !== rows.length) {
+    throw new Error(`The import reserved ${slots.length} numbers and ${ids.length} ids for ${rows.length} cases`);
+  }
   // As in a case registered by hand, the deadline of the priority runs from the registration: from now.
   const now = new Date();
   // Midday UTC keeps the calendar day of the case stable in any time zone.
@@ -177,6 +220,8 @@ async function storeCases(tx: Prisma.TransactionClient, rows: ParsedRow[], creat
     // The registration moment (`createdAt`) is left to the database: it is now, the time of the import.
     data: rows.map((row, index) => ({
       id: ids[index],
+      spaceId,
+      number: slots[index].number,
       date: parseDateOnly(row.date),
       time: row.time,
       companyId: links.company(row.company),
@@ -191,15 +236,30 @@ async function storeCases(tx: Prisma.TransactionClient, rows: ParsedRow[], creat
       ...activityStamp(reportedAt(row)),
     })),
   });
-  const assignees = rows.flatMap((row, index) => row.assignees.map((person) => ({ ticketId: ids[index], assigneeId: links.assignee(person) })));
+  // Each row in the space of its case: a row of another space could not point at it (docs/multi-tenant.md 3.7).
+  const assignees = rows.flatMap((row, index) =>
+    row.assignees.map((person) => ({ spaceId, ticketId: ids[index], assigneeId: links.assignee(person) })),
+  );
   if (assignees.length) await tx.ticketAssignee.createMany({ data: assignees });
-  const supportTypes = rows.flatMap((row, index) => row.supportTypes.map((type) => ({ ticketId: ids[index], supportTypeId: links.supportType(type) })));
+  const supportTypes = rows.flatMap((row, index) =>
+    row.supportTypes.map((type) => ({ spaceId, ticketId: ids[index], supportTypeId: links.supportType(type) })),
+  );
   if (supportTypes.length) await tx.ticketSupportType.createMany({ data: supportTypes });
   // The sheet does not date its observations; the day of the case is the closest known date.
   const notes = rows.flatMap((row, index) =>
-    row.note ? [{ ticketId: ids[index], text: row.note, searchText: noteSearchKey(row.note), createdAt: reportedAt(row) }] : [],
+    row.note ? [{ spaceId, ticketId: ids[index], text: row.note, searchText: noteSearchKey(row.note), createdAt: reportedAt(row) }] : [],
   );
   if (notes.length) await tx.ticketNote.createMany({ data: notes });
+}
+
+/**
+ * Ids for `count` new cases, in order, taken from the sequence of Ticket in a single query, the same
+ * way the database numbers a case it is given without one.
+ */
+async function reserveCaseIds(tx: Prisma.TransactionClient, count: number): Promise<number[]> {
+  const reserved = await tx.$queryRaw<{ id: number }[]>`
+    SELECT nextval(pg_get_serial_sequence('"Ticket"', 'id'))::int AS id FROM generate_series(1, ${count}::int)`;
+  return reserved.map((row) => row.id).sort((a, b) => a - b);
 }
 
 /**
@@ -393,9 +453,13 @@ export async function importSheet(prisma: PrismaService, file: SheetFile, option
   // A real import without a case to store has nothing to add either: only rows to import add names.
   if (options.dryRun || !rows.length) return result;
 
-  // Read only for a sheet that gives priorities: they are what a deadline comes from.
-  const policies = rows.some((row) => row.priority) ? await prisma.slaPolicy.findMany() : [];
+  // Everything the import writes goes in the current space, and so do the numbers of its cases.
+  const spaceId = currentSpaceId();
+  // Read only for a sheet that gives priorities: they are what a deadline comes from. The hours of
+  // its own space: each space has its own for each priority.
+  const policies = rows.some((row) => row.priority) ? await prisma.slaPolicy.findMany({ where: { spaceId } }) : [];
   const slaHours = new Map(policies.map((policy) => [policy.priority, policy.hours]));
+  const counterBlock = await reserveCounterBlock(prisma, spaceId, rows.length);
 
   // All or nothing: what the catalogs lacked and every case of the sheet go in one transaction.
   // Stored one by one, a failure halfway (a lost connection, the server stopping) left part of the
@@ -410,28 +474,31 @@ export async function importSheet(prisma: PrismaService, file: SheetFile, option
       await tx.$executeRaw`SELECT set_config('statement_timeout', ${IMPORT_STATEMENT_TIMEOUT}, true)`;
       // What the catalogs lacked joins them first, so the cases can point at it: one catalog after
       // the other, always in this order (see `addMissing`). The answer says what was really added.
-      // The names added here are seen by nobody until the cases are stored too.
+      // The names added here are seen by nobody until the cases are stored too. They go in the space
+      // of the cases, which can only point at entries of their own space.
       const created = {
         companies: await addMissing(companies, lacking.companies, {
           stored: () => tx.company.findMany(named),
-          add: (names) => tx.company.createManyAndReturn({ data: names.map((name) => COMPANIES.newEntry(name)), skipDuplicates: true, ...named }),
+          add: (names) =>
+            tx.company.createManyAndReturn({ data: names.map((name) => ({ ...COMPANIES.newEntry(name), spaceId })), skipDuplicates: true, ...named }),
         }),
         // A name is all a responsible has: nobody becomes a user of the app by being named in a sheet.
         assignees: await addMissing(people, lacking.assignees, {
           stored: () => tx.assignee.findMany(named),
-          add: (names) => tx.assignee.createManyAndReturn({ data: names.map((name) => ASSIGNEES.newEntry(name)), skipDuplicates: true, ...named }),
+          add: (names) =>
+            tx.assignee.createManyAndReturn({ data: names.map((name) => ({ ...ASSIGNEES.newEntry(name), spaceId })), skipDuplicates: true, ...named }),
         }),
         supportTypes: await addMissing(types, lacking.supportTypes, {
           stored: () => tx.supportType.findMany(named),
           add: (names) =>
             tx.supportType.createManyAndReturn({
-              data: names.map((name) => SUPPORT_TYPES.newEntry(name, { color: NEW_SUPPORT_TYPE_COLOR })),
+              data: names.map((name) => ({ ...SUPPORT_TYPES.newEntry(name, { color: NEW_SUPPORT_TYPE_COLOR }), spaceId })),
               skipDuplicates: true,
               ...named,
             }),
         }),
       };
-      await storeCases(tx, rows, user.id, {
+      await storeCases(tx, spaceId, rows, counterBlock, user.id, {
         company: (name) => companies.id(name),
         assignee: (name) => people.id(name),
         supportType: (name) => types.id(name),

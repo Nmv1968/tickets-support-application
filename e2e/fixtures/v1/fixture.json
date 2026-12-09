@@ -329,6 +329,76 @@
   "variants": {
     "env-admin-inactive": "-- El admin del .env (\"admin\") desactivado; \"rosa.prueba\" sigue siendo un ADMIN activo con contraseña.\nUPDATE \"User\" SET \"active\" = false WHERE \"username\" = 'admin';",
     "env-admin-agent": "-- El admin del .env (\"admin\") es AGENT; \"rosa.prueba\" sigue siendo un ADMIN activo con contraseña.\nUPDATE \"User\" SET \"role\" = 'AGENT' WHERE \"username\" = 'admin';",
-    "no-active-admin": "-- Ningún ADMIN activo: todos los administradores, el del .env (\"admin\") incluido, desactivados.\nUPDATE \"User\" SET \"active\" = false WHERE \"role\" = 'ADMIN';"
+    "no-active-admin": "-- Ningún ADMIN activo: todos los administradores, el del .env (\"admin\") incluido, desactivados.\nUPDATE \"User\" SET \"active\" = false WHERE \"role\" = 'ADMIN';",
+    "many-cases": "-- Muchos casos: 20000 casos más, después de los del respaldo (con nextval, como un alta), con observaciones, historial, responsables y tipos de soporte; sin tocar usuarios, adjuntos, archivados ni temporizadores.\n-- One row per new case, with its id and what the rows below take from the catalogs.\nCREATE TEMP TABLE many_cases AS\nWITH numbered AS (\n  SELECT g, nextval(pg_get_serial_sequence('\"Ticket\"', 'id'))::int AS id\n  FROM generate_series(1, 20000) AS g\n), catalogs AS (\n  SELECT\n    (SELECT array_agg(id ORDER BY id) FROM \"Company\" WHERE active) AS companies,\n    (SELECT array_agg(id ORDER BY id) FROM \"SystemModule\" WHERE active) AS modules,\n    (SELECT array_agg(id ORDER BY id) FROM \"User\" WHERE active) AS users,\n    (SELECT array_agg(id ORDER BY id) FROM \"Assignee\" WHERE active) AS assignees,\n    (SELECT array_agg(id ORDER BY id) FROM \"SupportType\" WHERE active) AS \"supportTypes\"\n), picked AS (\n  SELECT\n    n.g,\n    n.id,\n    DATE '2024-11-01' + (n.g - 1) * 730 / 20000 AS date,\n    CASE WHEN n.g % 3 = 0 THEN to_char(TIME '08:00' + (n.g % 600) * INTERVAL '1 minute', 'HH24:MI') END AS time,\n    c.companies[1 + n.g % cardinality(c.companies)] AS \"companyId\",\n    CASE WHEN n.g % 6 <> 0 THEN c.modules[1 + n.g % cardinality(c.modules)] END AS \"moduleId\",\n    c.users[1 + n.g % cardinality(c.users)] AS \"userId\",\n    c.users[1 + (n.g + 1) % cardinality(c.users)] AS \"otherUserId\",\n    c.assignees[1 + n.g % cardinality(c.assignees)] AS \"assigneeId\",\n    CASE WHEN n.g % 3 <> 0 AND cardinality(c.assignees) > 1 THEN c.assignees[1 + (n.g + 1) % cardinality(c.assignees)] END AS \"otherAssigneeId\",\n    c.\"supportTypes\"[1 + n.g % cardinality(c.\"supportTypes\")] AS \"supportTypeId\",\n    (ARRAY['RESOLVED', 'RESOLVED', 'RESOLVED', 'RESOLVED', 'RESOLVED', 'RESOLVED', 'RESOLVED', 'UNRESOLVED', 'PENDING', 'PENDING'])[1 + n.g % 10]::\"TicketStatus\" AS status,\n    (ARRAY['LOW', 'MEDIUM', 'HIGH', 'CRITICAL', NULL])[1 + n.g % 5]::\"Priority\" AS priority,\n    format('Caso de volumen %s: %s', n.g, (ARRAY[\n      'no se puede emitir una factura electrónica con varios descuentos.',\n      'consulta sobre el cierre de caja del día anterior.',\n      'el reporte de inventario sale en blanco al exportarlo.',\n      'solicita capacitación para una persona nueva del área de ventas.',\n      'las bodegas no cuadran después de una transferencia.',\n      'la sesión se cierra al cambiar de sucursal.',\n      'pide configurar un nuevo punto de emisión.'\n    ])[1 + n.g % 7]) AS description\n  FROM numbered n CROSS JOIN catalogs c\n)\nSELECT\n  p.*,\n  (p.date + TIME '13:00' + (p.g % 240) * INTERVAL '1 minute')::timestamp(3) AS \"createdAt\",\n  (SELECT string_agg(a.name, ', ' ORDER BY a.\"nameKey\") FROM \"Assignee\" a WHERE a.id IN (p.\"assigneeId\", p.\"otherAssigneeId\")) AS \"assigneeNames\"\nFROM picked p;\n\nINSERT INTO \"Ticket\" (\n  id, date, time, \"companyId\", description, \"searchText\", status, priority, \"estimatedMinutes\", \"spentMinutes\",\n  \"moduleId\", \"dueAt\", \"promisedDate\", \"resolvedAt\", \"aiGenerated\", \"customerReply\", \"createdById\",\n  \"createdAt\", \"lastActivityAt\", \"updatedAt\"\n)\nSELECT\n  m.id, m.date, m.time, m.\"companyId\", m.description, btrim(regexp_replace(lower(regexp_replace(normalize(co.name || ' ' || m.description, NFD), '[\\u0300-\\u036f]', '', 'g')), '\\s+', ' ', 'g')), m.status, m.priority,\n  CASE WHEN m.g % 4 = 0 THEN 30 + m.g % 6 * 15 END,\n  CASE WHEN m.status = 'RESOLVED' THEN m.g % 7 * 10 ELSE 0 END,\n  m.\"moduleId\",\n  m.\"createdAt\" + sla.hours * INTERVAL '1 hour',\n  CASE WHEN m.g % 9 = 0 THEN m.date + 7 END,\n  done.\"resolvedAt\",\n  m.g % 25 = 0,\n  CASE WHEN m.status = 'RESOLVED' AND m.g % 2 = 0 THEN 'Revisamos el caso con usted y quedó resuelto; cualquier novedad, escríbanos.' END,\n  m.\"userId\",\n  m.\"createdAt\",\n  coalesce(done.\"resolvedAt\", m.\"createdAt\" + (1 + m.g % 48) * INTERVAL '1 hour'),\n  coalesce(done.\"resolvedAt\", m.\"createdAt\" + (1 + m.g % 48) * INTERVAL '1 hour')\nFROM many_cases m\nJOIN \"Company\" co ON co.id = m.\"companyId\"\nLEFT JOIN \"SlaPolicy\" sla ON sla.priority = m.priority\nCROSS JOIN LATERAL (\n  SELECT CASE WHEN m.status = 'RESOLVED' THEN m.\"createdAt\" + (2 + m.g % 72) * INTERVAL '1 hour' END AS \"resolvedAt\"\n) done\nORDER BY m.id;\n\n-- Two notes per case, by two people.\nINSERT INTO \"TicketNote\" (\"ticketId\", text, \"searchText\", \"authorId\", \"createdAt\")\nSELECT m.id, n.text, btrim(regexp_replace(lower(regexp_replace(normalize(n.text, NFD), '[\\u0300-\\u036f]', '', 'g')), '\\s+', ' ', 'g')), CASE WHEN k = 1 THEN m.\"userId\" ELSE m.\"otherUserId\" END, m.\"createdAt\" + k * INTERVAL '30 minutes'\nFROM many_cases m\nCROSS JOIN generate_series(1, 2) AS k\nCROSS JOIN LATERAL (\n  SELECT (ARRAY[\n    'Se pidió al cliente una captura del mensaje.',\n    'El cliente confirmó que el problema se repite.',\n    'Se revisó la configuración de la sucursal.',\n    'Quedó pendiente una llamada con el área contable.'\n  ])[1 + (m.g + k) % 4] AS text\n) n\nORDER BY m.id, k;\n\n-- Three entries of history per case: who it went to, then how its status got where it is.\nINSERT INTO \"TicketHistory\" (\"ticketId\", \"userId\", field, \"oldValue\", \"newValue\", \"createdAt\")\nSELECT m.id, CASE WHEN h.step = 1 THEN m.\"userId\" ELSE m.\"otherUserId\" END, h.field, h.\"oldValue\", coalesce(h.\"newValue\", m.\"assigneeNames\"), m.\"createdAt\" + h.step * INTERVAL '1 hour'\nFROM many_cases m\nJOIN (VALUES\n  (NULL, 1, 'Responsables', NULL, NULL),\n  ('PENDING', 2, 'Estado', 'Pendiente', 'Sin resolver'),\n  ('PENDING', 3, 'Estado', 'Sin resolver', 'Pendiente'),\n  ('UNRESOLVED', 2, 'Estado', 'Pendiente', 'Resuelto'),\n  ('UNRESOLVED', 3, 'Estado', 'Resuelto', 'Sin resolver'),\n  ('RESOLVED', 2, 'Estado', 'Pendiente', 'Sin resolver'),\n  ('RESOLVED', 3, 'Estado', 'Sin resolver', 'Resuelto')\n) AS h(status, step, field, \"oldValue\", \"newValue\") ON h.status IS NULL OR h.status = m.status::text\nORDER BY m.id, h.step;\n\n-- One or two people in charge, and a support type.\nINSERT INTO \"TicketAssignee\" (\"ticketId\", \"assigneeId\")\nSELECT id, \"assigneeId\" FROM many_cases\nUNION ALL\nSELECT id, \"otherAssigneeId\" FROM many_cases WHERE \"otherAssigneeId\" IS NOT NULL\nORDER BY 1, 2;\n\nINSERT INTO \"TicketSupportType\" (\"ticketId\", \"supportTypeId\")\nSELECT id, \"supportTypeId\" FROM many_cases\nORDER BY id;\n\nDROP TABLE many_cases;"
+  },
+  "variantEffects": {
+    "env-admin-inactive": {
+      "added": {},
+      "sequences": {
+        "Assignee_id_seq": 4,
+        "Attachment_id_seq": 6,
+        "Company_id_seq": 6,
+        "SupportType_id_seq": 4,
+        "SystemModule_id_seq": 23,
+        "TicketHistory_id_seq": 8,
+        "TicketNote_id_seq": 7,
+        "Ticket_id_seq": 12,
+        "User_id_seq": 8
+      }
+    },
+    "env-admin-agent": {
+      "added": {},
+      "sequences": {
+        "Assignee_id_seq": 4,
+        "Attachment_id_seq": 6,
+        "Company_id_seq": 6,
+        "SupportType_id_seq": 4,
+        "SystemModule_id_seq": 23,
+        "TicketHistory_id_seq": 8,
+        "TicketNote_id_seq": 7,
+        "Ticket_id_seq": 12,
+        "User_id_seq": 8
+      }
+    },
+    "no-active-admin": {
+      "added": {},
+      "sequences": {
+        "Assignee_id_seq": 4,
+        "Attachment_id_seq": 6,
+        "Company_id_seq": 6,
+        "SupportType_id_seq": 4,
+        "SystemModule_id_seq": 23,
+        "TicketHistory_id_seq": 8,
+        "TicketNote_id_seq": 7,
+        "Ticket_id_seq": 12,
+        "User_id_seq": 8
+      }
+    },
+    "many-cases": {
+      "added": {
+        "Ticket": 20000,
+        "TicketAssignee": 33334,
+        "TicketHistory": 60000,
+        "TicketNote": 40000,
+        "TicketSupportType": 20000
+      },
+      "sequences": {
+        "Assignee_id_seq": 4,
+        "Attachment_id_seq": 6,
+        "Company_id_seq": 6,
+        "SupportType_id_seq": 4,
+        "SystemModule_id_seq": 23,
+        "TicketHistory_id_seq": 60008,
+        "TicketNote_id_seq": 40007,
+        "Ticket_id_seq": 20012,
+        "User_id_seq": 8
+      },
+      "newCases": {
+        "count": 20000,
+        "first": "SOP-00013",
+        "last": "SOP-20012"
+      }
+    }
   }
 }

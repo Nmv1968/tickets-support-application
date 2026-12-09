@@ -52,7 +52,7 @@ export async function pdfExport(prisma: PrismaService, filters: TicketFilters, w
     ['Código', 'Fecha caso', 'Registro', 'Empresa', 'Descripción', 'Estado', 'Responsables', 'Tipos de soporte', 'Observación'].map(headerCell),
     ...rows.map((t): TableCell[] => [
       // The header only says that the file includes the archived cases: each of them says so itself.
-      t.archivedAt ? { stack: [ticketCode(t.id), { text: '(archivado)', fontSize: 7, color: PDF_COLOR.muted }] } : ticketCode(t.id),
+      t.archivedAt ? { stack: [ticketCode(t.number), { text: '(archivado)', fontSize: 7, color: PDF_COLOR.muted }] } : ticketCode(t.number),
       t.time ? `${formatDateEs(t.date)} ${t.time}` : formatDateEs(t.date),
       formatMomentEs(t.createdAt),
       pdfSafe(t.company.name),
