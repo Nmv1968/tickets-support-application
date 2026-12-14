@@ -1,9 +1,9 @@
-import { Controller, Delete, Get, HttpCode, HttpStatus, Param, Post, Res, StreamableFile, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { Controller, Delete, Get, HttpCode, HttpStatus, Param, Post, Res, StreamableFile, UploadedFiles } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { createReadStream } from 'node:fs';
 import { IdPipe } from '../common/id.pipe';
-import { FEW_FIELDS, uploadErrors } from '../common/uploads';
+import { FEW_FIELDS, Uploads } from '../common/uploads';
 import { attachmentStorage } from './attachment-files';
 import { AttachmentsService } from './attachments.service';
 import type { TicketDetailDto } from './ticket-mappers';
@@ -19,7 +19,7 @@ export class AttachmentsController {
 
   /** The files go to disk as they arrive (`attachmentStorage`), and into place with their rows (`AttachmentsService.upload`). */
   @Post('tickets/:id/attachments')
-  @UseInterceptors(uploadErrors(UPLOAD_LIMITS), FilesInterceptor('files', MAX_FILES, { storage: attachmentStorage, limits: UPLOAD_LIMITS }))
+  @Uploads(UPLOAD_LIMITS, FilesInterceptor('files', MAX_FILES, { storage: attachmentStorage, limits: UPLOAD_LIMITS }))
   upload(@Param('id', IdPipe) id: number, @UploadedFiles() files: Express.Multer.File[] | undefined): Promise<TicketDetailDto> {
     return this.attachments.upload(id, files);
   }

@@ -1,9 +1,10 @@
 import { Logger } from '@nestjs/common';
 import { compareSync, hashSync } from 'bcryptjs';
 import { EventsService } from './events/events.service';
-import type { PrismaService } from './prisma.service';
 import { SeedService } from './seed.service';
+import { spaceContext } from './spaces/space-context';
 import type { SpaceProvisioner } from './spaces/space-provisioner';
+import type { TenantPrisma } from './spaces/tenant-prisma';
 import { WORKING_ADMIN } from './users/admins';
 
 interface Row {
@@ -47,6 +48,12 @@ function fakeDb(rows: Row[]) {
   const row = (values: Row): Row => ({ id: ++lastId, active: true, role: 'AGENT', passwordHash: null, tokenVersion: 0, ...values });
   const users = new Map<string, Row>(rows.map((values) => [values.username, row(values)]));
   const calls: string[] = [];
+  /** The context each write of the users ran in: whether as the console, and its space. */
+  const writers: { console: boolean; spaceId: number | null }[] = [];
+  const writer = (): void => {
+    const store = spaceContext.getStore();
+    writers.push({ console: store?.console ?? false, spaceId: store?.spaceId ?? null });
+  };
   const user = {
     count: jest.fn((args?: { where: unknown }) => {
       if (args === undefined) return Promise.resolve(users.size);
@@ -57,12 +64,14 @@ function fakeDb(rows: Row[]) {
     findUnique: jest.fn(({ where }: { where: { username: string } }) => Promise.resolve(users.get(where.username) ?? null)),
     upsert: jest.fn(({ where, create, update }: { where: { username: string }; create: Row; update: Partial<Row> }) => {
       calls.push(`upsert ${where.username}`);
+      writer();
       const existing = users.get(where.username);
       users.set(where.username, existing ? written(existing, update) : row(create));
       return Promise.resolve({ ...users.get(where.username) });
     }),
     update: jest.fn(({ where, data }: { where: { username: string }; data: Partial<Row> }) => {
       calls.push(`update ${where.username}`);
+      writer();
       users.set(where.username, written(users.get(where.username)!, data));
       return Promise.resolve({ ...users.get(where.username) });
     }),
@@ -77,7 +86,7 @@ function fakeDb(rows: Row[]) {
     ended.push(`${stored?.username} ${stored?.tokenVersion}`);
   });
   const spaces = fakeSpaces();
-  return { users, calls, ended, spaces, seed: new SeedService(db as unknown as PrismaService, events, spaces as unknown as SpaceProvisioner) };
+  return { users, calls, writers, ended, spaces, seed: new SeedService(db as unknown as TenantPrisma, events, spaces as unknown as SpaceProvisioner) };
 }
 
 describe('SeedService and the roles', () => {
@@ -99,9 +108,15 @@ describe('SeedService and the roles', () => {
   });
 
   it('on the first start, makes the first user an administrator and the assistant an agent', async () => {
-    const { users, seed } = fakeDb([]);
+    const { users, writers, seed } = fakeDb([]);
 
     await seed.onApplicationBootstrap();
+
+    // Outside any request, so it says what it works as: the console, which gives no space (docs/multi-tenant.md 3.1).
+    expect(writers).toEqual([
+      { console: true, spaceId: null },
+      { console: true, spaceId: null },
+    ]);
 
     expect(users.get('admin')).toMatchObject({ name: 'Administrador', role: 'ADMIN', active: true });
     expect(compareSync('clave-admin', users.get('admin')!.passwordHash!)).toBe(true);
@@ -340,7 +355,7 @@ describe('SeedService and the spaces', () => {
       user: { count: () => Promise.resolve(0), findUnique: () => Promise.resolve(null), upsert: () => Promise.resolve({ id: 1 }) },
     };
 
-    await new SeedService(db as unknown as PrismaService, events, spaces as unknown as SpaceProvisioner).onApplicationBootstrap();
+    await new SeedService(db as unknown as TenantPrisma, events, spaces as unknown as SpaceProvisioner).onApplicationBootstrap();
 
     expect(spaces.provisionAll).toHaveBeenCalledTimes(1);
     expect(spaces.provision).not.toHaveBeenCalled();

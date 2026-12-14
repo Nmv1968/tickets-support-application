@@ -12,7 +12,8 @@ const LONGEST_WAIT = 2_147_483_647;
  * of the pool, in milliseconds: the `pool_timeout` of `url`, the URL the API connects with, as long as
  * a single query waits (docs/multi-tenant.md 3.3). The operator sets it with `DB_POOL_TIMEOUT`. With
  * Prisma's own default, 2 s, a transaction fails with P2028 (a 503) when the pool is busy, long before
- * a single query would. Its `timeout` is set by each use. Phase 1C's `tenantTransaction` takes this over.
+ * a single query would. Its `timeout` is set by each use. `tenantTransaction` (spaces/tenant-prisma.ts) opens
+ * every transaction of the API with it.
  *
  * Read on each use, not once as this module loads: in development the .env files are loaded after it
  * (ConfigModule). Of several `pool_timeout`, the last one counts, as for Prisma. Without one, or with

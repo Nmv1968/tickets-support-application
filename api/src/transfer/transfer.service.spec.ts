@@ -1,15 +1,26 @@
 import ExcelJS from 'exceljs';
-import { ADMIN_USER, TEST_SPACE } from '../common/testing';
+import { ADMIN_USER, fakeTenantPrisma } from '../common/testing';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import type { SettingsService } from '../settings/settings.service';
 import { PDF_EXPORT_LIMIT } from './pdf-export';
 import { exportRow, serviceOn } from './testing';
+import { TransferService } from './transfer.service';
 
 describe('export', () => {
   afterEach(() => jest.restoreAllMocks());
-  // The exports ask for the cases of the space of the request.
-  beforeEach(() => setCurrentSpaceId(TEST_SPACE));
-  afterEach(() => setCurrentSpaceId(undefined));
+  // The exports ask for the cases of the space of the request: serviceOn calls them in TEST_SPACE.
+
+  // Outside a request, or in one without a space, there are no cases to choose from: nothing is read.
+  it.each(['xlsx', 'pdf'] as const)('%s: reads nothing without the context of a space', async (format) => {
+    const db = fakeTenantPrisma({ ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow()]) } });
+    const settings = { reminderRules: () => Promise.resolve({ staleBefore: null, promiseSoonDays: 0 }) };
+    const service = new TransferService(db.client, settings as unknown as SettingsService);
+
+    await expect(service[format]({})).rejects.toThrow('currentSpaceId() necesita el contexto de un espacio');
+
+    expect(db.ticket.count).not.toHaveBeenCalled();
+    expect(db.ticket.findMany).not.toHaveBeenCalled();
+  });
 
   // The count has just checked the selection against the limit. A `take` on top of it would cut
   // the file, without notice, when a case is registered between the count and the read.

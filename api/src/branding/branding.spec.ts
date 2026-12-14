@@ -1,7 +1,10 @@
 import { BadRequestException, Logger, NotFoundException, StreamableFile } from '@nestjs/common';
 import type { Response } from 'express';
-import type { PrismaService } from '../prisma.service';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { fakeTenantPrisma, inRequest, inSpace } from '../common/testing';
+import type { FakeTenantPrisma } from '../common/testing';
+import { setDefaultSpaceId } from '../spaces/current-space';
+import { spaceContext } from '../spaces/space-context';
+import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { BrandingController } from './branding.controller';
 import { BrandingService, LOGO_MAX_BYTES, imageType } from './branding.service';
 
@@ -10,9 +13,41 @@ const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('
 const WEBP = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x10, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.from('datos')]);
 const SVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
 
-// The space of the requests of these tests, unless one says otherwise.
-beforeEach(() => setCurrentSpaceId(1));
-afterEach(() => setCurrentSpaceId(undefined));
+/** The space of the requests of these tests that have a session: 1, unless a test moves to another. */
+let requestSpace = 1;
+// The default space of the installation, the one of the public routes: 1, unless a test says otherwise.
+beforeEach(() => {
+  requestSpace = 1;
+  setDefaultSpaceId(1);
+});
+afterEach(() => setDefaultSpaceId(undefined));
+
+/** Runs `work` as a request of `requestSpace` once `JwtGuard` let it in: what the settings screen does. */
+const asRequest = <T>(work: () => T | Promise<T>): Promise<T> => inSpace(requestSpace, work);
+
+/** `target` with each of its methods run by `context`, chosen for each call by the name of the method. */
+function calledWithin<T extends object>(target: T, context: (method: string) => <R>(work: () => R | Promise<R>) => Promise<R>): T {
+  return new Proxy(target, {
+    get(object, property, receiver) {
+      const value: unknown = Reflect.get(object, property, receiver);
+      if (typeof value !== 'function' || typeof property !== 'string') return value;
+      const method = value as (...args: unknown[]) => unknown;
+      return (...args: unknown[]) => context(property)(() => method.apply(object, args));
+    },
+  });
+}
+
+/** A BrandingService over `prisma`, each call made from a request of `requestSpace`. */
+const inRequests = (prisma: TenantPrisma): BrandingService => calledWithin(new BrandingService(prisma), () => asRequest);
+
+/**
+ * `controller` as requests reach it: a public route without a session, and so without a space
+ * (`JwtGuard` leaves before giving one), and the others from a request of `requestSpace`.
+ */
+const asRoutes = (controller: BrandingController): BrandingController =>
+  calledWithin(controller, (method) =>
+    Reflect.getMetadata('isPublic', (BrandingController.prototype as unknown as Record<string, object>)[method]) === true ? inRequest : asRequest,
+  );
 
 /** A row of the table of the spaces, with what BrandingService reads and writes of it. */
 interface SpaceRow {
@@ -21,11 +56,27 @@ interface SpaceRow {
   deletedAt: Date | null;
 }
 
+/** The space a query of the settings runs in, as TenantPrisma takes it from the context: without one, it throws. */
+function contextSpace(): number {
+  const spaceId = spaceContext.getStore()?.spaceId;
+  if (spaceId === undefined || spaceId === null) throw new Error('Setting sin el contexto de un espacio');
+  return spaceId;
+}
+
 /**
  * The settings table, in memory: each row under "<space>/<key>", as its primary key is the pair. And
- * the spaces, 1 and 2 to begin with, with the hash of their logo (`Space.logoHash`).
+ * the spaces, 1 and 2 to begin with, with the hash of their logo (`Space.logoHash`). Like
+ * TenantPrisma, a query of the settings needs a space in its context, and finds and writes rows only
+ * in that one; the spaces are a global table, read and written without one.
  */
-function database(): { prisma: PrismaService; rows: Map<string, string>; spaces: Map<number, SpaceRow>; reads: () => number; spaceReads: () => number } {
+function database(): {
+  prisma: TenantPrisma;
+  transactions: FakeTenantPrisma['tenantTransaction'];
+  rows: Map<string, string>;
+  spaces: Map<number, SpaceRow>;
+  reads: () => number;
+  spaceReads: () => number;
+} {
   const rows = new Map<string, string>();
   const spaces = new Map<number, SpaceRow>([1, 2].map((id) => [id, { id, logoHash: null, deletedAt: null }]));
   let reads = 0;
@@ -36,17 +87,20 @@ function database(): { prisma: PrismaService; rows: Map<string, string>; spaces:
   const setting = {
     findUnique: ({ where }: { where: Unique }) => {
       reads++;
+      // The space of the context goes into the where: a key of another space finds nothing.
+      if (where.spaceId_key.spaceId !== contextSpace()) return Promise.resolve(null);
       const value = rows.get(at(where.spaceId_key));
       return Promise.resolve(value === undefined ? null : { ...where.spaceId_key, value });
     },
     upsert: ({ where, create, update }: { where: Unique; create: { spaceId: number; key: string; value: string }; update: { value: string } }) => {
-      // The new row is created where it is looked for.
+      // The new row is created where it is looked for, in the space of the context.
       expect(at(create)).toBe(at(where.spaceId_key));
+      expect(create.spaceId).toBe(contextSpace());
       rows.set(at(where.spaceId_key), rows.has(at(where.spaceId_key)) ? update.value : create.value);
       return Promise.resolve({});
     },
     deleteMany: ({ where }: { where: { spaceId: number; key: string } }) => {
-      rows.delete(at(where));
+      if (where.spaceId === contextSpace()) rows.delete(at(where));
       return Promise.resolve({ count: 1 });
     },
   };
@@ -67,9 +121,9 @@ function database(): { prisma: PrismaService; rows: Map<string, string>; spaces:
       return Promise.resolve({ ...row });
     }),
   };
-  // Each write of the batch is applied as it is made: enough for these tests, which never make one fail.
-  const $transaction = (writes: Promise<unknown>[]) => Promise.all(writes);
-  return { prisma: { setting, space, $transaction } as unknown as PrismaService, rows, spaces, reads: () => reads, spaceReads: () => spaceReads };
+  // Each write of a transaction is applied as it is made: enough for these tests, which never make one fail.
+  const db = fakeTenantPrisma({ setting, space });
+  return { prisma: db.client, transactions: db.tenantTransaction, rows, spaces, reads: () => reads, spaceReads: () => spaceReads };
 }
 
 describe('imageType', () => {
@@ -90,17 +144,17 @@ describe('imageType', () => {
 
 describe('BrandingService', () => {
   it('has no logo until one is saved', async () => {
-    expect(await new BrandingService(database().prisma).logo()).toBeNull();
+    expect(await inRequests(database().prisma).logo(1)).toBeNull();
   });
 
   it('stores the logo with its type and a version that changes with the image', async () => {
     const { prisma, rows } = database();
-    const service = new BrandingService(prisma);
+    const service = inRequests(prisma);
 
     const first = await service.setLogo(PNG);
     expect(first).toMatchObject({ mime: 'image/png', data: PNG });
     expect(first.version).toMatch(/^[0-9a-f]{16}$/);
-    expect(await service.logo()).toEqual(first);
+    expect(await service.logo(1)).toEqual(first);
     // Stored in the settings table, so it travels with the database and its backups.
     expect(JSON.parse(rows.get('1/logo') ?? '{}')).toEqual({ mime: 'image/png', version: first.version, data: PNG.toString('base64') });
 
@@ -113,77 +167,102 @@ describe('BrandingService', () => {
 
   it('reads a stored logo back after a restart', async () => {
     const { prisma } = database();
-    const saved = await new BrandingService(prisma).setLogo(WEBP);
+    const saved = await inRequests(prisma).setLogo(WEBP);
 
-    expect(await new BrandingService(prisma).logo()).toEqual(saved);
+    expect(await inRequests(prisma).logo(1)).toEqual(saved);
   });
 
   it('reads the database once, not on every page load', async () => {
     const { prisma, reads } = database();
-    const service = new BrandingService(prisma);
-    await service.logo();
-    await service.logo();
+    const service = inRequests(prisma);
+    await service.logo(1);
+    await service.logo(1);
     await service.setLogo(PNG);
-    await service.logo();
+    await service.logo(1);
 
     expect(reads()).toBe(1);
   });
 
   it('refuses a file that is not an accepted image, whatever it is called, and keeps the logo it had', async () => {
     const { prisma } = database();
-    const service = new BrandingService(prisma);
+    const service = inRequests(prisma);
     const saved = await service.setLogo(PNG);
 
     await expect(service.setLogo(SVG)).rejects.toThrow(new BadRequestException('El logo debe ser una imagen PNG, JPG o WebP.'));
-    expect(await service.logo()).toEqual(saved);
+    expect(await service.logo(1)).toEqual(saved);
   });
 
   it('refuses an image over the size limit', async () => {
     const big = Buffer.concat([PNG, Buffer.alloc(LOGO_MAX_BYTES)]);
 
-    await expect(new BrandingService(database().prisma).setLogo(big)).rejects.toThrow('El logo no puede pesar más de 512 KB. Usa una imagen más pequeña.');
+    await expect(inRequests(database().prisma).setLogo(big)).rejects.toThrow('El logo no puede pesar más de 512 KB. Usa una imagen más pequeña.');
   });
 
   it('removes the logo', async () => {
     const { prisma, rows } = database();
-    const service = new BrandingService(prisma);
+    const service = inRequests(prisma);
     await service.setLogo(PNG);
 
     await service.removeLogo();
 
-    expect(await service.logo()).toBeNull();
+    expect(await service.logo(1)).toBeNull();
     expect(rows.has('1/logo')).toBe(false);
   });
 
   it('takes a stored value it cannot read as no logo', async () => {
     const { prisma, rows } = database();
     rows.set('1/logo', 'esto no es JSON');
-    expect(await new BrandingService(prisma).logo()).toBeNull();
+    expect(await inRequests(prisma).logo(1)).toBeNull();
 
     rows.set('1/logo', JSON.stringify({ mime: 'image/png' }));
-    expect(await new BrandingService(prisma).logo()).toBeNull();
+    expect(await inRequests(prisma).logo(1)).toBeNull();
   });
 
   // Each space has its logo, and the one kept in memory is the one of its space: a space never
   // shows the logo of another, nor the lack of one.
   it('keeps the logo of each space apart, also in memory', async () => {
     const { prisma, rows } = database();
-    const service = new BrandingService(prisma);
-    expect(await service.logo()).toBeNull();
+    const service = inRequests(prisma);
+    expect(await service.logo(1)).toBeNull();
     const own = await service.setLogo(PNG);
 
-    setCurrentSpaceId(2);
-    expect(await service.logo()).toBeNull();
+    requestSpace = 2;
+    expect(await service.logo(2)).toBeNull();
     const other = await service.setLogo(JPEG);
     expect(await service.logo(1)).toEqual(own);
 
-    setCurrentSpaceId(1);
-    expect(await service.logo()).toEqual(own);
+    requestSpace = 1;
+    expect(await service.logo(1)).toEqual(own);
     expect(await service.logo(2)).toEqual(other);
     await service.removeLogo();
-    expect(await service.logo()).toBeNull();
+    expect(await service.logo(1)).toBeNull();
     expect(await service.logo(2)).toEqual(other);
     expect([...rows.keys()]).toEqual(['2/logo']);
+  });
+
+  // The public routes have no space of their own (docs/multi-tenant.md 3.1): the read names the
+  // space of the logo, and finds it from a request of another space, or from no request at all.
+  it('reads the logo of a space in that space, whatever space the caller is in', async () => {
+    const { prisma } = database();
+    requestSpace = 2;
+    const other = await inRequests(prisma).setLogo(JPEG);
+
+    requestSpace = 1;
+    expect(await inRequests(prisma).logo(2)).toEqual(other);
+    expect(await inRequest(() => new BrandingService(prisma).logo(2))).toEqual(other);
+    expect(await new BrandingService(prisma).logo(2)).toEqual(other);
+  });
+
+  // The logo and the hash the public address finds the space by change together, or not at all.
+  it('writes each change of the logo in one transaction', async () => {
+    const { prisma, transactions } = database();
+    const service = inRequests(prisma);
+
+    await service.setLogo(PNG);
+    await service.removeLogo();
+
+    expect(transactions).toHaveBeenCalledTimes(2);
+    expect(transactions.mock.calls.map(([, options]) => options)).toEqual([undefined, undefined]);
   });
 });
 
@@ -192,9 +271,12 @@ describe('BrandingService', () => {
  * of the logo finds the space by it, as someone who has not logged in has no space.
  */
 describe('BrandingService, the hash of the logo', () => {
+  /** A BrandingService over `prisma` as the public routes call it: from a request with no space. */
+  const forVisitors = (prisma: TenantPrisma): BrandingService => calledWithin(new BrandingService(prisma), () => inRequest);
+
   it('keeps the version of the logo on its space, and clears it with the logo', async () => {
     const { prisma, spaces } = database();
-    const service = new BrandingService(prisma);
+    const service = inRequests(prisma);
 
     const logo = await service.setLogo(PNG);
     expect(spaces.get(1)?.logoHash).toBe(logo.version);
@@ -206,14 +288,14 @@ describe('BrandingService, the hash of the logo', () => {
 
   it('finds the logo of whichever space has the hash, and reads it from memory once known', async () => {
     const { prisma, spaceReads } = database();
-    const writer = new BrandingService(prisma);
+    const writer = inRequests(prisma);
     const own = await writer.setLogo(PNG);
-    setCurrentSpaceId(2);
+    requestSpace = 2;
     const other = await writer.setLogo(JPEG);
-    setCurrentSpaceId(1);
+    requestSpace = 1;
 
     // A service that has read nothing yet, as after a restart.
-    const service = new BrandingService(prisma);
+    const service = forVisitors(prisma);
     expect(await service.logoByHash(other.version)).toEqual(other);
     expect(await service.logoByHash(own.version)).toEqual(own);
     expect(spaceReads()).toBe(2);
@@ -221,35 +303,49 @@ describe('BrandingService, the hash of the logo', () => {
     expect(spaceReads()).toBe(2);
   });
 
-  // An address from before a change of the logo, or none: the logo of the space of the request, as
-  // the address served before there was more than one space.
+  // An address from before a change of the logo, or none: the logo of the default space, as the
+  // address served before there was more than one space.
   it.each([
     ['no hash', undefined],
     ['a hash no space has', 'ffffffffffffffff'],
     ['a text that is no hash', "'; DROP TABLE"],
     ['a list', ['a', 'b']],
-  ])('answers the logo of the space of the request for %s', async (_case, hash) => {
+  ])('answers the logo of the default space for %s', async (_case, hash) => {
     const { prisma, spaceReads } = database();
-    const service = new BrandingService(prisma);
-    const own = await service.setLogo(WEBP);
-    setCurrentSpaceId(2);
-    await service.setLogo(PNG);
-    setCurrentSpaceId(1);
+    const writer = inRequests(prisma);
+    const own = await writer.setLogo(WEBP);
+    requestSpace = 2;
+    await writer.setLogo(PNG);
+    requestSpace = 1;
+    const service = forVisitors(prisma);
     const reads = spaceReads();
 
     expect(await service.logoByHash(hash)).toEqual(own);
     if (typeof hash !== 'string' || !/^[0-9a-f]{16}$/.test(hash)) expect(spaceReads()).toBe(reads);
   });
 
+  it('answers the logo of the default space whichever space that is', async () => {
+    const { prisma } = database();
+    const writer = inRequests(prisma);
+    await writer.setLogo(WEBP);
+    requestSpace = 2;
+    const other = await writer.setLogo(PNG);
+    setDefaultSpaceId(2);
+
+    expect(await forVisitors(prisma).defaultLogo()).toEqual(other);
+    expect(await forVisitors(prisma).logoByHash(undefined)).toEqual(other);
+  });
+
   it('fills in the hash of each space as the API starts, from the logo it has, and writes only what changed', async () => {
     const { prisma, rows, spaces } = database();
-    const saved = await new BrandingService(prisma).setLogo(PNG);
+    const saved = await inRequests(prisma).setLogo(PNG);
     // As the migration leaves them: no hash. Space 2 with a logo it cannot read, space 3 deleted.
     for (const row of spaces.values()) row.logoHash = null;
     rows.set('2/logo', 'esto no es JSON');
     spaces.set(2, { id: 2, logoHash: 'aaaaaaaaaaaaaaaa', deletedAt: null });
     spaces.set(3, { id: 3, logoHash: null, deletedAt: new Date() });
     rows.set('3/logo', rows.get('1/logo') ?? '');
+    // As the API starts: outside any request, with no context.
     const service = new BrandingService(prisma);
     const update = (prisma.space.update as unknown as jest.Mock).mockClear();
 
@@ -269,7 +365,7 @@ describe('BrandingService, the hash of the logo', () => {
 
   // The logo is no reason for the API not to start.
   it('logs a database it cannot read as it starts, and starts anyway', async () => {
-    const failing = { space: { findMany: () => Promise.reject(new Error('sin conexión')) } } as unknown as PrismaService;
+    const failing = { space: { findMany: () => Promise.reject(new Error('sin conexión')) } } as unknown as TenantPrisma;
     const logged = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
 
     await expect(new BrandingService(failing).onApplicationBootstrap()).resolves.toBeUndefined();
@@ -280,9 +376,10 @@ describe('BrandingService, the hash of the logo', () => {
 });
 
 describe('BrandingController', () => {
+  /** The controller as requests reach it (`asRoutes`), and its service as a request of `requestSpace` calls it. */
   const setup = (): { controller: BrandingController; service: BrandingService; res: { set: jest.Mock } } => {
     const service = new BrandingService(database().prisma);
-    return { controller: new BrandingController(service), service, res: { set: jest.fn() } };
+    return { controller: asRoutes(new BrandingController(service)), service: calledWithin(service, () => asRequest), res: { set: jest.fn() } };
   };
 
   it('says there is no logo, and answers 404 for the image', async () => {
@@ -308,17 +405,35 @@ describe('BrandingController', () => {
     });
   });
 
-  it('serves the logo the version in the address names, which the space of the request may not have', async () => {
+  it('serves the logo the version in the address names, which the default space may not have', async () => {
     const { controller, service, res } = setup();
-    setCurrentSpaceId(2);
+    requestSpace = 2;
     const other = await service.setLogo(JPEG);
-    setCurrentSpaceId(1);
+    requestSpace = 1;
     const own = await service.setLogo(PNG);
 
     expect(await controller.logo(res as unknown as Response, other.version)).toBeInstanceOf(StreamableFile);
     expect(res.set).toHaveBeenLastCalledWith(expect.objectContaining({ 'Content-Type': 'image/jpeg', 'Content-Length': String(JPEG.length) }));
     await controller.logo(res as unknown as Response, own.version);
     expect(res.set).toHaveBeenLastCalledWith(expect.objectContaining({ 'Content-Type': 'image/png' }));
+  });
+
+  // The login page asks before there is a session: the logo it shows is the one of the default space.
+  it('tells the login page the logo of the default space', async () => {
+    const { controller, service } = setup();
+    await service.setLogo(PNG);
+    requestSpace = 2;
+    const other = await service.setLogo(JPEG);
+    setDefaultSpaceId(2);
+
+    expect(await controller.info()).toEqual({ logoVersion: other.version });
+  });
+
+  // As every route that needs a space, until the row is fixed and the API restarts.
+  it('fails while the installation has no default space', async () => {
+    setDefaultSpaceId(null);
+
+    await expect(setup().controller.info()).rejects.toThrow('La instalación no tiene espacio por defecto');
   });
 
   it('refuses a request without a file', async () => {

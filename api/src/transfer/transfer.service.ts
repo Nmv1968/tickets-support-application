@@ -1,8 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { AuthUser } from '../common/auth';
-import { PrismaService } from '../prisma.service';
 import { SettingsService } from '../settings/settings.service';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 import { spaceWhere } from '../tickets/ticket-filters';
 import type { TicketFilters } from '../tickets/ticket-filters';
 import { templateFile } from './import-template';
@@ -16,12 +16,13 @@ import { xlsxExport } from './xlsx-export';
  * What the controller of the transfers calls: the import of a sheet of cases and its template
  * (sheet-import.ts, import-template.ts), and the exports of the list to Excel and to PDF
  * (xlsx-export.ts, pdf-export.ts). Each job is in a file of its own; this service gives them the
- * database, and the exports the query of the filters with the reminder rules of the moment.
+ * database, the one of the space of the request (TenantPrisma), and the exports the query of the
+ * filters with the reminder rules of the moment.
  */
 @Injectable()
 export class TransferService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: TenantPrisma,
     private readonly settings: SettingsService,
   ) {}
 

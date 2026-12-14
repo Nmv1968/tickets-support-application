@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { Priority } from '@prisma/client';
 import { searchKey } from '../common/labels';
-import { PrismaService } from '../prisma.service';
+import { withSpace } from './space-context';
+import { TenantPrisma } from './tenant-prisma';
 
 /** Starting point only. The team edits the catalog from Configuración > Módulos. */
 export const INITIAL_MODULES = [
@@ -45,28 +46,35 @@ export interface ProvisionOptions {
  */
 @Injectable()
 export class SpaceProvisioner {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: TenantPrisma) {}
 
-  /** Gives the space `spaceId` the hours of each priority it has none for and, with `modules`, the initial modules when it has no module. */
+  /**
+   * Gives the space `spaceId` the hours of each priority it has none for and, with `modules`, the
+   * initial modules when it has no module. Writes in that space (`withSpace`), whatever the context of
+   * the caller: the start of the API has none. Not inside `tenantTransaction`.
+   */
   async provision(spaceId: number, options: ProvisionOptions = {}): Promise<void> {
-    // One statement: a priority that already has its hours keeps them.
-    await this.prisma.slaPolicy.createMany({
-      data: Object.values(Priority).map((priority) => ({ spaceId, priority, hours: INITIAL_SLA[priority] })),
-      skipDuplicates: true,
-    });
-
-    if (options.modules && (await this.prisma.systemModule.count({ where: { spaceId } })) === 0) {
-      // The unique index of the modules compares the keys of their names: each one goes with its own.
-      await this.prisma.systemModule.createMany({
-        data: INITIAL_MODULES.map((name) => ({ spaceId, name, nameKey: searchKey(name) })),
+    await withSpace(spaceId, async () => {
+      // One statement: a priority that already has its hours keeps them.
+      await this.prisma.slaPolicy.createMany({
+        data: Object.values(Priority).map((priority) => ({ spaceId, priority, hours: INITIAL_SLA[priority] })),
         skipDuplicates: true,
       });
-    }
+
+      if (options.modules && (await this.prisma.systemModule.count({ where: { spaceId } })) === 0) {
+        // The unique index of the modules compares the keys of their names: each one goes with its own.
+        await this.prisma.systemModule.createMany({
+          data: INITIAL_MODULES.map((name) => ({ spaceId, name, nameKey: searchKey(name) })),
+          skipDuplicates: true,
+        });
+      }
+    });
   }
 
   /**
    * On every start: gives each space that exists, suspended ones too, the hours of the SLA it lacks,
-   * whatever its id. Never its modules. With no space, it does nothing.
+   * whatever its id. Never its modules. With no space, it does nothing. Space is a global table: read
+   * without a space.
    */
   async provisionAll(): Promise<void> {
     const spaces = await this.prisma.space.findMany({ where: { deletedAt: null }, select: { id: true }, orderBy: { id: 'asc' } });

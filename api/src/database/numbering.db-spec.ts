@@ -1,9 +1,10 @@
 import { PrismaClient } from '@prisma/client';
 import type { AuthUser } from '../common/auth';
 import { ticketCode } from '../common/labels';
-import type { PrismaService } from '../prisma.service';
+import { inSpace } from '../common/testing';
 import type { SettingsService } from '../settings/settings.service';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
+import type { TenantPrisma } from '../spaces/tenant-prisma';
 import type { TicketDetailDto } from '../tickets/ticket-mappers';
 import { TicketsService } from '../tickets/tickets.service';
 import { importSheet } from '../transfer/sheet-import';
@@ -52,6 +53,8 @@ async function within<T>(ms: number, what: string, work: Promise<T>): Promise<T>
 describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9)', () => {
   let db: TestDatabase | undefined;
   let client: PrismaClient;
+  /** The client of the API over `client`: every query in the space of the context of the test. */
+  let prisma: TenantPrisma;
   let user: AuthUser;
   let tickets: TicketsService;
 
@@ -64,7 +67,7 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
 
   /** Imports `sheet` as a person does, in the current space. */
   const importing = (file: { buffer: Buffer; originalname: string }): Promise<ImportResult> =>
-    importSheet(client as unknown as PrismaService, file, { dryRun: false, dateOrder: 'mdy', createMissing: false }, user);
+    importSheet(prisma, file, { dryRun: false, dateOrder: 'mdy', createMissing: false }, user);
 
   /** The cases of the company `companyId`: id and number, by number. */
   const casesOf = (companyId: number): Promise<{ id: number; number: number }[]> =>
@@ -151,6 +154,7 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
     url.searchParams.set('connection_limit', '30');
     url.searchParams.set('pool_timeout', '60');
     client = new PrismaClient({ datasourceUrl: url.href });
+    prisma = createTenantPrisma(client, createScopedPrisma(client));
 
     const stored = await client.user.create({ data: { username: 'usuario-numeracion', name: 'Usuario Numeración' } });
     user = { id: stored.id, username: stored.username, name: stored.name, role: 'ADMIN' };
@@ -159,11 +163,10 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
       staleHours: () => Promise.resolve(0),
       reminderRules: () => Promise.resolve({ staleBefore: null, promiseSoonDays: 0 }),
     };
-    tickets = new TicketsService(client as unknown as PrismaService, settings as SettingsService);
+    tickets = new TicketsService(prisma, settings as SettingsService);
   }, SLOW_MS);
 
   afterAll(async () => {
-    setCurrentSpaceId(undefined);
     await client?.$disconnect();
     await db?.drop();
   }, SLOW_MS);
@@ -175,12 +178,11 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
     let registered: number;
 
     beforeAll(async () => {
-      setCurrentSpaceId(1);
       imported = await company(1, 'Empresa Importada Uno');
       registered = await company(1, 'Empresa Registrada Uno');
     });
 
-    it('keeps number = id for the cases registered from the web and the MCP server while an import stores its own', async () => {
+    it('keeps number = id for the cases registered from the web and the MCP server while an import stores its own', () => inSpace(1, async () => {
       const result = await registerDuringImport('Empresa Importada Uno', imported, 40, registered, 8);
 
       expect(result.imported.toCreate).toBe(40);
@@ -193,16 +195,16 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
       for (const answer of result.registered) expect(answer).toMatchObject({ number: answer.id, code: ticketCode(answer.id) });
       // The import had reserved its numbers when the registrations came: they got the ones after them.
       expect(Math.max(...importedCases.map((ticket) => ticket.number))).toBeLessThan(Math.min(...registeredCases.map((ticket) => ticket.number)));
-    });
+    }));
 
-    it('gives each of the cases registered at the same time a number of its own, its id', async () => {
+    it('gives each of the cases registered at the same time a number of its own, its id', () => inSpace(1, async () => {
       const answers = await Promise.all(Array.from({ length: 20 }, (_, index) => register(registered, `Caso simultáneo ${index + 1}`)));
 
       expect(new Set(answers.map((answer) => answer.number)).size).toBe(20);
       for (const answer of answers) expect(answer.number).toBe(answer.id);
-    });
+    }));
 
-    it('never gives again the number of the last case after it is deleted', async () => {
+    it('never gives again the number of the last case after it is deleted', () => inSpace(1, async () => {
       const last = await register(registered, 'Caso que se borra');
       await tickets.remove(last.id);
 
@@ -210,14 +212,14 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
 
       expect(next.number).toBe(last.number + 1);
       expect(next.number).toBe(next.id);
-    });
+    }));
 
-    it('finds a case by its code with the answer it has by its id', async () => {
+    it('finds a case by its code with the answer it has by its id', () => inSpace(1, async () => {
       const [first] = await casesOf(imported);
 
       expect(await tickets.getByCode(ticketCode(first.number))).toEqual(await tickets.get(first.id));
       await expect(tickets.getByCode('SOP-99999')).rejects.toThrow('El caso no existe');
-    });
+    }));
   });
 
   // From the second space on (phase 2) a space numbers its cases by a counter of its own, and the
@@ -231,12 +233,9 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
       await client.$executeRaw`SELECT setval(pg_get_serial_sequence('"Space"', 'id'), 2)`;
       imported = await company(2, 'Empresa Importada Dos');
       registered = await company(2, 'Empresa Registrada Dos');
-      setCurrentSpaceId(2);
     });
 
-    afterAll(() => setCurrentSpaceId(1));
-
-    it('gives the cases registered while an import stores its own numbers after its block, without waiting for it', async () => {
+    it('gives the cases registered while an import stores its own numbers after its block, without waiting for it', () => inSpace(2, async () => {
       // The import reserves its block before its transaction, in one of its own: inside it, the row
       // of the space would stay locked until the import ends, and the registrations would wait.
       const result = await registerDuringImport('Empresa Importada Dos', imported, 30, registered, 8);
@@ -251,29 +250,28 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
       // The ids come from the sequence of every space: the number is not the id.
       for (const ticket of [...importedCases, ...registeredCases]) expect(ticket.id).not.toBe(ticket.number);
       expect(await client.space.findUniqueOrThrow({ where: { id: 2 }, select: { lastTicketNumber: true } })).toEqual({ lastTicketNumber: 38 });
-    });
+    }));
 
-    it('gives the cases registered at the same time numbers that follow each other, never twice', async () => {
+    it('gives the cases registered at the same time numbers that follow each other, never twice', () => inSpace(2, async () => {
       const { lastTicketNumber } = await client.space.findUniqueOrThrow({ where: { id: 2 }, select: { lastTicketNumber: true } });
       const before = lastTicketNumber ?? 0;
 
       const answers = await Promise.all(Array.from({ length: 20 }, (_, index) => register(registered, `Caso simultáneo del espacio 2 ${index + 1}`)));
 
       expect(answers.map((answer) => answer.number).sort((a, b) => a - b)).toEqual(Array.from({ length: 20 }, (_, index) => before + 1 + index));
-    });
+    }));
 
-    it('never gives again the number of the last case after it is deleted', async () => {
+    it('never gives again the number of the last case after it is deleted', () => inSpace(2, async () => {
       const last = await register(registered, 'Caso del espacio 2 que se borra');
       await tickets.remove(last.id);
 
       const next = await register(registered, 'Caso del espacio 2 después del borrado');
 
       expect(next.number).toBe(last.number + 1);
-    });
+    }));
 
-    // In phase 1B the lists do not filter by space yet (phase 1C does): the company keeps this one
-    // in space 2, where the case number 12 is not the case with the id 12.
-    it('finds with q=SOP-00012 the case number 12, not the case whose id is 12', async () => {
+    // In space 2 the case number 12 is not the case with the id 12.
+    it('finds with q=SOP-00012 the case number 12, not the case whose id is 12', () => inSpace(2, async () => {
       const twelve = await client.ticket.findUniqueOrThrow({ where: { spaceId_number: { spaceId: 2, number: 12 } }, select: { id: true } });
       expect(twelve.id).not.toBe(12);
 
@@ -281,25 +279,37 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
         const { items } = await tickets.list({ q, companyId: imported });
         expect(items.map((item) => [item.id, item.number, item.code])).toEqual([[twelve.id, 12, 'SOP-00012']]);
       }
-    });
+    }));
 
-    it('finds a case by its code in the current space only', async () => {
+    it('finds a case by its code in the current space only', () => inSpace(2, async () => {
       const inTwo = await tickets.getByCode('SOP-00012');
       expect(inTwo).toMatchObject({ number: 12, companyId: imported });
       expect(inTwo).toEqual(await tickets.get(inTwo.id));
 
-      setCurrentSpaceId(1);
-      try {
-        // In space 1 the code names the case whose id is 12.
-        expect(await tickets.getByCode('SOP-00012')).toMatchObject({ id: 12, number: 12 });
-      } finally {
-        setCurrentSpaceId(2);
-      }
-    });
+      // In space 1 the code names the case whose id is 12.
+      expect(await inSpace(1, () => tickets.getByCode('SOP-00012'))).toMatchObject({ id: 12, number: 12 });
+    }));
+
+    // Every query goes to the space of the request (docs/multi-tenant.md 3.2): from space 2, a case of
+    // space 1 is answered as one that is not there, is in no list, and nothing is written on it.
+    it('does not find, list nor edit a case of space 1 from space 2', () => inSpace(2, async () => {
+      const ofOne = await client.ticket.findFirstOrThrow({ where: { spaceId: 1 }, select: { id: true, status: true, updatedAt: true } });
+
+      await expect(tickets.get(ofOne.id)).rejects.toThrow('El caso no existe');
+      await expect(tickets.update(ofOne.id, { status: 'RESOLVED' }, user)).rejects.toThrow('El caso no existe');
+      await expect(tickets.addNote(ofOne.id, 'Observación desde otro espacio', user)).rejects.toThrow('El caso no existe');
+      await expect(tickets.remove(ofOne.id)).rejects.toThrow('El caso no existe');
+      const { items, total } = await tickets.list({ archived: 'all', pageSize: 200 });
+      expect(total).toBe(await client.ticket.count({ where: { spaceId: 2 } }));
+      expect(items.map((item) => item.id)).not.toContain(ofOne.id);
+
+      expect(await client.ticket.findUniqueOrThrow({ where: { id: ofOne.id }, select: { id: true, status: true, updatedAt: true } })).toEqual(ofOne);
+      expect(await client.ticketNote.count({ where: { ticketId: ofOne.id } })).toBe(0);
+    }));
 
     // What hangs from a case of space 2 goes in its space, never in space 1, the default of the
     // column: a line of its history or an observation of space 1 could not point at it (P2003).
-    it('edits a case of space 2 and adds an observation to it, both in its space', async () => {
+    it('edits a case of space 2 and adds an observation to it, both in its space', () => inSpace(2, async () => {
       const ticket = await register(registered, 'Caso del espacio 2 que se edita');
 
       await tickets.update(ticket.id, { status: 'RESOLVED' }, user);
@@ -312,11 +322,11 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
         ...(await client.ticketNote.findMany({ where: { ticketId: ticket.id }, select: { spaceId: true } })),
       ];
       expect(written.map((row) => row.spaceId)).toEqual(written.map(() => 2));
-    });
+    }));
 
     // Each space has its own hours for each priority. Space 1's go in last: read together with the
     // ones of space 2, they would be the ones a priority keeps.
-    it('gives the cases of an import the deadline of the SLA of their space', async () => {
+    it('gives the cases of an import the deadline of the SLA of their space', () => inSpace(2, async () => {
       await client.slaPolicy.create({ data: { spaceId: 2, priority: 'HIGH', hours: 2 } });
       await client.slaPolicy.create({ data: { spaceId: 1, priority: 'HIGH', hours: 50 } });
       const file = {
@@ -330,6 +340,6 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
       const { dueAt } = await client.ticket.findFirstOrThrow({ where: { companyId: registered, description: 'Caso importado con prioridad' }, select: { dueAt: true } });
       expect(dueAt?.getTime()).toBeGreaterThanOrEqual(before + 2 * 3_600_000);
       expect(dueAt?.getTime()).toBeLessThanOrEqual(Date.now() + 2 * 3_600_000);
-    });
+    }));
   });
 });

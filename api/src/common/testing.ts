@@ -1,10 +1,15 @@
-import type { INestApplication } from '@nestjs/common';
+import type { CanActivate, ExecutionContext, INestApplication } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import type { TestingModule } from '@nestjs/testing';
+import type { TestingModule, TestingModuleBuilder } from '@nestjs/testing';
 import { Prisma } from '@prisma/client';
 import type request from 'supertest';
 import type { App } from 'supertest/types';
 import { configureApp } from '../app.setup';
+import { PrismaService } from '../prisma.service';
+import { fillRequestStore, spaceContext } from '../spaces/space-context';
+import type { RequestWithStore, SpaceStore } from '../spaces/space-context';
+import { ScopedPrisma, TenantPrisma, runTenantTransaction } from '../spaces/tenant-prisma';
+import type { ScopedTx, TenantTransactionOptions } from '../spaces/tenant-prisma';
 import type { AuthUser } from './auth';
 import { searchKey } from './labels';
 import type { NameKeyColumn } from './named-catalog';
@@ -34,6 +39,106 @@ export async function startedApp(moduleRef: TestingModule, env: NodeJS.ProcessEn
   configureApp(app, env);
   await app.init();
   return app;
+}
+
+// The context of the spaces (docs/multi-tenant.md 3.1) and the clients of the database.
+
+/** A store of the context as a test wants it: the space `spaceId` (TEST_SPACE unless given), nothing else unless `more` says. */
+export function testStore(spaceId: number | null = TEST_SPACE, more: Partial<SpaceStore> = {}): SpaceStore {
+  return { spaceId, userId: null, superadmin: false, permissions: [], ip: null, allSpaces: false, console: false, ...more };
+}
+
+/**
+ * Runs `work` in the space `spaceId`, as a request of that space runs once `JwtGuard` filled its
+ * context: `currentSpaceId()` answers it, and TenantPrisma goes to it. Awaited inside, so a query
+ * returned as it is still runs in the space. The test of a service wraps its body:
+ * `it('…', () => inSpace(TEST_SPACE, async () => { … }))`.
+ */
+export function inSpace<T>(spaceId: number, work: () => T | Promise<T>, more: Partial<SpaceStore> = {}): Promise<T> {
+  return spaceContext.run(testStore(spaceId, more), async () => await work());
+}
+
+/** Runs `work` as a request right after `spaceContextMiddleware`: a context with no space and no user yet. For the tests of a guard. */
+export function inRequest<T>(work: () => T | Promise<T>, ip: string | null = null): Promise<T> {
+  return spaceContext.run(testStore(null, { ip }), async () => await work());
+}
+
+/**
+ * `target` (a service or a controller) as requests reach it once `JwtGuard` let them in: each of its
+ * methods runs in `inSpace`, in the space `spaceId` gives at the time of the call. So a test calls
+ * `service.list()` and not `inSpace(TEST_SPACE, () => service.list())`.
+ */
+export function inRequests<T extends object>(target: T, spaceId: number | (() => number) = TEST_SPACE): T {
+  return new Proxy(target, {
+    get(object, property, receiver) {
+      const value: unknown = Reflect.get(object, property, receiver);
+      if (typeof value !== 'function') return value;
+      const method = value as (...args: unknown[]) => unknown;
+      return (...args: unknown[]) => inSpace(typeof spaceId === 'number' ? spaceId : spaceId(), () => method.apply(object, args));
+    },
+  });
+}
+
+/**
+ * A stand-in of `JwtGuard` for an application of a test (`{ provide: APP_GUARD, useValue: spaceGuard() }`):
+ * every request is `user`'s, in the space `spaceId`, with its store kept on the request as
+ * `JwtGuard` keeps it (what `SpaceContextInterceptor` of the routes of files reads). Needs
+ * `configureApp` (`startedApp`), whose middleware makes the context.
+ */
+export function spaceGuard(spaceId: number = TEST_SPACE, user: AuthUser = ADMIN_USER): CanActivate {
+  return {
+    canActivate: (context: ExecutionContext): boolean => {
+      const req = context.switchToHttp().getRequest<RequestWithStore & { user?: AuthUser }>();
+      req.user = user;
+      fillRequestStore(req, { spaceId, userId: user.id, superadmin: false, permissions: [] });
+      return true;
+    },
+  };
+}
+
+/** What `fakeTenantPrisma` adds to the fake tables of a test. */
+export interface FakeTenantPrisma {
+  /**
+   * `tenantTransaction` as the real one checks it (a context, no nesting), with the fake itself as
+   * `tx`: what the service does inside lands on the same fake tables, as the calls of the real one go
+   * to its transaction. A mock: its calls say the options each transaction was opened with.
+   */
+  tenantTransaction: jest.Mock<Promise<unknown>, [fn: (tx: ScopedTx) => Promise<unknown>, options?: TenantTransactionOptions]>;
+  /** The fake as the type the service asks for: `new SomeService(db.client)`. */
+  readonly client: TenantPrisma;
+  /** The fake as the `tx` of a transaction, for a function that asks for one: `storeCases(db.tx, …)`. */
+  readonly tx: ScopedTx;
+}
+
+/**
+ * A fake TenantPrisma over the fake tables of a test (`{ company: { findMany: jest.fn() }, :
+ * jest.fn() }`): the same object, with `tenantTransaction`, `client` and `tx` added. It does not filter
+ * by space nor set anything in a database: what a test checks of the space is what the service
+ * passes (`currentSpaceId()` in a compound key, in raw SQL), inside `inSpace`.
+ */
+export function fakeTenantPrisma<Tables extends object>(tables: Tables): Tables & FakeTenantPrisma {
+  const fake = tables as Tables & FakeTenantPrisma;
+  const tenantTransaction: FakeTenantPrisma['tenantTransaction'] = jest.fn((fn, options) =>
+    runTenantTransaction((_store, work) => work(fake as unknown as ScopedTx), fn, options),
+  );
+  Object.defineProperties(fake, {
+    tenantTransaction: { value: tenantTransaction, enumerable: true, configurable: true, writable: true },
+    client: { get: () => fake as unknown as TenantPrisma, configurable: true },
+    tx: { get: () => fake as unknown as ScopedTx, configurable: true },
+  });
+  return fake;
+}
+
+/**
+ * A module of a test over the fake tables `tables` in place of the database, for one that imports
+ * PrismaModule (AppModule): the root client, ScopedPrisma and TenantPrisma are the same fake
+ * (`fakeTenantPrisma`), so nothing connects and every client of the API reads the same tables.
+ * `withFakeDatabase(Test.createTestingModule({ imports: [AppModule] }), db).compile()`. Tables that
+ * already went through `fakeTenantPrisma` keep their `tenantTransaction`, and its calls.
+ */
+export function withFakeDatabase(builder: TestingModuleBuilder, tables: object): TestingModuleBuilder {
+  const fake = 'tenantTransaction' in tables ? tables : fakeTenantPrisma(tables);
+  return builder.overrideProvider(PrismaService).useValue(fake).overrideProvider(ScopedPrisma).useValue(fake).overrideProvider(TenantPrisma).useValue(fake);
 }
 
 // The catalogs of names.
@@ -101,8 +206,9 @@ export function catalogTable<Row extends CatalogRow>(modelName: string, key: Nam
       return Promise.resolve(found ? { ...found } : null);
     }),
     create: jest.fn(({ data }: { data: Record<string, unknown> }) => {
-      // A column without a default cannot be left out: the database refuses the row. `spaceId` has
-      // one until phase 1C, but nothing may count on it.
+      // A column without a default cannot be left out: the database refuses the row. The default of
+      // `spaceId` is the space of the context (app.space_id), which this table does not know: the
+      // service gives it, or TenantPrisma does.
       if (typeof data[key] !== 'string') return Promise.reject(new Error(`The new entry has no ${key}`));
       if (!inSpace(data)) return Promise.reject(new Error(`The new entry is not in space ${TEST_SPACE}`));
       const refused = refusal(data, null);

@@ -12,6 +12,12 @@ const SCOPES: { pattern: RegExp; scope: ChangeEvent['scope'] }[] = [
   { pattern: /^\/api\/(settings|branding)(\/|$)/, scope: 'settings' },
 ];
 
+/**
+ * Methods that write nothing. Express answers HEAD with the handler of the GET route, so HEAD
+ * reads too, also on the public routes, where the request has no space to announce.
+ */
+const READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS']);
+
 /** One entry of a catalog whose name, or colour, every case that points at it shows. */
 const ENTRY_SHOWN_ON_CASES = /^\/api\/(companies|support-types|assignees|modules)\/\d+\/?$/;
 
@@ -26,11 +32,11 @@ export class ChangeEventsInterceptor implements NestInterceptor {
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
     const req = context.switchToHttp().getRequest<Request & { user?: AuthUser }>();
-    const scope = req.method === 'GET' ? undefined : SCOPES.find((entry) => entry.pattern.test(req.path))?.scope;
+    const scope = READ_METHODS.has(req.method) ? undefined : SCOPES.find((entry) => entry.pattern.test(req.path))?.scope;
     // An import preview writes nothing.
     if (!scope || req.query.dryRun === '1') return next.handle();
-    // Taken now, as the request comes in, and never inside `tap`: the way back of the request may run
-    // without the context of the request, from phase 1C on, where the space comes from (spike S5).
+    // Taken now, from the context of the request (docs/multi-tenant.md 3.1), and never inside `tap`:
+    // the way back of the request may run without that context (spike S5).
     const spaceId = currentSpaceId();
 
     return next.handle().pipe(

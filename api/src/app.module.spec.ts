@@ -1,19 +1,28 @@
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { Controller, Get } from '@nestjs/common';
 import { CONTROLLER_WATERMARK, GLOBAL_MODULE_METADATA } from '@nestjs/common/constants';
 import { APP_GUARD } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { Test } from '@nestjs/testing';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import request from 'supertest';
 import { AppModule } from './app.module';
+import { configureApp } from './app.setup';
 import { AssigneesService } from './assignees/assignees.service';
 import { CatalogsModule } from './catalogs.module';
 import { JwtGuard, RolesGuard } from './common/auth';
 import { NamedCatalogService } from './common/named-catalog';
+import { startedApp } from './common/testing';
+import { bodyErrorsInSpanish } from './common/validation';
 import { CompaniesController } from './companies/companies.controller';
 import { CompaniesService } from './companies/companies.service';
 import { EventsController } from './events/events.controller';
 import { PreferencesController } from './preferences/preferences.controller';
 import { PrismaModule } from './prisma.module';
 import { PrismaService } from './prisma.service';
+import { SpaceContext, spaceContext, spaceContextMiddleware } from './spaces/space-context';
+import { ScopedPrisma, TenantPrisma } from './spaces/tenant-prisma';
 import { SupportTypesController } from './support-types/support-types.controller';
 import { SupportTypesService } from './support-types/support-types.service';
 import { apiControllers, apiModules, declared } from './testing';
@@ -105,11 +114,29 @@ describe('AppModule', () => {
     expect(Reflect.getMetadata(GLOBAL_MODULE_METADATA, PrismaModule)).toBe(true);
   });
 
+  // The two clients of the spaces (docs/multi-tenant.md 3.2) share the pool of PrismaService, and the
+  // context is one for the whole API: a second one would hold stores nobody fills.
+  it('provides the clients of the spaces and their context once, next to PrismaService', () => {
+    const provides = (module: unknown, token: unknown): boolean =>
+      declared(module, 'providers').some((provider) => provider === token || (provider as { provide?: unknown }).provide === token);
+
+    for (const token of [TenantPrisma, ScopedPrisma, SpaceContext]) {
+      expect({ token, modules: apiModules().filter((module) => provides(module, token)) }).toEqual({ token, modules: [PrismaModule] });
+    }
+    expect(declared(PrismaModule, 'exports')).toEqual(expect.arrayContaining([PrismaService, TenantPrisma, SpaceContext]));
+    // Only the factory of TenantPrisma uses ScopedPrisma: a service given it would open transactions
+    // without set_config, and the calls of TenantPrisma inside would go to another connection.
+    expect(declared(PrismaModule, 'exports')).not.toContain(ScopedPrisma);
+  });
+
   // The rules of each part of the API live in its services, which the tests reach without HTTP. A
   // controller given the client of the database is where they start to spread again. The one of
   // the live events only checks, at each heartbeat, that the session of its stream still stands.
-  it('leaves the database to the services: no controller is given PrismaService, but the one of the live events', () => {
-    const given = registered.filter((controller) => ((Reflect.getMetadata('design:paramtypes', controller as object) as unknown[] | undefined) ?? []).includes(PrismaService));
+  it('leaves the database to the services: no controller is given a client, but the one of the live events', () => {
+    const clients: unknown[] = [PrismaService, TenantPrisma, ScopedPrisma];
+    const given = registered.filter((controller) =>
+      ((Reflect.getMetadata('design:paramtypes', controller as object) as unknown[] | undefined) ?? []).some((param) => clients.includes(param)),
+    );
 
     expect(given).toEqual([EventsController]);
   });
@@ -120,5 +147,50 @@ describe('AppModule', () => {
 
     expect(declared(CatalogsModule, 'providers')).toEqual(expect.arrayContaining(services));
     for (const service of services) expect(service.prototype).toBeInstanceOf(NamedCatalogService);
+  });
+});
+
+// The context of each request (docs/multi-tenant.md 3.1): a middleware of configureApp opens it, and
+// JwtGuard fills it (common/auth.spec.ts).
+describe('configureApp and the context of the spaces', () => {
+  it('opens the context of each request after the parsers of the body and their errors, before the pipes', () => {
+    const calls: unknown[][] = [];
+    const record =
+      (name: string) =>
+      (...args: unknown[]) =>
+        void calls.push([name, ...args]);
+    const app = { set: record('set'), setGlobalPrefix: record('setGlobalPrefix'), useBodyParser: record('useBodyParser'), use: record('use'), useGlobalPipes: record('useGlobalPipes') };
+
+    configureApp(app as unknown as NestExpressApplication, {});
+
+    const order = calls.map(([name, first]) => (name === 'use' ? first : name === 'useBodyParser' ? first : name));
+    expect(order.slice(order.indexOf('json'))).toEqual(['json', 'urlencoded', bodyErrorsInSpanish, spaceContextMiddleware, 'useGlobalPipes']);
+  });
+
+  describe('through HTTP', () => {
+    @Controller('contexto')
+    class ContextController {
+      /** The store this request runs in, after a wait that lets the others run in between. */
+      @Get()
+      async seen(): Promise<{ store: boolean; spaceId: number | null | undefined; ip: string | null | undefined }> {
+        const before = spaceContext.getStore();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const after = spaceContext.getStore();
+        return { store: before !== undefined && before === after, spaceId: after?.spaceId, ip: after?.ip };
+      }
+    }
+
+    it('runs each request in a context of its own, without a space until JwtGuard gives one', async () => {
+      const moduleRef = await Test.createTestingModule({ controllers: [ContextController] }).compile();
+      const app = await startedApp(moduleRef);
+      try {
+        const answers = await Promise.all([1, 2, 3].map(() => request(app.getHttpServer()).get('/api/contexto')));
+
+        for (const answer of answers) expect(answer.body).toEqual({ store: true, spaceId: null, ip: expect.any(String) as string });
+        expect(spaceContext.getStore()).toBeUndefined();
+      } finally {
+        await app.close();
+      }
+    });
   });
 });

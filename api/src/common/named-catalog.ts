@@ -1,7 +1,6 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
-import type { PrismaService } from '../prisma.service';
 import { currentSpaceId } from '../spaces/current-space';
+import type { ScopedClient, ScopedTx, TenantPrisma } from '../spaces/tenant-prisma';
 import { searchKey } from './labels';
 import { violatesUnique } from './prisma-exception.filter';
 
@@ -115,25 +114,35 @@ export interface NamedTable<Row extends CountedEntry> {
   findUnique(args: { where: EntryOfSpace; include: typeof WITH_CASES }): Promise<Row | null>;
   findFirst(args: { where: NameOfSpace; select: { active: true } }): Promise<{ active: boolean } | null>;
   create(args: { data: { name: string; spaceId: number }; include: typeof WITH_CASES }): Promise<Row>;
-  update(args: { where: EntryOfSpace; data: { name?: string; active?: boolean }; include: typeof WITH_CASES }): Prisma.PrismaPromise<Row>;
+  update(args: { where: EntryOfSpace; data: { name?: string; active?: boolean }; include: typeof WITH_CASES }): Promise<Row>;
   delete(args: { where: EntryOfSpace }): Promise<unknown>;
 }
 
 /**
  * A table of the Prisma client as `NamedCatalogService` calls it: `company`, `assignee` or
- * `supportType`. Prisma's methods are generic over their arguments, and TypeScript does not
- * compare them with plain signatures, so this is the one place where the two meet unchecked. What
- * a catalog writes is checked where it is built, against the input types of its table: see
- * `newEntry` and `edit` of each catalog.
+ * `supportType`, of TenantPrisma or of the `tx` of a `tenantTransaction`. Prisma's methods are
+ * generic over their arguments, and TypeScript does not compare them with plain signatures, so this
+ * is the one place where the two meet unchecked. What a catalog writes is checked where it is built,
+ * against the input types of its table: see `newEntry` and `edit` of each catalog.
  */
-export function namedTable<Row extends CountedEntry>(table: Prisma.TransactionClient['company' | 'assignee' | 'supportType']): NamedTable<Row> {
+export function namedTable<Row extends CountedEntry>(table: ScopedClient['company' | 'assignee' | 'supportType']): NamedTable<Row> {
   return table as unknown as NamedTable<Row>;
 }
 
+/**
+ * How long the transaction of a rename with `renameWrites` may run before it is rolled back (P2028,
+ * a 503). The rewrite of the cases of a company is one statement over all of them, which the role of
+ * the API lets run 30 s (`statement_timeout`, `APP_ROLE_TIMEOUTS` of db-roles.ts), as long as it had
+ * while it went in a batch, without a limit of its own. On PostgreSQL 17 on a development machine, a
+ * company with 100 000 cases took some 3.4 s: the 5 s of a `tenantTransaction` that gives none would
+ * leave little margin on a slower server.
+ */
+export const RENAME_TRANSACTION_TIMEOUT = 30_000;
+
 /** What makes each catalog of names what it is. */
 export interface NamedCatalogRules<Row extends CountedEntry, Dto, Input extends NamedInput> {
-  /** Its table, in the client or in a transaction. */
-  table: (db: Prisma.TransactionClient) => NamedTable<Row>;
+  /** Its table, in TenantPrisma or in the `tx` of a transaction. */
+  table: (db: ScopedClient) => NamedTable<Row>;
   /** Its column with the key of the name. `newEntry` and `edit` write it next to every name. */
   key: NameKeyColumn;
   /**
@@ -150,8 +159,11 @@ export interface NamedCatalogRules<Row extends CountedEntry, Dto, Input extends 
   toDto: (row: Row) => Dto;
   /** A name that no entry can have, new or renamed. */
   reserved?: ReservedName;
-  /** Writes that a rename owes to the cases of the entry `entry`, run in one transaction with it. */
-  renameWrites?: (db: PrismaService, entry: EntryOfSpace, name: string) => Promise<Prisma.PrismaPromise<unknown>[]>;
+  /**
+   * Writes that a rename owes to the cases of the entry `entry`, done with `tx`: the transaction of
+   * the rename, right after the entry took its new name.
+   */
+  renameWrites?: (tx: ScopedTx, entry: EntryOfSpace, name: string) => Promise<void>;
   messages: {
     /** The 404 of a delete of an entry that is not there. */
     missing: string;
@@ -175,7 +187,7 @@ export interface NamedCatalogRules<Row extends CountedEntry, Dto, Input extends 
  */
 export class NamedCatalogService<Row extends CountedEntry, Dto, Input extends NamedInput> {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: TenantPrisma,
     private readonly rules: NamedCatalogRules<Row, Dto, Input>,
   ) {}
 
@@ -201,13 +213,20 @@ export class NamedCatalogService<Row extends CountedEntry, Dto, Input extends Na
     // `@IsOptional()` lets a null through, and none of these columns can be empty: null means "not sent".
     const data = { name: name ?? undefined, ...this.rules.edit(name, input), active: input.active ?? undefined };
     const { renameWrites } = this.rules;
-    const table = this.rules.table(this.prisma);
-    const row = await this.unlessTaken(entry.spaceId, name, async () => {
-      if (!renameWrites) return table.update({ where: entry, data, include: WITH_CASES });
-      const caseWrites = name === null ? [] : await renameWrites(this.prisma, entry, name);
-      // One transaction: the entry never has its new name while its cases still carry the old one.
-      const [updated] = await this.prisma.$transaction([table.update({ where: entry, data, include: WITH_CASES }), ...caseWrites]);
-      return updated;
+    const write = { where: entry, data, include: WITH_CASES };
+    const row = await this.unlessTaken(entry.spaceId, name, () => {
+      if (!renameWrites || name === null) return this.rules.table(this.prisma).update(write);
+      // One transaction: the entry never has its new name while its cases still carry the old one. A
+      // name the index refuses rolls it back before the cases are touched, and the 409 is worked out
+      // after it, outside: the refusal ended the transaction.
+      return this.prisma.tenantTransaction(
+        async (tx) => {
+          const updated = await this.rules.table(tx).update(write);
+          await renameWrites(tx, entry, name);
+          return updated;
+        },
+        { timeout: RENAME_TRANSACTION_TIMEOUT },
+      );
     });
     return this.rules.toDto(row);
   }

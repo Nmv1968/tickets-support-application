@@ -5,7 +5,7 @@ import { searchKey } from '../common/labels';
 import { NamedCatalogService, entryDto, namedTable } from '../common/named-catalog';
 import type { CountedEntry, NamedCatalogRules, NamedEntryDto } from '../common/named-catalog';
 import { tooLong } from '../common/validation';
-import { PrismaService } from '../prisma.service';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 
 export const ASSIGNEE_NAME_MAX = 80;
 
@@ -58,7 +58,7 @@ export const ASSIGNEES = {
 
 @Injectable()
 export class AssigneesService extends NamedCatalogService<CountedEntry, AssigneeDto, AssigneeInput> {
-  constructor(prisma: PrismaService) {
+  constructor(prisma: TenantPrisma) {
     super(prisma, ASSIGNEES);
   }
 }

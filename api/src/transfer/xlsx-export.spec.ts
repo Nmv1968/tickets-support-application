@@ -2,13 +2,10 @@ import { BadRequestException } from '@nestjs/common';
 import ExcelJS from 'exceljs';
 import { TEST_SPACE } from '../common/testing';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
-import { setCurrentSpaceId } from '../spaces/current-space';
 import { active, exportRow, serviceOn } from './testing';
 
 afterEach(() => jest.restoreAllMocks());
-// The exports ask for the cases of the space of the request.
-beforeEach(() => setCurrentSpaceId(TEST_SPACE));
-afterEach(() => setCurrentSpaceId(undefined));
+// The exports ask for the cases of the space of the request: serviceOn calls them in TEST_SPACE.
 
 describe('xlsx', () => {
   /** The rows of the sheet of an exported file, read by the title of their column. */

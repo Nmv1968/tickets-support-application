@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
-import { PrismaService } from '../prisma.service';
 import { currentSpaceId } from '../spaces/current-space';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 
 const STALE_HOURS_KEY = 'reminders.staleHours';
 const PROMISE_SOON_DAYS_KEY = 'reminders.promiseSoonDays';
@@ -28,7 +28,7 @@ export class SettingsService {
    */
   private readonly cache = new Map<number, Map<string, number>>();
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: TenantPrisma) {}
 
   /** Hours an open case can go without any activity before it counts as forgotten. 0 turns it off. */
   staleHours(): Promise<number> {

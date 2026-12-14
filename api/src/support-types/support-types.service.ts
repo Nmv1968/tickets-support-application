@@ -5,7 +5,7 @@ import { NO_SUPPORT_TYPE, searchKey } from '../common/labels';
 import { NamedCatalogService, entryDto, labelOfNone, namedTable } from '../common/named-catalog';
 import type { CountedEntry, NamedCatalogRules, NamedEntryDto } from '../common/named-catalog';
 import { tooLong } from '../common/validation';
-import { PrismaService } from '../prisma.service';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 
 export const SUPPORT_TYPE_NAME_MAX = 60;
 
@@ -70,7 +70,7 @@ export const SUPPORT_TYPES = {
 
 @Injectable()
 export class SupportTypesService extends NamedCatalogService<CountedEntry & { color: string }, SupportTypeDto, SupportTypeInput> {
-  constructor(prisma: PrismaService) {
+  constructor(prisma: TenantPrisma) {
     super(prisma, SUPPORT_TYPES);
   }
 }

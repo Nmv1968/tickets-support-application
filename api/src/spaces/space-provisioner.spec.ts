@@ -1,19 +1,29 @@
 import { searchKey } from '../common/labels';
-import type { PrismaService } from '../prisma.service';
+import { spaceContext } from './space-context';
 import { INITIAL_MODULES, INITIAL_SLA, SpaceProvisioner } from './space-provisioner';
+import type { TenantPrisma } from './tenant-prisma';
 
 describe('SpaceProvisioner', () => {
-  /** The tables the provisioner writes, recorded. `modules` is how many modules each space has. */
+  /**
+   * The tables the provisioner writes, recorded. `modules` is how many modules each space has.
+   * `contexts` says, for each call to a table of a space, the space of the context it ran in, as
+   * TenantPrisma would take it (null: none).
+   */
   const setup = (spaces: number[] = [], modules: Record<number, number> = {}) => {
+    const contexts: (number | null)[] = [];
+    const inContext = <T>(result: T): Promise<T> => {
+      contexts.push(spaceContext.getStore()?.spaceId ?? null);
+      return Promise.resolve(result);
+    };
     const db = {
       space: { findMany: jest.fn().mockResolvedValue(spaces.map((id) => ({ id }))) },
-      slaPolicy: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      slaPolicy: { createMany: jest.fn<Promise<{ count: number }>, [unknown]>(() => inContext({ count: 0 })) },
       systemModule: {
-        count: jest.fn(({ where }: { where: { spaceId: number } }) => Promise.resolve(modules[where.spaceId] ?? 0)),
-        createMany: jest.fn().mockResolvedValue({ count: 0 }),
+        count: jest.fn(({ where }: { where: { spaceId: number } }) => inContext(modules[where.spaceId] ?? 0)),
+        createMany: jest.fn<Promise<{ count: number }>, [unknown]>(() => inContext({ count: 0 })),
       },
     };
-    return { db, provisioner: new SpaceProvisioner(db as unknown as PrismaService) };
+    return { db, contexts, provisioner: new SpaceProvisioner(db as unknown as TenantPrisma) };
   };
 
   // In one statement that skips the priorities the space already has: hours a team changed stay.
@@ -39,9 +49,12 @@ describe('SpaceProvisioner', () => {
   // The unique index of the modules compares the keys of their names: one left out would make the
   // first start fail.
   it('gives a space without modules the initial ones when asked, each with the key of its name', async () => {
-    const { db, provisioner } = setup();
+    const { db, contexts, provisioner } = setup();
 
     await provisioner.provision(4, { modules: true });
+
+    // Each statement in the space it writes, with no context of the caller (the start of the API has none).
+    expect(contexts).toEqual([4, 4, 4]);
 
     const [[{ data, skipDuplicates }]] = db.systemModule.createMany.mock.calls as [[{ data: { spaceId: number; name: string; nameKey: string; parentId?: number }[]; skipDuplicates: boolean }]];
     expect(data).toHaveLength(19);
@@ -63,9 +76,11 @@ describe('SpaceProvisioner', () => {
 
   // On every start, whatever the ids of the spaces: the first one need not be 1.
   it('completes the SLA of every space that is not deleted, and never adds modules to them', async () => {
-    const { db, provisioner } = setup([2, 5]);
+    const { db, contexts, provisioner } = setup([2, 5]);
 
     await provisioner.provisionAll();
+
+    expect(contexts).toEqual([2, 5]);
 
     expect(db.space.findMany).toHaveBeenCalledWith({ where: { deletedAt: null }, select: { id: true }, orderBy: { id: 'asc' } });
     expect(db.slaPolicy.createMany.mock.calls.map(([{ data }]: [{ data: { spaceId: number }[] }]) => [...new Set(data.map((row) => row.spaceId))])).toEqual([[2], [5]]);

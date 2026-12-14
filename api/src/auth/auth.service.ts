@@ -7,7 +7,7 @@ import { TooManyAttemptsException } from '../common/retry-after';
 import { END_SESSIONS, tokenPayload } from '../common/session-token';
 import { clientAddress, failedLoginLimit } from '../common/throttle';
 import { EventsService } from '../events/events.service';
-import { PrismaService } from '../prisma.service';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 import { hashPassword, loginName } from '../users/credentials';
 import { AddressFailures } from './address-failures';
 import { LoginFailures } from './login-failures';
@@ -26,7 +26,11 @@ export const ADDRESS_LIMIT_MESSAGE = 'Demasiados intentos de ingreso desde este 
 /** What a login, or a change of the own password, answers while the username is locked. */
 export const LOCKED_MESSAGE = 'Demasiados intentos fallidos con este usuario. Espera un minuto y vuelve a intentarlo.';
 
-/** The login, and the change of the own password. Each 429 they throw says how long is left (`TooManyAttemptsException`). */
+/**
+ * The login, and the change of the own password. Each 429 they throw says how long is left (`TooManyAttemptsException`).
+ * Both read and write only the users, a global table: TenantPrisma runs them without a space, so the
+ * login, a public route that has none, works as before (docs/multi-tenant.md 3.1).
+ */
 @Injectable()
 export class AuthService {
   /** Shared by the login and the change of the own password: both lock the same username. */
@@ -35,7 +39,7 @@ export class AuthService {
   private readonly addresses = new AddressFailures(failedLoginLimit(process.env));
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: TenantPrisma,
     private readonly jwt: JwtService,
     private readonly events: EventsService,
   ) {}

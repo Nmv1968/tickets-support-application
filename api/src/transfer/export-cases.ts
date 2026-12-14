@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { formatMomentEs } from '../common/labels';
-import type { PrismaService } from '../prisma.service';
+import type { ScopedClient } from '../spaces/tenant-prisma';
 import { ticketOrder } from '../tickets/ticket-filters';
 import type { TicketFilters } from '../tickets/ticket-filters';
 
@@ -19,8 +19,9 @@ export type ExportRow = Prisma.TicketGetPayload<{ include: typeof exportInclude 
 /**
  * Every case of the selection. There is no `take` on purpose: the caller has just counted the
  * selection against its limit, and a cut here would hand over an incomplete file without notice.
+ * Of the space of the context, through TenantPrisma or the `tx` of a transaction.
  */
-export function exportRows(prisma: PrismaService, where: Prisma.TicketWhereInput, filters: TicketFilters): Promise<ExportRow[]> {
+export function exportRows(prisma: ScopedClient, where: Prisma.TicketWhereInput, filters: TicketFilters): Promise<ExportRow[]> {
   return prisma.ticket.findMany({
     where,
     include: exportInclude,

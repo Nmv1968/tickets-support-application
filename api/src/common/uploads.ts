@@ -1,7 +1,8 @@
-import { BadRequestException, HttpException, Injectable, PayloadTooLargeException, mixin } from '@nestjs/common';
+import { BadRequestException, HttpException, Injectable, PayloadTooLargeException, UseInterceptors, applyDecorators, mixin } from '@nestjs/common';
 import type { CallHandler, ExecutionContext, NestInterceptor, Type } from '@nestjs/common';
 import { catchError, throwError } from 'rxjs';
 import type { Observable } from 'rxjs';
+import { SpaceContextInterceptor } from '../spaces/space-context.interceptor';
 
 export const MB = 1024 * 1024;
 
@@ -78,4 +79,19 @@ export function uploadErrors(limits: UploadLimits): Type<NestInterceptor> {
     }
   }
   return mixin(UploadErrors);
+}
+
+/**
+ * The interceptors of a route of files, in their order (docs/multi-tenant.md 3.1): `uploadErrors` of
+ * `limits`, the `FileInterceptor` or `FilesInterceptor` of the route (`multer`, with the same
+ * limits and its storage), and last `SpaceContextInterceptor`, which enters the context of the request
+ * again after multer. Every route that takes files uses it, and no other `@UseInterceptors`
+ * (route-inventory.spec.ts checks it).
+ *
+ * The callbacks of multer (`fileFilter`, `destination`, `filename`, `_handleFile` of a storage, the
+ * limits) run outside the context of the request, even with this: nothing in them may read the
+ * context nor use TenantPrisma. A storage that needs the space reads it from `req[STORE]` (spike S5).
+ */
+export function Uploads(limits: UploadLimits, multer: Type<NestInterceptor>): MethodDecorator {
+  return applyDecorators(UseInterceptors(uploadErrors(limits), multer, SpaceContextInterceptor));
 }

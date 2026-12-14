@@ -1,20 +1,18 @@
-import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import ExcelJS from 'exceljs';
 import { searchKey } from '../common/labels';
-import { ADMIN_USER, day } from '../common/testing';
-import { transactionMaxWait } from '../prisma.service';
-import { setCurrentSpaceId } from '../spaces/current-space';
-import { IMPORT_STATEMENT_TIMEOUT, IMPORT_TRANSACTION } from './sheet-import';
+import { ADMIN_USER, TEST_SPACE, day, fakeTenantPrisma } from '../common/testing';
+import { readTransaction, runTenantTransaction } from '../spaces/tenant-prisma';
+import type { ScopedTx, TenantTransactionOptions, TransactionOpener } from '../spaces/tenant-prisma';
+import { IMPORT_READS, IMPORT_STATEMENT_TIMEOUT, IMPORT_TRANSACTION } from './sheet-import';
 import { MAX_CSV_ROWS, MAX_IMPORT_ROWS } from './sheet-reading';
-import { serviceOn } from './testing';
+import { inTransactionCalls, serviceOn } from './testing';
 
 describe('spreadsheet import', () => {
   const user = ADMIN_USER;
-  /** The space of the requests of these tests: everything the import writes goes in it. */
-  const SPACE = 1;
-  beforeEach(() => setCurrentSpaceId(SPACE));
-  afterEach(() => setCurrentSpaceId(undefined));
+  /** The space of the requests of these tests (serviceOn calls the import in it): everything the import writes goes in it. */
+  const SPACE = TEST_SPACE;
   const people = [{ id: 3, name: 'Ana' }];
   const companies = [
     { id: 2, name: 'ACME' },
@@ -66,12 +64,11 @@ describe('spreadsheet import', () => {
   };
   /**
    * A fake database with the catalogs above and the cases given, which records what the import writes.
-   * Its space numbers by id, unless `counter` gives the counter it numbers by.
+   * Its space numbers by id, unless `counter` gives the counter it numbers by. The work of a
+   * transaction is done at once, with the database itself as its client (`fakeTenantPrisma`).
    */
-  const database = (cases: Record<string, unknown>[] = [], sla: Record<string, unknown>[] = [], counter: number | null = null) => {
-    const db = {
-      // The work of a transaction is done at once, with the database itself as its client.
-      $transaction: jest.fn((work: (tx: unknown) => Promise<unknown>): Promise<unknown> => work(db)),
+  const database = (cases: Record<string, unknown>[] = [], sla: Record<string, unknown>[] = [], counter: number | null = null) =>
+    fakeTenantPrisma({
       /** The numbers and the ids of the cases: the ids from 100 on here. */
       $queryRaw: jest.fn(numberingSql({ id: 100, counter })),
       /** The statement_timeout of the transaction of the import, and the lock of the numbering. */
@@ -86,9 +83,7 @@ describe('spreadsheet import', () => {
       supportType: { findMany: jest.fn().mockResolvedValue(types), createManyAndReturn: creating(70) },
       systemModule: { findMany: jest.fn().mockResolvedValue(modules) },
       slaPolicy: { findMany: jest.fn().mockResolvedValue(sla) },
-    };
-    return db;
-  };
+    });
   /**
    * What the import stored of each case, in order: the fields named. `assignees` and `supportTypes`
    * are the ids of the responsibles and of the types the case got, in their order, and `note` the
@@ -170,11 +165,15 @@ describe('spreadsheet import', () => {
         [101, 101, 'Dos', [], 'Una nota'],
         [102, 102, 'Tres', [3], null],
       ]);
-      // One transaction, the one of the import: the lock of the numbering lasts until the cases are in.
-      expect(db.$transaction).toHaveBeenCalledTimes(1);
+      // After the reads, one transaction, the one of the import: the lock of the numbering lasts until the cases are in.
+      const transactions = db.tenantTransaction.mock.calls;
+      expect(transactions).toEqual([
+        [expect.any(Function), IMPORT_READS],
+        [expect.any(Function), IMPORT_TRANSACTION],
+      ]);
       expect(db.space.findUnique).toHaveBeenCalledWith({ where: { id: SPACE }, select: { lastTicketNumber: true } });
       const moment = (mock: jest.Mock, call = 0): number => mock.mock.invocationCallOrder[call];
-      expect(moment(db.$transaction)).toBeLessThan(moment(db.$queryRaw));
+      expect(moment(db.tenantTransaction, 1)).toBeLessThan(moment(db.$queryRaw));
       expect(moment(db.$queryRaw, 1)).toBeLessThan(moment(db.ticket.createMany));
     });
 
@@ -188,16 +187,16 @@ describe('spreadsheet import', () => {
         [101, 43, 'Dos', [], 'Una nota'],
         [102, 44, 'Tres', [3], null],
       ]);
-      // The block first, alone: the row of the space is not held while the import stores its cases.
-      expect(db.$transaction).toHaveBeenCalledTimes(2);
-      const transactions = db.$transaction.mock.calls as unknown[][];
-      expect(transactions[0]).toEqual([expect.any(Function), { maxWait: transactionMaxWait() }]);
-      expect(transactions[1][1]).toBe(IMPORT_TRANSACTION);
+      // After the reads, the block first, alone and with the limits of any transaction (a short one):
+      // the row of the space is not held while the import stores its cases.
+      const transactions = db.tenantTransaction.mock.calls;
+      expect(transactions).toEqual([[expect.any(Function), IMPORT_READS], [expect.any(Function)], [expect.any(Function), IMPORT_TRANSACTION]]);
       const sql = db.$queryRaw.mock.calls.map(([text]) => (text.join('').includes('nextval') ? 'ids' : 'numbers'));
       expect(sql).toEqual(['numbers', 'ids']);
       const moment = (mock: jest.Mock, call = 0): number => mock.mock.invocationCallOrder[call];
-      expect(moment(db.$queryRaw, 0)).toBeLessThan(moment(db.$transaction, 1));
-      expect(moment(db.$transaction, 1)).toBeLessThan(moment(db.$queryRaw, 1));
+      expect(moment(db.tenantTransaction, 1)).toBeLessThan(moment(db.$queryRaw, 0));
+      expect(moment(db.$queryRaw, 0)).toBeLessThan(moment(db.tenantTransaction, 2));
+      expect(moment(db.tenantTransaction, 2)).toBeLessThan(moment(db.$queryRaw, 1));
     });
 
     it('reserves no number for a dry run, nor for a sheet without a case to store', async () => {
@@ -208,10 +207,24 @@ describe('spreadsheet import', () => {
         const db = database([], [], 41);
         await serviceOn(db).import(file, options, user);
         expect(db.$queryRaw).not.toHaveBeenCalled();
-        expect(db.$transaction).not.toHaveBeenCalled();
+        // The one of the reads, no other.
+        expect(db.tenantTransaction.mock.calls).toEqual([[expect.any(Function), IMPORT_READS]]);
         expect(db.space.findUnique).not.toHaveBeenCalled();
       }
     });
+  });
+
+  // What the sheet is compared with, read in the preview too. As queries of their own, these reads
+  // had the 30 s of the role each; together they keep 30 s for each, not the 5 s of a transaction.
+  it('reads the cases stored and the catalogs in one transaction, with the time each read had on its own', async () => {
+    const db = database();
+    const reads = [db.ticket.findMany, db.company.findMany, db.assignee.findMany, db.supportType.findMany, db.systemModule.findMany].map(inTransactionCalls);
+
+    await serviceOn(db).import(csv(HEADERS, '7/27/2023,ACME,Uno,,,'), { ...plain, dryRun: true }, user);
+
+    expect(reads).toEqual([[true], [true], [true], [true], [true]]);
+    expect(db.tenantTransaction.mock.calls).toEqual([[expect.any(Function), IMPORT_READS]]);
+    expect(IMPORT_READS).toEqual(readTransaction(5));
   });
 
   // A case points at entries of the catalogs. The sheet only has names, typed as each person types them.
@@ -419,8 +432,9 @@ describe('spreadsheet import', () => {
         ['Cuatro', 44],
         ['Cinco', 2],
       ]);
-      // One transaction for everything. The catalog is read again only after the name was skipped, and the cases come last.
-      expect(db.$transaction).toHaveBeenCalledTimes(1);
+      // One transaction for everything, after the one of the reads. The catalog is read again only
+      // after the name was skipped, and the cases come last.
+      expect(db.tenantTransaction).toHaveBeenCalledTimes(2);
       const moment = (mock: jest.Mock, call: number): number => mock.mock.invocationCallOrder[call];
       expect(moment(db.company.createManyAndReturn, 0)).toBeLessThan(moment(db.company.findMany, 1));
       expect(moment(db.supportType.createManyAndReturn, 0)).toBeLessThan(moment(db.ticket.createMany, 0));
@@ -845,6 +859,7 @@ describe('spreadsheet import', () => {
      * numbers and the ids of the cases were reserved. The space numbers by id, unless `counter` gives
      * the counter it numbers by. Neither the sequence nor the counter goes back when a transaction
      * fails: a block of a counter is reserved in a transaction of its own, which has ended by then.
+     * Its `tenantTransaction` checks what the real one does (a context, no nesting).
      */
     const keeping = (failing?: { table: Table; row: number }, counter: number | null = null) => {
       const kept: Tables = { company: [...companies], assignee: [...people], supportType: [...types], ticket: [], ticketAssignee: [], ticketSupportType: [], ticketNote: [] };
@@ -905,23 +920,24 @@ describe('spreadsheet import', () => {
           slaPolicy: { findMany: () => Promise.resolve([]) },
         };
       };
-      const db = {
-        ...clientOf(kept, 'outside'),
-        $transaction: jest.fn(async (work: (tx: unknown) => Promise<unknown>): Promise<unknown> => {
-          const pending = structuredClone(kept);
-          events.push('begin');
-          try {
-            const answer = await work(clientOf(pending, 'in'));
-            Object.assign(kept, pending);
-            events.push('commit');
-            return answer;
-          } catch (error) {
-            events.push('rollback');
-            throw error;
-          }
-        }),
+      const open: TransactionOpener = async (_store, work) => {
+        const pending = structuredClone(kept);
+        events.push('begin');
+        try {
+          const answer = await work(clientOf(pending, 'in') as unknown as ScopedTx);
+          Object.assign(kept, pending);
+          events.push('commit');
+          return answer;
+        } catch (error) {
+          events.push('rollback');
+          throw error;
+        }
       };
-      return { db, kept, events };
+      /** The transactions of this database, as `db.tenantTransaction` runs them unless a test says otherwise. */
+      const transaction = (work: (tx: ScopedTx) => Promise<unknown>, options?: TenantTransactionOptions): Promise<unknown> =>
+        runTenantTransaction(open, work, options);
+      const db = { ...clientOf(kept, 'outside'), tenantTransaction: jest.fn(transaction) };
+      return { db, kept, events, transaction };
     };
     const untouched = (kept: Tables): void => {
       expect(kept).toEqual({ company: companies, assignee: people, supportType: types, ticket: [], ticketAssignee: [], ticketSupportType: [], ticketNote: [] });
@@ -951,6 +967,9 @@ describe('spreadsheet import', () => {
 
       expect(result).toMatchObject({ toCreate: 5, rejected: 0, created: { companies: ['Beta Sur'], assignees: ['José Pérez'], supportTypes: ['Consulta'] } });
       expect(events).toEqual([
+        // The reads of what the sheet is compared with, which write nothing.
+        'begin',
+        'commit',
         'begin',
         // Before any write: the 30 s of the role would cut a long statement of a large sheet.
         `in: statement_timeout ${IMPORT_STATEMENT_TIMEOUT}`,
@@ -968,8 +987,8 @@ describe('spreadsheet import', () => {
         'in: ticketNote',
         'commit',
       ]);
-      expect(db.$transaction).toHaveBeenCalledTimes(1);
-      expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), IMPORT_TRANSACTION);
+      expect(db.tenantTransaction).toHaveBeenCalledTimes(2);
+      expect(db.tenantTransaction).toHaveBeenLastCalledWith(expect.any(Function), IMPORT_TRANSACTION);
       // In the order of the sheet, each with the ids of what it names and its rows in the other tables.
       expect(kept.ticket.map((row) => [row.id, row.number, row.spaceId, row.description, row.companyId])).toEqual([
         [100, 100, SPACE, 'Uno', 2],
@@ -1004,6 +1023,9 @@ describe('spreadsheet import', () => {
       await serviceOn(db).import(sheet, adding, user);
 
       expect(events).toEqual([
+        // The reads.
+        'begin',
+        'commit',
         'begin',
         'in: lock of the numbering',
         'in: numbers',
@@ -1036,7 +1058,8 @@ describe('spreadsheet import', () => {
       await expect(serviceOn(db).import(sheet, adding, user)).rejects.toThrow('The database refused row 4 of ticket');
 
       untouched(kept);
-      expect(events.slice(0, 4)).toEqual(['begin', 'in: lock of the numbering', 'in: numbers', 'commit']);
+      // After the reads.
+      expect(events.slice(2, 6)).toEqual(['begin', 'in: lock of the numbering', 'in: numbers', 'commit']);
       expect(events.at(-1)).toBe('rollback');
     });
 
@@ -1047,19 +1070,60 @@ describe('spreadsheet import', () => {
       expect(IMPORT_TRANSACTION.maxWait).toBeGreaterThan(2_000);
     });
 
-    it('says in Spanish that nothing was stored when the transaction runs out of time', async () => {
-      const { db, kept } = keeping();
-      db.$transaction.mockRejectedValueOnce(
-        new Prisma.PrismaClientKnownRequestError('Transaction already closed: the timeout for this transaction was 120000 ms', {
-          code: 'P2028',
+    /** The import of `sheet` with its transaction, the one that writes, failing with `error`: the reads before it go well. Logs kept, not printed. */
+    const failingWith = async (error: Error) => {
+      const { db, kept, transaction } = keeping();
+      db.tenantTransaction.mockImplementation((work, options) => (options === IMPORT_TRANSACTION ? Promise.reject(error) : transaction(work, options)));
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      try {
+        const failure: unknown = await serviceOn(db).import(sheet, adding, user).catch((thrown: unknown) => thrown);
+        return { failure, kept, warnings: warn.mock.calls.map((call) => call[0] as unknown) };
+      } finally {
+        warn.mockRestore();
+      }
+    };
+
+    /** A P2028 as Prisma 6.19 words it, with what the engine said. */
+    const p2028 = (said: string) =>
+      new Prisma.PrismaClientKnownRequestError(`\nInvalid \`prisma.ticket.createMany()\` invocation:\n\n\nTransaction API error: ${said}`, {
+        code: 'P2028',
+        clientVersion: Prisma.prismaVersion.client,
+        meta: { error: said },
+      });
+
+    it.each([
+      [
+        'expired',
+        p2028(
+          'Transaction already closed: A query cannot be executed on an expired transaction. The timeout for this transaction was 120000 ms, however 120013 ms passed since the start of the transaction. Consider increasing the interactive transaction timeout or doing less work in the transaction.',
+        ),
+      ],
+      // PostgreSQL cut its statement at the same 120 s (IMPORT_STATEMENT_TIMEOUT).
+      [
+        'its statement cut',
+        new Prisma.PrismaClientKnownRequestError('Raw query failed. Code: `57014`. Message: `ERROR: canceling statement due to statement timeout`', {
+          code: 'P2010',
           clientVersion: Prisma.prismaVersion.client,
+          meta: { code: '57014', message: 'ERROR: canceling statement due to statement timeout' },
         }),
-      );
+      ],
+    ])('says in Spanish that nothing was stored when its transaction runs out of time (%s), and logs it', async (_case, error) => {
+      const { failure, kept, warnings } = await failingWith(error);
 
-      const failure = serviceOn(db).import(sheet, adding, user);
+      expect(failure).toBeInstanceOf(ServiceUnavailableException);
+      expect((failure as Error).message).toMatch(/^La importación tardó más de lo permitido y no se guardó nada/);
+      expect(warnings).toEqual([`Una importación de 5 casos se pasó de su tiempo (${IMPORT_TRANSACTION.timeout} ms) y se deshizo; se respondió 503.`]);
+      untouched(kept);
+    });
 
-      await expect(failure).rejects.toThrow(ServiceUnavailableException);
-      await expect(failure).rejects.toThrow(/no se guardó nada/);
+    // The pool ran out: PrismaExceptionFilter answers it and logs it, as any request without a
+    // connection in time. Not the fault of the file.
+    it('leaves a transaction that got no connection in time to PrismaExceptionFilter', async () => {
+      const noConnection = p2028('Unable to start a transaction in the given time.');
+      const { failure, kept, warnings } = await failingWith(noConnection);
+
+      expect(failure).toBe(noConnection);
+      expect(warnings).toEqual([]);
       untouched(kept);
     });
   });

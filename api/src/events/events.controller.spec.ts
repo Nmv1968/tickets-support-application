@@ -5,13 +5,18 @@ import type { MessageEvent } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as ts from 'typescript';
 import { SESSION_OVER_MESSAGE } from '../common/auth';
-import type { PrismaService } from '../prisma.service';
+import { fakeTenantPrisma, inRequest, inSpace } from '../common/testing';
+import { spaceContext } from '../spaces/space-context';
+import type { SpaceStore } from '../spaces/space-context';
 import { EventsController, HEARTBEAT_MS } from './events.controller';
 import { EventsService } from './events.service';
 import type { ChangeEvent } from './events.service';
 
 const SECRET = 'secreto-de-las-pruebas-de-los-eventos-de-32-caracteres';
 const DAY_MS = 86_400_000;
+
+/** The space the streams of these tests open in, unless one says otherwise. */
+const SPACE = 1;
 
 /** The users as stored: what a heartbeat reads. 5 and 6 are logged in, with the version of their tokens. */
 interface Stored {
@@ -23,6 +28,8 @@ describe('the stream of events', () => {
   const jwt = new JwtService({ secret: SECRET });
   let stored: Map<number, Stored>;
   let db: { user: { findUnique: jest.Mock } };
+  /** The context each read of a user ran in. */
+  let contexts: (SpaceStore | undefined)[];
   let events: EventsService;
   let controller: EventsController;
 
@@ -34,16 +41,18 @@ describe('the stream of events', () => {
       [5, { active: true, tokenVersion: 2 }],
       [6, { active: true, tokenVersion: 0 }],
     ]);
+    contexts = [];
     db = {
       user: {
         findUnique: jest.fn(({ where }: { where: { id: number } }) => {
+          contexts.push(spaceContext.getStore());
           const user = stored.get(where.id);
           return Promise.resolve(user ? { ...user } : null);
         }),
       },
     };
     events = new EventsService();
-    controller = new EventsController(events, jwt, db as unknown as PrismaService);
+    controller = new EventsController(events, jwt, fakeTenantPrisma(db).client);
   });
 
   afterEach(() => {
@@ -54,11 +63,17 @@ describe('the stream of events', () => {
   /** A token of a session of user `sub`, signed now with the version of the sessions `ver`, lasting `expiresIn` seconds. */
   const tokenOf = (sub: number, ver: number, expiresIn = 12 * 3600) => jwt.signAsync({ sub, role: 'AGENT', ver }, { expiresIn });
 
-  /** The stream as Nest sends it: what it gives, and whether it has ended. */
-  async function open(token: string) {
+  /**
+   * The stream as Nest sends it: what it gives, and whether it has ended. Opened as a request of the
+   * space `spaceId` (null: an installation without a default space) once JwtGuard filled its context;
+   * read outside it, as the timers of its heartbeats run.
+   */
+  async function open(token: string, spaceId: number | null = SPACE) {
     const seen: MessageEvent[] = [];
     let ended = false;
-    const subscription = (await controller.stream(`Bearer ${token}`)).subscribe({
+    const opening = () => controller.stream(`Bearer ${token}`);
+    const stream = await (spaceId === null ? inRequest(opening) : inSpace(spaceId, opening));
+    const subscription = stream.subscribe({
       next: (message) => seen.push(message),
       complete: () => (ended = true),
     });
@@ -96,6 +111,38 @@ describe('the stream of events', () => {
 
     expect(db.user.findUnique.mock.calls).toEqual([[{ where: { id: 5 }, select: { active: true, tokenVersion: true } }]]);
     stream.close();
+  });
+
+  // A timer runs the heartbeat, outside the request the stream opened in (docs/multi-tenant.md 3.1):
+  // the space of the read is the one taken as the stream opened, named to it, never one found where the timer runs.
+  it('reads the user at each heartbeat in the space the stream opened in, outside any transaction', async () => {
+    const one = await open(await tokenOf(5, 2), 1);
+    const three = await open(await tokenOf(6, 0), 3);
+
+    await pass(HEARTBEAT_MS);
+
+    expect(contexts.map((store) => ({ spaceId: store?.spaceId, tx: store?.tx }))).toEqual([
+      { spaceId: 1, tx: undefined },
+      { spaceId: 3, tx: undefined },
+    ]);
+    expect(spaceContext.getStore()).toBeUndefined();
+    one.close();
+    three.close();
+  });
+
+  // An installation without a default space still has its streams, as in phase 1B: the user is global.
+  it('reads the user without a space when the stream opened without one', async () => {
+    const stream = await open(await tokenOf(5, 2), null);
+
+    await pass(HEARTBEAT_MS);
+
+    expect(stream.seen).toEqual([PING]);
+    expect(contexts.map((store) => store?.spaceId ?? null)).toEqual([null]);
+    stream.close();
+  });
+
+  it('does not open outside the context of a request', async () => {
+    await expect(controller.stream(`Bearer ${await tokenOf(5, 2)}`)).rejects.toThrow('El flujo de eventos necesita el contexto de un espacio');
   });
 
   // A slow database must not pile up reads: each stream has at most one waiting.
@@ -191,8 +238,8 @@ describe('the stream of events', () => {
 
   // JwtGuard has accepted it a moment before; it can only fail here if it expired in between.
   it('answers 401 in Spanish to a token it cannot read', async () => {
-    await expect(controller.stream('Bearer basura')).rejects.toEqual(new UnauthorizedException(SESSION_OVER_MESSAGE));
-    await expect(controller.stream(undefined)).rejects.toEqual(new UnauthorizedException(SESSION_OVER_MESSAGE));
+    await expect(inSpace(SPACE, () => controller.stream('Bearer basura'))).rejects.toEqual(new UnauthorizedException(SESSION_OVER_MESSAGE));
+    await expect(inSpace(SPACE, () => controller.stream(undefined))).rejects.toEqual(new UnauthorizedException(SESSION_OVER_MESSAGE));
   });
 
   // The server waits for every answer in progress before it closes: a stream left open would keep

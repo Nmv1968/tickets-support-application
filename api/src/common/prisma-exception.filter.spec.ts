@@ -1,11 +1,11 @@
-import { ConflictException, Controller, Get, Param } from '@nestjs/common';
+import { All, ConflictException, Controller, Get, Param } from '@nestjs/common';
 import type { INestApplication, LoggerService } from '@nestjs/common';
 import { APP_FILTER } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { Prisma } from '@prisma/client';
 import request from 'supertest';
 import type { App } from 'supertest/types';
-import { PrismaExceptionFilter, violatesUnique } from './prisma-exception.filter';
+import { BUSY_MESSAGE, PrismaExceptionFilter, UNFINISHED_MESSAGE, violatesUnique } from './prisma-exception.filter';
 
 const clientVersion = Prisma.prismaVersion.client;
 
@@ -43,6 +43,9 @@ const DATABASE_FAILURES: Record<string, () => Error> = {
       modelFailure('42501', 'permission denied for table Company', 'prisma.$transaction([prisma.systemModule.findMany()', 'Error in batch request 1: '),
       { clientVersion, batchRequestIdx: 1 },
     ),
+  // A statement cut by its statement_timeout, raw and of a model: the 503 of a busy database.
+  'raw-canceled': () => rawFailure('57014', 'ERROR: canceling statement due to statement timeout'),
+  'model-canceled': () => new Prisma.PrismaClientUnknownRequestError(modelFailure('57014', 'canceling statement due to statement timeout'), { clientVersion }),
   // Other failures, which nothing translates.
   'raw-other': () => rawFailure('42703', 'column "nope" does not exist'),
   'model-other': () =>
@@ -54,16 +57,40 @@ const DATABASE_FAILURES: Record<string, () => Error> = {
   'unknown-other': () => new Prisma.PrismaClientUnknownRequestError('\nInvalid `prisma.userPreference.findUnique()` invocation:\n\n\nthe value cannot be read', { clientVersion }),
 };
 
+// Every method on the routes of the errors of the database: what the 503 says depends on whether
+// the request only reads (GET) or writes.
 @Controller()
 class FailingController {
-  @Get('prisma/:code')
+  @All('prisma/:code')
   prisma(@Param('code') code: string): never {
     throw new Prisma.PrismaClientKnownRequestError(`Prisma failed with ${code}`, { code, clientVersion });
   }
 
-  @Get('database/:failure')
+  @All('database/:failure')
   database(@Param('failure') failure: string): never {
     throw DATABASE_FAILURES[failure]();
+  }
+
+  // A write that left a column without a value, as Prisma 6.19 throws it for the spaceId of a row
+  // written without the context of a space.
+  @Get('null-column')
+  nullColumn(): never {
+    throw new Prisma.PrismaClientKnownRequestError('Null constraint violation on the fields: (`spaceId`)', {
+      code: 'P2011',
+      clientVersion,
+      meta: { modelName: 'Company', constraint: ['spaceId'] },
+    });
+  }
+
+  // A query that work left running after a transaction sent to it once the transaction ended, as
+  // Prisma 6.19 throws it (database/tenant-context.db-spec.ts), after a commit or after a rollback.
+  @All('late-work/:end')
+  lateWork(@Param('end') end: string): never {
+    const ended = end === 'committed' ? 'a committed transaction' : 'a transaction that was rolled back';
+    throw new Prisma.PrismaClientKnownRequestError(
+      `\nInvalid \`prisma.company.create()\` invocation:\n\n\nTransaction API error: Transaction already closed: A query cannot be executed on ${ended}.`,
+      { code: 'P2028', clientVersion, meta: { modelName: 'Company' } },
+    );
   }
 
   @Get('http')
@@ -96,8 +123,15 @@ describe('PrismaExceptionFilter', () => {
     await app.init();
   });
 
+  /** A request with `method` (GET, POST…) to `url`. */
+  const send = (method: string, url: string) => request(app.getHttpServer())[method.toLowerCase() as 'get' | 'head' | 'post' | 'patch' | 'delete'](url);
+
+  /** The warnings logged with that context, each as its arguments without the context. */
+  const warningsOf = (context: string): unknown[][] => logs.warn.mock.calls.filter((call: unknown[]) => call.at(-1) === context).map((call: unknown[]) => call.slice(0, -1));
+
   beforeEach(() => {
     logs.error.mockClear();
+    logs.warn.mockClear();
   });
 
   afterAll(async () => {
@@ -111,6 +145,16 @@ describe('PrismaExceptionFilter', () => {
       'P2003',
       400,
       { message: 'La operación hace referencia a un registro que no existe o que sigue en uso', error: 'Bad Request', statusCode: 400 },
+    ],
+    // A query that waited for a connection longer than the pool_timeout of the URL (spike S4).
+    [
+      'P2024',
+      503,
+      {
+        message: 'El sistema está ocupado con otra operación y no se guardó nada. Intenta de nuevo en unos momentos.',
+        error: 'Service Unavailable',
+        statusCode: 503,
+      },
     ],
     // A transaction out of time, as a large import on a slow server.
     [
@@ -128,8 +172,88 @@ describe('PrismaExceptionFilter', () => {
     expect(response.body).toEqual(body);
   });
 
+  // Nest logs no HttpException: without a line of its own, a pool that runs out would leave no trace.
+  it.each([
+    ['/prisma/P2024', 'La base de datos no atendió a tiempo (P2024) en GET /prisma/P2024: Prisma failed with P2024; se respondió 503.'],
+    ['/prisma/P2028', 'La base de datos no atendió a tiempo (P2028) en GET /prisma/P2028: Prisma failed with P2028; se respondió 503.'],
+    // A statement cut by its statement_timeout, the time of its transaction (spaces/tenant-prisma.ts).
+    [
+      '/database/raw-canceled',
+      'La base de datos no atendió a tiempo (SQLSTATE 57014) en GET /database/raw-canceled: ' +
+        'Raw query failed. Code: `57014`. Message: `ERROR: canceling statement due to statement timeout`; se respondió 503.',
+    ],
+    [
+      '/database/model-canceled',
+      expect.stringMatching(/^La base de datos no atendió a tiempo \(SQLSTATE 57014\) en GET \/database\/model-canceled: ConnectorError\(.*statement timeout.*\); se respondió 503\.$/),
+    ],
+  ])('logs a request the database could not take in time (%s) as a warning, once, and answers the 503', async (url, warning) => {
+    const response = await request(app.getHttpServer()).get(`${url}?q=Ana`);
+
+    expect(response.status).toBe(503);
+    expect(response.body).toEqual({
+      message: 'El sistema está ocupado con otra operación y no se guardó nada. Intenta de nuevo en unos momentos.',
+      error: 'Service Unavailable',
+      statusCode: 503,
+    });
+    expect(warningsOf('PrismaExceptionFilter')).toEqual([[warning]]);
+    expect(JSON.stringify(logs.warn.mock.calls)).not.toContain('Ana');
+    expect(logs.error).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['committed', 'a committed transaction'],
+    ['rolled-back', 'a transaction that was rolled back'],
+  ])('logs the P2028 of work left running after its transaction (%s) as an error, a bug and not load', async (end, ended) => {
+    const response = await request(app.getHttpServer()).get(`/late-work/${end}`);
+
+    expect(response.status).toBe(503);
+    expect(errorsOf('PrismaExceptionFilter')).toEqual([
+      [
+        `Una consulta llegó a una transacción que ya había terminado (P2028) en GET /late-work/${end}: ` +
+          `Transaction API error: Transaction already closed: A query cannot be executed on ${ended}; se respondió 503. ` +
+          'Es trabajo que la función de tenantTransaction dejó corriendo sin esperarlo (docs/multi-tenant.md 3.2).',
+        expect.stringContaining('Invalid `prisma.company.create()` invocation'),
+      ],
+    ]);
+    expect(logs.error).toHaveBeenCalledTimes(1);
+    expect(warningsOf('PrismaExceptionFilter')).toEqual([]);
+  });
+
+  // Nothing of a read was stored, and a P2028 is a transaction undone or never started: the 503 says so.
+  it.each([
+    ['GET', '/prisma/P2024'],
+    ['GET', '/database/model-canceled'],
+    ['GET', '/late-work/committed'],
+    ['HEAD', '/prisma/P2024'],
+    ['POST', '/prisma/P2028'],
+    ['PATCH', '/prisma/P2028'],
+  ])('says that nothing was stored for %s %s', async (method, url) => {
+    const response = await send(method, url);
+
+    expect(response.status).toBe(503);
+    // A HEAD has no body.
+    if (method !== 'HEAD') expect(response.body).toEqual({ message: BUSY_MESSAGE, error: 'Service Unavailable', statusCode: 503 });
+    expect(BUSY_MESSAGE).toBe('El sistema está ocupado con otra operación y no se guardó nada. Intenta de nuevo en unos momentos.');
+  });
+
+  // The P2024 or the 57014 of a write may come from the read after its commit (the new case that
+  // TicketsService.create reads back), and work left running may fail after one: a retry would store
+  // it twice.
+  it.each([
+    ['POST', '/prisma/P2024'],
+    ['PATCH', '/database/raw-canceled'],
+    ['POST', '/database/model-canceled'],
+    ['DELETE', '/late-work/committed'],
+  ])('promises nothing for a write it cannot tell was stored: %s %s', async (method, url) => {
+    const response = await send(method, url);
+
+    expect(response.status).toBe(503);
+    expect(response.body).toEqual({ message: UNFINISHED_MESSAGE, error: 'Service Unavailable', statusCode: 503 });
+    expect(UNFINISHED_MESSAGE).toBe('El sistema está ocupado y no pudo terminar la operación. Revisa si el cambio quedó guardado antes de intentarlo de nuevo.');
+  });
+
   it('leaves any other Prisma error as the 500 of Nest', async () => {
-    const response = await request(app.getHttpServer()).get('/prisma/P2024');
+    const response = await request(app.getHttpServer()).get('/prisma/P2000');
     expect(response.status).toBe(500);
     expect(response.body).toEqual({ statusCode: 500, message: 'Internal server error' });
   });
@@ -170,6 +294,22 @@ describe('PrismaExceptionFilter', () => {
     expect(response.body).toEqual({ statusCode: 500, message: 'Internal server error' });
     expect(errorsOf('PrismaExceptionFilter')).toEqual([]);
     expect(errorsOf('ExceptionsHandler')).toHaveLength(1);
+  });
+
+  // With the default of spaceId (docs/multi-tenant.md 3.4), a write without the context of a space.
+  it('logs a column left without a value (P2011) as an error, once, and answers the 500 of any other failure', async () => {
+    const response = await request(app.getHttpServer()).get('/null-column?q=Ana');
+
+    expect(response.status).toBe(500);
+    expect(response.body).toEqual({ statusCode: 500, message: 'Internal server error' });
+    expect(errorsOf('PrismaExceptionFilter')).toEqual([
+      [
+        'Una escritura dejó sin valor una columna obligatoria (spaceId, P2011) en GET /null-column; se respondió 500. ' +
+          'Si es spaceId, la escritura corrió sin el contexto de un espacio (docs/multi-tenant.md 3.4).',
+        expect.stringContaining('Null constraint violation'),
+      ],
+    ]);
+    expect(logs.error).toHaveBeenCalledTimes(1);
   });
 
   it('does not touch an HttpException thrown by the application', async () => {

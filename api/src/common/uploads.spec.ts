@@ -1,6 +1,9 @@
-import { BadRequestException, NotFoundException, PayloadTooLargeException } from '@nestjs/common';
-import type { CanActivate, ExecutionContext, INestApplication } from '@nestjs/common';
-import { APP_GUARD } from '@nestjs/core';
+import { BadRequestException, Controller, Get, NotFoundException, PayloadTooLargeException, Post } from '@nestjs/common';
+import type { CallHandler, ExecutionContext, INestApplication } from '@nestjs/common';
+import { INTERCEPTORS_METADATA } from '@nestjs/common/constants';
+import { APP_GUARD, Reflector } from '@nestjs/core';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { defer, lastValueFrom, of, tap } from 'rxjs';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { App } from 'supertest/types';
@@ -11,8 +14,12 @@ import { BrandingService } from '../branding/branding.service';
 import { TicketsService } from '../tickets/tickets.service';
 import { TransferController } from '../transfer/transfer.controller';
 import { TransferService } from '../transfer/transfer.service';
-import { said, startedApp } from './testing';
-import { FEW_FIELDS, MB, megabytes, uploadError } from './uploads';
+import { currentSpaceId } from '../spaces/current-space';
+import { STORE, spaceContext } from '../spaces/space-context';
+import { SpaceContextInterceptor } from '../spaces/space-context.interceptor';
+import { Public } from './auth';
+import { said, spaceGuard, startedApp, testStore } from './testing';
+import { FEW_FIELDS, MB, Uploads, megabytes, uploadError } from './uploads';
 
 /** The message of an error answer of the API. */
 
@@ -72,8 +79,9 @@ describe('the upload routes that keep the file in memory', () => {
         { provide: AiService, useValue: ai },
         { provide: TicketsService, useValue: {} },
         { provide: BrandingService, useValue: branding },
-        // In place of the login check: an import is made in the name of whoever is logged in.
-        { provide: APP_GUARD, useValue: { canActivate: (context: ExecutionContext) => !!Object.assign(context.switchToHttp().getRequest(), { user: { id: 1 } }) } satisfies CanActivate },
+        // In place of the login check: an import is made in the name of whoever is logged in, in the
+        // space of the request, which @Uploads enters again after multer.
+        { provide: APP_GUARD, useValue: spaceGuard(7) },
       ],
     }).compile();
     app = await startedApp(moduleRef);
@@ -82,6 +90,15 @@ describe('the upload routes that keep the file in memory', () => {
   beforeEach(() => jest.clearAllMocks());
 
   const bytes = (size: number): Buffer => Buffer.alloc(size, 'a');
+
+  it('gives the service the space of the request, after multer', async () => {
+    transfer.import.mockImplementationOnce(() => Promise.resolve({ toCreate: currentSpaceId() }));
+
+    const answer = await request(app.getHttpServer()).post('/api/import').attach('file', bytes(10), 'casos.csv');
+
+    expect(answer.status).toBe(200);
+    expect(answer.body).toEqual({ toCreate: 7 });
+  });
 
   it('takes a sheet of up to 20 MB and refuses a larger one in Spanish, without reading it', async () => {
     await request(app.getHttpServer()).post('/api/import').attach('file', bytes(20 * MB), 'casos.csv').expect(200);
@@ -149,5 +166,78 @@ describe('the upload routes that keep the file in memory', () => {
     expect(answer.status).toBe(413);
     expect(said(answer)).toBe('El archivo puede pesar hasta 8 MB.');
     expect(branding.setLogo).not.toHaveBeenCalled();
+  });
+});
+
+describe('@Uploads()', () => {
+  const limits = { fileSize: MB, files: 1 };
+
+  @Controller()
+  class FilesController {
+    @Post('archivo')
+    @Uploads(limits, FileInterceptor('file', { limits }))
+    upload(): void {}
+  }
+
+  it('puts the errors in Spanish first, then multer, and last the context of the request', async () => {
+    const interceptors = Reflect.getMetadata(INTERCEPTORS_METADATA, (FilesController.prototype as unknown as Record<string, object>).upload) as (new () => object)[];
+
+    expect(interceptors).toHaveLength(3);
+    // The first one says the limits of multer in Spanish, with the limits given.
+    const errors = new interceptors[0]() as SpaceContextInterceptor;
+    const tooLarge: CallHandler = { handle: () => defer(() => Promise.reject(new PayloadTooLargeException('File too large'))) };
+    await expect(lastValueFrom(errors.intercept({} as ExecutionContext, tooLarge))).rejects.toThrow('El archivo puede pesar hasta 1 MB.');
+    expect(new interceptors[1]()).toHaveProperty('multer');
+    expect(interceptors[2]).toBe(SpaceContextInterceptor);
+  });
+});
+
+// It may run where the context was lost (spike S5): it never reads the context, only the request.
+describe('SpaceContextInterceptor', () => {
+  @Controller()
+  class DemoController {
+    @Get('cerrada')
+    closed(): void {}
+
+    @Public()
+    @Get('abierta')
+    open(): void {}
+  }
+
+  const interceptor = new SpaceContextInterceptor(new Reflector());
+
+  /** What the interceptor is asked about: `method` of the demo, for a request that carries `store`. */
+  const contextFor = (method: 'closed' | 'open', store?: ReturnType<typeof testStore>): ExecutionContext =>
+    ({
+      getHandler: () => (DemoController.prototype as unknown as Record<string, unknown>)[method],
+      getClass: () => DemoController,
+      switchToHttp: () => ({ getRequest: () => ({ [STORE]: store }) }),
+    }) as unknown as ExecutionContext;
+
+  /** A route that answers the space it sees when it runs. */
+  const route: CallHandler = { handle: () => defer(() => of(currentSpaceId())) };
+
+  it('runs the route, and the way back of the interceptors around it, in the store of the request', async () => {
+    let onTheWayBack: number | undefined;
+
+    // Outside any context, as after a callback of multer that lost it.
+    const answer = await lastValueFrom(interceptor.intercept(contextFor('closed', testStore(5)), route).pipe(tap(() => (onTheWayBack = currentSpaceId()))));
+
+    expect(answer).toBe(5);
+    expect(onTheWayBack).toBe(5);
+    expect(spaceContext.getStore()).toBeUndefined();
+  });
+
+  it('uses the store of the request even inside another context', async () => {
+    const answer = await spaceContext.run(testStore(2), () => lastValueFrom(interceptor.intercept(contextFor('closed', testStore(9)), route)));
+
+    expect(answer).toBe(9);
+  });
+
+  it('fails on a route that is not public when the request has no store, and lets a public one through as it is', async () => {
+    expect(() => interceptor.intercept(contextFor('closed'), route)).toThrow('no es pública y la petición no tiene el contexto de un espacio');
+
+    const open = interceptor.intercept(contextFor('open'), { handle: () => of('sin espacio') });
+    await expect(lastValueFrom(open)).resolves.toBe('sin espacio');
   });
 });
