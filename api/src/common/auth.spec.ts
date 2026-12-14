@@ -6,16 +6,18 @@ import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { App } from 'supertest/types';
-import { EventsService } from '../events/events.service';
-import { PrismaService } from '../prisma.service';
 import { SettingsController } from '../settings/settings.controller';
 import { SettingsService } from '../settings/settings.service';
+import { currentSpaceId, setDefaultSpaceId } from '../spaces/current-space';
+import { STORE, spaceContext } from '../spaces/space-context';
+import type { SpaceStore } from '../spaces/space-context';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 import { apiControllers } from '../testing';
 import { UsersController } from '../users/users.controller';
 import { UsersService } from '../users/users.service';
-import { ADMIN_ONLY_MESSAGE, AdminOnly, CurrentUser, JwtGuard, Public, RolesGuard, SESSION_OVER_MESSAGE, authUser } from './auth';
+import { ADMIN_ONLY_MESSAGE, AdminOnly, CurrentUser, JwtGuard, Public, RolesGuard, SESSION_OVER_MESSAGE, authUser, isPublicRoute } from './auth';
 import type { AuthUser } from './auth';
-import { ADMIN_USER, startedApp } from './testing';
+import { ADMIN_USER, fakeTenantPrisma, inRequest, startedApp } from './testing';
 
 // @nestjs/config is published as ES modules only, which Jest does not load here, and the real one
 // would read the .env files of whoever runs the tests (see app.module.spec.ts). The tokens of these
@@ -38,15 +40,30 @@ function thrownBy(attempt: () => unknown): unknown {
   return undefined;
 }
 
+/** A request as the guards see it: its user, its headers, and the store JwtGuard keeps on it. */
+interface GuardedRequest {
+  user?: AuthUser;
+  headers: Record<string, string>;
+  [STORE]?: SpaceStore;
+}
+
 /** What a guard is asked about: one route of one controller, for a request of this user. */
-function contextFor(controller: Type, method: string, user?: AuthUser, headers: Record<string, string> = {}): ExecutionContext & { request: { user?: AuthUser } } {
-  const req = { user, headers };
+function contextFor(controller: Type, method: string, user?: AuthUser, headers: Record<string, string> = {}): ExecutionContext & { request: GuardedRequest } {
+  const req: GuardedRequest = { user, headers };
   return {
     request: req,
     getHandler: () => (controller.prototype as Record<string, unknown>)[method],
     getClass: () => controller,
     switchToHttp: () => ({ getRequest: () => req }),
-  } as unknown as ExecutionContext & { request: { user?: AuthUser } };
+  } as unknown as ExecutionContext & { request: GuardedRequest };
+}
+
+/**
+ * What JwtGuard answers for `context`, asked as in a request: after spaceContextMiddleware, in a
+ * context with no space yet, which the guard fills.
+ */
+function activate(guard: JwtGuard, context: ExecutionContext): Promise<boolean> {
+  return inRequest(() => guard.canActivate(context));
 }
 
 /** What RolesGuard answers an agent for this route: let through, or refused. */
@@ -198,7 +215,7 @@ describe('JwtGuard and @Public()', () => {
   const guarded = () => {
     const verifyAsync = jest.fn((token: string) => (token === 'de-ana' ? Promise.resolve({ sub: 2, ver: 0 }) : Promise.reject(new Error('firma'))));
     const findUnique = jest.fn().mockResolvedValue({ ...agent, active: true, tokenVersion: 0 });
-    const guard = new JwtGuard({ verifyAsync } as unknown as JwtService, new Reflector(), { user: { findUnique } } as unknown as PrismaService);
+    const guard = new JwtGuard({ verifyAsync } as unknown as JwtService, new Reflector(), { user: { findUnique } } as unknown as TenantPrisma);
     return { guard, verifyAsync, findUnique };
   };
 
@@ -206,8 +223,8 @@ describe('JwtGuard and @Public()', () => {
   it('lets a request through a route marked @Public(), or of a controller marked so, without a token and without reading anything', async () => {
     const { guard, verifyAsync, findUnique } = guarded();
 
-    await expect(guard.canActivate(contextFor(DemoController, 'open'))).resolves.toBe(true);
-    await expect(guard.canActivate(contextFor(WholeController, 'any'))).resolves.toBe(true);
+    await expect(activate(guard, contextFor(DemoController, 'open'))).resolves.toBe(true);
+    await expect(activate(guard, contextFor(WholeController, 'any'))).resolves.toBe(true);
 
     expect(verifyAsync).not.toHaveBeenCalled();
     expect(findUnique).not.toHaveBeenCalled();
@@ -216,8 +233,8 @@ describe('JwtGuard and @Public()', () => {
   it('answers 401 without a token on the route next to it, which is not marked', async () => {
     const { guard } = guarded();
 
-    await expect(guard.canActivate(contextFor(DemoController, 'closed'))).rejects.toEqual(SESSION_OVER);
-    await expect(guard.canActivate(contextFor(DemoController, 'closed', undefined, { authorization: 'Bearer de-ana' }))).resolves.toBe(true);
+    await expect(activate(guard, contextFor(DemoController, 'closed'))).rejects.toEqual(SESSION_OVER);
+    await expect(activate(guard, contextFor(DemoController, 'closed', undefined, { authorization: 'Bearer de-ana' }))).resolves.toBe(true);
   });
 
   // Whatever else the header holds is never taken for a token, nor checked as one.
@@ -225,11 +242,11 @@ describe('JwtGuard and @Public()', () => {
     const { guard, verifyAsync } = guarded();
 
     for (const authorization of ['de-ana', 'Basic de-ana', 'Token: de-ana', 'Bearerde-ana', '']) {
-      await expect(guard.canActivate(contextFor(DemoController, 'closed', undefined, { authorization }))).rejects.toEqual(SESSION_OVER);
+      await expect(activate(guard, contextFor(DemoController, 'closed', undefined, { authorization }))).rejects.toEqual(SESSION_OVER);
     }
     expect(verifyAsync).not.toHaveBeenCalled();
 
-    await guard.canActivate(contextFor(DemoController, 'closed', undefined, { authorization: 'Bearer de-ana' }));
+    await activate(guard, contextFor(DemoController, 'closed', undefined, { authorization: 'Bearer de-ana' }));
     expect(verifyAsync.mock.calls).toEqual([['de-ana']]);
   });
 });
@@ -271,10 +288,10 @@ describe('JwtGuard and the role', () => {
   it('takes the role from the database, never from the token', async () => {
     const jwt = { verifyAsync: jest.fn().mockResolvedValue({ sub: 2, role: 'ADMIN', ver: 0 }) };
     const findUnique = jest.fn().mockResolvedValue({ ...agent, active: true, tokenVersion: 0 });
-    const guard = new JwtGuard(jwt as unknown as JwtService, new Reflector(), { user: { findUnique } } as unknown as PrismaService);
+    const guard = new JwtGuard(jwt as unknown as JwtService, new Reflector(), { user: { findUnique } } as unknown as TenantPrisma);
     const context = contextFor(UsersController, 'create', undefined, { authorization: 'Bearer viejo' });
 
-    await expect(guard.canActivate(context)).resolves.toBe(true);
+    await expect(activate(guard, context)).resolves.toBe(true);
 
     expect(findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 2 }, select: expect.objectContaining({ role: true }) as object }));
     expect(context.request.user).toEqual(agent);
@@ -290,9 +307,9 @@ describe('JwtGuard and the version of the sessions', () => {
     const findUnique = jest.fn().mockResolvedValue(stored && { ...agent, active: true, ...stored });
     const guard = new JwtGuard({ verifyAsync: jest.fn().mockResolvedValue(payload) } as unknown as JwtService, new Reflector(), {
       user: { findUnique },
-    } as unknown as PrismaService);
+    } as unknown as TenantPrisma);
     const context = contextFor(UsersController, 'list', undefined, { authorization: 'Bearer token' });
-    return { findUnique, context, result: guard.canActivate(context) };
+    return { findUnique, context, result: activate(guard, context) };
   };
 
   it('lets through the token that carries the version the user has now', async () => {
@@ -327,10 +344,10 @@ describe('JwtGuard and the version of the sessions', () => {
   it('answers 401 to a token whose signature or date does not hold, and to a request without one', async () => {
     const guard = new JwtGuard({ verifyAsync: jest.fn().mockRejectedValue(new Error('jwt expired')) } as unknown as JwtService, new Reflector(), {
       user: { findUnique: jest.fn() },
-    } as unknown as PrismaService);
+    } as unknown as TenantPrisma);
 
-    await expect(guard.canActivate(contextFor(UsersController, 'list', undefined, { authorization: 'Bearer vencido' }))).rejects.toEqual(SESSION_OVER);
-    await expect(guard.canActivate(contextFor(UsersController, 'list', undefined, {}))).rejects.toEqual(SESSION_OVER);
+    await expect(activate(guard, contextFor(UsersController, 'list', undefined, { authorization: 'Bearer vencido' }))).rejects.toEqual(SESSION_OVER);
+    await expect(activate(guard, contextFor(UsersController, 'list', undefined, {}))).rejects.toEqual(SESSION_OVER);
   });
 });
 
@@ -349,20 +366,19 @@ describe('an agent and an administrator, through HTTP', () => {
           provide: JwtService,
           useValue: { verifyAsync: (token: string) => (people[token] ? Promise.resolve({ sub: people[token].id, ver: 0 }) : Promise.reject(new Error('firma'))) },
         },
+        // JwtGuard reads the user with TenantPrisma: a global model, without a space.
         {
-          provide: PrismaService,
-          useValue: {
+          provide: TenantPrisma,
+          useValue: fakeTenantPrisma({
             user: {
               findUnique: ({ where }: { where: { id: number } }) =>
                 Promise.resolve({ ...Object.values(people).find((person) => person.id === where.id), active: true, tokenVersion: 0 }),
-              findMany: () => Promise.resolve([updated]),
-              update: () => Promise.resolve(updated),
             },
-          },
+          }).client,
         },
         { provide: SettingsService, useValue: { setStaleHours: () => Promise.resolve(), setPromiseSoonDays: () => Promise.resolve() } },
-        UsersService,
-        EventsService,
+        // What the routes do past the guards is not what this is about.
+        { provide: UsersService, useValue: { list: () => Promise.resolve([updated]), update: () => Promise.resolve(updated) } },
         { provide: APP_GUARD, useClass: JwtGuard },
         { provide: APP_GUARD, useClass: RolesGuard },
       ],
@@ -400,5 +416,120 @@ describe('an agent and an administrator, through HTTP', () => {
 
     expect(answer.status).toBe(401);
     expect(answer.body).toEqual({ statusCode: 401, error: 'Unauthorized', message: 'La sesión terminó o no es válida. Vuelve a ingresar.' });
+  });
+});
+
+// The context of the spaces (docs/multi-tenant.md 3.1): JwtGuard gives each request the default space
+// and its user, and keeps the store on the request; a public route gets neither.
+describe('JwtGuard and the context of the request', () => {
+  @Controller('demo')
+  class DemoController {
+    @Public()
+    @Get('open')
+    open(): void {}
+
+    @Get('closed')
+    closed(): void {}
+  }
+
+  const guard = new JwtGuard({ verifyAsync: () => Promise.resolve({ sub: 2, ver: 0 }) } as unknown as JwtService, new Reflector(), {
+    user: { findUnique: () => Promise.resolve({ ...agent, active: true, tokenVersion: 0 }) },
+  } as unknown as TenantPrisma);
+  const withToken = { authorization: 'Bearer de-ana' };
+
+  afterEach(() => setDefaultSpaceId(undefined));
+
+  it('fills the store of the request with the default space and the user, and keeps it on the request', async () => {
+    setDefaultSpaceId(4);
+    const context = contextFor(DemoController, 'closed', undefined, withToken);
+
+    const seen = await inRequest(async () => {
+      await guard.canActivate(context);
+      return { store: spaceContext.getStore(), space: currentSpaceId() };
+    }, '10.0.0.7');
+
+    expect(seen.space).toBe(4);
+    expect(seen.store).toEqual({ spaceId: 4, userId: 2, superadmin: false, permissions: [], ip: '10.0.0.7', allSpaces: false, console: false });
+    // The very store of the context: SpaceContextInterceptor enters it again from there.
+    expect(context.request[STORE]).toBe(seen.store);
+  });
+
+  it('leaves the space empty in an installation without a default one: only what needs a space fails', async () => {
+    const context = contextFor(DemoController, 'closed', undefined, withToken);
+
+    await inRequest(async () => {
+      await expect(guard.canActivate(context)).resolves.toBe(true);
+      expect(spaceContext.getStore()).toMatchObject({ spaceId: null, userId: 2 });
+      expect(() => currentSpaceId()).toThrow('El contexto no tiene un espacio');
+    });
+  });
+
+  it('gives a public route no space and no store', async () => {
+    setDefaultSpaceId(1);
+    const context = contextFor(DemoController, 'open');
+
+    await inRequest(async () => {
+      await expect(guard.canActivate(context)).resolves.toBe(true);
+      expect(spaceContext.getStore()).toMatchObject({ spaceId: null, userId: null });
+    });
+    expect(context.request[STORE]).toBeUndefined();
+    expect(isPublicRoute(new Reflector(), context)).toBe(true);
+    expect(isPublicRoute(new Reflector(), contextFor(DemoController, 'closed'))).toBe(false);
+  });
+
+  // Without the middleware, nothing the request does could be given a space: a 500, logged.
+  it('fails a request that did not go through spaceContextMiddleware', async () => {
+    setDefaultSpaceId(1);
+
+    await expect(guard.canActivate(contextFor(DemoController, 'closed', undefined, withToken))).rejects.toThrow('spaceContextMiddleware no corrió');
+  });
+});
+
+// The middleware of configureApp and JwtGuard, as a request goes through them.
+describe('the context of the spaces, through HTTP', () => {
+  let app: INestApplication<App>;
+
+  @Controller('contexto')
+  class ContextController {
+    @Get()
+    seen(): { space: number; user: number | null | undefined } {
+      return { space: currentSpaceId(), user: spaceContext.getStore()?.userId };
+    }
+
+    @Public()
+    @Get('publico')
+    open(): { store: boolean; spaceId: number | null | undefined } {
+      return { store: spaceContext.getStore() !== undefined, spaceId: spaceContext.getStore()?.spaceId };
+    }
+  }
+
+  beforeAll(async () => {
+    setDefaultSpaceId(3);
+    const moduleRef = await Test.createTestingModule({
+      controllers: [ContextController],
+      providers: [
+        { provide: JwtService, useValue: { verifyAsync: () => Promise.resolve({ sub: 2, ver: 0 }) } },
+        { provide: TenantPrisma, useValue: fakeTenantPrisma({ user: { findUnique: () => Promise.resolve({ ...agent, active: true, tokenVersion: 0 }) } }).client },
+        { provide: APP_GUARD, useClass: JwtGuard },
+      ],
+    }).compile();
+    app = await startedApp(moduleRef);
+  });
+
+  afterAll(async () => {
+    setDefaultSpaceId(undefined);
+    await app.close();
+  });
+
+  it('runs each request in the default space, as its user', async () => {
+    const answers = await Promise.all([1, 2, 3].map(() => request(app.getHttpServer()).get('/api/contexto').set('Authorization', 'Bearer de-ana')));
+
+    for (const answer of answers) expect(answer.body).toEqual({ space: 3, user: 2 });
+  });
+
+  it('gives a public route a context without a space', async () => {
+    const answer = await request(app.getHttpServer()).get('/api/contexto/publico');
+
+    expect(answer.body).toEqual({ store: true, spaceId: null });
   });
 });

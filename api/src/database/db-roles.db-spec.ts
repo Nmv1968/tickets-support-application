@@ -124,7 +124,9 @@ async function sessionOf(url: string) {
 /** One responsible written, changed and deleted through `url`: the writes of the app, the sequence of the table included. */
 async function writeThrough(url: string, name: string): Promise<void> {
   await withClient(url, async (db) => {
-    const added = await db.assignee.create({ data: { name, nameKey: name.toLowerCase() } });
+    // The space is given: since phase 1C a row without one takes it from app.space_id, which a
+    // client of its own does not set (guc-defaults.db-spec.ts).
+    const added = await db.assignee.create({ data: { spaceId: 1, name, nameKey: name.toLowerCase() } });
     await db.assignee.update({ where: { id: added.id }, data: { active: false } });
     await db.assignee.delete({ where: { id: added.id } });
   });

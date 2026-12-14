@@ -3,8 +3,9 @@ import { PrismaClient } from '@prisma/client';
 import type { Prisma } from '@prisma/client';
 import { AssigneesService } from '../assignees/assignees.service';
 import { CompaniesService } from '../companies/companies.service';
-import type { PrismaService } from '../prisma.service';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { withSpace } from '../spaces/space-context';
+import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
+import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { allocateTicketNumbers } from '../spaces/ticket-numbers';
 import { SupportTypesService } from '../support-types/support-types.service';
 import { SCHEMA, createTestDatabase, describeDatabase, prismaCli } from './testing';
@@ -15,7 +16,9 @@ import type { TestDatabase } from './testing';
 // name another entry of the space has, however it is written, is refused by the index, and the API
 // answers it with the 409 of its catalog, never a 500 (src/common/named-catalog.ts). The unit tests
 // fake the error of the index; here PostgreSQL gives it, also from inside the transaction that renames
-// a company with cases. Run with `npm run test:db` (see database/testing.ts).
+// a company with cases (a tenantTransaction, which the refusal rolls back). The services run as the
+// API runs them, over TenantPrisma, each call in the space of a request (withSpace). Run with
+// `npm run test:db` (see database/testing.ts).
 
 /** Creating the database and applying every migration can take a while. */
 const SLOW_MS = 300_000;
@@ -33,13 +36,15 @@ async function conflictOf(work: Promise<unknown>): Promise<string> {
 /** What the test of one catalog needs: its service, how a new entry is sent, its two messages, and a case of an entry. */
 interface Catalog {
   name: string;
-  service: (db: PrismaService) => CompaniesService | AssigneesService | SupportTypesService;
+  service: (db: TenantPrisma) => CompaniesService | AssigneesService | SupportTypesService;
   /** What a create sends with `name`: a support type needs its colour. */
   input: (name: string) => { name: string; color?: string };
   taken: string;
   takenInactive: string;
   /** What makes a case one of the entry `id`. */
   caseOf: (id: number) => Partial<Prisma.TicketUncheckedCreateInput>;
+  /** Whether a rename rewrites the search key of the cases of the entry: the name of a company starts it. */
+  searched: boolean;
 }
 
 const CATALOGS: Catalog[] = [
@@ -50,6 +55,7 @@ const CATALOGS: Catalog[] = [
     taken: 'Ya existe una empresa con ese nombre',
     takenInactive: 'Ya existe una empresa con ese nombre, pero está inactiva. Actívala en Configuración > Empresas.',
     caseOf: (id) => ({ companyId: id }),
+    searched: true,
   },
   {
     name: 'a responsible',
@@ -58,6 +64,7 @@ const CATALOGS: Catalog[] = [
     taken: 'Ya existe un responsable con ese nombre',
     takenInactive: 'Ya existe un responsable con ese nombre, pero está inactivo. Actívalo en Configuración > Responsables.',
     caseOf: (id) => ({ assignees: { create: { assigneeId: id } } }),
+    searched: false,
   },
   {
     name: 'a support type',
@@ -66,12 +73,15 @@ const CATALOGS: Catalog[] = [
     taken: 'Ya existe un tipo de soporte con ese nombre',
     takenInactive: 'Ya existe un tipo de soporte con ese nombre, pero está inactivo. Actívalo en Configuración > Tipos de soporte.',
     caseOf: (id) => ({ supportTypes: { create: { supportTypeId: id } } }),
+    searched: false,
   },
 ];
 
 describeDatabase(__filename, 'the names of the catalogs on a real database', () => {
   let db: TestDatabase | undefined;
   let client: PrismaClient;
+  /** TenantPrisma over `client`, as PrismaModule makes it: the client of the services. */
+  let prisma: TenantPrisma;
   /** The company of the cases of the responsibles and the support types. */
   let caseCompany: number;
 
@@ -80,6 +90,7 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
     const deployed = prismaCli(['migrate', 'deploy', '--schema', SCHEMA], db.url);
     if (deployed.status !== 0) throw new Error(`prisma migrate deploy falló (código de salida ${deployed.status}):\n${deployed.output}`);
     client = new PrismaClient({ datasourceUrl: db.url });
+    prisma = createTenantPrisma(client, createScopedPrisma(client));
     // A second space, whose names are its own.
     await client.space.create({ data: { id: 2, slug: 'espacio-2', name: 'Espacio 2', lastTicketNumber: 0 } });
     await client.$executeRaw`SELECT setval(pg_get_serial_sequence('"Space"', 'id'), 2)`;
@@ -87,31 +98,33 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
   }, SLOW_MS);
 
   afterAll(async () => {
-    setCurrentSpaceId(undefined);
     await client?.$disconnect();
     await db?.drop();
   }, SLOW_MS);
 
   // The requests of these tests work in space 1, the default one, unless one says otherwise.
-  beforeEach(() => setCurrentSpaceId(1));
+  const inSpace1 = <T>(work: () => Promise<T>): Promise<T> => withSpace(1, work);
 
-  describe.each(CATALOGS)('$name', ({ service: make, input, taken, takenInactive, caseOf }) => {
+  describe.each(CATALOGS)('$name', ({ service: make, input, taken, takenInactive, caseOf, searched }) => {
     let service: ReturnType<Catalog['service']>;
     /** An active entry, an inactive one, and one with a case, which the tests try to rename. */
     let renamed: number;
+    /** The case of the entry renamed. */
+    let caseId: number;
 
     beforeAll(async () => {
-      setCurrentSpaceId(1);
-      service = make(client as unknown as PrismaService);
-      await service.create(input('Alfa Norte'));
-      const inactive = await service.create(input('Beta Sur'));
-      await service.update(inactive.id, { active: false });
-      renamed = (await service.create(input('Gamma Este'))).id;
+      service = make(prisma);
+      await inSpace1(async () => {
+        await service.create(input('Alfa Norte'));
+        const inactive = await service.create(input('Beta Sur'));
+        await service.update(inactive.id, { active: false });
+        renamed = (await service.create(input('Gamma Este'))).id;
+      });
 
       // A case of the entry renamed: renaming a company with cases also rewrites them, in one transaction.
-      await client.$transaction(async (tx) => {
+      caseId = await client.$transaction(async (tx) => {
         const [slot] = await allocateTicketNumbers(tx, 1, 1);
-        await tx.ticket.create({
+        const created = await tx.ticket.create({
           data: {
             spaceId: 1,
             ...slot,
@@ -122,33 +135,45 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
             ...caseOf(renamed),
           },
         });
+        return created.id;
       });
-      expect((await service.list()).find((entry) => entry.id === renamed)).toMatchObject({ name: 'Gamma Este', tickets: 1 });
+      expect((await inSpace1(() => service.list())).find((entry) => entry.id === renamed)).toMatchObject({ name: 'Gamma Este', tickets: 1 });
     }, SLOW_MS);
 
+    /** The search key of the case of the entry renamed, as the search box of the list reads it. */
+    const searchTextOfCase = async (): Promise<string> => (await client.ticket.findUniqueOrThrow({ where: { id: caseId }, select: { searchText: true } })).searchText;
+
     it('answers a new entry with the name of an active one, written another way, with "taken"', async () => {
-      expect(await conflictOf(service.create(input('ALFA norte')))).toBe(taken);
+      expect(await conflictOf(inSpace1(() => service.create(input('ALFA norte'))))).toBe(taken);
     });
 
     it('answers a new entry with the name of an inactive one with "takenInactive", which says where it is', async () => {
-      expect(await conflictOf(service.create(input('BETA sur')))).toBe(takenInactive);
+      expect(await conflictOf(inSpace1(() => service.create(input('BETA sur'))))).toBe(takenInactive);
     });
 
+    // For a company, the rename and the search keys of its cases go in one transaction, which the
+    // refusal rolls back: the case keeps the key of the old name.
     it('answers a rename to the name of an active entry with "taken", and the entry keeps its name', async () => {
-      expect(await conflictOf(service.update(renamed, { name: 'Alfa Norte' }))).toBe(taken);
-      expect((await service.list()).find((entry) => entry.id === renamed)?.name).toBe('Gamma Este');
+      expect(await conflictOf(inSpace1(() => service.update(renamed, { name: 'Alfa Norte' })))).toBe(taken);
+      expect((await inSpace1(() => service.list())).find((entry) => entry.id === renamed)?.name).toBe('Gamma Este');
+      expect(await searchTextOfCase()).toBe('caso de prueba');
     });
 
     it('answers a rename to the name of an inactive entry with "takenInactive"', async () => {
-      expect(await conflictOf(service.update(renamed, { name: 'Beta Sur' }))).toBe(takenInactive);
+      expect(await conflictOf(inSpace1(() => service.update(renamed, { name: 'Beta Sur' })))).toBe(takenInactive);
     });
 
     // The index is per space: the names of space 1 are free in space 2.
     it('lets another space have the same names', async () => {
-      setCurrentSpaceId(2);
-      const created = await service.create(input('Alfa Norte'));
+      const created = await withSpace(2, () => service.create(input('Alfa Norte')));
       expect(created).toMatchObject({ name: 'Alfa Norte', active: true });
-      expect(await conflictOf(service.create(input('alfa norte')))).toBe(taken);
+      expect(await conflictOf(withSpace(2, () => service.create(input('alfa norte'))))).toBe(taken);
+    });
+
+    // The search key of a case starts with the name of its company: the rename rewrites it, in its transaction.
+    it('renames, and a company gives its cases the search key of the new name', async () => {
+      expect(await inSpace1(() => service.update(renamed, { name: 'Gamma  Oeste' }))).toMatchObject({ id: renamed, name: 'Gamma Oeste', tickets: 1 });
+      expect(await searchTextOfCase()).toBe(searched ? 'gamma oeste caso de prueba' : 'caso de prueba');
     });
   });
 });

@@ -1,14 +1,16 @@
-import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { Priority, TicketStatus } from '@prisma/client';
 import { ASSIGNEES, ASSIGNEE_NAME_MAX, meansNobody } from '../assignees/assignees.service';
 import type { AuthUser } from '../common/auth';
 import { PRIORITIES, PRIORITY_LABEL, formatDateOnly, noteSearchKey, parseDateOnly, searchKey, ticketSearchKey, todayDateOnly } from '../common/labels';
 import { tidyName } from '../common/named-catalog';
+import { canceledStatement } from '../common/prisma-exception.filter';
 import { COMPANIES, COMPANY_NAME_MAX } from '../companies/companies.service';
 import { transactionMaxWait } from '../prisma.service';
-import type { PrismaService } from '../prisma.service';
 import { currentSpaceId } from '../spaces/current-space';
+import { readTransaction } from '../spaces/tenant-prisma';
+import type { ScopedTx, TenantPrisma, TenantTransactionOptions } from '../spaces/tenant-prisma';
 import { allocateTicketNumbers } from '../spaces/ticket-numbers';
 import type { TicketSlot } from '../spaces/ticket-numbers';
 import { SUPPORT_TYPES, SUPPORT_TYPE_NAME_MAX, meansNoType } from '../support-types/support-types.service';
@@ -108,8 +110,8 @@ const REJECTED_SAMPLE = 20;
 export const NEW_SUPPORT_TYPE_COLOR = '#64748b';
 
 /**
- * Time limits of the transaction that stores an import. Prisma gives an interactive transaction 5 s
- * by default, and a large sheet can take longer than that, above all on a slow server: with the
+ * Time limits of the transaction that stores an import. A `tenantTransaction` gets 5 s unless it is
+ * given more, and a large sheet can take longer than that, above all on a slow server: with the
  * default, such an import would fail at its end every time, having stored nothing. Measured on
  * PostgreSQL 17 on a development machine, the heaviest sheet there can be, `MAX_IMPORT_ROWS` rows
  * each with an observation, two support types and a priority, adding 500 companies, took under
@@ -129,6 +131,30 @@ export const IMPORT_TRANSACTION: { readonly maxWait: number; readonly timeout: n
 
 /** The `statement_timeout` of the import's own statements: as long as its transaction may last. */
 export const IMPORT_STATEMENT_TIMEOUT = `${IMPORT_TRANSACTION.timeout}ms`;
+
+/**
+ * Time limit of the transaction that reads what an import compares the sheet with, in the preview
+ * too: every case of the space and the catalogs, five reads. Not the 5 s of a `tenantTransaction`:
+ * those reads used to be queries of their own, each with the 30 s of the role (db-roles.ts), and a
+ * space with many cases must not lose its import to the default. They keep those 30 s each
+ * (`readTransaction`), one after the other on the connection of the transaction. They hold no lock a
+ * person would wait for, and each statement is still cut at the 30 s.
+ */
+export const IMPORT_READS: TenantTransactionOptions = readTransaction(5);
+
+/** Logs the imports that ran out of time: their 503 is an HttpException, which Nest does not log. */
+const logger = new Logger('SheetImport');
+
+/**
+ * True when the transaction of an import ran out of its time: Prisma's timer expired it (P2028, "…
+ * on an expired transaction"), or PostgreSQL cut its statement at the same time (57014,
+ * `IMPORT_STATEMENT_TIMEOUT`). Not the P2028 of a transaction that got no connection in time
+ * ("Unable to start a transaction"): that is the load of the server, not the size of the sheet.
+ */
+function outOfTime(error: unknown): boolean {
+  if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028') return /expired transaction/.test(error.message);
+  return canceledStatement(error);
+}
 
 /** The priorities by the `searchKey` of their label, which is how a sheet writes them: "Crítica", "critica". */
 const PRIORITY_BY_LABEL = new Map(PRIORITIES.map((priority) => [searchKey(PRIORITY_LABEL[priority]), priority]));
@@ -179,10 +205,11 @@ interface CaseLinks {
  * time. A space that leaves the numbering by id between this read and that transaction (phase 2)
  * gets its block there, from its counter: right too, only with its row held longer.
  */
-async function reserveCounterBlock(prisma: PrismaService, spaceId: number, count: number): Promise<TicketSlot[] | null> {
+async function reserveCounterBlock(prisma: TenantPrisma, spaceId: number, count: number): Promise<TicketSlot[] | null> {
   const space = await prisma.space.findUnique({ where: { id: spaceId }, select: { lastTicketNumber: true } });
   if (space?.lastTicketNumber == null) return null;
-  return prisma.$transaction((tx) => allocateTicketNumbers(tx, spaceId, count), { maxWait: transactionMaxWait() });
+  // The limits of any transaction: a short one.
+  return prisma.tenantTransaction((tx) => allocateTicketNumbers(tx, spaceId, count));
 }
 
 /**
@@ -198,7 +225,7 @@ async function reserveCounterBlock(prisma: PrismaService, spaceId: number, count
  * numbers a case it is given without one.
  */
 async function storeCases(
-  tx: Prisma.TransactionClient,
+  tx: ScopedTx,
   spaceId: number,
   rows: ParsedRow[],
   counterBlock: TicketSlot[] | null,
@@ -256,7 +283,7 @@ async function storeCases(
  * Ids for `count` new cases, in order, taken from the sequence of Ticket in a single query, the same
  * way the database numbers a case it is given without one.
  */
-async function reserveCaseIds(tx: Prisma.TransactionClient, count: number): Promise<number[]> {
+async function reserveCaseIds(tx: ScopedTx, count: number): Promise<number[]> {
   const reserved = await tx.$queryRaw<{ id: number }[]>`
     SELECT nextval(pg_get_serial_sequence('"Ticket"', 'id'))::int AS id FROM generate_series(1, ${count}::int)`;
   return reserved.map((row) => row.id).sort((a, b) => a - b);
@@ -268,9 +295,9 @@ async function reserveCaseIds(tx: Prisma.TransactionClient, count: number): Prom
  * and the answer says which row it is and why. `createMissing` adds to the catalogs the
  * companies, responsibles and support types they lack instead of rejecting those rows; a module,
  * a priority or a status is never created from a sheet. `dryRun` writes nothing: it reports what
- * would happen.
+ * would happen. Everything goes in the space of the context, the one of the request.
  */
-export async function importSheet(prisma: PrismaService, file: SheetFile, options: ImportOptions, user: AuthUser): Promise<ImportResult> {
+export async function importSheet(prisma: TenantPrisma, file: SheetFile, options: ImportOptions, user: AuthUser): Promise<ImportResult> {
   const table = await readTable(file);
 
   const headerIndex = table.findIndex((row) => {
@@ -292,17 +319,22 @@ export async function importSheet(prisma: PrismaService, file: SheetFile, option
   }
 
   const named = { select: { id: true, name: true } } as const;
-  const [existing, companyRows, personRows, typeRows, moduleRows] = await Promise.all([
-    prisma.ticket.findMany({ select: { date: true, company: { select: { name: true } }, description: true } }),
-    prisma.company.findMany(named),
-    prisma.assignee.findMany(named),
-    prisma.supportType.findMany(named),
-    prisma.systemModule.findMany({
-      select: { id: true, name: true, parent: { select: { name: true } } },
-      // Of two modules with the same name, a sheet means the active one.
-      orderBy: [{ active: 'desc' }, { id: 'asc' }],
-    }),
-  ]);
+  // One transaction for the five reads, one connection for them all (docs/multi-tenant.md 3.3).
+  const [existing, companyRows, personRows, typeRows, moduleRows] = await prisma.tenantTransaction(
+    (tx) =>
+      Promise.all([
+        tx.ticket.findMany({ select: { date: true, company: { select: { name: true } }, description: true } }),
+        tx.company.findMany(named),
+        tx.assignee.findMany(named),
+        tx.supportType.findMany(named),
+        tx.systemModule.findMany({
+          select: { id: true, name: true, parent: { select: { name: true } } },
+          // Of two modules with the same name, a sheet means the active one.
+          orderBy: [{ active: 'desc' }, { id: 'asc' }],
+        }),
+      ]),
+    IMPORT_READS,
+  );
   const seen = new Set(existing.map((t) => `${formatDateOnly(t.date)}|${searchKey(t.company.name)}|${searchKey(t.description)}`));
   const companies = new NameCatalog(companyRows);
   const people = new NameCatalog(personRows);
@@ -467,7 +499,7 @@ export async function importSheet(prisma: PrismaService, file: SheetFile, option
   // duplicates: nobody could tell which rows had gone in.
   const lacking = result.created;
   try {
-    result.created = await prisma.$transaction(async (tx) => {
+    result.created = await prisma.tenantTransaction(async (tx) => {
       // The role the API connects as cuts any statement after 30 s (db-roles.ts), and a large sheet
       // on a slow server may need longer for one: its statements get the time of the whole import
       // instead, for this transaction only (set_config with true is SET LOCAL, as a parameter).
@@ -508,8 +540,11 @@ export async function importSheet(prisma: PrismaService, file: SheetFile, option
       return created;
     }, IMPORT_TRANSACTION);
   } catch (error) {
-    // Out of time, or no connection in time. Prisma has undone the transaction: nothing is in.
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028') {
+    // Out of time: Prisma has undone the transaction, nothing is in. Any other failure goes on to
+    // PrismaExceptionFilter, which answers and logs it: a transaction that got no connection in time
+    // too, a pool run out, which the log must show and a smaller file would not fix.
+    if (outOfTime(error)) {
+      logger.warn(`Una importación de ${rows.length} casos se pasó de su tiempo (${IMPORT_TRANSACTION.timeout} ms) y se deshizo; se respondió 503.`);
       throw new ServiceUnavailableException(
         'La importación tardó más de lo permitido y no se guardó nada: ningún caso ni ningún registro nuevo de los catálogos. ' +
           'Intenta de nuevo; si vuelve a pasar, divide el archivo en partes más pequeñas.',

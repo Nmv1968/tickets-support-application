@@ -1,9 +1,9 @@
 import { Prisma, PrismaClient } from '@prisma/client';
-import type { PrismaService } from '../prisma.service';
-import { DefaultSpaceLoader, currentSpaceId, setCurrentSpaceId } from '../spaces/current-space';
+import { DefaultSpaceLoader, defaultSpaceId, setDefaultSpaceId } from '../spaces/current-space';
 import { readDefaultSpaceId } from '../spaces/default-space';
 import { allocateTicketNumbers } from '../spaces/ticket-numbers';
 import type { TicketSlot } from '../spaces/ticket-numbers';
+import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import { SCHEMA, createTestDatabase, describeDatabase, prismaCli } from './testing';
 import type { TestDatabase } from './testing';
 
@@ -299,17 +299,24 @@ describeDatabase(__filename, 'the spaces (migration 20261209120000_spaces)', () 
       await expect(readDefaultSpaceId(client)).resolves.toBe(1);
     });
 
-    it('gives currentSpaceId() the default space once the API starts', async () => {
+    // The space of each request comes from it (JwtGuard). TenantPrisma reads it with no context: both
+    // models are global.
+    it('gives defaultSpaceId() the default space once the API starts', async () => {
       try {
-        await new DefaultSpaceLoader(client as unknown as PrismaService).onModuleInit();
-        expect(currentSpaceId()).toBe(1);
+        await new DefaultSpaceLoader(createTenantPrisma(client, createScopedPrisma(client))).onModuleInit();
+        expect(defaultSpaceId()).toBe(1);
       } finally {
-        setCurrentSpaceId(undefined);
+        setDefaultSpaceId(undefined);
       }
     });
 
-    it('writes a row given no space in space 1 (the default of phase 1B)', async () => {
-      const company = await client.company.create({ data: { name: 'Sin Espacio', sortKey: 'sin espacio' } });
+    // A row given no space takes the one its transaction names (app.space_id), and without one it is
+    // refused: the default of phase 1C (guc-defaults.db-spec.ts). In phase 1B it went to space 1.
+    it('writes a row given no space in the space its transaction names, space 1 here', async () => {
+      const [, company] = await client.$transaction([
+        client.$executeRaw`SELECT set_config('app.space_id', ${'1'}, true)`,
+        client.company.create({ data: { name: 'Sin Espacio', sortKey: 'sin espacio' } }),
+      ]);
       expect(company.spaceId).toBe(1);
       await client.company.delete({ where: { id: company.id } });
     });
@@ -324,8 +331,14 @@ describeDatabase(__filename, 'the spaces (migration 20261209120000_spaces)', () 
       await expectForeignKeyRefusal(update(client, two, one), constraint);
     });
 
-    it('a row written without its space goes to space 1, and cannot hang from a case of space 2', async () => {
-      await expectForeignKeyRefusal(client.ticketNote.create({ data: { ticketId: two.ticket, text: 'Nota', searchText: 'nota' } }), 'TicketNote_ticketId_spaceId_fkey');
+    it('a row given no space, written where its transaction names space 1, cannot hang from a case of space 2', async () => {
+      await expectForeignKeyRefusal(
+        client.$transaction([
+          client.$executeRaw`SELECT set_config('app.space_id', ${'1'}, true)`,
+          client.ticketNote.create({ data: { ticketId: two.ticket, text: 'Nota', searchText: 'nota' } }),
+        ]),
+        'TicketNote_ticketId_spaceId_fkey',
+      );
     });
 
     it('a module in use, or with submodules, cannot be deleted (Restrict, P2003)', async () => {

@@ -5,7 +5,7 @@ import { searchKey, ticketSearchKey } from '../common/labels';
 import { NamedCatalogService, entryDto, namedTable } from '../common/named-catalog';
 import type { CountedEntry, NamedCatalogRules, NamedEntryDto } from '../common/named-catalog';
 import { tooLong } from '../common/validation';
-import { PrismaService } from '../prisma.service';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 
 export const COMPANY_NAME_MAX = 200;
 
@@ -38,19 +38,18 @@ export const COMPANIES = {
    * of its cases, however many: the key of each one is worked out here, with the `ticketSearchKey`
    * of every other write of a case, and the database gets the list. A case moved to another company
    * meanwhile is left alone. `updatedAt` as Prisma writes it: the moment in UTC. Only the cases of
-   * the space of the company: the statement names it, as SQL written by hand always does.
+   * the space of the company: the statement names it, as SQL written by hand always does. Read and
+   * written in the transaction of the rename (`tx`).
    */
-  renameWrites: async (db, { id, spaceId }, name) => {
-    const cases = await db.ticket.findMany({ where: { spaceId, companyId: id }, select: { id: true, description: true } });
-    if (!cases.length) return [];
+  renameWrites: async (tx, { id, spaceId }, name) => {
+    const cases = await tx.ticket.findMany({ where: { spaceId, companyId: id }, select: { id: true, description: true } });
+    if (!cases.length) return;
     const ids = cases.map((ticket) => ticket.id);
     const keys = cases.map((ticket) => ticketSearchKey(name, ticket.description));
-    return [
-      db.$executeRaw`
-        UPDATE "Ticket" SET "searchText" = renamed."searchText", "updatedAt" = now() AT TIME ZONE 'UTC'
-        FROM unnest(${ids}::integer[], ${keys}::text[]) AS renamed("id", "searchText")
-        WHERE "Ticket"."id" = renamed."id" AND "Ticket"."spaceId" = ${spaceId} AND "Ticket"."companyId" = ${id}`,
-    ];
+    await tx.$executeRaw`
+      UPDATE "Ticket" SET "searchText" = renamed."searchText", "updatedAt" = now() AT TIME ZONE 'UTC'
+      FROM unnest(${ids}::integer[], ${keys}::text[]) AS renamed("id", "searchText")
+      WHERE "Ticket"."id" = renamed."id" AND "Ticket"."spaceId" = ${spaceId} AND "Ticket"."companyId" = ${id}`;
   },
   messages: {
     missing: 'La empresa no existe',
@@ -65,7 +64,7 @@ export const COMPANIES = {
 
 @Injectable()
 export class CompaniesService extends NamedCatalogService<CountedEntry, CompanyDto, CompanyInput> {
-  constructor(prisma: PrismaService) {
+  constructor(prisma: TenantPrisma) {
     super(prisma, COMPANIES);
   }
 }

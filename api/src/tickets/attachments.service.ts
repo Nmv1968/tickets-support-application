@@ -3,14 +3,23 @@ import type { OnModuleInit } from '@nestjs/common';
 import type { Attachment } from '@prisma/client';
 import { mkdir, rename } from 'node:fs/promises';
 import { NO_FILE_MESSAGE } from '../common/uploads';
-import { PrismaService } from '../prisma.service';
 import { currentSpaceId } from '../spaces/current-space';
 import { readDefaultSpaceId } from '../spaces/default-space';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 import { clearIncoming, originalName, removeFiles, uploadDir } from './attachment-files';
 import type { TicketDetailDto } from './ticket-mappers';
 import { activityStamp } from './ticket-update';
 import { TicketsService } from './tickets.service';
-import { StoredNameError, flatStoredNames, locateStoredFile, relocateFlatFiles, removeStoredFiles, spaceUploadDir, storedFilePath } from './upload-dir';
+import {
+  StoredNameError,
+  flatStoredNames,
+  locateStoredFile,
+  relocateFlatFiles,
+  removeStoredFiles,
+  spaceUploadDir,
+  storedFilePath,
+  storedNameSpaces,
+} from './upload-dir';
 
 /** The 404 of an attachment someone else removed meanwhile: the web shows it, and Nest's own text is English. */
 export const ATTACHMENT_NOT_FOUND = 'El adjunto no existe';
@@ -33,7 +42,7 @@ export class AttachmentsService implements OnModuleInit {
   private readonly logger = new Logger(AttachmentsService.name);
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: TenantPrisma,
     private readonly tickets: TicketsService,
   ) {}
 
@@ -44,22 +53,35 @@ export class AttachmentsService implements OnModuleInit {
   }
 
   /**
-   * The files v1 left at the root of the folder of the attachments go into the folder of the default
-   * space, whose cases they belong to since the migration 20261209120000_spaces (docs/multi-tenant.md
-   * 3.8 and 6.1). The default space is read only when there is something to move: on every start
-   * after the first, nothing. Not the space of a request (`currentSpaceId`): there is none yet.
+   * The files v1 left at the root of the folder of the attachments go into the folder of the space
+   * of their attachment (docs/multi-tenant.md 3.8 and 6.1): the default space since the migration
+   * 20261209120000_spaces put every case of v1 in it. A file no attachment names goes there too.
+   * Nothing is read when there is nothing to move: on every start after the first, nothing. Outside
+   * any request: the rows are read in every space (`storedNameSpaces`), and the default space only
+   * when a file has no row.
    */
   private async relocateFlatFiles(): Promise<void> {
     const names = await flatStoredNames();
     if (!names.length) return;
-    const spaceId = await readDefaultSpaceId(this.prisma);
-    if (spaceId === null) {
+    const spaces = await storedNameSpaces(this.prisma, names);
+    const orphans = names.filter((name) => !spaces.has(name));
+    const defaultSpace = orphans.length ? await readDefaultSpaceId(this.prisma) : null;
+    if (orphans.length && defaultSpace === null) {
       this.logger.warn(
-        `Hay ${names.length} adjunto(s) de la versión anterior en la raíz de la carpeta de adjuntos (${uploadDir()}) y la instalación no tiene ` +
-          'espacio por defecto: se quedan ahí, y la aplicación los sigue encontrando. Pasan a la carpeta del espacio en el primer arranque que tenga uno.',
+        `Hay ${orphans.length} archivo(s) de la versión anterior en la raíz de la carpeta de adjuntos (${uploadDir()}) que ningún adjunto nombra, y la ` +
+          'instalación no tiene espacio por defecto: se quedan ahí. Pasan a la carpeta de ese espacio en el primer arranque que tenga uno.',
       );
-      return;
     }
+    const bySpace = new Map<number, string[]>();
+    for (const name of names) {
+      const spaceId = spaces.get(name) ?? defaultSpace;
+      if (spaceId !== null) bySpace.set(spaceId, [...(bySpace.get(spaceId) ?? []), name]);
+    }
+    for (const [spaceId, group] of [...bySpace].sort(([a], [b]) => a - b)) await this.relocateInto(spaceId, group);
+  }
+
+  /** Moves the files `names` of v1 into the folder of the space `spaceId`, and tells the log what it did. */
+  private async relocateInto(spaceId: number, names: string[]): Promise<void> {
     const folder = spaceUploadDir(spaceId);
     const { moved, duplicates, conflicts, failed } = await relocateFlatFiles(spaceId, names);
     if (moved.length || duplicates.length) {
@@ -86,6 +108,8 @@ export class AttachmentsService implements OnModuleInit {
    * their rows are written in one transaction with the activity of the case: all of them or none. If
    * anything fails on the way, the files of this request are removed, wherever they are by then; Nest
    * removes them too when a pipe refuses the request before it gets here (an id that is no number).
+   * The space is the one of the request, read here, after multer: its callbacks run outside the
+   * context of the request (docs/multi-tenant.md 3.1), so the storage knows no space.
    */
   async upload(id: number, files: Express.Multer.File[] | undefined): Promise<TicketDetailDto> {
     if (!files?.length) throw new BadRequestException(NO_FILE_MESSAGE);
@@ -99,8 +123,8 @@ export class AttachmentsService implements OnModuleInit {
         await rename(file.path, target);
         placed.push(target);
       }
-      await this.prisma.$transaction([
-        this.prisma.attachment.createMany({
+      await this.prisma.tenantTransaction(async (tx) => {
+        await tx.attachment.createMany({
           data: files.map((file) => ({
             ticketId: id,
             spaceId,
@@ -109,10 +133,10 @@ export class AttachmentsService implements OnModuleInit {
             mime: file.mimetype || 'application/octet-stream',
             size: file.size,
           })),
-        }),
+        });
         // New attachments are activity on the case: it stops being forgotten.
-        this.prisma.ticket.update({ where: { id }, data: activityStamp() }),
-      ]);
+        await tx.ticket.update({ where: { id }, data: activityStamp() });
+      });
     } catch (error) {
       await removeFiles([...files.map((file) => file.path), ...placed]);
       throw error;

@@ -1,15 +1,17 @@
 import { BadRequestException, Logger, NotFoundException } from '@nestjs/common';
 import type { INestApplication } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import request from 'supertest';
 import type { App } from 'supertest/types';
-import { said, startedApp } from '../common/testing';
+import { fakeTenantPrisma, inSpace, said, spaceGuard, startedApp } from '../common/testing';
 import { MB } from '../common/uploads';
-import { PrismaService } from '../prisma.service';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { spaceContext } from '../spaces/space-context';
+import type { SpaceStore } from '../spaces/space-context';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 import { incomingDir, storedName } from './attachment-files';
 import { AttachmentsController } from './attachments.controller';
 import { AttachmentsService } from './attachments.service';
@@ -17,6 +19,9 @@ import { TicketsService } from './tickets.service';
 import { spaceUploadDir } from './upload-dir';
 
 const NOW = new Date(2026, 10, 11, 10, 0, 0);
+
+/** The space of the requests of these tests, unless one says otherwise: their files go to <root>/1. */
+const SPACE = 1;
 
 /**
  * The attachments folder of each test: a new empty one, given to the API as UPLOAD_DIR, inside a new
@@ -30,11 +35,8 @@ beforeEach(async () => {
   root = join(outside, 'adjuntos');
   await mkdir(root);
   process.env.UPLOAD_DIR = root;
-  // The requests of these tests work in space 1: their files go to <root>/1.
-  setCurrentSpaceId(1);
 });
 afterEach(async () => {
-  setCurrentSpaceId(undefined);
   if (savedUploadDir === undefined) delete process.env.UPLOAD_DIR;
   else process.env.UPLOAD_DIR = savedUploadDir;
   await rm(outside, { recursive: true, force: true });
@@ -59,25 +61,37 @@ async function onDisk(): Promise<{ stored: string[]; incoming: string[] }> {
   return { stored: await filesUnder(root), incoming };
 }
 
-/** The message of an error answer of the API. */
-
-/** A fake database that holds case 7 and records what is written to it. */
+/**
+ * A fake database that holds case 7 and records what is written to it, and the context each write
+ * ran in (`written`): whether inside a `tenantTransaction`, in which space.
+ */
 function database() {
-  const db = {
-    $transaction: jest.fn((writes: Promise<unknown>[]) => Promise.all(writes)),
-    attachment: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
-    ticket: { update: jest.fn().mockResolvedValue({}) },
-  };
-  return db;
+  const written: (SpaceStore | undefined)[] = [];
+  const write =
+    <T>(answer: T) =>
+    (): Promise<T> => {
+      written.push(spaceContext.getStore());
+      return Promise.resolve(answer);
+    };
+  return fakeTenantPrisma({
+    written,
+    attachment: { createMany: jest.fn<Promise<{ count: number }>, [unknown]>(write({ count: 1 })) },
+    ticket: { update: jest.fn<Promise<object>, [unknown]>(write({})) },
+  });
 }
 
 describe('attachment upload', () => {
-  /** The controller and its service over the fake database, with case 7 in it. */
+  /**
+   * The controller and its service over the fake database, with case 7 in it, and `upload`, the
+   * route called as a request of the space SPACE calls it, once JwtGuard filled its context.
+   */
   const setup = () => {
     const db = database();
     const tickets = { get: jest.fn().mockResolvedValue({ id: 7 }) };
-    const service = new AttachmentsService(db as unknown as PrismaService, tickets as unknown as TicketsService);
-    return { db, tickets, service, controller: new AttachmentsController(service) };
+    const service = new AttachmentsService(db.client, tickets as unknown as TicketsService);
+    const controller = new AttachmentsController(service);
+    const upload = (id: number, files: Express.Multer.File[] | undefined) => inSpace(SPACE, () => controller.upload(id, files));
+    return { db, tickets, service, upload };
   };
   /** A file as multer leaves it: written under its stored name in the folder of uploads in progress. */
   const arrived = async (originalname: string, content = 'x'): Promise<Express.Multer.File> => {
@@ -92,17 +106,22 @@ describe('attachment upload', () => {
   afterAll(() => jest.useRealTimers());
 
   it('moves each file into the folder of the attachments and stores their rows with the activity of the case, in one transaction', async () => {
-    const { db, controller } = setup();
+    const { db, upload } = setup();
     const files = [await arrived('error.PNG', 'uno'), await arrived('chat.png', 'dos')];
 
-    await controller.upload(7, files);
+    await upload(7, files);
 
     const disk = await onDisk();
     expect(disk.incoming).toEqual([]);
     expect(disk.stored).toEqual(files.map((file) => `1/${file.filename}`).sort());
     expect(await readFile(join(root, '1', files[0].filename), 'utf8')).toBe('uno');
     expect(files[0].filename).toMatch(/^[0-9a-f-]{36}\.png$/);
-    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
+    // Both writes inside it, in the space of the request.
+    expect(db.written.map((store) => [store?.tx !== undefined, store?.spaceId])).toEqual([
+      [true, SPACE],
+      [true, SPACE],
+    ]);
     expect(db.attachment.createMany).toHaveBeenCalledWith({
       data: [
         { ticketId: 7, spaceId: 1, filename: 'error.PNG', storedName: files[0].filename, mime: 'image/png', size: 3 },
@@ -111,56 +130,76 @@ describe('attachment upload', () => {
     });
     // Without this the case would still show as forgotten after someone attached evidence to it.
     expect(db.ticket.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { lastActivityAt: NOW } });
-    expect(db.$transaction.mock.calls[0][0]).toHaveLength(2);
+  });
+
+  it('keeps the files and the rows of a request of another space in that space', async () => {
+    const { db, service } = setup();
+    const file = await arrived('error.png');
+
+    await inSpace(3, () => new AttachmentsController(service).upload(7, [file]));
+
+    expect((await onDisk()).stored).toEqual([`3/${file.filename}`]);
+    expect(db.attachment.createMany).toHaveBeenCalledWith({ data: [expect.objectContaining({ ticketId: 7, spaceId: 3 })] });
+    expect(db.written.map((store) => store?.spaceId)).toEqual([3, 3]);
   });
 
   it('keeps the name the file had, sent in UTF-8 and read by multer as latin1', async () => {
-    const { db, controller } = setup();
+    const { db, upload } = setup();
 
-    await controller.upload(7, [await arrived(Buffer.from('cotización ñandú.pdf', 'utf8').toString('latin1'))]);
+    await upload(7, [await arrived(Buffer.from('cotización ñandú.pdf', 'utf8').toString('latin1'))]);
 
     expect(db.attachment.createMany).toHaveBeenCalledWith({ data: [expect.objectContaining({ filename: 'cotización ñandú.pdf' })] });
   });
 
   it('refuses an upload without files and leaves the case as it was', async () => {
-    const { db, controller } = setup();
+    const { db, upload } = setup();
 
-    await expect(controller.upload(7, [])).rejects.toBeInstanceOf(BadRequestException);
-    await expect(controller.upload(7, undefined)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(upload(7, [])).rejects.toBeInstanceOf(BadRequestException);
+    await expect(upload(7, undefined)).rejects.toBeInstanceOf(BadRequestException);
 
-    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.tenantTransaction).not.toHaveBeenCalled();
   });
 
   it('removes the files of a case that does not exist, and stores nothing', async () => {
-    const { db, tickets, controller } = setup();
+    const { db, tickets, upload } = setup();
     tickets.get.mockRejectedValue(new NotFoundException('El caso no existe'));
 
-    await expect(controller.upload(7, [await arrived('error.png'), await arrived('chat.png')])).rejects.toThrow('El caso no existe');
+    await expect(upload(7, [await arrived('error.png'), await arrived('chat.png')])).rejects.toThrow('El caso no existe');
 
     expect(await onDisk()).toEqual({ stored: [], incoming: [] });
-    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.tenantTransaction).not.toHaveBeenCalled();
   });
 
   // Before, each file was written and then its row, one by one: a failure left files nobody
   // could see or delete, and part of the upload on the case.
   it('removes the files when their rows cannot be written, those already moved into place included', async () => {
-    const { db, controller } = setup();
-    db.$transaction.mockRejectedValue(new Error('connection lost'));
+    const { db, upload } = setup();
+    db.tenantTransaction.mockRejectedValue(new Error('connection lost'));
 
-    await expect(controller.upload(7, [await arrived('error.png'), await arrived('chat.png')])).rejects.toThrow('connection lost');
+    await expect(upload(7, [await arrived('error.png'), await arrived('chat.png')])).rejects.toThrow('connection lost');
 
     expect(await onDisk()).toEqual({ stored: [], incoming: [] });
   });
 
   it('removes them too when a file cannot be moved, and stores no row', async () => {
-    const { db, controller } = setup();
+    const { db, upload } = setup();
     const files = [await arrived('error.png'), await arrived('chat.png')];
     await rm(files[1].path);
 
-    await expect(controller.upload(7, files)).rejects.toThrow(/ENOENT/);
+    await expect(upload(7, files)).rejects.toThrow(/ENOENT/);
 
     expect(await onDisk()).toEqual({ stored: [], incoming: [] });
-    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.tenantTransaction).not.toHaveBeenCalled();
+  });
+
+  // A space comes only from the context of the request: without one, nothing is moved nor written.
+  it('refuses an upload outside the context of a request, and leaves no file', async () => {
+    const { db, service } = setup();
+
+    await expect(new AttachmentsController(service).upload(7, [await arrived('error.png')])).rejects.toThrow('currentSpaceId() necesita el contexto de un espacio');
+
+    expect(await onDisk()).toEqual({ stored: [], incoming: [] });
+    expect(db.tenantTransaction).not.toHaveBeenCalled();
   });
 
   it('empties the folder of uploads in progress when the API starts, and leaves the attachments', async () => {
@@ -179,7 +218,7 @@ describe('attachment upload', () => {
 describe('an attachment that does not exist', () => {
   const setup = () => {
     const db = { attachment: { findUnique: jest.fn().mockResolvedValue(null), delete: jest.fn() } };
-    return { db, controller: new AttachmentsController(new AttachmentsService(db as unknown as PrismaService, {} as TicketsService)) };
+    return { db, controller: new AttachmentsController(new AttachmentsService(fakeTenantPrisma(db).client, {} as TicketsService)) };
   };
 
   it('answers its download with a 404 in Spanish', async () => {
@@ -211,7 +250,7 @@ describe('the file of an attachment, in the folder of its space', () => {
   const setup = (stored = NAME, spaceId = 1) => {
     const row = { id: 5, ticketId: 7, spaceId, filename: 'factura.pdf', storedName: stored, mime: 'application/pdf', size: 3, createdAt: NOW };
     const db = { attachment: { findUnique: jest.fn().mockResolvedValue(row), delete: jest.fn().mockResolvedValue(row) } };
-    const controller = new AttachmentsController(new AttachmentsService(db as unknown as PrismaService, {} as TicketsService));
+    const controller = new AttachmentsController(new AttachmentsService(fakeTenantPrisma(db).client, {} as TicketsService));
     return { db, controller, res: { set: jest.fn() } };
   };
   const put = async (path: string, content: string): Promise<void> => {
@@ -280,16 +319,26 @@ describe('the file of an attachment, in the folder of its space', () => {
   });
 });
 
-/** The mover, as the API starts: the files v1 left at the root go into the folder of the default space. */
+/** The mover, as the API starts: the files v1 left at the root go into the folder of their space, the default one for v1. */
 describe('the attachments of v1, as the API starts', () => {
   const V1 = ['0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0.png', '11111111-2222-4333-8444-555555555555', '22222222-3333-4444-8555-666666666666.'];
-  /** The service over a database whose default space is `defaultSpace` (null: none). */
-  const setup = (defaultSpace: number | null = 4) => {
+  /**
+   * The service over a database whose default space is `defaultSpace` (null: none), and whose
+   * attachments are `rows`, by stored name. The reads of the rows keep the context they ran in.
+   */
+  const setup = (defaultSpace: number | null = 4, rows: { storedName: string; spaceId: number }[] = []) => {
+    const contexts: (SpaceStore | undefined)[] = [];
     const db = {
       instanceSetting: { findUnique: jest.fn().mockResolvedValue(defaultSpace === null ? null : { key: 'defaultSpaceId', value: defaultSpace }) },
       space: { findFirst: jest.fn().mockResolvedValue(defaultSpace === null ? null : { id: defaultSpace }) },
+      attachment: {
+        findMany: jest.fn(({ where }: { where: { storedName: { in: string[] } } }) => {
+          contexts.push(spaceContext.getStore());
+          return Promise.resolve(rows.filter((row) => where.storedName.in.includes(row.storedName)));
+        }),
+      },
     };
-    return { db, service: new AttachmentsService(db as unknown as PrismaService, {} as TicketsService) };
+    return { db, contexts, service: new AttachmentsService(fakeTenantPrisma(db).client, {} as TicketsService) };
   };
   const leftByV1 = async (): Promise<void> => {
     for (const [index, name] of V1.entries()) await writeFile(join(root, name), `adjunto ${index}`);
@@ -305,8 +354,8 @@ describe('the attachments of v1, as the API starts', () => {
   });
   afterEach(() => jest.restoreAllMocks());
 
-  it('moves them into the folder of the default space, with their bytes, and leaves what is no attachment', async () => {
-    const { db, service } = setup(4);
+  it('moves them into the folder of the space of their attachments, with their bytes, and leaves what is no attachment', async () => {
+    const { db, contexts, service } = setup(4, V1.map((storedName) => ({ storedName, spaceId: 4 })));
     await leftByV1();
     await writeFile(join(root, 'LEEME.txt'), 'notas');
     await mkdir(join(root, 'lost+found'));
@@ -315,10 +364,39 @@ describe('the attachments of v1, as the API starts', () => {
 
     expect(await onDisk()).toEqual({ stored: [...V1.map((name) => `4/${name}`), 'LEEME.txt'].sort(), incoming: [] });
     for (const [index, name] of V1.entries()) expect(await readFile(join(spaceUploadDir(4), name), 'utf8')).toBe(`adjunto ${index}`);
-    expect(db.instanceSetting.findUnique).toHaveBeenCalledTimes(1);
+    // The rows of the files of the root, read in every space at once and nothing more: the default space is needed by no file.
+    expect(db.attachment.findMany).toHaveBeenCalledWith({ where: { storedName: { in: [...V1].sort() } }, select: { storedName: true, spaceId: true } });
+    expect(contexts.map((store) => ({ allSpaces: store?.allSpaces, spaceId: store?.spaceId }))).toEqual([{ allSpaces: true, spaceId: null }]);
+    expect(db.instanceSetting.findUnique).not.toHaveBeenCalled();
     expect(logged.log).toHaveBeenCalledWith(`Adjuntos de la versión anterior: 3 pasaron de la raíz de la carpeta de adjuntos a ${spaceUploadDir(4)}.`);
     expect(logged.warn).not.toHaveBeenCalled();
     expect(logged.error).not.toHaveBeenCalled();
+  });
+
+  // A file whose row went away, or never was: with the rest of v1, in the default space.
+  it('moves a file no attachment names into the folder of the default space', async () => {
+    const { db, service } = setup(4);
+    await leftByV1();
+
+    await service.onModuleInit();
+
+    expect(await onDisk()).toEqual({ stored: V1.map((name) => `4/${name}`).sort(), incoming: [] });
+    expect(db.instanceSetting.findUnique).toHaveBeenCalledTimes(1);
+    expect(logged.warn).not.toHaveBeenCalled();
+  });
+
+  // The space of a file is the one of its row, whatever the default space is.
+  it('moves each file into the folder of its own space, one line of the log per space', async () => {
+    const { service } = setup(4, [
+      { storedName: V1[0], spaceId: 2 },
+      { storedName: V1[1], spaceId: 5 },
+    ]);
+    await leftByV1();
+
+    await service.onModuleInit();
+
+    expect(await onDisk()).toEqual({ stored: [`2/${V1[0]}`, `4/${V1[2]}`, `5/${V1[1]}`].sort(), incoming: [] });
+    expect(logged.log.mock.calls).toEqual([2, 4, 5].map((spaceId) => [`Adjuntos de la versión anterior: 1 pasaron de la raíz de la carpeta de adjuntos a ${spaceUploadDir(spaceId)}.`]));
   });
 
   // Every start runs it: once the files are in place, it does nothing, and reads no database.
@@ -328,11 +406,13 @@ describe('the attachments of v1, as the API starts', () => {
     await service.onModuleInit();
     const after = await onDisk();
     db.instanceSetting.findUnique.mockClear();
+    db.attachment.findMany.mockClear();
 
     await service.onModuleInit();
 
     expect(await onDisk()).toEqual(after);
     expect(db.instanceSetting.findUnique).not.toHaveBeenCalled();
+    expect(db.attachment.findMany).not.toHaveBeenCalled();
     expect(logged.log).toHaveBeenCalledTimes(1);
   });
 
@@ -360,38 +440,48 @@ describe('the attachments of v1, as the API starts', () => {
     );
   });
 
-  it('leaves them at the root without a default space, where the downloads still find them', async () => {
-    const { db, service } = setup(null);
+  // A file that has a row still goes to the space of its row.
+  it('leaves at the root, without a default space, only the files no attachment names', async () => {
+    const { db, service } = setup(null, [{ storedName: V1[0], spaceId: 2 }]);
     await leftByV1();
 
     await service.onModuleInit();
 
-    expect(await onDisk()).toEqual({ stored: [...V1].sort(), incoming: [] });
+    expect(await onDisk()).toEqual({ stored: [`2/${V1[0]}`, V1[1], V1[2]].sort(), incoming: [] });
     expect(db.instanceSetting.findUnique).toHaveBeenCalledTimes(1);
-    expect(logged.warn).toHaveBeenCalledWith(expect.stringContaining('Hay 3 adjunto(s) de la versión anterior en la raíz de la carpeta de adjuntos'));
+    expect(logged.warn).toHaveBeenCalledWith(
+      expect.stringContaining(`Hay 2 archivo(s) de la versión anterior en la raíz de la carpeta de adjuntos (${root}) que ningún adjunto nombra`),
+    );
   });
 });
 
 /**
  * The route as the API serves it, multer included: the files go to disk as they arrive, and a
- * request that is refused, by a limit or by a pipe, leaves nothing behind.
+ * request that is refused, by a limit or by a pipe, leaves nothing behind. Every request is one of
+ * the space SPACE (`spaceGuard`, in place of JwtGuard), unless a test starts its own application.
  */
 describe('attachment upload through multer', () => {
   let app: INestApplication<App>;
   let db: ReturnType<typeof database>;
   const tickets = { get: jest.fn().mockResolvedValue({ id: 7, attachments: [] }) };
 
-  beforeEach(async () => {
-    db = database();
+  /** The route over `db`, for the requests of the space `spaceId`. */
+  async function appIn(spaceId: number): Promise<INestApplication<App>> {
     const moduleRef = await Test.createTestingModule({
       controllers: [AttachmentsController],
       providers: [
         AttachmentsService,
-        { provide: PrismaService, useValue: db },
+        { provide: TenantPrisma, useValue: db.client },
         { provide: TicketsService, useValue: tickets },
+        { provide: APP_GUARD, useValue: spaceGuard(spaceId) },
       ],
     }).compile();
-    app = await startedApp(moduleRef);
+    return startedApp(moduleRef);
+  }
+
+  beforeEach(async () => {
+    db = database();
+    app = await appIn(SPACE);
   });
   afterEach(() => app.close());
 
@@ -423,6 +513,23 @@ describe('attachment upload through multer', () => {
     expect((await readFile(join(root, '1', rows.data[1].storedName))).length).toBe(MB);
   });
 
+  // After multer the request is in its context again (docs/multi-tenant.md 3.1, spike S5): the files,
+  // the rows and the transaction are the ones of its space.
+  it('keeps the upload of a request of another space in that space, after multer', async () => {
+    await app.close();
+    app = await appIn(3);
+
+    expect((await upload().attach('files', Buffer.alloc(512 * 1024, 'c'), 'grande.bin')).status).toBe(201);
+
+    const [rows] = db.attachment.createMany.mock.calls[0] as [{ data: { storedName: string; spaceId: number }[] }];
+    expect(rows.data.map((row) => row.spaceId)).toEqual([3]);
+    expect((await onDisk()).stored).toEqual([`3/${rows.data[0].storedName}`]);
+    expect(db.written.map((store) => [store?.tx !== undefined, store?.spaceId])).toEqual([
+      [true, 3],
+      [true, 3],
+    ]);
+  });
+
   it('refuses a file over 15 MB in Spanish and leaves nothing on disk, not even the files before it', async () => {
     const answer = await upload()
       .attach('files', Buffer.from('uno'), 'error.png')
@@ -431,7 +538,7 @@ describe('attachment upload through multer', () => {
     expect(answer.status).toBe(413);
     expect(said(answer)).toBe('Cada archivo puede pesar hasta 15 MB.');
     expect(await settled()).toEqual({ stored: [], incoming: [] });
-    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.tenantTransaction).not.toHaveBeenCalled();
   });
 
   it('takes a file of exactly 15 MB', async () => {
@@ -452,7 +559,7 @@ describe('attachment upload through multer', () => {
     expect(said(longField)).toBe('Los campos de texto que acompañan a los archivos superan lo que se admite.');
 
     expect(await settled()).toEqual({ stored: [], incoming: [] });
-    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.tenantTransaction).not.toHaveBeenCalled();
   });
 
   it('leaves nothing on disk when the id of the case is refused before the upload is handled', async () => {
@@ -460,7 +567,7 @@ describe('attachment upload through multer', () => {
 
     expect(answer.status).toBe(400);
     expect(await settled()).toEqual({ stored: [], incoming: [] });
-    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.tenantTransaction).not.toHaveBeenCalled();
   });
 
   it('refuses a form cut short in Spanish, and leaves nothing on disk', async () => {

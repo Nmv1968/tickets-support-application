@@ -11,12 +11,11 @@ import {
   Res,
   StreamableFile,
   UploadedFile,
-  UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { AdminOnly, Public } from '../common/auth';
-import { FEW_FIELDS, MB, uploadErrors } from '../common/uploads';
+import { FEW_FIELDS, MB, Uploads } from '../common/uploads';
 import { BrandingService } from './branding.service';
 
 /**
@@ -30,11 +29,11 @@ const LOGO_LIMITS = { fileSize: UPLOAD_LIMIT_BYTES, files: 1, ...FEW_FIELDS };
 export class BrandingController {
   constructor(private readonly branding: BrandingService) {}
 
-  /** What the web needs before anyone logs in: whether there is a logo, and which one. */
+  /** What the web needs before anyone logs in: whether there is a logo, and which one. The logo of the default space. */
   @Public()
   @Get()
   async info(): Promise<{ logoVersion: string | null }> {
-    return { logoVersion: (await this.branding.logo())?.version ?? null };
+    return { logoVersion: (await this.branding.defaultLogo())?.version ?? null };
   }
 
   /**
@@ -61,7 +60,7 @@ export class BrandingController {
 
   @AdminOnly()
   @Put('logo')
-  @UseInterceptors(uploadErrors(LOGO_LIMITS), FileInterceptor('file', { limits: LOGO_LIMITS }))
+  @Uploads(LOGO_LIMITS, FileInterceptor('file', { limits: LOGO_LIMITS }))
   async setLogo(@UploadedFile() file: Express.Multer.File | undefined): Promise<{ logoVersion: string }> {
     if (!file) throw new BadRequestException('No se recibió ninguna imagen');
     return { logoVersion: (await this.branding.setLogo(file.buffer)).version };

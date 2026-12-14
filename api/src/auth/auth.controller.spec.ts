@@ -3,10 +3,10 @@ import { HTTP_CODE_METADATA } from '@nestjs/common/constants';
 import { compare, compareSync, getRounds, hashSync } from 'bcryptjs';
 import type { JwtService } from '@nestjs/jwt';
 import type { AuthUser } from '../common/auth';
-import type { PrismaService } from '../prisma.service';
 import { TooManyAttemptsException } from '../common/retry-after';
 import { THROTTLE_ENV } from '../common/throttle';
 import { EventsService } from '../events/events.service';
+import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { UsersController } from '../users/users.controller';
 import { UsersService } from '../users/users.service';
 import { MAX_ADDRESSES } from './address-failures';
@@ -51,7 +51,7 @@ describe('login', () => {
       },
     };
     const jwt = { signAsync: jest.fn().mockResolvedValue('token-firmado') };
-    return { db, jwt, controller: new AuthController(new AuthService(db as unknown as PrismaService, jwt as unknown as JwtService, new EventsService())) };
+    return { db, jwt, controller: new AuthController(new AuthService(db as unknown as TenantPrisma, jwt as unknown as JwtService, new EventsService())) };
   };
 
   // The limit of failed logins per address is read when the service is created: the one of the
@@ -154,7 +154,7 @@ describe('login', () => {
         },
       };
       const me: AuthUser = { id: 5, username: 'ana', name: 'Ana', role: 'ADMIN' };
-      const prisma = db as unknown as PrismaService;
+      const prisma = db as unknown as TenantPrisma;
 
       const events = new EventsService();
       await new UsersController(new UsersService(prisma, events)).create({ username: 'luis', name: 'Luis', password: 'secreto1' });
@@ -185,7 +185,7 @@ describe('login', () => {
       const events = new EventsService();
       const ended: number[] = [];
       events.sessionsEnded$.subscribe((userId) => ended.push(userId));
-      return { db, jwt, events, ended, controller: new AuthController(new AuthService(db as unknown as PrismaService, jwt as unknown as JwtService, events)) };
+      return { db, jwt, events, ended, controller: new AuthController(new AuthService(db as unknown as TenantPrisma, jwt as unknown as JwtService, events)) };
     };
 
     it('stores the new password and ends every session the user had, this one too', async () => {

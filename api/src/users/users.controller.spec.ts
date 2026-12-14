@@ -2,21 +2,25 @@ import { BadRequestException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import type { ClassConstructor } from 'class-transformer';
-import { ADMIN_USER, sqlText } from '../common/testing';
+import { ADMIN_USER, TEST_SPACE, fakeTenantPrisma, inRequests, sqlText } from '../common/testing';
 import { EventsService } from '../events/events.service';
-import type { PrismaService } from '../prisma.service';
+import type { ScopedTx } from '../spaces/tenant-prisma';
 import { WORKING_ADMIN } from './admins';
 import { UsersController } from './users.controller';
-import { UsersService } from './users.service';
+import { ADMINS_LOCK, UsersService } from './users.service';
 
 type UserChanges = Parameters<UsersController['update']>[1];
 
 /** The role each user has before the edit: 1 is the administrator of the session, 5 an agent. */
 const STORED_ROLES: Record<number, 'ADMIN' | 'AGENT'> = { 1: 'ADMIN', 5: 'AGENT' };
 
-/** The controller and its service over a fake database that holds user 5 and records what is written to it. */
+/**
+ * The controller and its service over a fake database that holds user 5 and records what is written
+ * to it. Its transactions run over the same fake (`fakeTenantPrisma`): what one writes is what the
+ * calls record.
+ */
 const setup = () => {
-  const db = {
+  const db = fakeTenantPrisma({
     user: {
       findUnique: jest.fn().mockResolvedValue(null),
       findUniqueOrThrow: jest.fn(({ where }: { where: { id: number } }) => Promise.resolve({ role: STORED_ROLES[where.id] })),
@@ -26,14 +30,12 @@ const setup = () => {
       count: jest.fn().mockResolvedValue(1),
     },
     $executeRaw: jest.fn().mockResolvedValue(1),
-    // An interactive transaction over the same fake: what it writes is what the calls record.
-    $transaction: jest.fn(<T>(work: (tx: unknown) => Promise<T>): Promise<T> => work(db)),
-  };
+  });
   const events = new EventsService();
   /** The users whose open streams of events were told to end, in order. */
   const ended: number[] = [];
   events.sessionsEnded$.subscribe((userId) => ended.push(userId));
-  return { db, events, ended, controller: new UsersController(new UsersService(db as unknown as PrismaService, events)) };
+  return { db, events, ended, controller: inRequests(new UsersController(new UsersService(db.client, events))) };
 };
 
 const me = ADMIN_USER;
@@ -179,7 +181,7 @@ describe('the sessions a user has open', () => {
 
     await controller.update(5, { role: 'AGENT' }, me);
 
-    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
     expect(written(db)).toEqual({ role: 'AGENT', ...ENDS });
   });
 
@@ -242,12 +244,12 @@ describe('the open streams of events of a user', () => {
     let committed = false;
     db.user.update.mockImplementationOnce(() =>
       later({ id: 5, username: 'ana', name: 'Ana', active: true, passwordHash: null, role: 'AGENT' }).then((row) => {
-        if (db.$transaction.mock.calls.length === 0) committed = true;
+        if (db.tenantTransaction.mock.calls.length === 0) committed = true;
         return row;
       }),
     );
-    db.$transaction.mockImplementationOnce(<T>(work: (tx: unknown) => Promise<T>) =>
-      work(db)
+    db.tenantTransaction.mockImplementationOnce((work: (tx: ScopedTx) => Promise<unknown>) =>
+      work(db.tx)
         .then(later)
         .then((result) => {
           committed = true;
@@ -313,23 +315,27 @@ describe('the last administrator', () => {
     expect(refused).toBeInstanceOf(BadRequestException);
     expect(refused).toHaveProperty('message', lastOneMessage);
     // Asked inside the transaction that wrote the edit, after it: thrown there, it undoes the edit.
-    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
     expect(db.user.count).toHaveBeenCalledWith({ where: WORKING_ADMIN });
     expect(db.user.update.mock.invocationCallOrder[0]).toBeLessThan(db.user.count.mock.invocationCallOrder[0]);
   });
 
-  // Two administrators who demote each other at once would each still see the other.
-  it('is counted under a lock that every such edit takes, before it writes', async () => {
+  // Two administrators who demote each other at once would each still see the other. The lock is
+  // the one of the space of the request (docs/multi-tenant.md 3.3): another space's edits do not wait.
+  it('is counted under a lock that every such edit of the space takes, before it writes', async () => {
     const { db, controller } = setup();
 
     await controller.update(5, { role: 'AGENT' }, me);
     await controller.update(5, { active: false }, me);
 
     expect(db.$executeRaw).toHaveBeenCalledTimes(2);
-    const [sql, key] = db.$executeRaw.mock.calls[0] as [TemplateStringsArray, number];
-    expect(sqlText(sql)).toBe('SELECT pg_advisory_xact_lock(?::bigint)');
-    expect(key).toEqual(expect.any(Number));
+    const [sql, ...values] = db.$executeRaw.mock.calls[0] as [TemplateStringsArray, ...number[]];
+    expect(sqlText(sql)).toBe('SELECT pg_advisory_xact_lock(?::int, ?::int)');
+    expect(values).toEqual([ADMINS_LOCK, TEST_SPACE]);
+    expect(ADMINS_LOCK).toBe(7310);
     expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.user.update.mock.invocationCallOrder[0]);
+    // In the transaction that writes, with the time a transaction has unless it says otherwise.
+    expect(db.tenantTransaction.mock.calls.map(([, options]) => options)).toEqual([undefined, undefined]);
   });
 
   it('counts only the active administrators who can log in', () => {
@@ -347,7 +353,7 @@ describe('the last administrator', () => {
 
     await controller.update(5, changes, me);
 
-    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.tenantTransaction).not.toHaveBeenCalled();
     expect(db.user.count).not.toHaveBeenCalled();
     expect(db.user.update).toHaveBeenCalledTimes(1);
   });

@@ -1,7 +1,7 @@
 import { BadRequestException, StreamableFile } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { Response } from 'express';
-import type { PrismaService } from '../prisma.service';
+import type { ScopedClient } from '../spaces/tenant-prisma';
 import { formatDateOnly, todayDateOnly } from './labels';
 
 // What the files the API makes share: the exports of the list (transfer/), the import template and
@@ -38,9 +38,10 @@ export function download(res: Response, file: Buffer, filename: FileName): Strea
  * Counts the cases of `where`, and refuses the file with a 400 that says `refusal(total)` when they
  * are more than `limit`. Counted first: a file that is refused costs one query and loads no rows.
  * It is never cut short instead: a file with part of the cases and nothing that says so reads as
- * the whole of them.
+ * the whole of them. `prisma` is TenantPrisma, or the `tx` of a transaction: the count is of the
+ * space of the context either way.
  */
-export async function refuseOverLimit(prisma: PrismaService, where: Prisma.TicketWhereInput, limit: number, refusal: (total: number) => string): Promise<void> {
+export async function refuseOverLimit(prisma: ScopedClient, where: Prisma.TicketWhereInput, limit: number, refusal: (total: number) => string): Promise<void> {
   const total = await prisma.ticket.count({ where });
   if (total > limit) throw new BadRequestException(refusal(total));
 }

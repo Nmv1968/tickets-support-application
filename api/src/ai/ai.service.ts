@@ -16,8 +16,8 @@ import {
   ticketCode,
   todayDateOnly,
 } from '../common/labels';
-import { PrismaService } from '../prisma.service';
 import { currentSpaceId } from '../spaces/current-space';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 import { TEXT_MAX } from '../tickets/ticket-input';
 import { TICKET_NOT_FOUND, TicketsService } from '../tickets/tickets.service';
 import { anthropicAdapter } from './anthropic.adapter';
@@ -88,7 +88,7 @@ function storedBaseUrl(info: ProviderInfo, row: { baseUrl: string | null } | nul
 @Injectable()
 export class AiService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: TenantPrisma,
     private readonly tickets: TicketsService,
   ) {}
 
@@ -125,7 +125,7 @@ export class AiService {
     const info = providerInfo(provider);
     const apiKey = input.apiKey?.trim();
     const where = { spaceId_provider: { spaceId, provider } };
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.tenantTransaction(async (tx) => {
       const storedUrl = storedBaseUrl(info, await tx.aiProviderConfig.findUnique({ where }));
       // Undefined keeps the stored URL. The providers with a fixed address never store one.
       const baseUrl = info.needsBaseUrl && input.baseUrl !== undefined ? cleanBaseUrl(input.baseUrl) : storedUrl;
@@ -145,7 +145,9 @@ export class AiService {
         baseUrl: !info.needsBaseUrl ? null : apiKeyEnc === undefined ? undefined : baseUrl,
         model: input.model === undefined ? undefined : input.model?.trim() || null,
       };
-      // Only one provider of the space is active at a time. The ones of other spaces stay as they are.
+      // Only one provider of the space is active at a time. The ones of other spaces stay as they are:
+      // the space is in the `where` itself, not left to the filter of the client alone, since the
+      // database has no index that keeps one active provider per space (docs/multi-tenant.md 2).
       if (input.active === true) await tx.aiProviderConfig.updateMany({ where: { spaceId }, data: { active: false } });
       await tx.aiProviderConfig.upsert({
         where,

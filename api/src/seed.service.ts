@@ -3,9 +3,10 @@ import { Role } from '@prisma/client';
 import { compare } from 'bcryptjs';
 import { END_SESSIONS } from './common/session-token';
 import { EventsService } from './events/events.service';
-import { PrismaService } from './prisma.service';
 import { readDefaultSpaceId } from './spaces/default-space';
+import { asConsole } from './spaces/space-context';
 import { SpaceProvisioner } from './spaces/space-provisioner';
+import { TenantPrisma } from './spaces/tenant-prisma';
 import { WORKING_ADMIN } from './users/admins';
 import { hashPassword, seededUsernames } from './users/credentials';
 
@@ -23,24 +24,31 @@ export class SeedService implements OnApplicationBootstrap {
    * (`EventsService.sessionsEnded`). On a start no stream is open yet: the API listens after it.
    */
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: TenantPrisma,
     private readonly events: EventsService,
     private readonly spaces: SpaceProvisioner,
   ) {}
 
+  /**
+   * Runs outside any request, so it names its context (docs/multi-tenant.md 3.1 and 3.5): the users
+   * and the spaces, which are global, as the console (`asConsole`); what it gives a space, in that
+   * space (`SpaceProvisioner`, with `withSpace`).
+   */
   async onApplicationBootstrap(): Promise<void> {
-    // An installation without users is a new one (docs/multi-tenant.md 6.1). Its modules go in before
-    // any user is made: a first start cut short after that would leave the next one with users, no new
-    // installation to see, and the installation without its modules for ever. Cut short before, the
-    // next start is a new installation again, and gives the default space only what it lacks.
-    if ((await this.prisma.user.count()) === 0) await this.seedModules();
+    await asConsole(async () => {
+      // An installation without users is a new one (docs/multi-tenant.md 6.1). Its modules go in before
+      // any user is made: a first start cut short after that would leave the next one with users, no new
+      // installation to see, and the installation without its modules for ever. Cut short before, the
+      // next start is a new installation again, and gives the default space only what it lacks.
+      if ((await this.prisma.user.count()) === 0) await this.seedModules();
 
-    // The assistant first: making it an agent may leave nobody who administers, and the next step
-    // is the one that sees to that.
-    await this.seedAssistantUser();
-    await this.seedAdmin();
+      // The assistant first: making it an agent may leave nobody who administers, and the next step
+      // is the one that sees to that.
+      await this.seedAssistantUser();
+      await this.seedAdmin();
 
-    await this.spaces.provisionAll();
+      await this.spaces.provisionAll();
+    });
   }
 
   /**

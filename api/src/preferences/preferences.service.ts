@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { PrismaService } from '../prisma.service';
 import { currentSpaceId } from '../spaces/current-space';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 
 /** Longest value a preference can hold, counted on its JSON text. */
 export const PREFERENCE_VALUE_MAX = 10_000;
@@ -26,7 +26,7 @@ const HALF_PAIR = /\p{Cs}/u;
 export class PreferencesService {
   private readonly logger = new Logger(PreferencesService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: TenantPrisma) {}
 
   /**
    * Null when the user never saved that preference. Also when the stored value cannot be read
@@ -51,7 +51,8 @@ export class PreferencesService {
    * stored as its JSON text, in one statement that adds the row or replaces its value: Prisma's
    * own write of a JSON column would round a number to 16 digits (0.1 + 0.2 stored as 0.3).
    * Prisma's read keeps every digit, and `get` uses it. The statement names the space of the
-   * request, as SQL written by hand always does.
+   * request, as SQL written by hand always does, and runs in a transaction of that space
+   * (docs/multi-tenant.md 3.3).
    */
   async save(userId: number, key: string, sent: unknown): Promise<void> {
     const spaceId = currentSpaceId();
@@ -61,10 +62,12 @@ export class PreferencesService {
     const refusal = unreadable(sent);
     if (refusal) throw new BadRequestException(refusal);
     // `updatedAt` as Prisma writes it: the moment in UTC.
-    await this.prisma.$executeRaw`
-      INSERT INTO "UserPreference" ("userId", "spaceId", "key", "value", "updatedAt")
-      VALUES (${userId}, ${spaceId}, ${key}, ${text}::json, now() AT TIME ZONE 'UTC')
-      ON CONFLICT ("userId", "spaceId", "key") DO UPDATE SET "value" = EXCLUDED."value", "updatedAt" = EXCLUDED."updatedAt"`;
+    await this.prisma.tenantTransaction(async (tx) => {
+      await tx.$executeRaw`
+        INSERT INTO "UserPreference" ("userId", "spaceId", "key", "value", "updatedAt")
+        VALUES (${userId}, ${spaceId}, ${key}, ${text}::json, now() AT TIME ZONE 'UTC')
+        ON CONFLICT ("userId", "spaceId", "key") DO UPDATE SET "value" = EXCLUDED."value", "updatedAt" = EXCLUDED."updatedAt"`;
+    });
   }
 }
 

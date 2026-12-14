@@ -4,7 +4,7 @@ import { datedFileName, refuseOverLimit } from '../common/exports';
 import type { FileName } from '../common/exports';
 import { renderPdf } from '../common/pdf';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
-import { PrismaService } from '../prisma.service';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 import { parseTicketFilters, spaceWhere } from '../tickets/ticket-filters';
 import { buildReportWorkbook, reportPdf, reportSelect, summarize, summarySelect } from './dashboard.report';
 import type { ReportOptions, StatusCount } from './dashboard.report';
@@ -46,10 +46,13 @@ export interface ReportFile {
   filename: FileName;
 }
 
-/** The numbers of the cases, for the screen and for the two files of its report, which cover the same cases. */
+/**
+ * The numbers of the cases of the space of the request, for the screen and for the two files of its
+ * report, which cover the same cases.
+ */
 @Injectable()
 export class DashboardService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: TenantPrisma) {}
 
   async summary(query: DashboardQuery): Promise<DashboardDto> {
     const { where, options } = selection(query);

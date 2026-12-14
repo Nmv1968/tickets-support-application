@@ -1,7 +1,8 @@
 import { NotFoundException } from '@nestjs/common';
 import { decryptSecret, encryptSecret } from '../common/crypto';
-import type { PrismaService } from '../prisma.service';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { inRequests } from '../common/testing';
+import { runTenantTransaction } from '../spaces/tenant-prisma';
+import type { ScopedTx, TenantPrisma, TenantTransactionOptions } from '../spaces/tenant-prisma';
 import type { TicketsService } from '../tickets/tickets.service';
 import { AiService, draftFromAnswer } from './ai.service';
 import type { SaveConfigInput } from './ai.service';
@@ -11,9 +12,9 @@ import type { ProviderId } from './types';
 // The key that encrypts the stored API keys. A value for these tests only.
 process.env.APP_SECRET = 'solo-para-las-pruebas';
 
-// The space of the requests of these tests, unless one says otherwise.
-beforeEach(() => setCurrentSpaceId(1));
-afterEach(() => setCurrentSpaceId(undefined));
+/** The space of the requests of these tests: 1, unless a test moves to another. */
+let requestSpace = 1;
+beforeEach(() => (requestSpace = 1));
 
 interface ConfigRow {
   spaceId: number;
@@ -50,7 +51,7 @@ interface ConfigKey {
 const at = ({ spaceId, provider }: { spaceId: number; provider: string }): string => `${spaceId}/${provider}`;
 
 /**
- * The part of PrismaService the AI service uses, kept in memory. Like the database, a query finds
+ * The part of TenantPrisma the AI service uses, kept in memory. Like the database, a query finds
  * rows only in the space it names: one that names none finds nothing.
  */
 class FakePrisma {
@@ -108,10 +109,14 @@ class FakePrisma {
    */
   holdAfterRead: Promise<void> | null = null;
 
-  $transaction<T>(run: (tx: Pick<FakePrisma, 'aiProviderConfig'>) => Promise<T>): Promise<T> {
+  /** The options each transaction was opened with, in order. */
+  readonly transactions: (TenantTransactionOptions | undefined)[] = [];
+
+  /** With the checks of the real one (a context, no nesting), over this same fake, or a view of it that holds the read. */
+  tenantTransaction<T>(run: (tx: ScopedTx) => Promise<T>, options?: TenantTransactionOptions): Promise<T> {
+    this.transactions.push(options);
     const hold = this.holdAfterRead;
     this.holdAfterRead = null;
-    if (!hold) return run(this);
     const findUnique: FakePrisma['aiProviderConfig']['findUnique'] = async (args) => {
       const row = await this.aiProviderConfig.findUnique(args);
       // A copy, so what this transaction read stays as it was whatever is written meanwhile.
@@ -119,7 +124,8 @@ class FakePrisma {
       await hold;
       return seen;
     };
-    return run({ aiProviderConfig: { ...this.aiProviderConfig, findUnique } });
+    const tx = hold ? { aiProviderConfig: { ...this.aiProviderConfig, findUnique } } : this;
+    return runTenantTransaction((_store, work) => work(tx as unknown as ScopedTx), run, options);
   }
 }
 
@@ -151,7 +157,8 @@ function setup(...rows: ConfigRow[]) {
       return Promise.resolve();
     },
   };
-  const service = new AiService(prisma as unknown as PrismaService, tickets as unknown as TicketsService);
+  // Each call runs in a request of `requestSpace`, whatever space was current when the service was made.
+  const service = inRequests(new AiService(prisma as unknown as TenantPrisma, tickets as unknown as TicketsService), () => requestSpace);
   return { prisma, savedReplies, service };
 }
 
@@ -363,12 +370,15 @@ describe('saving a provider', () => {
   });
 
   it('leaves one provider active', async () => {
-    const { service } = setup(stored('openai', { apiKey: STORED_KEY, active: true }), stored('compatible', { baseUrl: HOME }));
+    const { prisma, service } = setup(stored('openai', { apiKey: STORED_KEY, active: true }), stored('compatible', { baseUrl: HOME }));
 
     await service.save('compatible', { active: true });
 
     const active = (await service.config()).filter((p) => p.active).map((p) => p.id);
     expect(active).toEqual(['compatible']);
+    // The other one turned off in the same transaction as this one turned on, with the time a
+    // transaction has unless it says otherwise.
+    expect(prisma.transactions).toEqual([undefined]);
   });
 
   // Each space has its AI: activating a provider in one turns off the others of that space only,
@@ -386,7 +396,7 @@ describe('saving a provider', () => {
     await expect(service.test('openai')).rejects.toThrow('Falta la API key de este proveedor.');
     expect(sent).toEqual([]);
 
-    setCurrentSpaceId(2);
+    requestSpace = 2;
     expect((await service.config()).filter((p) => p.active).map((p) => p.id)).toEqual(['openai']);
     expect(await service.ready()).toBe(true);
     await service.save('gemini', { model: 'modelo-c' });

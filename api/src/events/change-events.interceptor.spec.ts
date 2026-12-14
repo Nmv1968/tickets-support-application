@@ -1,15 +1,12 @@
 import type { ExecutionContext } from '@nestjs/common';
 import { Observable, of, throwError } from 'rxjs';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { testStore } from '../common/testing';
+import { spaceContext } from '../spaces/space-context';
 import { ChangeEventsInterceptor } from './change-events.interceptor';
 import { EventsService } from './events.service';
 import type { ChangeEvent } from './events.service';
 
 describe('ChangeEventsInterceptor', () => {
-  // The space of the requests of these tests, unless one says otherwise.
-  beforeEach(() => setCurrentSpaceId(1));
-  afterEach(() => setCurrentSpaceId(undefined));
-
   interface FakeRequest {
     method: string;
     path: string;
@@ -18,15 +15,21 @@ describe('ChangeEventsInterceptor', () => {
     user?: { id: number; username: string; name: string };
   }
 
-  /** The events announced for a request whose handler answers with `answer` (a body, or an observable of one). */
-  function announced(request: FakeRequest, answer: unknown = undefined): ChangeEvent[] {
+  /**
+   * The events announced for a request whose handler answers with `answer` (a body, or an observable of
+   * one). The request is one of the space `spaceId` (1 unless given), as JwtGuard leaves its context;
+   * null: a request outside any context.
+   */
+  function announced(request: FakeRequest, answer: unknown = undefined, spaceId: number | null = 1): ChangeEvent[] {
     const events = new EventsService();
     const seen: ChangeEvent[] = [];
     events.changes$.subscribe((event) => seen.push(event));
     const req = { query: {}, headers: {}, ...request };
     const context = { switchToHttp: () => ({ getRequest: () => req }) } as unknown as ExecutionContext;
     const handled = (answer instanceof Object && 'subscribe' in answer ? answer : of(answer)) as Observable<unknown>;
-    new ChangeEventsInterceptor(events).intercept(context, { handle: () => handled }).subscribe({ error: () => undefined });
+    const intercept = () => new ChangeEventsInterceptor(events).intercept(context, { handle: () => handled }).subscribe({ error: () => undefined });
+    if (spaceId === null) intercept();
+    else spaceContext.run(testStore(spaceId), intercept);
     return seen;
   }
   const scopes = (request: FakeRequest, answer?: unknown): string[] => announced(request, answer).map((event) => event.scope);
@@ -107,6 +110,9 @@ describe('ChangeEventsInterceptor', () => {
     expect(announced({ method: 'GET', path: '/api/tickets' }, { items: [] })).toEqual([]);
     expect(announced({ method: 'GET', path: '/api/tickets/7' }, ticket)).toEqual([]);
     expect(announced({ method: 'GET', path: '/api/users' }, [])).toEqual([]);
+    // Express answers HEAD with the GET handler.
+    expect(announced({ method: 'HEAD', path: '/api/tickets' }, { items: [] })).toEqual([]);
+    expect(announced({ method: 'OPTIONS', path: '/api/settings/reminders' })).toEqual([]);
   });
 
   it('announces nothing for a write that failed', () => {
@@ -143,29 +149,41 @@ describe('ChangeEventsInterceptor', () => {
     });
   });
 
-  // From phase 1C the space comes from the context of the request, which the way back of the
-  // request may no longer have (spike S5): it is taken as the request comes in, whatever the space
-  // is by the time the answer goes back.
+  // The space comes from the context of the request, which the way back of the request may no longer
+  // have (spike S5): it is taken as the request comes in, whatever the context is by the time the
+  // answer goes back.
   describe('the space of the change', () => {
-    it('is the space of the request, taken as it comes in', () => {
-      const late = new Observable<unknown>((subscriber) => {
-        setCurrentSpaceId(2);
-        subscriber.next(ticket);
-        subscriber.complete();
+    const answeredIn = (store: 'none' | number) =>
+      new Observable<unknown>((subscriber) => {
+        const answer = () => {
+          subscriber.next(ticket);
+          subscriber.complete();
+        };
+        if (store === 'none') spaceContext.exit(answer);
+        else spaceContext.run(testStore(store), answer);
       });
 
-      expect(announced({ method: 'PATCH', path: '/api/companies/4' }, late).map((event) => [event.scope, event.spaceId])).toEqual([
-        ['catalogs', 1],
-        ['tickets', 1],
-      ]);
+    it('is the space of the request, taken as it comes in, even when the answer goes back without its context', () => {
+      for (const late of [answeredIn('none'), answeredIn(2)]) {
+        expect(announced({ method: 'PATCH', path: '/api/companies/4' }, late, 3).map((event) => [event.scope, event.spaceId])).toEqual([
+          ['catalogs', 3],
+          ['tickets', 3],
+        ]);
+      }
     });
 
     it('is not asked for by a read, nor by a write that announces nothing', () => {
-      setCurrentSpaceId(undefined);
+      expect(announced({ method: 'GET', path: '/api/tickets' }, { items: [] }, null)).toEqual([]);
+      // The public routes of the login page run without a space, also when asked with HEAD.
+      expect(announced({ method: 'HEAD', path: '/api/branding' }, undefined, null)).toEqual([]);
+      expect(announced({ method: 'HEAD', path: '/api/branding/logo' }, undefined, null)).toEqual([]);
+      expect(announced({ method: 'POST', path: '/api/auth/login' }, undefined, null)).toEqual([]);
+      expect(announced({ method: 'POST', path: '/api/import', query: { dryRun: '1' } }, undefined, null)).toEqual([]);
+    });
 
-      expect(announced({ method: 'GET', path: '/api/tickets' }, { items: [] })).toEqual([]);
-      expect(announced({ method: 'POST', path: '/api/auth/login' })).toEqual([]);
-      expect(announced({ method: 'POST', path: '/api/import', query: { dryRun: '1' } })).toEqual([]);
+    // Never an event without a space, nor one given a space the request did not have.
+    it('fails the write it would announce when the request has no space', () => {
+      expect(() => announced({ method: 'PATCH', path: '/api/tickets/7' }, ticket, null)).toThrow('currentSpaceId() necesita el contexto de un espacio');
     });
   });
 

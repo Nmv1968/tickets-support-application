@@ -9,14 +9,13 @@ import {
   Res,
   StreamableFile,
   UploadedFile,
-  UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { CurrentUser } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { datedFileName, download } from '../common/exports';
-import { FEW_FIELDS, MB, NO_FILE_MESSAGE, uploadErrors } from '../common/uploads';
+import { FEW_FIELDS, MB, NO_FILE_MESSAGE, Uploads } from '../common/uploads';
 import { parseTicketFilters } from '../tickets/ticket-filters';
 import type { TicketQuery } from '../tickets/ticket-filters';
 import type { ImportResult } from './sheet-import';
@@ -36,7 +35,7 @@ export class TransferController {
    */
   @Post('import')
   @HttpCode(HttpStatus.OK)
-  @UseInterceptors(uploadErrors(IMPORT_LIMITS), FileInterceptor('file', { limits: IMPORT_LIMITS }))
+  @Uploads(IMPORT_LIMITS, FileInterceptor('file', { limits: IMPORT_LIMITS }))
   import(
     @UploadedFile() file: Express.Multer.File | undefined,
     @CurrentUser() user: AuthUser,

@@ -4,7 +4,8 @@ import { refuseOverLimit } from '../common/exports';
 import { STATUS_LABEL, formatDateEs, formatMomentEs, moduleFullName, namesText, ticketCode, todayDateOnly } from '../common/labels';
 import { PDF_COLOR, PDF_HEADER_CELL, PDF_STATUS_COLOR, pdfFrame, pdfSafe, renderPdf } from '../common/pdf';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
-import type { PrismaService } from '../prisma.service';
+import { readTransaction } from '../spaces/tenant-prisma';
+import type { ScopedClient, TenantPrisma } from '../spaces/tenant-prisma';
 import type { TicketFilters } from '../tickets/ticket-filters';
 import { exportRows, notesText } from './export-cases';
 import { describeSelection } from './filter-wording';
@@ -19,9 +20,10 @@ export const PDF_EXPORT_LIMIT = 5_000;
 
 /**
  * The cases of the list as a document to read or print, headed by the filters that chose them.
- * `where` is the query of `filters`, whose order the rows follow.
+ * `where` is the query of `filters`, whose order the rows follow. The count and the cases go as
+ * in the export to Excel (`xlsxExport`); the names of the filters, in a transaction of their own.
  */
-export async function pdfExport(prisma: PrismaService, filters: TicketFilters, where: Prisma.TicketWhereInput): Promise<Buffer> {
+export async function pdfExport(prisma: TenantPrisma, filters: TicketFilters, where: Prisma.TicketWhereInput): Promise<Buffer> {
   await refuseOverLimit(
     prisma,
     where,
@@ -93,20 +95,31 @@ export async function pdfExport(prisma: PrismaService, filters: TicketFilters, w
   return renderPdf(definition);
 }
 
-/** Looks up the names behind the ids the filters carry. */
-async function filterNames(prisma: PrismaService, filters: TicketFilters): Promise<FilterNames> {
+/**
+ * Looks up the names behind the ids the filters carry. Several lookups share one transaction, one
+ * connection instead of one each, with the 30 s each had on its own for each of them
+ * (`readTransaction`); a single one goes by itself, as any query (docs/multi-tenant.md 3.3, spike S4).
+ */
+function filterNames(prisma: TenantPrisma, filters: TicketFilters): Promise<FilterNames> {
+  const { assignee, companyId, moduleId, supportType, createdBy } = filters;
+  const lookups = [typeof assignee === 'number' ? assignee : undefined, companyId, moduleId, supportType, createdBy].filter((id) => id !== undefined).length;
+  return lookups > 1 ? prisma.tenantTransaction((tx) => namesOf(tx, filters), readTransaction(lookups)) : namesOf(prisma, filters);
+}
+
+/** The names behind the ids of `filters`, read with `db`. */
+async function namesOf(db: ScopedClient, filters: TicketFilters): Promise<FilterNames> {
   const name = { select: { name: true } } as const;
   const [assignee, company, module, supportType, createdBy] = await Promise.all([
-    typeof filters.assignee === 'number' ? prisma.assignee.findUnique({ where: { id: filters.assignee }, ...name }) : null,
-    filters.companyId !== undefined ? prisma.company.findUnique({ where: { id: filters.companyId }, ...name }) : null,
+    typeof filters.assignee === 'number' ? db.assignee.findUnique({ where: { id: filters.assignee }, ...name }) : null,
+    filters.companyId !== undefined ? db.company.findUnique({ where: { id: filters.companyId }, ...name }) : null,
     filters.moduleId !== undefined
-      ? prisma.systemModule.findUnique({
+      ? db.systemModule.findUnique({
           where: { id: filters.moduleId },
           select: { name: true, parent: { select: { name: true } } },
         })
       : null,
-    filters.supportType !== undefined ? prisma.supportType.findUnique({ where: { id: filters.supportType }, ...name }) : null,
-    filters.createdBy !== undefined ? prisma.user.findUnique({ where: { id: filters.createdBy }, ...name }) : null,
+    filters.supportType !== undefined ? db.supportType.findUnique({ where: { id: filters.supportType }, ...name }) : null,
+    filters.createdBy !== undefined ? db.user.findUnique({ where: { id: filters.createdBy }, ...name }) : null,
   ]);
   return {
     assignee: assignee?.name ?? null,

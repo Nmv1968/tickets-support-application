@@ -2,18 +2,12 @@ import { BadRequestException, StreamableFile } from '@nestjs/common';
 import ExcelJS from 'exceljs';
 import type { Response } from 'express';
 import { formatDateOnly, todayDateOnly } from '../common/labels';
-import { TEST_SPACE, day } from '../common/testing';
+import { TEST_SPACE, day, fakeTenantPrisma, inSpace } from '../common/testing';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
-import type { PrismaService } from '../prisma.service';
-import { setCurrentSpaceId } from '../spaces/current-space';
 import { DashboardController } from './dashboard.controller';
 import { DashboardService } from './dashboard.service';
 
 describe('dashboard', () => {
-  // The screen and its report count the cases of the space of the request.
-  beforeEach(() => setCurrentSpaceId(TEST_SPACE));
-  afterEach(() => setCurrentSpaceId(undefined));
-
   /** A case with the columns the dashboard and its report read. */
   const ticket = (changes: Record<string, unknown> = {}): Record<string, unknown> => ({
     number: 7,
@@ -38,10 +32,20 @@ describe('dashboard', () => {
   });
   const cases = (count: number, changes: Record<string, unknown>): Record<string, unknown>[] => Array.from({ length: count }, () => ticket(changes));
 
-  /** The controller and its service over a fake database with these cases. The filters go through the real `spaceWhere`. */
+  /**
+   * The controller and its service over a fake database with these cases. The filters go through the
+   * real `spaceWhere`. The screen and its report count the cases of the space of the request: each
+   * call of `controller` runs as a request of TEST_SPACE runs, inside its context (`inSpace`).
+   */
   const setup = (tickets: Record<string, unknown>[] = [], total = tickets.length) => {
-    const db = { ticket: { findMany: jest.fn().mockResolvedValue(tickets), count: jest.fn().mockResolvedValue(total) } };
-    return { db, controller: new DashboardController(new DashboardService(db as unknown as PrismaService)), res: { set: jest.fn() } };
+    const db = fakeTenantPrisma({ ticket: { findMany: jest.fn().mockResolvedValue(tickets), count: jest.fn().mockResolvedValue(total) } });
+    const real = new DashboardController(new DashboardService(db.client));
+    const controller: Pick<DashboardController, 'get' | 'xlsx' | 'pdf'> = {
+      get: (...query) => inSpace(TEST_SPACE, () => real.get(...query)),
+      xlsx: (...query) => inSpace(TEST_SPACE, () => real.xlsx(...query)),
+      pdf: (...query) => inSpace(TEST_SPACE, () => real.pdf(...query)),
+    };
+    return { db, real, controller, res: { set: jest.fn() } };
   };
   interface CaseQuery {
     where: unknown;
@@ -165,6 +169,17 @@ describe('dashboard', () => {
 
     await controller.get();
     expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { spaceId: TEST_SPACE } }));
+  });
+
+  // Outside a request, or in one without a space, there are no cases to count: nothing is read.
+  it('reads nothing without the context of a space', async () => {
+    const { db, real, res } = setup([ticket()], XLSX_EXPORT_LIMIT + 1);
+
+    for (const call of [() => real.get(), () => real.xlsx(res as unknown as Response), () => real.pdf(res as unknown as Response)]) {
+      await expect(call()).rejects.toThrow('currentSpaceId() necesita el contexto de un espacio');
+    }
+    expect(db.ticket.findMany).not.toHaveBeenCalled();
+    expect(db.ticket.count).not.toHaveBeenCalled();
   });
 
   // Counted without that end of the range, the numbers would cover cases the person did not ask for.

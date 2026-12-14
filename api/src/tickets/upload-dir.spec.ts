@@ -1,6 +1,9 @@
 import { link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { fakeTenantPrisma, inSpace } from '../common/testing';
+import { spaceContext } from '../spaces/space-context';
+import type { SpaceStore } from '../spaces/space-context';
 import { storedName } from './attachment-files';
 import {
   StoredNameError,
@@ -12,6 +15,7 @@ import {
   removeStoredFiles,
   spaceUploadDir,
   storedFilePath,
+  storedNameSpaces,
 } from './upload-dir';
 
 const UUID = '0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0';
@@ -126,6 +130,66 @@ describe('the mover of the files of v1', () => {
     process.env.UPLOAD_DIR = join(outside, 'todavía no');
 
     expect(await flatStoredNames()).toEqual([]);
+  });
+
+  describe('the space of each file', () => {
+    /** A table of attachments over `rows` that keeps the context each read ran in. */
+    const attachments = (rows: { storedName: string; spaceId: number }[]) => {
+      const contexts: (SpaceStore | undefined)[] = [];
+      const db = fakeTenantPrisma({
+        attachment: {
+          findMany: jest.fn(({ where }: { where: { storedName: { in: string[] } } }) => {
+            contexts.push(spaceContext.getStore());
+            return Promise.resolve(rows.filter((row) => where.storedName.in.includes(row.storedName)));
+          }),
+        },
+      });
+      return { db, contexts };
+    };
+
+    // The mover runs as the API starts, outside any request: it reads the rows of every space, and only reads.
+    it('is the one of its attachment, read in every space at once', async () => {
+      const { db, contexts } = attachments([
+        { storedName: NAMES[0], spaceId: 2 },
+        { storedName: NAMES[2], spaceId: 5 },
+      ]);
+
+      const spaces = await storedNameSpaces(db.client, NAMES);
+
+      expect([...spaces]).toEqual([
+        [NAMES[0], 2],
+        [NAMES[2], 5],
+      ]);
+      expect(db.attachment.findMany).toHaveBeenCalledWith({ where: { storedName: { in: NAMES } }, select: { storedName: true, spaceId: true } });
+      expect(contexts).toEqual([expect.objectContaining({ allSpaces: true, spaceId: null })]);
+    });
+
+    // Whatever context the caller has: the read never takes the space of a request.
+    it('is read in every space from inside a space too', async () => {
+      const { db, contexts } = attachments([]);
+
+      await inSpace(3, () => storedNameSpaces(db.client, NAMES));
+
+      expect(contexts).toEqual([expect.objectContaining({ allSpaces: true, spaceId: null })]);
+    });
+
+    // v1 may have left thousands: no statement names more than a thousand of them.
+    it('is read a thousand names at a time', async () => {
+      const names = Array.from({ length: 2_500 }, (_, index) => `${String(index).padStart(8, '0')}-2222-4333-8444-555555555555`);
+      const { db } = attachments([{ storedName: names[2_400], spaceId: 7 }]);
+
+      const spaces = await storedNameSpaces(db.client, names);
+
+      expect(db.attachment.findMany.mock.calls.map(([query]) => query.where.storedName.in.length)).toEqual([1_000, 1_000, 500]);
+      expect([...spaces]).toEqual([[names[2_400], 7]]);
+    });
+
+    it('reads nothing for no file', async () => {
+      const { db } = attachments([]);
+
+      expect((await storedNameSpaces(db.client, [])).size).toBe(0);
+      expect(db.attachment.findMany).not.toHaveBeenCalled();
+    });
   });
 
   it('moves each file into the folder of the space, with its bytes, and the next run finds nothing to do', async () => {

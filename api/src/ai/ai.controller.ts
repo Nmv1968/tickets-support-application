@@ -10,13 +10,12 @@ import {
   Put,
   UnprocessableEntityException,
   UploadedFiles,
-  UseInterceptors,
 } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
 import { AdminOnly } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
-import { FEW_FIELDS, MB, uploadErrors } from '../common/uploads';
+import { FEW_FIELDS, MB, Uploads } from '../common/uploads';
 import { TicketsService } from '../tickets/tickets.service';
 import type { TicketDetailDto } from '../tickets/ticket-mappers';
 import { AiService } from './ai.service';
@@ -112,7 +111,7 @@ export class AiController {
 
   @Post('analyze')
   @HttpCode(HttpStatus.OK)
-  @UseInterceptors(uploadErrors(ANALYZE_LIMITS), FilesInterceptor('images', MAX_IMAGES, { limits: ANALYZE_LIMITS }))
+  @Uploads(ANALYZE_LIMITS, FilesInterceptor('images', MAX_IMAGES, { limits: ANALYZE_LIMITS }))
   analyze(@UploadedFiles() files: Express.Multer.File[] | undefined, @Body('text') text?: unknown): Promise<TicketDraft> {
     const images = files ?? [];
     // Nothing checks a single value of the body before it gets here: a form field sent twice

@@ -4,7 +4,8 @@ import { IsBoolean, IsEnum, IsOptional, IsString, Matches, MaxLength, MinLength 
 import type { AuthUser } from '../common/auth';
 import { END_SESSIONS } from '../common/session-token';
 import { EventsService } from '../events/events.service';
-import { PrismaService } from '../prisma.service';
+import { currentSpaceId } from '../spaces/current-space';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 import { WORKING_ADMIN } from './admins';
 import { hashPassword, loginName } from './credentials';
 
@@ -46,9 +47,11 @@ function toDto(u: { id: number; username: string; name: string; active: boolean;
  * Number of the database lock taken by the edits that can take an administrator away:
  * deactivating one, or making one an agent. Two administrators who demote each other at the same
  * moment would each still see the other and leave none; one after the other, the second one sees
- * what the first did.
+ * what the first did. One lock per space, `pg_advisory_xact_lock(7310, spaceId)`
+ * (docs/multi-tenant.md 3.3): the edits of one space never wait for those of another. 7311 is the
+ * lock of db-roles.ts and 7312 the one of the numbering of the cases.
  */
-const ADMINS_LOCK = 7310;
+export const ADMINS_LOCK = 7310;
 
 /**
  * The people who log in. Being a user says nothing about attending cases: the responsibles of
@@ -57,7 +60,7 @@ const ADMINS_LOCK = 7310;
 @Injectable()
 export class UsersService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: TenantPrisma,
     private readonly events: EventsService,
   ) {}
 
@@ -104,8 +107,8 @@ export class UsersService {
     const user =
       dto.active !== false && dto.role !== Role.AGENT
         ? await this.prisma.user.update({ where: { id }, data })
-        : await this.prisma.$transaction(async (tx) => {
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ADMINS_LOCK}::bigint)`;
+        : await this.prisma.tenantTransaction(async (tx) => {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ADMINS_LOCK}::int, ${currentSpaceId()}::int)`;
             const updated = await tx.user.update({ where: { id }, data });
             // Thrown inside the transaction, which undoes the edit.
             if ((await tx.user.count({ where: WORKING_ADMIN })) === 0) {

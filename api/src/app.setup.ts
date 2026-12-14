@@ -2,6 +2,7 @@ import type { INestApplication } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { trustedProxyHops } from './common/throttle';
 import { bodyErrorsInSpanish, validationPipe } from './common/validation';
+import { spaceContextMiddleware } from './spaces/space-context';
 
 /** What main.ts sets on the application besides its module, apart so that tests set the same. */
 export function configureApp(app: NestExpressApplication, env: NodeJS.ProcessEnv = process.env): void {
@@ -16,6 +17,9 @@ export function configureApp(app: NestExpressApplication, env: NodeJS.ProcessEnv
   app.useBodyParser('json');
   app.useBodyParser('urlencoded', { extended: true });
   app.use(bodyErrorsInSpanish);
+  // The rest of each request runs in a context of its own, which JwtGuard fills with its space
+  // (docs/multi-tenant.md 3.1). After the parsers: a body refused there never gets one.
+  app.use(spaceContextMiddleware);
   app.useGlobalPipes(validationPipe());
 }
 

@@ -1,16 +1,14 @@
 import { inflateSync } from 'node:zlib';
 import { BadRequestException } from '@nestjs/common';
 import PdfPrinter from 'pdfmake';
-import { TEST_SPACE } from '../common/testing';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { TEST_SPACE, fakeTenantPrisma } from '../common/testing';
+import { readTransaction } from '../spaces/tenant-prisma';
 import { parseTicketFilters } from '../tickets/ticket-filters';
 import { PDF_EXPORT_LIMIT } from './pdf-export';
-import { active, exportRow, serviceOn } from './testing';
+import { active, exportRow, inTransactionCalls, serviceOn } from './testing';
 
 afterEach(() => jest.restoreAllMocks());
-// The exports ask for the cases of the space of the request.
-beforeEach(() => setCurrentSpaceId(TEST_SPACE));
-afterEach(() => setCurrentSpaceId(undefined));
+// The exports ask for the cases of the space of the request: serviceOn calls them in TEST_SPACE.
 
 describe('pdf', () => {
   /** Watches the real pdfmake and gives the text of each paragraph of the document it was handed. */
@@ -48,10 +46,10 @@ describe('pdf', () => {
 
   it('builds the document for 5000 cases or fewer, headed by the filters its query ran with', async () => {
     const paragraphs = watchDocument();
-    const db = {
+    const db = fakeTenantPrisma({
       ticket: { count: jest.fn().mockResolvedValue(5000), findMany: jest.fn().mockResolvedValue([exportRow()]) },
       systemModule: { findUnique: jest.fn().mockResolvedValue({ name: 'Facturas', parent: { name: 'Ventas' } }) },
-    };
+    });
 
     const file = await serviceOn(db).pdf({ moduleId: 4, dir: 'asc' });
 
@@ -61,6 +59,8 @@ describe('pdf', () => {
     expect(db.ticket.findMany).toHaveBeenCalledWith(expect.objectContaining({ where, orderBy: [{ number: 'asc' }] }));
     expect(paragraphs()).toContain('Filtros: Módulo: Ventas > Facturas  ·  Sin archivados');
     expect(paragraphs()).toContain('Total: 1   ·   Resueltos: 0   ·   Pendientes: 1   ·   Sin resolver: 0');
+    // One name to look up goes by itself, as any query: a transaction would only make it slower.
+    expect(db.tenantTransaction).not.toHaveBeenCalled();
   });
 
   // In the order of the list it was asked from. By company is by the key of its name, as the list orders.
@@ -169,18 +169,24 @@ describe('pdf', () => {
   it('names in its header the company, the support type and the user its filters point at', async () => {
     const paragraphs = watchDocument();
     const named = (name: string): { findUnique: jest.Mock } => ({ findUnique: jest.fn().mockResolvedValue({ name }) });
-    const db = {
+    const db = fakeTenantPrisma({
       ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow()]) },
       company: named('ACME'),
       supportType: named('Capacitación'),
       user: named('José Pérez'),
-    };
+    });
+    const lookups = [db.company.findUnique, db.supportType.findUnique, db.user.findUnique].map(inTransactionCalls);
 
     await serviceOn(db).pdf({ companyId: 9, supportType: 5, createdBy: 3, archived: 'only' });
 
     expect(db.company.findUnique).toHaveBeenCalledWith({ where: { id: 9 }, select: { name: true } });
     expect(db.supportType.findUnique).toHaveBeenCalledWith({ where: { id: 5 }, select: { name: true } });
     expect(db.user.findUnique).toHaveBeenCalledWith({ where: { id: 3 }, select: { name: true } });
+    // Several names, one transaction: one connection for them all (docs/multi-tenant.md 3.3), with
+    // the 30 s each lookup had on its own.
+    expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
+    expect(db.tenantTransaction.mock.calls[0][1]).toEqual(readTransaction(3));
+    expect(lookups).toEqual([[true], [true], [true]]);
     expect(paragraphs()).toContain('Filtros: Empresa: ACME  ·  Tipo de soporte: Capacitación  ·  Registrado por: José Pérez  ·  Solo archivados');
   });
 });

@@ -55,6 +55,13 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
 - Variante `many-cases` del fixture de la v1 (20 000 casos más), con su propia pasada de la suite
   `upgrade`, también en la CI, y `npm run fixture:v1 -- --variants`, que escribe de nuevo solo las
   variantes del fixture y lo que agrega cada una.
+- El API sabe en qué espacio trabaja cada solicitud, y lee y escribe los datos de un equipo solo en
+  ese espacio ([docs/multi-tenant.md](docs/multi-tenant.md), fase 1C); lo que corre fuera de una
+  solicitud (el arranque, el aviso en vivo, el logo de la pantalla de ingreso) nombra el suyo. Sigue
+  habiendo un solo espacio, y nada cambia para quien usa la aplicación.
+- `npm run test:db` prueba también ese contexto contra PostgreSQL (`tenant-context` y
+  `guc-defaults`), y una prueba e2e nueva, `tests/uploads-space.spec.ts`, comprueba que los archivos
+  que se suben, también los que llegan lentos y en trozos, quedan en el espacio de la solicitud.
 
 ### Cambiado
 
@@ -127,6 +134,37 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
 - "Pasar a Docker los datos de la base de desarrollo", en el README, carga los datos con
   `pg_dump --inserts --on-conflict-do-nothing`: las migraciones ya crean el espacio de la
   instalación, y sin esas opciones la carga se detendría en él.
+- La migración `20261214120000_space_guc_defaults` cambia el default de `spaceId` en las 14 tablas
+  de un espacio: una fila que se escribe sin espacio toma el de su transacción (`app.space_id`), y
+  sin él la base de datos la rechaza; antes iba al espacio 1. Un `INSERT` a mano en esas tablas
+  tiene que dar su `spaceId`.
+- Si el API no consigue a tiempo una conexión a la base de datos (todas ocupadas por más de
+  `DB_POOL_TIMEOUT`), o una consulta se pasa del tiempo que tiene, responde 503; antes era un 500.
+  Una consulta, o un cambio que se deshizo entero, dice «El sistema está ocupado con otra operación y
+  no se guardó nada», como ya lo hacía una transacción que se pasa de su tiempo. Un cambio que pudo
+  quedar guardado antes de la falla dice «El sistema está ocupado y no pudo terminar la operación.
+  Revisa si el cambio quedó guardado antes de intentarlo de nuevo.», para no guardarlo dos veces.
+  Esos 503 quedan en el log del API como aviso, con la ruta y la causa, también el de una
+  importación que se pasa de su tiempo. Una escritura que deja sin valor una columna obligatoria,
+  como el espacio, queda además en el log del API como error.
+- Lo que una solicitud pide a la base de datos en varias consultas (la lista de casos, la campana, el
+  alta y la edición de un caso con sus catálogos, la plantilla de importación) va en una sola
+  transacción, por una sola conexión. Las lecturas con las que una importación compara la hoja van
+  en una, y la escritura de los casos en otra, nunca las dos a la vez. Las lecturas agrupadas, las de
+  la importación también, tienen 30 s por cada una, lo que tenía cada una suelta, porque en la
+  transacción corren una tras otra. Cada sentencia de una transacción se corta, a más tardar, el
+  tiempo de la transacción después de empezar (30 s si es menor; en la escritura de una importación,
+  120 s), y no sigue ocupando la conexión hasta terminar.
+- Al arrancar, el API pasa cada adjunto que sigue suelto en la carpeta de adjuntos a la carpeta del
+  espacio de su caso, y solo los que ningún adjunto nombra a la del espacio por defecto (mientras hay
+  un solo espacio, es la misma).
+- En `api/`, los servicios usan `TenantPrisma` en lugar de `PrismaService`, las rutas que reciben
+  archivos declaran sus interceptores con `@Uploads`, y las pruebas corren dentro de un espacio
+  (`inSpace`, `fakeTenantPrisma` de `src/common/testing.ts`); `npm test` falla si `PrismaService`
+  aparece fuera de los archivos que lo necesitan, o si una consulta se llama de forma encadenada.
+  Ver CONTRIBUTING.
+- Una solicitud `HEAD` (o `OPTIONS`) cuenta como lectura: ya no avisa de un cambio a los demás
+  navegadores.
 
 ### Seguridad
 
@@ -175,6 +213,11 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   cero (`docker compose build --pull --no-cache`, luego `docker compose up -d`): una actualización
   recibe los mismos arreglos que revisa la integración continua. La reversión del README también
   construye de cero.
+- El API no corre una consulta de los datos de un equipo sin saber de qué espacio es: sin el
+  contexto de una solicitud, o en uno sin espacio, lanza un error antes de llegar a la base de datos,
+  y una fila que nombra otro espacio no se escribe. Una consulta de los usuarios o de los espacios
+  no llega por sus relaciones a los datos de un equipo, con o sin espacio. Las rutas que reciben
+  archivos vuelven a entrar al contexto de la solicitud después de leerlos.
 
 ## [1.0.0] - 2026-12-08
 
