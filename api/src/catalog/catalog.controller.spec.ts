@@ -2,16 +2,19 @@ import { BadRequestException, ConflictException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { searchKey } from '../common/labels';
-import { uniqueViolation } from '../common/testing';
-import type { PrismaService } from '../prisma.service';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { fakeTenantPrisma, inSpace, uniqueViolation } from '../common/testing';
+import { spaceContext } from '../spaces/space-context';
 import { CatalogController } from './catalog.controller';
 import { ModuleInput, ModulesService } from './modules.service';
 import { SlaService } from './sla.service';
 
-// The space of the requests of these tests.
-beforeEach(() => setCurrentSpaceId(1));
-afterEach(() => setCurrentSpaceId(undefined));
+// The requests of these tests run in space 1 (`inSpace`), as if JwtGuard had given it to them.
+
+/** The controller over the fake tables `db`, the client of the database of its two services. */
+function controllerOver(db: object): CatalogController {
+  const { client } = fakeTenantPrisma(db);
+  return new CatalogController(new ModulesService(client), new SlaService(client));
+}
 
 describe('module input', () => {
   /** What the person would read for this request body: the messages of the 400, none when it is accepted. */
@@ -34,13 +37,13 @@ describe('module name', () => {
   /** The controller over a fake database that records what is written to the modules. */
   const setup = () => {
     const db = { systemModule: { create: jest.fn().mockResolvedValue({ id: 9 }), update: jest.fn().mockResolvedValue({}) } };
-    return { db, controller: new CatalogController(new ModulesService(db as unknown as PrismaService), new SlaService(db as unknown as PrismaService)) };
+    return { db, controller: controllerOver(db) };
   };
   const refusal = (name: string): string => `"${name}" no puede ser el nombre de un módulo: en los reportes ya significa que el caso no tiene ninguno`;
 
   // The reports of the dashboard put the cases without a module in a row called "Sin módulo". A
   // module with that name would give them two rows with the same label and different counts.
-  it.each(['Sin módulo', 'SIN MODULO', ' sin   módulo '])('cannot be "%s", new or renamed: that is how the reports name the cases without a module', async (name) => {
+  it.each(['Sin módulo', 'SIN MODULO', ' sin   módulo '])('cannot be "%s", new or renamed: that is how the reports name the cases without a module', (name) => inSpace(1, async () => {
     const { db, controller } = setup();
 
     const created = await controller.createModule({ name }).catch((error: unknown) => error);
@@ -52,9 +55,9 @@ describe('module name', () => {
     }
     expect(db.systemModule.create).not.toHaveBeenCalled();
     expect(db.systemModule.update).not.toHaveBeenCalled();
-  });
+  }));
 
-  it('can be any other, also one that only starts like it, and is stored without the spaces around it', async () => {
+  it('can be any other, also one that only starts like it, and is stored without the spaces around it', () => inSpace(1, async () => {
     const { db, controller } = setup();
 
     expect(await controller.createModule({ name: '  Sin módulo asignado ' })).toEqual({ id: 9 });
@@ -63,39 +66,39 @@ describe('module name', () => {
     // With the key of the name, which no other module in the same place can have.
     expect(db.systemModule.create).toHaveBeenCalledWith({ data: { spaceId: 1, name: 'Sin módulo asignado', nameKey: 'sin modulo asignado', parentId: null } });
     expect(db.systemModule.update).toHaveBeenCalledWith({ where: { id: 3, spaceId: 1 }, data: { name: 'Ventas', nameKey: 'ventas', parentId: undefined, active: undefined } });
-  });
+  }));
 
-  it('is required for a new module', async () => {
+  it('is required for a new module', () => inSpace(1, async () => {
     const { db, controller } = setup();
 
     await expect(controller.createModule({ name: '   ' })).rejects.toThrow('El nombre es obligatorio');
     expect(db.systemModule.create).not.toHaveBeenCalled();
-  });
+  }));
 });
 
 describe('module edit', () => {
   /** The controller over a fake database that records what is written to module 3. */
   const setup = () => {
     const db = { systemModule: { update: jest.fn().mockResolvedValue({}) } };
-    return { db, controller: new CatalogController(new ModulesService(db as unknown as PrismaService), new SlaService(db as unknown as PrismaService)) };
+    return { db, controller: controllerOver(db) };
   };
 
   // The checks of the request body let a null through, and the database does not take it in "active".
-  it('reads a null "active" or name as "not sent"', async () => {
+  it('reads a null "active" or name as "not sent"', () => inSpace(1, async () => {
     const { db, controller } = setup();
 
     await controller.updateModule(3, { name: null, active: null } as unknown as ModuleInput);
 
     expect(db.systemModule.update).toHaveBeenCalledWith({ where: { id: 3, spaceId: 1 }, data: { name: undefined, parentId: undefined, active: undefined } });
-  });
+  }));
 
-  it('deactivates a module, and makes it a top-level one when the parent is null', async () => {
+  it('deactivates a module, and makes it a top-level one when the parent is null', () => inSpace(1, async () => {
     const { db, controller } = setup();
 
     await controller.updateModule(3, { active: false, parentId: null });
 
     expect(db.systemModule.update).toHaveBeenCalledWith({ where: { id: 3, spaceId: 1 }, data: { parentId: null, active: false } });
-  });
+  }));
 });
 
 describe('modules with the same name', () => {
@@ -146,11 +149,11 @@ describe('modules with the same name', () => {
       }),
     };
     const db = { systemModule };
-    return { rows, systemModule, controller: new CatalogController(new ModulesService(db as unknown as PrismaService), new SlaService(db as unknown as PrismaService)) };
+    return { rows, systemModule, controller: controllerOver(db) };
   };
   const refused = (promise: Promise<unknown>): Promise<unknown> => promise.then(() => undefined).catch((error: unknown) => error);
 
-  it('can repeat a name in another place: a submodule of another module', async () => {
+  it('can repeat a name in another place: a submodule of another module', () => inSpace(1, async () => {
     const { rows, controller } = setup();
 
     await controller.createModule({ name: 'Notas  de Crédito', parentId: 2 });
@@ -159,7 +162,7 @@ describe('modules with the same name', () => {
       [4, 'Notas de crédito', 1],
       [7, 'Notas  de Crédito', 2],
     ]);
-  });
+  }));
 
   // The unique index refuses the module, and the answer says where the other one is.
   it.each([
@@ -168,7 +171,7 @@ describe('modules with the same name', () => {
     ['a main module, with a null parent', { name: 'Compras', parentId: null }, 'Ya existe un módulo principal con ese nombre'],
     ['a deactivated submodule', { name: 'notas de credito', parentId: 1 }, 'Ya existe un módulo con ese nombre en Ventas, pero está inactivo. Actívalo en Configuración > Módulos.'],
     ['a deactivated main module', { name: 'NOMINA' }, 'Ya existe un módulo principal con ese nombre, pero está inactivo. Actívalo en Configuración > Módulos.'],
-  ])('cannot be new in the place of %s with that name', async (_what, input, message) => {
+  ])('cannot be new in the place of %s with that name', (_what, input, message) => inSpace(1, async () => {
     const { rows, controller } = setup();
 
     const failure = await refused(controller.createModule(input));
@@ -176,9 +179,9 @@ describe('modules with the same name', () => {
     expect(failure).toBeInstanceOf(ConflictException);
     expect(failure).toHaveProperty('message', message);
     expect(rows).toHaveLength(6);
-  });
+  }));
 
-  it('cannot take, by a rename, the name of another module of its place', async () => {
+  it('cannot take, by a rename, the name of another module of its place', () => inSpace(1, async () => {
     const { rows, controller } = setup();
 
     expect(await refused(controller.updateModule(3, { name: 'Notas de Credito' }))).toEqual(
@@ -186,10 +189,10 @@ describe('modules with the same name', () => {
     );
     expect(await refused(controller.updateModule(2, { name: 'ventas' }))).toEqual(new ConflictException('Ya existe un módulo principal con ese nombre'));
     expect(rows.map((each) => each.name)).toEqual(['Ventas', 'Compras', 'Facturas', 'Notas de crédito', 'Facturas', 'Nómina']);
-  });
+  }));
 
   // "Compras > Facturas" moved under Ventas would be a second "Ventas > Facturas".
-  it('cannot be moved where a module has its name, renamed or not', async () => {
+  it('cannot be moved where a module has its name, renamed or not', () => inSpace(1, async () => {
     const { rows, controller } = setup();
 
     expect(await refused(controller.updateModule(5, { parentId: 1 }))).toEqual(new ConflictException('Ya existe un módulo con ese nombre en Ventas'));
@@ -199,24 +202,24 @@ describe('modules with the same name', () => {
     expect(await refused(controller.updateModule(3, { parentId: null }))).toBeUndefined();
     expect(await refused(controller.updateModule(5, { parentId: null }))).toEqual(new ConflictException('Ya existe un módulo principal con ese nombre'));
     expect(rows.find((each) => each.id === 5)).toMatchObject({ name: 'Facturas', parentId: 2 });
-  });
+  }));
 
-  it('keeps its place and its name when the only module with them is itself', async () => {
+  it('keeps its place and its name when the only module with them is itself', () => inSpace(1, async () => {
     const { rows, controller } = setup();
 
     await controller.updateModule(3, { name: 'FACTURAS', parentId: 1 });
 
     expect(rows.find((each) => each.id === 3)).toMatchObject({ name: 'FACTURAS', nameKey: 'facturas', parentId: 1 });
-  });
+  }));
 
-  it('passes on what is not a module with the same name in the same place', async () => {
+  it('passes on what is not a module with the same name in the same place', () => inSpace(1, async () => {
     const { systemModule, controller } = setup();
     const other = uniqueViolation('SystemModule', 'id');
     systemModule.create.mockRejectedValueOnce(other);
 
     expect(await refused(controller.createModule({ name: 'Bodega' }))).toBe(other);
     expect(systemModule.findFirst).not.toHaveBeenCalled();
-  });
+  }));
 });
 
 // Each space has its catalog of modules. With one space, the only one of 1B, these are what keep
@@ -236,44 +239,44 @@ describe('modules of another space', () => {
     { id: 3, spaceId: 2, name: 'Ventas', nameKey: 'ventas', parentId: null, active: false },
   ];
   /** Like the database: the rows of the space a query names, and every row when it names none. */
-  const inSpace = (where: { spaceId?: number }) => rows.filter((each) => where.spaceId === undefined || each.spaceId === where.spaceId);
+  const ofSpace = (where: { spaceId?: number }) => rows.filter((each) => where.spaceId === undefined || each.spaceId === where.spaceId);
 
   const setup = () => {
     const systemModule = {
-      findMany: jest.fn(({ where }: { where: { spaceId: number } }) => Promise.resolve(inSpace(where))),
-      findUnique: jest.fn(({ where }: { where: { id: number; spaceId?: number } }) => Promise.resolve(inSpace(where).find((each) => each.id === where.id) ?? null)),
+      findMany: jest.fn(({ where }: { where: { spaceId: number } }) => Promise.resolve(ofSpace(where))),
+      findUnique: jest.fn(({ where }: { where: { id: number; spaceId?: number } }) => Promise.resolve(ofSpace(where).find((each) => each.id === where.id) ?? null)),
       findFirst: jest.fn(({ where }: { where: { spaceId?: number; parentId: number | null; nameKey: string } }) =>
-        Promise.resolve(inSpace(where).find((each) => each.parentId === where.parentId && each.nameKey === where.nameKey) ? { active: true, parent: null } : null),
+        Promise.resolve(ofSpace(where).find((each) => each.parentId === where.parentId && each.nameKey === where.nameKey) ? { active: true, parent: null } : null),
       ),
       count: jest.fn().mockResolvedValue(0),
       // The unique index is per space: "Ventas" is taken in space 1.
       create: jest.fn(({ data }: { data: SpacedRow }) =>
-        inSpace(data).some((each) => each.parentId === data.parentId && each.nameKey === data.nameKey)
+        ofSpace(data).some((each) => each.parentId === data.parentId && each.nameKey === data.nameKey)
           ? Promise.reject(uniqueViolation('SystemModule', 'spaceId', 'parentId', 'nameKey'))
           : Promise.resolve({ ...data, id: 9 }),
       ),
     };
-    return { systemModule, controller: new CatalogController(new ModulesService({ systemModule } as unknown as PrismaService), new SlaService({} as PrismaService)) };
+    return { systemModule, controller: controllerOver({ systemModule }) };
   };
 
-  it('lists only the modules of the space of the request', async () => {
+  it('lists only the modules of the space of the request', () => inSpace(1, async () => {
     const { systemModule, controller } = setup();
 
     expect((await controller.modules('1')).map((module) => module.id)).toEqual([1]);
     expect(systemModule.findMany).toHaveBeenCalledWith({ where: { spaceId: 1 }, orderBy: { name: 'asc' } });
-  });
+  }));
 
   // As a module that does not exist: the request learns nothing of the other space.
-  it('cannot take a module of another space as parent', async () => {
+  it('cannot take a module of another space as parent', () => inSpace(1, async () => {
     const { systemModule, controller } = setup();
 
     await expect(controller.createModule({ name: 'Facturas', parentId: 2 })).rejects.toThrow(new BadRequestException('El módulo padre no existe'));
     expect(systemModule.create).not.toHaveBeenCalled();
-  });
+  }));
 
   // The index refuses the name because of the module of space 1; the answer says that one is
   // active, not that the inactive one of space 2 is.
-  it('answers a repeated name with the module of its own space', async () => {
+  it('answers a repeated name with the module of its own space', () => inSpace(1, async () => {
     const { systemModule, controller } = setup();
 
     await expect(controller.createModule({ name: 'VENTAS' })).rejects.toThrow(new ConflictException('Ya existe un módulo principal con ese nombre'));
@@ -281,23 +284,28 @@ describe('modules of another space', () => {
     // A name taken only in another space is free in this one.
     expect(await controller.createModule({ name: 'Compras' })).toEqual({ id: 9 });
     expect(systemModule.create).toHaveBeenLastCalledWith({ data: { spaceId: 1, name: 'Compras', nameKey: 'compras', parentId: null } });
-  });
+  }));
 });
 
 describe('SLA of a space', () => {
   const setup = () => {
+    /** The priority of each upsert, in order, and whether it ran in a transaction (the store has its tx). */
+    const writes: { priority: string; inTransaction: boolean }[] = [];
     const slaPolicy = {
       findMany: jest.fn().mockResolvedValue([
         { spaceId: 1, priority: 'HIGH', hours: 8 },
         { spaceId: 1, priority: 'LOW', hours: 72 },
       ]),
-      upsert: jest.fn((args: unknown) => args),
+      upsert: jest.fn((args: { create: { priority: string } }) => {
+        writes.push({ priority: args.create.priority, inTransaction: spaceContext.getStore()?.tx !== undefined });
+        return Promise.resolve(args);
+      }),
     };
-    const db = { slaPolicy, $transaction: jest.fn((writes: unknown[]) => Promise.resolve(writes)) };
-    return { slaPolicy, controller: new CatalogController(new ModulesService(db as unknown as PrismaService), new SlaService(db as unknown as PrismaService)) };
+    const db = fakeTenantPrisma({ slaPolicy });
+    return { db, slaPolicy, writes, controller: new CatalogController(new ModulesService(db.client), new SlaService(db.client)) };
   };
 
-  it('reads the hours of the space of the request, 0 for a priority it gives none', async () => {
+  it('reads the hours of the space of the request, 0 for a priority it gives none', () => inSpace(1, async () => {
     const { slaPolicy, controller } = setup();
 
     expect(await controller.sla()).toEqual([
@@ -307,9 +315,9 @@ describe('SLA of a space', () => {
       { priority: 'CRITICAL', hours: 0 },
     ]);
     expect(slaPolicy.findMany).toHaveBeenCalledWith({ where: { spaceId: 1 } });
-  });
+  }));
 
-  it('saves the hours of each priority in the space of the request, by the pair of space and priority', async () => {
+  it('saves the hours of each priority in the space of the request, by the pair of space and priority', () => inSpace(1, async () => {
     const { slaPolicy, controller } = setup();
 
     await controller.saveSla({ items: [{ priority: 'CRITICAL', hours: 2 }] });
@@ -319,5 +327,18 @@ describe('SLA of a space', () => {
       create: { spaceId: 1, priority: 'CRITICAL', hours: 2 },
       update: { hours: 2 },
     });
-  });
+  }));
+
+  // All of them or none: a save that fails half way leaves every priority with the hours it had.
+  it('saves the hours of every priority sent in one transaction', () => inSpace(1, async () => {
+    const { db, writes, controller } = setup();
+
+    await controller.saveSla({ items: [{ priority: 'CRITICAL', hours: 2 }, { priority: 'LOW', hours: 96 }] });
+
+    expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
+    expect(writes).toEqual([
+      { priority: 'CRITICAL', inTransaction: true },
+      { priority: 'LOW', inTransaction: true },
+    ]);
+  }));
 });

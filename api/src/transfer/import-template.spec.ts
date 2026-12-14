@@ -1,8 +1,9 @@
 import ExcelJS from 'exceljs';
-import { ADMIN_USER, day } from '../common/testing';
+import { ADMIN_USER, day, fakeTenantPrisma } from '../common/testing';
+import { readTransaction } from '../spaces/tenant-prisma';
 import { RULE_MESSAGE_MAX, RULE_TITLE_MAX, TEMPLATE_COLUMNS, TEMPLATE_ROWS, TEMPLATE_VALUES_SHEET, buildTemplate } from './import-template';
 import { toStatus } from './sheet-reading';
-import { serviceOn } from './testing';
+import { inTransactionCalls, serviceOn } from './testing';
 
 // The template is only useful if the import reads it as written: these tests pass the file the
 // service produces back through the import, empty and filled in.
@@ -29,13 +30,14 @@ describe('import template', () => {
     ],
   };
   const nothing = { companies: [], people: [], types: [], modules: [] };
-  const database = (has: { [K in keyof typeof catalogs]: (typeof catalogs)[K] } = catalogs) => ({
-    ticket: { findMany: jest.fn().mockResolvedValue([]), createMany: jest.fn() },
-    assignee: { findMany: jest.fn().mockResolvedValue(has.people), createManyAndReturn: jest.fn() },
-    company: { findMany: jest.fn().mockResolvedValue(has.companies), createManyAndReturn: jest.fn() },
-    supportType: { findMany: jest.fn().mockResolvedValue(has.types), createManyAndReturn: jest.fn() },
-    systemModule: { findMany: jest.fn().mockResolvedValue(has.modules) },
-  });
+  const database = (has: { [K in keyof typeof catalogs]: (typeof catalogs)[K] } = catalogs) =>
+    fakeTenantPrisma({
+      ticket: { findMany: jest.fn().mockResolvedValue([]), createMany: jest.fn() },
+      assignee: { findMany: jest.fn().mockResolvedValue(has.people), createManyAndReturn: jest.fn() },
+      company: { findMany: jest.fn().mockResolvedValue(has.companies), createManyAndReturn: jest.fn() },
+      supportType: { findMany: jest.fn().mockResolvedValue(has.types), createManyAndReturn: jest.fn() },
+      systemModule: { findMany: jest.fn().mockResolvedValue(has.modules) },
+    });
   const open = async (file: Buffer): Promise<ExcelJS.Workbook> => {
     const workbook = new ExcelJS.Workbook();
     await workbook.xlsx.load(file as unknown as Parameters<typeof workbook.xlsx.load>[0]);
@@ -166,6 +168,7 @@ describe('import template', () => {
   // The person sees what exists before typing, and the lists of "Casos" read these same cells.
   it('shows what the system has in a sheet of its own, in sight: one column per catalog', async () => {
     const db = database();
+    const reads = [db.company.findMany, db.assignee.findMany, db.supportType.findMany, db.systemModule.findMany].map(inTransactionCalls);
     const lists = (await open(await serviceOn(db).template())).worksheets[1];
 
     expect(lists.name).toBe(TEMPLATE_VALUES_SHEET);
@@ -184,6 +187,11 @@ describe('import template', () => {
       expect(catalog.findMany).toHaveBeenCalledWith({ where: { active: true }, select: { name: true } });
     }
     expect(db.systemModule.findMany).toHaveBeenCalledWith({ where: { active: true }, select: { name: true, parent: { select: { name: true } } } });
+    // The four catalogs in one transaction, one connection for them all (docs/multi-tenant.md 3.3),
+    // with the 30 s each read had on its own.
+    expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
+    expect(db.tenantTransaction.mock.calls[0][1]).toEqual(readTransaction(4));
+    expect(reads).toEqual([[true], [true], [true], [true]]);
   });
 
   it('checks the cells a person fills in, from the first row to the last one covered', async () => {

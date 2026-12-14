@@ -6,7 +6,9 @@ import type { Observable } from 'rxjs';
 import { sessionOver } from '../common/auth';
 import { sessionStands, verifiedPayload } from '../common/session-token';
 import type { TokenPayload } from '../common/session-token';
-import { PrismaService } from '../prisma.service';
+import { requireStore, withSpace } from '../spaces/space-context';
+import type { SpaceStore } from '../spaces/space-context';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 import { EventsService } from './events.service';
 import type { ChangeEvent } from './events.service';
 
@@ -20,6 +22,20 @@ const PING: MessageEvent = { type: 'ping', data: '' };
 /** A change as a stream sends it: what the browsers read, without the space, which only the server uses. */
 export function changeMessage({ scope, ticketId, created, clientId }: ChangeEvent): MessageEvent {
   return { type: 'change', data: { scope, ticketId, created, clientId } };
+}
+
+/**
+ * Who a stream is for, as the context of its request said when it opened (docs/multi-tenant.md 3.1):
+ * its space, its user and what that user may do there. A copy, taken once: what the stream does
+ * later (a heartbeat, a change made by another request) runs outside its request, and never reads
+ * the context. Phase 2 passes on only the changes of its space that its permissions let it see.
+ */
+type StreamViewer = Pick<SpaceStore, 'spaceId' | 'userId' | 'permissions'>;
+
+/** The `StreamViewer` of the request in progress. Throws outside one: JwtGuard fills it before any stream opens. */
+function streamViewer(): StreamViewer {
+  const { spaceId, userId, permissions } = requireStore('El flujo de eventos');
+  return { spaceId, userId, permissions: [...permissions] };
 }
 
 /** Emits once, when the clock reaches `time` (milliseconds since 1970), however far ahead it is. */
@@ -37,7 +53,7 @@ export class EventsController {
   constructor(
     private readonly events: EventsService,
     private readonly jwt: JwtService,
-    private readonly prisma: PrismaService,
+    private readonly prisma: TenantPrisma,
   ) {}
 
   /**
@@ -55,6 +71,8 @@ export class EventsController {
    */
   @Sse()
   async stream(@Headers('authorization') authorization: string | undefined): Promise<Observable<MessageEvent>> {
+    // Taken as the stream opens, never inside the pipes below.
+    const viewer = streamViewer();
     // JwtGuard has just accepted it; read again for the version and the expiry it does not keep.
     const token = await verifiedPayload(this.jwt, authorization);
     if (!token) throw sessionOver();
@@ -66,7 +84,7 @@ export class EventsController {
     );
     const heartbeat = interval(HEARTBEAT_MS).pipe(
       // A check still waiting for the database when the next one is due: that one is skipped.
-      exhaustMap(() => this.stands(token)),
+      exhaustMap(() => this.stands(token, viewer)),
       map((stands) => (stands ? PING : null)),
     );
     return merge(this.events.changes$.pipe(map(changeMessage)), heartbeat).pipe(
@@ -75,10 +93,16 @@ export class EventsController {
     );
   }
 
-  /** Whether the session of the token still stands as the user is stored now: one read by primary key. */
-  private async stands(token: TokenPayload): Promise<boolean> {
+  /**
+   * Whether the session of the token still stands as the user is stored now: one read by primary key.
+   * A timer runs it, outside the request: in the space of the stream, named here (`withSpace`). A
+   * stream of an installation without a default space has none; the user is global, and is read
+   * without one, as JwtGuard reads it.
+   */
+  private async stands(token: TokenPayload, viewer: StreamViewer): Promise<boolean> {
+    const read = () => this.prisma.user.findUnique({ where: { id: token.sub }, select: { active: true, tokenVersion: true } });
     try {
-      const user = await this.prisma.user.findUnique({ where: { id: token.sub }, select: { active: true, tokenVersion: true } });
+      const user = await (viewer.spaceId === null ? read() : withSpace(viewer.spaceId, read));
       return sessionStands(user, token);
     } catch (error) {
       // Unknown is not standing: the stream ends, and opening it again goes through JwtGuard.

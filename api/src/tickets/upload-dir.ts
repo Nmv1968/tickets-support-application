@@ -1,13 +1,15 @@
 import type { Dirent, Stats } from 'node:fs';
 import { lstat, mkdir, open, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { allSpaces } from '../spaces/space-context';
+import type { ScopedClient } from '../spaces/tenant-prisma';
 import { removeFiles, uploadDir } from './attachment-files';
 
 // Where the file of each attachment lives (docs/multi-tenant.md 3.8): UPLOAD_DIR/<spaceId>/<storedName>,
 // one folder per space. The uploads in progress stay at the root (.incoming, attachment-files.ts):
 // multer writes them before anyone knows their space. v1 kept every file at the root; the mover
-// (`relocateFlatFiles`) brings them into the folder of the default space as the API starts, and
-// until then the reads look for them there too (`locateStoredFile`).
+// (`storedNameSpaces` and `relocateFlatFiles`) brings them into the folder of their space as the API
+// starts, and until then the reads look for them there too (`locateStoredFile`).
 
 /**
  * A name `storedName()` gives (attachment-files.ts): a UUID, and the extension of the original if it
@@ -100,7 +102,7 @@ export async function removeStoredFiles(files: { spaceId: number; storedName: st
 }
 
 // ---------------------------------------------------------------------------------------------
-// The mover: the files of v1, at the root, into the folder of the default space.
+// The mover: the files of v1, at the root, into the folder of their space.
 // ---------------------------------------------------------------------------------------------
 
 /** The files of attachments at the root of the folder of the attachments, as v1 kept them, by name. None when the folder does not exist yet. */
@@ -116,6 +118,29 @@ export async function flatStoredNames(): Promise<string[]> {
     .filter((entry) => entry.isFile() && isStoredName(entry.name))
     .map((entry) => entry.name)
     .sort();
+}
+
+/** How many stored names one read of `storedNameSpaces` asks for: a statement of a reasonable size, whatever v1 left. */
+const NAMES_PER_READ = 1_000;
+
+/**
+ * The space of the attachment of each of the stored names `names`, by name; a name no attachment has
+ * is left out. Read as the API starts, outside any request, in every space at once (`allSpaces`): the
+ * mover reads, it writes no row (docs/multi-tenant.md 3.5). A stored name is unique in the whole
+ * installation, so each one has one space at most.
+ */
+export async function storedNameSpaces(db: Pick<ScopedClient, 'attachment'>, names: string[]): Promise<Map<string, number>> {
+  const spaces = new Map<string, number>();
+  await allSpaces(async () => {
+    for (let start = 0; start < names.length; start += NAMES_PER_READ) {
+      const rows = await db.attachment.findMany({
+        where: { storedName: { in: names.slice(start, start + NAMES_PER_READ) } },
+        select: { storedName: true, spaceId: true },
+      });
+      for (const row of rows) spaces.set(row.storedName, row.spaceId);
+    }
+  });
+  return spaces;
 }
 
 /** What `relocateFlatFiles` did with each file it was given. */

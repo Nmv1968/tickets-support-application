@@ -4,8 +4,8 @@ import { MAX_ID } from '../common/id.pipe';
 import { NO_MODULE, moduleFullName, searchKey } from '../common/labels';
 import { labelOfNone, requiredName, usableName } from '../common/named-catalog';
 import { violatesUnique } from '../common/prisma-exception.filter';
-import { PrismaService } from '../prisma.service';
 import { currentSpaceId } from '../spaces/current-space';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 
 export const MODULE_NAME_MAX = 80;
 
@@ -49,7 +49,7 @@ export function moduleNameTaken(taken: { active: boolean; parent: { name: string
 /** The modules of the system a case is about, in two levels: "Ventas", and "Ventas > Facturas". Each space has its own. */
 @Injectable()
 export class ModulesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: TenantPrisma) {}
 
   /** The active modules, or all of them (for the settings screen), by full name. */
   async list(all: boolean): Promise<ModuleDto[]> {

@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import type { InTransaction, ScopedClient } from './tenant-prisma';
 
 /**
  * Key of the advisory lock of the numbering of a space (`pg_advisory_xact_lock_shared(7312, spaceId)`):
@@ -10,8 +10,12 @@ import type { Prisma } from '@prisma/client';
  */
 export const TICKET_NUMBERING_LOCK = 7312;
 
-/** What allocating numbers needs of a client: raw SQL, in the transaction that inserts the cases. */
-export type TicketNumberClient = Pick<Prisma.TransactionClient, '$queryRaw' | '$executeRaw'>;
+/**
+ * What allocating numbers needs of a client: raw SQL, in the transaction that inserts the cases (the
+ * `tx` of `tenantTransaction`). Not TenantPrisma, which does not compile here: each of its statements
+ * runs in a transaction of its own, and the lock would be gone before the insert.
+ */
+export type TicketNumberClient = Pick<ScopedClient, '$queryRaw' | '$executeRaw'> & InTransaction;
 
 /**
  * Where one new case goes: its `number`, the one its code is made of, and in a space that numbers by

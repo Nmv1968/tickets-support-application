@@ -1,4 +1,4 @@
-import type { PrismaClient } from '@prisma/client';
+import type { ScopedClient } from './tenant-prisma';
 
 /**
  * The key of `InstanceSetting` that names the default space of the installation: the space the API
@@ -8,8 +8,11 @@ import type { PrismaClient } from '@prisma/client';
  */
 export const DEFAULT_SPACE_SETTING = 'defaultSpaceId';
 
-/** What reading the default space needs of a client: the root client or a transaction of it. */
-export type DefaultSpaceReader = Pick<PrismaClient, 'instanceSetting' | 'space'>;
+/**
+ * What reading the default space needs of a client: TenantPrisma, a transaction, or the root client
+ * of the db-specs. Both models are global: no context is needed.
+ */
+export type DefaultSpaceReader = Pick<ScopedClient, 'instanceSetting' | 'space'>;
 
 /**
  * The id of the default space: the one `InstanceSetting.defaultSpaceId` names, when that space exists

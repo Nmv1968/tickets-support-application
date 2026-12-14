@@ -123,9 +123,9 @@ export function parseTicketFilters(query: TicketQuery): TicketFilters {
  * The query of the cases of the current space the filters choose: what the list, the bell, the
  * exports and the dashboard run, never `buildWhere` alone. The space comes with it so that the
  * indexes of Ticket, which all start with it (`@@index([spaceId, status])`,
- * `@@unique([spaceId, number])`...), serve the filters and the default order by number. From phase
- * 1C every query names the space anyway (docs/multi-tenant.md 3.2), and this one says it twice with
- * the same result.
+ * `@@unique([spaceId, number])`...), serve the filters and the default order by number. TenantPrisma
+ * names the space in every query anyway (docs/multi-tenant.md 3.2): this one says it twice, with the
+ * same result. Throws without a space (`currentSpaceId`).
  */
 export function spaceWhere(filters: TicketFilters, rules?: ReminderRules): Prisma.TicketWhereInput {
   return { spaceId: currentSpaceId(), ...buildWhere(filters, rules) };

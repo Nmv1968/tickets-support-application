@@ -3,8 +3,8 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
-import type { PrismaService } from '../prisma.service';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { inSpace } from '../common/testing';
+import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import { allocateTicketNumbers } from '../spaces/ticket-numbers';
 import { incomingDir, storedName } from '../tickets/attachment-files';
 import { AttachmentsService } from '../tickets/attachments.service';
@@ -13,10 +13,11 @@ import { spaceUploadDir } from '../tickets/upload-dir';
 import { SCHEMA, createTestDatabase, describeDatabase, prismaCli } from './testing';
 import type { TestDatabase } from './testing';
 
-// The files of the attachments by space (docs/multi-tenant.md 3.8, phase 1B) over a real PostgreSQL:
-// the mover reads the default space the migration 20261209120000_spaces writes, an upload keeps the
-// row and the file in the space of the request, and a stored name that is not one never reaches the
-// disk. Run with `npm run test:db` (see database/testing.ts).
+// The files of the attachments by space (docs/multi-tenant.md 3.8, phases 1B and 1C) over a real
+// PostgreSQL, through TenantPrisma as the API runs: the mover takes the space of each file from its
+// row, read in every space, and the default space the migration 20261209120000_spaces writes for a
+// file without one; an upload keeps the row and the file in the space of the request; and a stored
+// name that is not one never reaches the disk. Run with `npm run test:db` (see database/testing.ts).
 
 /** Creating the database and applying every migration can take a while. */
 const SLOW_MS = 300_000;
@@ -77,7 +78,7 @@ describeDatabase(__filename, 'the files of the attachments, by space', () => {
     cases[1] = await newCase(1);
     cases[2] = await newCase(2);
     const tickets = { get: (id: number) => Promise.resolve({ id }) };
-    service = new AttachmentsService(client as unknown as PrismaService, tickets as unknown as TicketsService);
+    service = new AttachmentsService(createTenantPrisma(client, createScopedPrisma(client)), tickets as unknown as TicketsService);
   }, SLOW_MS);
 
   afterAll(async () => {
@@ -90,14 +91,12 @@ describeDatabase(__filename, 'the files of the attachments, by space', () => {
     root = join(outside, 'adjuntos');
     await mkdir(root);
     process.env.UPLOAD_DIR = root;
-    setCurrentSpaceId(1);
     // What the mover and the refused names tell the log: the unit tests check it (attachments.controller.spec.ts).
     for (const level of ['log', 'warn', 'error'] as const) jest.spyOn(Logger.prototype, level).mockImplementation(() => undefined);
   });
 
   afterEach(async () => {
     jest.restoreAllMocks();
-    setCurrentSpaceId(undefined);
     if (savedUploadDir === undefined) delete process.env.UPLOAD_DIR;
     else process.env.UPLOAD_DIR = savedUploadDir;
     await client.attachment.deleteMany();
@@ -115,7 +114,7 @@ describeDatabase(__filename, 'the files of the attachments, by space', () => {
     await service.onModuleInit();
 
     expect(await filesUnder(root)).toEqual([`1/${orphan}`, `1/${v1}`].sort());
-    const { path } = await service.find(row.id);
+    const { path } = await inSpace(1, () => service.find(row.id));
     expect(path).toBe(join(spaceUploadDir(1), v1));
     expect(await readFile(path, 'utf8')).toBe('pdf');
 
@@ -124,8 +123,8 @@ describeDatabase(__filename, 'the files of the attachments, by space', () => {
     expect(await filesUnder(root)).toEqual([`1/${orphan}`, `1/${v1}`].sort());
   });
 
-  // The mover never assumes the id 1: it reads InstanceSetting.defaultSpaceId.
-  it('moves them into the folder of whichever space is the default one', async () => {
+  // The mover never assumes the id 1: it reads InstanceSetting.defaultSpaceId for a file without a row.
+  it('moves a file no attachment names into the folder of whichever space is the default one', async () => {
     const v1 = storedName('acta.pdf');
     await client.instanceSetting.update({ where: { key: 'defaultSpaceId' }, data: { value: 2 } });
     await writeFile(join(root, v1), 'pdf');
@@ -135,30 +134,49 @@ describeDatabase(__filename, 'the files of the attachments, by space', () => {
     expect(await filesUnder(root)).toEqual([`2/${v1}`]);
   });
 
-  it('leaves them at the root when the default space names no space, and the downloads find them there', async () => {
-    const v1 = storedName('acta.pdf');
-    const row = await attachmentRow(1, v1);
-    await client.instanceSetting.update({ where: { key: 'defaultSpaceId' }, data: { value: 99 } });
-    await writeFile(join(root, v1), 'pdf');
+  // The rows are read in every space (allSpaces): each file goes where the reads of its space look for it.
+  it('moves the file of an attachment into the folder of the space of its row, whatever the default space is', async () => {
+    const ofOne = storedName('acta.pdf');
+    const ofTwo = storedName('informe.pdf');
+    const rows = { 1: await attachmentRow(1, ofOne), 2: await attachmentRow(2, ofTwo) };
+    await writeFile(join(root, ofOne), 'uno');
+    await writeFile(join(root, ofTwo), 'dos');
 
     await service.onModuleInit();
 
-    expect(await filesUnder(root)).toEqual([v1]);
-    expect((await service.find(row.id)).path).toBe(join(root, v1));
+    expect(await filesUnder(root)).toEqual([`1/${ofOne}`, `2/${ofTwo}`].sort());
+    expect((await inSpace(2, () => service.find(rows[2].id))).path).toBe(join(spaceUploadDir(2), ofTwo));
+    expect((await inSpace(1, () => service.find(rows[1].id))).path).toBe(join(spaceUploadDir(1), ofOne));
+  });
+
+  it('leaves at the root, when the default space names no space, only a file no attachment names', async () => {
+    const v1 = storedName('acta.pdf');
+    const orphan = storedName('sin fila.txt');
+    const row = await attachmentRow(1, v1);
+    await client.instanceSetting.update({ where: { key: 'defaultSpaceId' }, data: { value: 99 } });
+    await writeFile(join(root, v1), 'pdf');
+    await writeFile(join(root, orphan), 'txt');
+
+    await service.onModuleInit();
+
+    expect(await filesUnder(root)).toEqual([`1/${v1}`, orphan].sort());
+    expect((await inSpace(1, () => service.find(row.id))).path).toBe(join(spaceUploadDir(1), v1));
   });
 
   it('keeps an upload in the folder of the space of the request, its rows in that space, and removes it from there', async () => {
-    setCurrentSpaceId(2);
     const file = await arrived('png');
 
-    await service.upload(cases[2], [file]);
+    await inSpace(2, () => service.upload(cases[2], [file]));
 
     const row = await client.attachment.findUniqueOrThrow({ where: { storedName: file.filename } });
     expect(row).toMatchObject({ spaceId: 2, ticketId: cases[2] });
     expect(await filesUnder(root)).toEqual([`2/${file.filename}`]);
-    expect((await service.find(row.id)).path).toBe(join(spaceUploadDir(2), file.filename));
+    expect((await inSpace(2, () => service.find(row.id))).path).toBe(join(spaceUploadDir(2), file.filename));
+    // Another space does not see it, and cannot remove it: the same 404 as an attachment that is not there.
+    await expect(inSpace(1, () => service.find(row.id))).rejects.toThrow(new NotFoundException('El adjunto no existe'));
+    await expect(inSpace(1, () => service.remove(row.id))).rejects.toThrow(new NotFoundException('El adjunto no existe'));
 
-    await service.remove(row.id);
+    await inSpace(2, () => service.remove(row.id));
 
     expect(await filesUnder(root)).toEqual([]);
     expect(await client.attachment.count()).toBe(0);
@@ -167,14 +185,31 @@ describeDatabase(__filename, 'the files of the attachments, by space', () => {
   // The foreign key of two columns (ticketId, spaceId): a row cannot join a case of another space,
   // and the files of the refused upload do not stay behind.
   it('refuses an upload to a case of another space, and leaves no file', async () => {
-    setCurrentSpaceId(2);
-
-    const failure = await service.upload(cases[1], [await arrived('png')]).catch((error: unknown) => error);
+    const failure = await inSpace(2, async () => service.upload(cases[1], [await arrived('png')])).catch((error: unknown) => error);
 
     expect(failure).toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
     expect(failure).toMatchObject({ code: 'P2003', meta: { constraint: 'Attachment_ticketId_spaceId_fkey' } });
     expect(await filesUnder(root)).toEqual([]);
     expect(await client.attachment.count()).toBe(0);
+  });
+
+  // The rows and the activity of the case in one transaction: when the second write fails, the first
+  // is undone, and the files go too.
+  it('writes no row when the activity of the case cannot be written', async () => {
+    const before = await client.ticket.findUniqueOrThrow({ where: { id: cases[2] }, select: { lastActivityAt: true } });
+    await client.$executeRaw`CREATE FUNCTION refuse_activity() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'actividad rechazada'; END $$`;
+    await client.$executeRaw`CREATE TRIGGER refuse_activity BEFORE UPDATE ON "Ticket" FOR EACH ROW EXECUTE FUNCTION refuse_activity()`;
+    try {
+      const failure = await inSpace(2, async () => service.upload(cases[2], [await arrived('png')])).catch((error: unknown) => error);
+
+      expect(String(failure)).toContain('actividad rechazada');
+      expect(await client.attachment.count()).toBe(0);
+      expect(await filesUnder(root)).toEqual([]);
+    } finally {
+      await client.$executeRaw`DROP TRIGGER refuse_activity ON "Ticket"`;
+      await client.$executeRaw`DROP FUNCTION refuse_activity()`;
+    }
+    expect(await client.ticket.findUniqueOrThrow({ where: { id: cases[2] }, select: { lastActivityAt: true } })).toEqual(before);
   });
 
   // Only a hand edit of the database writes such a name; the file it points at is never read nor removed.
@@ -184,8 +219,8 @@ describeDatabase(__filename, 'the files of the attachments, by space', () => {
     for (const stored of [`../${target}`, join(outside, target)]) {
       const row = await attachmentRow(1, stored);
 
-      await expect(service.find(row.id)).rejects.toThrow(new NotFoundException('El adjunto no existe'));
-      await service.remove(row.id);
+      await expect(inSpace(1, () => service.find(row.id))).rejects.toThrow(new NotFoundException('El adjunto no existe'));
+      await inSpace(1, () => service.remove(row.id));
 
       expect(await client.attachment.findUnique({ where: { id: row.id } })).toBeNull();
       expect(await readFile(join(outside, target), 'utf8')).toBe('fuera');

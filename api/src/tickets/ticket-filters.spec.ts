@@ -1,6 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
-import { TEST_SPACE, day } from '../common/testing';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { TEST_SPACE, day, inRequest, inSpace } from '../common/testing';
 import { NOW, TODAY } from './testing';
 import { buildWhere, parseTicketFilters, spaceWhere, ticketOrder } from './ticket-filters';
 
@@ -238,17 +237,17 @@ describe('ticket list filters', () => {
 
   // The indexes of the cases all start with the space: without it in the query, none of them serves it.
   describe('spaceWhere', () => {
-    afterEach(() => setCurrentSpaceId(undefined));
+    it('asks for the cases of the space of the request that the filters choose', () =>
+      inSpace(TEST_SPACE, () => {
+        expect(spaceWhere({ companyId: 9 })).toEqual({ spaceId: TEST_SPACE, ...buildWhere({ companyId: 9 }) });
+        expect(spaceWhere({ archived: 'all' })).toEqual({ spaceId: TEST_SPACE });
+      }));
 
-    it('asks for the cases of the current space that the filters choose', () => {
-      setCurrentSpaceId(TEST_SPACE);
+    it('takes another space from a request of that space', () => inSpace(4, () => expect(spaceWhere({ archived: 'all' })).toEqual({ spaceId: 4 })));
 
-      expect(spaceWhere({ companyId: 9 })).toEqual({ spaceId: TEST_SPACE, ...buildWhere({ companyId: 9 }) });
-      expect(spaceWhere({ archived: 'all' })).toEqual({ spaceId: TEST_SPACE });
-    });
-
-    it('asks for nothing while the space is not known', () => {
-      expect(() => spaceWhere({})).toThrow('Todavía no se leyó el espacio por defecto');
+    it('asks for nothing outside a request, nor in one without a space', async () => {
+      expect(() => spaceWhere({})).toThrow('currentSpaceId() necesita el contexto de un espacio');
+      await inRequest(() => expect(() => spaceWhere({})).toThrow('El contexto no tiene un espacio'));
     });
   });
 });

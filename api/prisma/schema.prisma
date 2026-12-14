@@ -16,10 +16,13 @@ datasource db {
 // Spaces (docs/multi-tenant.md, 2 and 3.7). Every model of a team's data has `spaceId`, the space it
 // belongs to: Assignee, TicketAssignee, Company, SupportType, TicketSupportType, SystemModule,
 // SlaPolicy, Ticket, TicketNote, Attachment, TicketHistory, Setting, UserPreference and
-// AiProviderConfig. `spaceId` defaults to 1, the space the migration 20261209120000_spaces makes,
-// until phase 1C takes it from the space of the request. What it says that this file cannot, and
-// `prisma migrate diff` does not compare, is checked by src/database/spaces.db-spec.ts:
-//  - no row changes space: a trigger of that migration refuses an UPDATE that changes `spaceId`;
+// AiProviderConfig. `spaceId` defaults to the space the transaction that writes the row names in the
+// setting app.space_id (migration 20261214120000_space_guc_defaults): without one it is NULL, and the
+// write fails. That default is written as PostgreSQL stores it, byte for byte, or `prisma migrate
+// diff` finds a difference (docs/multi-tenant-spikes.md, S3), and src/database/guc-defaults.db-spec.ts
+// checks it in every table. What the spaces need that this file cannot say, and `prisma migrate diff`
+// does not compare, is checked by src/database/spaces.db-spec.ts:
+//  - no row changes space: a trigger of 20261209120000_spaces refuses an UPDATE of `spaceId`;
 //  - a row points only at rows of its own space: each relation to a model of a space goes through
 //    the pair (id, spaceId), `spaceId` included in `fields`. Writes give the ids as scalars
 //    (`companyId`), never `connect`: with these relations `connect` copies the `spaceId` of the row
@@ -121,7 +124,7 @@ model User {
 /// the app: a name is all a responsible has. A case has zero or more (`TicketAssignee`).
 model Assignee {
   id        Int      @id @default(autoincrement())
-  spaceId   Int      @default(1)
+  spaceId   Int      @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   name      String
   /// `searchKey(name)`. Unique in its space: two responsibles cannot have names that differ only in
@@ -142,7 +145,7 @@ model Assignee {
 model TicketAssignee {
   ticketId   Int
   assigneeId Int
-  spaceId    Int      @default(1)
+  spaceId    Int      @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space      Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   ticket     Ticket   @relation(fields: [ticketId, spaceId], references: [id, spaceId], onDelete: Cascade)
   /// Restrict, as a support type: a responsible with cases is not deleted (see `NamedCatalogService.remove`).
@@ -155,7 +158,7 @@ model TicketAssignee {
 /// Client companies that report cases. Managed from the UI.
 model Company {
   id        Int      @id @default(autoincrement())
-  spaceId   Int      @default(1)
+  spaceId   Int      @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   name      String
   /// `searchKey(name)`: what the list of cases orders by when it orders by company. The database
@@ -179,7 +182,7 @@ model Company {
 /// how...). Managed from the UI. A case has zero or more.
 model SupportType {
   id        Int      @id @default(autoincrement())
-  spaceId   Int      @default(1)
+  spaceId   Int      @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   name      String
   /// `searchKey(name)`, unique in its space: as `Assignee.nameKey`.
@@ -200,7 +203,7 @@ model SupportType {
 model TicketSupportType {
   ticketId      Int
   supportTypeId Int
-  spaceId       Int         @default(1)
+  spaceId       Int         @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space         Space       @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   ticket        Ticket      @relation(fields: [ticketId, spaceId], references: [id, spaceId], onDelete: Cascade)
   supportType   SupportType @relation(fields: [supportTypeId, spaceId], references: [id, spaceId], onDelete: Restrict)
@@ -212,7 +215,7 @@ model TicketSupportType {
 /// Catalog of the supported software's modules. Managed from the UI.
 model SystemModule {
   id       Int            @id @default(autoincrement())
-  spaceId  Int            @default(1)
+  spaceId  Int            @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space    Space          @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   name     String
   /// `searchKey(name)`. No two modules in the same place have the same one: see the unique index.
@@ -235,7 +238,7 @@ model SystemModule {
 
 /// Hours allowed to resolve a ticket, per priority, in each space.
 model SlaPolicy {
-  spaceId  Int      @default(1)
+  spaceId  Int      @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space    Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   priority Priority
   hours    Int
@@ -246,7 +249,7 @@ model SlaPolicy {
 model Ticket {
   /// Global: what the routes, the relations and the sequence go by. People see `number`.
   id               Int           @id @default(autoincrement())
-  spaceId          Int           @default(1)
+  spaceId          Int           @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space            Space         @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   /// What the code of the case is made of (`ticketCode`, SOP-00012), unique in its space. No default
   /// on purpose: the API gives it in the transaction that creates the case (`allocateTicketNumbers`,
@@ -314,7 +317,7 @@ model Ticket {
 model TicketNote {
   id         Int      @id @default(autoincrement())
   ticketId   Int
-  spaceId    Int      @default(1)
+  spaceId    Int      @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space      Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   ticket     Ticket   @relation(fields: [ticketId, spaceId], references: [id, spaceId], onDelete: Cascade)
   text       String
@@ -330,7 +333,7 @@ model TicketNote {
 model Attachment {
   id         Int      @id @default(autoincrement())
   ticketId   Int
-  spaceId    Int      @default(1)
+  spaceId    Int      @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space      Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   ticket     Ticket   @relation(fields: [ticketId, spaceId], references: [id, spaceId], onDelete: Cascade)
   filename   String
@@ -347,7 +350,7 @@ model Attachment {
 model TicketHistory {
   id        Int      @id @default(autoincrement())
   ticketId  Int
-  spaceId   Int      @default(1)
+  spaceId   Int      @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   ticket    Ticket   @relation(fields: [ticketId, spaceId], references: [id, spaceId], onDelete: Cascade)
   userId    Int?
@@ -362,7 +365,7 @@ model TicketHistory {
 
 /// Small settings of a space edited from Configuración, one row per key in each space.
 model Setting {
-  spaceId   Int      @default(1)
+  spaceId   Int      @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   key       String
   value     String
@@ -376,7 +379,7 @@ model Setting {
 /// `Setting`.
 model UserPreference {
   userId    Int
-  spaceId   Int      @default(1)
+  spaceId   Int      @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   key       String
   /// Any JSON value, kept as it was sent: PostgreSQL `json`, not `jsonb`, which orders the keys
@@ -391,7 +394,7 @@ model UserPreference {
 
 /// One row per AI provider in each space. The API key is stored encrypted with APP_SECRET.
 model AiProviderConfig {
-  spaceId   Int      @default(1)
+  spaceId   Int      @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
   space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
   provider  String
   apiKeyEnc String?

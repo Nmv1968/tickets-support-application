@@ -3,8 +3,8 @@ import { Priority } from '@prisma/client';
 import { Type } from 'class-transformer';
 import { ArrayMaxSize, IsArray, IsEnum, IsInt, Max, Min, ValidateNested } from 'class-validator';
 import { PRIORITIES } from '../common/labels';
-import { PrismaService } from '../prisma.service';
 import { currentSpaceId } from '../spaces/current-space';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 
 export class SlaItem {
   @IsEnum(Priority) priority!: Priority;
@@ -18,7 +18,7 @@ export class SlaInput {
 /** The hours each priority gives a case to be resolved in: its deadline. Each space has its own. */
 @Injectable()
 export class SlaService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: TenantPrisma) {}
 
   /** Every priority, with 0 hours for one the SLA gives none. */
   async hours(): Promise<{ priority: Priority; hours: number }[]> {
@@ -26,17 +26,17 @@ export class SlaService {
     return PRIORITIES.map((priority) => ({ priority, hours: rows.find((r) => r.priority === priority)?.hours ?? 0 }));
   }
 
-  /** New hours apply to tickets created or re-prioritised from now on. */
+  /** New hours apply to tickets created or re-prioritised from now on. All of them, or none if one fails. */
   async save(items: SlaItem[]): Promise<void> {
     const spaceId = currentSpaceId();
-    await this.prisma.$transaction(
-      items.map((item) =>
-        this.prisma.slaPolicy.upsert({
+    await this.prisma.tenantTransaction(async (tx) => {
+      for (const item of items) {
+        await tx.slaPolicy.upsert({
           where: { spaceId_priority: { spaceId, priority: item.priority } },
           create: { spaceId, priority: item.priority, hours: item.hours },
           update: { hours: item.hours },
-        }),
-      ),
-    );
+        });
+      }
+    });
   }
 }

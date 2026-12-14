@@ -78,7 +78,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 - NestJS con un módulo por parte del API (`TicketsModule`, `CatalogsModule`, `TransferModule`,
   `AiModule`, `AuthModule`…), que `AppModule` reúne con lo que vale para toda solicitud: los guards
   globales, el interceptor de los avisos en vivo y los filtros de errores de Prisma y de las rutas.
-  `PrismaModule` es global y el único que da `PrismaService`. Un controlador nuevo se registra en el
+  `PrismaModule` es global y el único que da `PrismaService` y los clientes de los espacios
+  (`TenantPrisma` y `ScopedPrisma`, ver abajo). Un controlador nuevo se registra en el
   módulo de su carpeta: `src/app.module.spec.ts` falla si alguno queda fuera. Los controladores
   validan la entrada con DTO de `class-validator`.
 - Al detenerse (`SIGTERM` de `docker stop`, o Ctrl+C), `main.ts` cierra la aplicación antes de
@@ -91,8 +92,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   sesión) y escribe lo propio de HTTP, como los encabezados de un archivo, y nada más: las reglas y
   las lecturas y escrituras de la base de datos están en el servicio de su carpeta (`*.service.ts`),
   junto con los DTO que lee, y las pruebas llegan a ellas sin HTTP. `src/app.module.spec.ts` falla
-  si un controlador recibe `PrismaService`, salvo el de los avisos en vivo, que solo revisa en cada
-  latido que la sesión de su flujo siga en pie.
+  si un controlador recibe un cliente de la base de datos (`PrismaService`, `TenantPrisma` o
+  `ScopedPrisma`), salvo el de los avisos en vivo, que solo revisa en cada latido que la sesión de
+  su flujo siga en pie.
 - Un archivo por tarea. En `src/tickets/`, la entrada de un caso (`ticket-input.ts`), los filtros de
   la lista (`ticket-filters.ts`), lo que se responde de un caso (`ticket-mappers.ts`), lo que escribe
   una edición (`ticket-update.ts`) y el servicio, que solo lee y escribe en la base de datos. En
@@ -190,11 +192,17 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   los 30 s y una transacción inactiva a los 60 s; una tarea que necesite más sube su
   `statement_timeout` solo dentro de su transacción, como la importación
   (`IMPORT_STATEMENT_TIMEOUT` de `src/transfer/sheet-import.ts`, con `set_config(…, true)`, que
-  equivale a `SET LOCAL`). Una transacción interactiva nueva (`$transaction(async (tx) => …)`)
-  lleva `maxWait: transactionMaxWait()` (`src/prisma.service.ts`), lo que una consulta suelta
-  espera una conexión libre: el `pool_timeout` de `DATABASE_URL` (10 s si no lo trae;
-  `DB_POOL_TIMEOUT` en `docker-compose.yml`). Con los 2 s de Prisma fallaría con un 503 cuando el
-  pool está ocupado, mientras la consulta suelta todavía espera.
+  equivale a `SET LOCAL`). Una transacción (`tenantTransaction`, ver abajo) espera una conexión
+  libre lo mismo que una consulta suelta, `maxWait: transactionMaxWait()` (`src/prisma.service.ts`):
+  el `pool_timeout` de `DATABASE_URL` (10 s si no lo trae; `DB_POOL_TIMEOUT` en
+  `docker-compose.yml`). Con los 2 s de Prisma fallaría con un 503 cuando el pool está ocupado,
+  mientras la consulta suelta todavía espera. Su `timeout` es de 5 s, salvo que la llamada dé otro:
+  las que solo agrupan lecturas de una solicitud dan `readTransaction(n)`, 30 s por cada una de sus
+  `n` lecturas, lo que cada una tenía suelta (en la transacción corren una tras otra, por su única
+  conexión); la importación, 120 s, y el renombre de una entrada de un catálogo con casos, 30 s.
+  Cada sentencia de la transacción se corta en ese tiempo, o en los 30 s del rol si es menor: el
+  primer `set_config` de `tenantTransaction` fija su `statement_timeout`. El `timeout` de Prisma
+  solo no corta la sentencia que corre, que seguiría ocupando su conexión.
 - `db-roles` deja al rol del API con exactamente sus permisos, no solo con ellos. Antes de tocarlo,
   rechaza un rol que no sirve: SUPERUSER, BYPASSRLS, REPLICATION, CREATEROLE o CREATEDB; dueño de la
   base, del esquema o de una tabla, o miembro (directo o heredado, `pg_has_role(…, 'MEMBER')`) de
@@ -231,6 +239,21 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   una versión de Prisma que los escriba de otro modo falla ahí. `HealthService` lee en cada chequeo con qué rol se
   conecta el API y lo escribe en el log la primera vez y cada vez que cambia; si ese rol tiene
   SUPERUSER o BYPASSRLS, como aviso.
+- Una consulta que esperó una conexión más que el `pool_timeout` (P2024), una transacción que se
+  pasó de su tiempo o esperó de más una conexión (P2028), o una sentencia cortada por su
+  `statement_timeout` (SQLSTATE 57014), responde 503 (`src/common/prisma-exception.filter.ts`).
+  Una solicitud GET, y un P2028, cuya transacción se deshizo o no empezó, dicen `BUSY_MESSAGE`: no
+  se guardó nada. Las demás escrituras dicen `UNFINISHED_MESSAGE`, que no promete nada y pide
+  revisar antes de repetir: P2024 y 57014 pueden venir de la lectura que sigue a un commit (el alta
+  de un caso lee el caso nuevo después de su transacción), y repetirla guardaría lo mismo dos veces.
+  Queda en el log como aviso, con el código, el método, la ruta y lo que dijo Prisma, porque Nest no
+  registra un 503 que responde el filtro; el P2028 de una consulta que llegó a una transacción ya
+  terminada es trabajo que `fn` dejó corriendo, y queda como error. La importación responde su
+  propio 503 cuando su transacción se pasa de su tiempo, y lo registra igual; uno sin conexión a
+  tiempo lo responde el filtro.
+- Una escritura que deja sin valor una columna obligatoria (P2011) responde el 500 de siempre y queda
+  en el log como error, con la columna, el método y la ruta: con el default de `spaceId` (abajo), es
+  una escritura de los datos de un espacio hecha sin su contexto.
 - El SQL escrito a mano va con las plantillas de Prisma (`` $queryRaw`…` `` y
   `` $executeRaw`…` ``), que envían cada valor como un parámetro de la sentencia, nunca unido a su
   texto. `npm run lint` falla con `$queryRawUnsafe` y `$executeRawUnsafe` sobre cualquier objeto, en
@@ -282,25 +305,80 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   importación agrega lo que falta con el `newEntry` de esas mismas reglas. Un cambio en cómo se
   guarda o se compara un nombre se hace ahí, una vez; los módulos usan de ahí el nombre reservado
   y el nombre obligatorio.
-- Los datos de un equipo son de un espacio ([docs/multi-tenant.md](docs/multi-tenant.md), fase 1B).
-  Las 14 tablas de los casos, los catálogos y la configuración llevan `spaceId`; `User`, `Space` e
-  `InstanceSetting` son de toda la instalación. Por ahora hay un solo espacio, el que nombra la fila
-  `defaultSpaceId` de `InstanceSetting`, y `currentSpaceId()` (`src/spaces/current-space.ts`) lo
-  devuelve: `DefaultSpaceLoader` lo lee una vez al arrancar, y la fase 1C cambiará el cuerpo de la
-  función por el espacio de la solicitud, con la misma firma. Se puede llamar en una solicitud y
-  desde un `onApplicationBootstrap` (el seed), no desde un `onModuleInit`, que puede correr antes de
-  esa lectura: lo que corre ahí, como el paso de los adjuntos a su carpeta, lee el espacio con
-  `readDefaultSpaceId` (`src/spaces/default-space.ts`). Nada da por hecho el id 1. Sin espacio por
-  defecto, el API arranca y lo registra como error, y `currentSpaceId()` lanza un error en cada
-  llamada. Una prueba de un servicio que la llama pone `setCurrentSpaceId(1)` en `beforeEach` y
-  `setCurrentSpaceId(undefined)` en `afterEach`.
+- Los datos de un equipo son de un espacio ([docs/multi-tenant.md](docs/multi-tenant.md), fases 1B
+  y 1C). Las 14 tablas de los casos, los catálogos y la configuración llevan `spaceId`; `User`,
+  `Space` e `InstanceSetting` son de toda la instalación. Por ahora hay un solo espacio, el que
+  nombra la fila `defaultSpaceId` de `InstanceSetting`: `DefaultSpaceLoader` lo lee una vez al
+  arrancar (`defaultSpaceId()` de `src/spaces/current-space.ts`, con `readDefaultSpaceId` de
+  `src/spaces/default-space.ts`), y nada da por hecho el id 1. Sin espacio por defecto, el API
+  arranca y lo registra como error, y todo lo que necesita un espacio falla.
+- Cada solicitud corre en un contexto propio (`src/spaces/space-context.ts`, un `AsyncLocalStorage`):
+  lo abre `spaceContextMiddleware`, que `configureApp` pone después de los lectores del cuerpo, y
+  `JwtGuard` le pone el usuario y el espacio (por ahora, el por defecto) y lo guarda también en la
+  solicitud. `currentSpaceId()` responde el espacio del contexto, y lanza un error sin contexto, en
+  uno sin espacio, como el de una ruta `@Public()`, o en uno cuyo espacio no es un id (`undefined`,
+  `NaN`, un texto): Prisma descarta un filtro `undefined`, y la consulta leería todos los espacios.
+  `TenantPrisma` y su `set_config` lo rechazan igual, y `fillRequestStore` no deja entrar un
+  espacio ni un usuario así. Lo que corre fuera de una solicitud nombra su contexto:
+  `withSpace(id, fn)` para leer y escribir en un espacio (lo que el arranque da a cada espacio, el
+  latido de los avisos en vivo, el logo de la pantalla de ingreso), `allSpaces(fn)` para leer de
+  todos sin escribir (el paso de los adjuntos a su carpeta), y `forUser(id, fn)` o
+  `asConsole(fn)`, sin espacio (el seed corre en `asConsole`). Esperan `fn` dentro del contexto,
+  y ninguno se usa dentro de una transacción: lanzan un error. En `allSpaces`, `TenantPrisma`
+  rechaza además el SQL escrito a mano y `tenantTransaction`, que podrían escribir. Dentro de un
+  temporizador o de un pipe de RxJS no se lee el contexto, que ahí puede faltar: se toma al empezar,
+  como hace el flujo de `/api/events` con su espacio y su usuario, y lo que corre después lo nombra
+  con `withSpace`.
+- Los servicios usan `TenantPrisma` (`src/spaces/tenant-prisma.ts`), nunca `PrismaService` ni
+  `ScopedPrisma`, que solo usa `tenantTransaction`:
+  `constructor(private readonly prisma: TenantPrisma)`, con un import de valor y no `import type`,
+  porque Nest necesita el token. Fuera de una transacción, cada consulta de una tabla de un espacio
+  lleva `AND spaceId` en su `where` y `spaceId` en sus filas nuevas, y corre en un lote después de
+  `set_config('app.space_id', …, true)`; el SQL escrito a mano va en ese mismo lote. Sin contexto, o
+  en uno sin espacio, lanza un error antes de correr, y una fila nueva que nombra otro espacio
+  también. El `cursor` de una lectura lleva también el espacio, porque Prisma busca su fila sin el
+  `where`, y un `cursor` dentro de una relación (la página de un `include` o de un `select`)
+  lanza un error. Las tablas globales van sin filtro, también sin contexto, pero una consulta que
+  sigue una relación desde una de ellas hacia una tabla de un espacio (`include: { created: true }`
+  en `User`, un `_count`, un filtro, un orden o una escritura anidada) lanza un error antes de
+  correr: esas filas serían de cualquier espacio. Se consulta esa tabla por su cuenta.
+  `TenantPrisma` no tiene `$transaction` ni las variantes `Unsafe` del SQL, ni admite llamadas
+  encadenadas (`findUnique(…).notes()`): se usa `include` o `select`. Una tabla nueva va en
+  `TENANT_MODELS` o en `GLOBAL_MODELS` de `src/spaces/prisma-extension.ts`, o toda consulta suya
+  falla: `src/spaces/prisma-extension.spec.ts` compara las dos listas con el esquema. Una consulta
+  de Prisma lee el contexto cuando se espera, no cuando se crea: se arma y se espera dentro de él.
+- Una solicitud que hace varias consultas las hace en una transacción,
+  `this.prisma.tenantTransaction(async (tx) => …, opciones)`: una sola conexión, con el espacio
+  nombrado una vez (`Promise.all` adentro está bien). Dentro, toda llamada a `TenantPrisma`, también
+  la de otro servicio, va a esa transacción, a su conexión y a su rollback. No se anida: adentro no
+  se llama a un método que abre la suya (el alta, la edición o la nota de un caso, el renombre de una
+  entrada de un catálogo) ni a `withSpace` y los demás, que lanzan un error, y no se abre en
+  `allSpaces`. `fn` espera todo lo que empieza: lo que queda corriendo cuando termina falla con
+  P2028, porque la transacción ya se cerró.
+  Una consulta sola no la necesita: `TenantPrisma` ya la corre con su espacio. Una función que recibe
+  el cliente se tipa con `ScopedClient` si sirve dentro o fuera de una transacción (`xlsxExport`), y
+  con `ScopedTx` si tiene que correr dentro de una (`allocateTicketNumbers`, que toma un candado
+  hasta el INSERT): ahí `TenantPrisma` no compila.
+- `src/spaces/client-guard.spec.ts` falla si `PrismaService`, `PrismaClient`, `TransactionClient`
+  o `ScopedPrisma` aparecen en el código fuera de los archivos que los necesitan (el cliente raíz y
+  su módulo, los clientes de los espacios, el health, `db-roles`, las pruebas de la base de datos y
+  las ayudas de las pruebas; la lista, con el motivo de cada uno, está en el spec), y si una consulta
+  se llama de forma encadenada (`findUnique(…).notes()`). Los comentarios y los textos no cuentan.
+  Además de saltarse el espacio, el cliente raíz dentro de una transacción espera otra conexión, y
+  con el pool ocupado falla con P2024; la transacción de `ScopedPrisma` se abre sin `set_config`, y
+  `PrismaModule` no lo exporta.
 - Las claves únicas son de cada espacio, y una búsqueda por una de ellas nombra el espacio:
   `spaceId_key` (configuración), `spaceId_priority` (SLA), `spaceId_provider` (IA),
   `userId_spaceId_key` (preferencias), `spaceId_number` (casos) y, en los catálogos,
-  `spaceId_sortKey` o `spaceId_nameKey`. Hasta la fase 1C, la columna `spaceId` tiene `DEFAULT 1`,
-  pero el API no cuenta con él, porque el espacio por defecto puede no ser el 1: toda escritura de
-  primer nivel da su `spaceId`, el de `currentSpaceId()` o el de la fila de la que cuelga. Los
-  creates anidados en un caso (sus notas, su historial) toman el del caso.
+  `spaceId_sortKey` o `spaceId_nameKey`. Un `upsert` va por la clave de su espacio
+  (`where: { spaceId_key: { spaceId, key } }`): `TenantPrisma` la deja como viene, y Prisma lo corre
+  en la base como una sola sentencia (`INSERT … ON CONFLICT`). La columna `spaceId` toma por
+  default el espacio de la transacción (`app.space_id`, que pone `TenantPrisma`), y sin él la base
+  rechaza la fila (P2011); aun así, toda escritura de primer nivel da su `spaceId`, el de
+  `currentSpaceId()` o el de la fila de la que cuelga, y el SQL escrito a mano lo nombra. Los creates
+  anidados en un caso (sus notas, su historial) toman el del caso. El texto de ese default en
+  `schema.prisma` es el que guarda PostgreSQL, byte por byte: con otro, `migrate diff` ve una
+  diferencia.
 - Una fila solo apunta a filas de su espacio: las claves foráneas entre tablas de un espacio son de
   dos columnas, `(xId, spaceId)` hacia `(id, spaceId)`, así que una referencia a una fila de otro
   espacio falla igual que una a una fila que no existe (P2003, el 400 de `PrismaExceptionFilter`), y
@@ -334,11 +412,12 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `storedFilePath` rechaza todo nombre que no sea de los que genera `storedName()` o el
   `dup-<id>-<nombre>` que dejó la migración `20261114130000`, así que nada se lee ni se borra fuera
   de su carpeta; `locateStoredFile` busca también en la raíz, donde la v1 dejaba los archivos, y
-  `removeStoredFiles` borra en los dos lugares. Al arrancar, `AttachmentsService` pasa a la carpeta
-  del espacio por defecto los archivos que siguen en la raíz (`relocateFlatFiles`): borra de la raíz
-  una copia que ya estaba en la carpeta con los mismos bytes, y uno distinto con el mismo nombre lo
-  deja donde está y lo dice en el log. `src/database/attachments.db-spec.ts` lo prueba con archivos
-  de verdad.
+  `removeStoredFiles` borra en los dos lugares. Al arrancar, `AttachmentsService` pasa los archivos
+  que siguen en la raíz a la carpeta del espacio de su adjunto, que lee con `allSpaces`
+  (`storedNameSpaces`), y los que ningún adjunto nombra, a la del espacio por defecto
+  (`relocateFlatFiles`): borra de la raíz una copia que ya estaba en la carpeta con los mismos
+  bytes, y uno distinto con el mismo nombre lo deja donde está y lo dice en el log.
+  `src/database/attachments.db-spec.ts` lo prueba con archivos de verdad.
 - El logo de cada espacio tiene su versión en `Space.logoHash` (`Logo.version`, el `?v=` que la web
   pone en su dirección), que `GET /api/branding/logo?v=<versión>` usa para encontrarlo sin sesión.
   `BrandingService` la completa al arrancar, y cambiar o quitar el logo la escribe en la misma
@@ -377,17 +456,34 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `increment`, un valor, una asignación o el SQL de una consulta escrita a mano) en vez de usar
   `END_SESSIONS`.
 - Una ruta que recibe archivos fija en `limits` de multer el tamaño y el número de archivos, y los
-  campos de texto que admite (`FEW_FIELDS` de `src/common/uploads.ts` si no lee ninguno), y pone
-  `uploadErrors(limits)` antes de su `FileInterceptor` o `FilesInterceptor`: los mensajes de multer
-  llegan en inglés. Lo que se guarda en disco va con `diskStorage` a una carpeta temporal en el mismo
-  volumen y se mueve a su lugar con sus registros, como los adjuntos
+  campos de texto que admite (`FEW_FIELDS` de `src/common/uploads.ts` si no lee ninguno), y declara
+  sus interceptores con `@Uploads(limits, FileInterceptor(…))` (o `FilesInterceptor`), de ese mismo
+  archivo, y ningún otro `@UseInterceptors`: antes de multer pone `uploadErrors(limits)`, porque
+  sus mensajes llegan en inglés, y después `SpaceContextInterceptor`, que vuelve a entrar al contexto
+  de la solicitud. Los callbacks de multer (`fileFilter`, el storage, los límites) corren fuera del
+  contexto: no leen el espacio ni usan `TenantPrisma`, y lo que necesita el espacio se hace en el
+  servicio. `src/spaces/route-inventory.spec.ts` falla si una ruta con archivos no usa `@Uploads`, y
+  si cambian las rutas con archivos o las `@Public()` sin que nadie lo decida: una ruta pública
+  corre sin espacio, y la que lee los datos de uno lo nombra con `withSpace`, como el logo de la
+  pantalla de ingreso. Lo que se guarda en disco va con `diskStorage` a una carpeta temporal en el
+  mismo volumen y se mueve a su lugar con sus registros, como los adjuntos
   (`src/tickets/attachments.controller.ts` y `attachments.service.ts`). Una subida nueva más
   grande que las de hoy cambia también `client_max_body_size` de `web/nginx.conf`, y una lectura
   más pesada en memoria se mide contra el `mem_limit` del API en `docker-compose.yml`.
-- Las pruebas de `npm test` no usan base de datos: sustituyen `PrismaService` por un objeto con las
-  llamadas que esperan. `src/app.http.spec.ts` arranca el `AppModule` entero, con `configureApp`
-  como `main.ts`, y le habla por HTTP con supertest: ahí se prueba lo que solo existe al unir las
-  piezas (los guards globales y su orden, el `ValidationPipe`, el filtro de errores de Prisma).
+- Las pruebas de `npm test` no usan base de datos: sustituyen `TenantPrisma` por un objeto con las
+  llamadas que esperan, armado con `fakeTenantPrisma(tablas)` de `src/common/testing.ts`
+  (`new Servicio(db.client)`, o `{ provide: TenantPrisma, useValue: db.client }`), que le agrega un
+  `tenantTransaction` con los controles del real. Las tablas de mentira no filtran por espacio: la
+  prueba mira lo que el servicio les pasa. Una prueba que llama a un servicio corre dentro de un
+  espacio, `it('…', () => inSpace(TEST_SPACE, async () => { … }))`, o lo llama a través de
+  `inRequests(servicio)`, que corre así cada uno de sus métodos; la de un guard corre en
+  `inRequest`. Una aplicación de prueba con un guard de mentira usa
+  `{ provide: APP_GUARD, useValue: spaceGuard() }`, que llena el contexto como `JwtGuard` (las rutas
+  con archivos lo necesitan), y una que importa el `AppModule`, `withFakeDatabase`, que da el mismo
+  objeto como los tres clientes. `src/app.http.spec.ts` arranca el `AppModule` entero, con
+  `configureApp` como `main.ts`, y le habla por HTTP con supertest: ahí se prueba lo que solo existe
+  al unir las piezas (los guards globales y su orden, el `ValidationPipe`, el filtro de errores de
+  Prisma).
   Jest carga el `@nestjs/jwt` real, que se publica solo como módulo ES: `jest.esm-transform.cjs` lo
   pasa a CommonJS (los paquetes que convierte están en `transformIgnorePatterns` de
   `package.json`). `@nestjs/config` se sustituye siempre en las pruebas, para que nunca lean un
@@ -396,18 +492,24 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   corre `npm run test:db`: las migraciones sobre los datos de una instalación (`migrations`), el rol
   del API (`db-roles`), las claves y el trigger de los espacios (`spaces`), el nombre repetido de un
   catálogo, que solo una base de verdad rechaza (`named-catalog`), la numeración de los casos con
-  altas a la vez (`numbering`), los archivos de los adjuntos por espacio (`attachments`) y el logo
-  de cada espacio (`branding`). El `testRegex` de `npm test` busca `.spec.ts`, y `.db-spec.ts` no
-  lo cumple. Cada archivo envuelve sus pruebas en `describeDatabase(__filename, ...)`:
-  `src/common/dto-messages.spec.ts` carga todo `src/` para
+  altas a la vez (`numbering`), los archivos de los adjuntos por espacio (`attachments`), el logo
+  de cada espacio (`branding`), los clientes de los espacios (`tenant-context`: dentro de
+  `tenantTransaction`, una llamada de `TenantPrisma` corre en la conexión y la transacción de su
+  `tx`, ve lo que no se confirmó y se deshace con ella, el trabajo que queda corriendo falla, cada
+  llamada se redirige una sola vez, y un `upsert` por la clave de su espacio es una sola sentencia)
+  y el default de `spaceId` (`guc-defaults`: una fila sin espacio se rechaza, `set_config` dura
+  solo su transacción y no pasa a otra del pool, y los creates anidados toman el espacio del caso).
+  Con `npm run test:db -- tenant-context` corre solo uno. El `testRegex` de `npm test` busca
+  `.spec.ts`, y `.db-spec.ts` no lo cumple. Cada archivo envuelve sus pruebas en
+  `describeDatabase(__filename, ...)`: `src/common/dto-messages.spec.ts` carga todo `src/` para
   encontrar los DTO, y sin esa guarda sus pruebas correrían dentro de `npm test`, que no tiene base
   de datos. Cada uno trabaja en bases propias, que crea con `createTestDatabase('<etiqueta>')` (una
   etiqueta distinta por archivo, solo minúsculas y dígitos; las que ya se usan son `empty`, `v1`,
-  las que empiezan por `roles`, `spaces`, `catalogs`, `numbering`, `attachments` y `branding`) y
-  borra al terminar. Lo que comparten (el CLI de Prisma contra una base, `pg_restore`, un cliente
-  que se cierra solo) está en
-  `src/database/testing.ts`. Para correrlas basta un PostgreSQL 17 desechable en un puerto libre,
-  creado como el de `docker-compose.yml`, y Docker:
+  las que empiezan por `roles`, `spaces`, `catalogs`, `numbering`, `attachments`, `branding`,
+  `tenant` y `guc`) y borra al terminar. Lo que comparten (el CLI de Prisma contra una base,
+  `pg_restore`, un cliente que se cierra solo) está en `src/database/testing.ts`. Para correrlas
+  basta un PostgreSQL 17 desechable en un puerto libre, creado como el de `docker-compose.yml`, y
+  Docker:
 
   ```bash
   docker run -d --name soporte-testdb -e POSTGRES_USER=support -e POSTGRES_PASSWORD=support \
@@ -888,6 +990,14 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   administrador, `Api.as(token)` o `Api.loggedIn(usuario)` en una sesión nueva), `login` y
   `loginStatus`, `adminHeaders()` para el `request` de Playwright, y `repoFile(...)` para leer un
   archivo del repositorio.
+- Lo que no muestran ni la pantalla ni el API se mira desde dentro de la pila con `support/stack.ts`.
+  `queryJson(sql)` corre una consulta en su base (`node scripts/stack.mjs psql`, como dueño de las
+  tablas) y devuelve el JSON que arma la consulta; los valores van con `sqlText` y `sqlInt`.
+  `slowRequest` manda una petición desde el contenedor del API, directo a él y en trozos, y
+  `spaceFiles` mira la carpeta de adjuntos de un espacio. `support/multipart.ts` arma el cuerpo de
+  un formulario. `tests/uploads-space.spec.ts` comprueba que las 4 rutas con archivos escriben en el
+  espacio de la petición: de una vez por nginx, y en trozos de hasta 16 KB cada 5 ms directo al API,
+  porque nginx junta el cuerpo antes de pasarlo.
 - Sin esperas fijas: se espera lo que muestra la pantalla o la respuesta del API.
 - Las guardas de accesibilidad (`tests/accessibility.spec.ts`, axe con las reglas de WCAG 2.0, 2.1 y
   2.2, A y AA, en los dos temas, como administrador y como agente, a 1280 × 800) y de pantallas

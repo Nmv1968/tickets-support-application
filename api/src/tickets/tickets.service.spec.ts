@@ -2,11 +2,12 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ADMIN_USER, day } from '../common/testing';
-import { transactionMaxWait } from '../prisma.service';
-import type { PrismaService } from '../prisma.service';
+import { ADMIN_USER, day, fakeTenantPrisma, inSpace } from '../common/testing';
+import type { FakeTenantPrisma } from '../common/testing';
 import type { SettingsService } from '../settings/settings.service';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { spaceContext } from '../spaces/space-context';
+import type { SpaceStore } from '../spaces/space-context';
+import { readTransaction } from '../spaces/tenant-prisma';
 import { ANA, CLIENT, FAILURE, LUIS, NOW, TODAY, TRAINING, USER_ERROR, assignedTo, carrying, stored } from './testing';
 import type { TicketFilters } from './ticket-filters';
 import { TicketInput } from './ticket-input';
@@ -25,16 +26,43 @@ describe('TicketsService', () => {
   const SPACE = 1;
 
   /**
-   * A TicketsService over a fake database: an object with only the Prisma calls the test expects.
-   * `staleHours` is the forgotten-case reminder; 0 turns it off. Advance notice of promises: 3 days.
+   * A TicketsService over a fake database (`fakeTenantPrisma`): an object with only the Prisma calls
+   * the test expects. Each call of the service runs as a request of the space `spaceId` runs once
+   * JwtGuard filled its context (docs/multi-tenant.md 3.1). `staleHours` is the forgotten-case
+   * reminder; 0 turns it off. Advance notice of promises: 3 days.
    */
-  function serviceOn(db: object, staleHours = 48): TicketsService {
+  function serviceOn(db: object, staleHours = 48, spaceId = SPACE): TicketsService {
     const settings: Pick<SettingsService, 'staleHours' | 'reminderRules'> = {
       staleHours: () => Promise.resolve(staleHours),
       reminderRules: () => Promise.resolve({ staleBefore: staleHours ? new Date(NOW.getTime() - staleHours * 3_600_000) : null, promiseSoonDays: 3 }),
     };
-    return new TicketsService(db as PrismaService, settings as SettingsService);
+    const prisma = 'tenantTransaction' in db ? (db as FakeTenantPrisma).client : fakeTenantPrisma(db).client;
+    const service = new TicketsService(prisma, settings as SettingsService);
+    return new Proxy(service, {
+      get: (target, key): unknown => {
+        const value: unknown = Reflect.get(target, key);
+        if (typeof value !== 'function') return value;
+        return (...args: unknown[]): Promise<unknown> => inSpace(spaceId, () => (value as (...args: unknown[]) => unknown).apply(target, args));
+      },
+    });
   }
+
+  /**
+   * The context each call of `mock` runs in from now on, one store per call: whether it ran inside a
+   * `tenantTransaction` (its store has `tx`, in the fake as in the real one), and in which space.
+   */
+  function contextsOf(mock: jest.Mock): (SpaceStore | undefined)[] {
+    const contexts: (SpaceStore | undefined)[] = [];
+    const answer = mock.getMockImplementation();
+    mock.mockImplementation((...args: unknown[]): unknown => {
+      contexts.push(spaceContext.getStore());
+      return answer?.(...args);
+    });
+    return contexts;
+  }
+
+  /** Whether every one of `contexts` is inside a transaction of the space SPACE. */
+  const inOneTransaction = (contexts: (SpaceStore | undefined)[]): boolean => contexts.length > 0 && contexts.every((store) => store?.tx !== undefined && store.spaceId === SPACE);
 
   /** A case as the list and the detail queries return it. */
   const row = (changes: Partial<StoredTicket> = {}): Record<string, unknown> => ({
@@ -68,10 +96,9 @@ describe('TicketsService', () => {
    * A fake database that holds one case and records what is written to it. Its space numbers by id,
    * and the next case gets the id 7, unless `next` says otherwise.
    */
-  const caseDb = (found: Record<string, unknown> | null = row(), next: NextCase = { id: 7 }) => {
-    const db = {
-      // A transaction of queries runs them; one of work does it with the database itself as its client.
-      $transaction: jest.fn((work: Promise<unknown>[] | ((tx: unknown) => Promise<unknown>)): Promise<unknown> => (typeof work === 'function' ? work(db) : Promise.all(work))),
+  const caseDb = (found: Record<string, unknown> | null = row(), next: NextCase = { id: 7 }) =>
+    // `tenantTransaction` runs its work with the fake itself as its client.
+    fakeTenantPrisma({
       ...numbering(next),
       ticket: {
         findUnique: jest.fn().mockResolvedValue(found),
@@ -93,21 +120,14 @@ describe('TicketsService', () => {
       },
       // Every priority gives 8 hours.
       slaPolicy: { findUnique: jest.fn().mockResolvedValue({ hours: 8 }) },
-    };
-    return db;
-  };
+    });
 
   /** A fake database whose list of cases is `rows`. */
-  const listDb = (rows: Record<string, unknown>[], total = rows.length) => ({
-    $transaction: jest.fn((queries: unknown[]) => Promise.all(queries)),
-    ticket: { findMany: jest.fn().mockResolvedValue(rows), count: jest.fn().mockResolvedValue(total) },
-  });
+  const listDb = (rows: Record<string, unknown>[], total = rows.length) =>
+    fakeTenantPrisma({ ticket: { findMany: jest.fn().mockResolvedValue(rows), count: jest.fn().mockResolvedValue(total) } });
 
   beforeAll(() => jest.useFakeTimers({ now: NOW }));
   afterAll(() => jest.useRealTimers());
-  // The space of the request: the default one, while the installation has one (docs/multi-tenant.md, phase 1B).
-  beforeEach(() => setCurrentSpaceId(SPACE));
-  afterEach(() => setCurrentSpaceId(undefined));
 
   describe('list', () => {
     it('asks for the page requested and says which one it answered', async () => {
@@ -119,6 +139,21 @@ describe('TicketsService', () => {
       const where = { spaceId: SPACE, AND: [active] };
       expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where, orderBy: [{ number: 'desc' }], skip: 50, take: 25 }));
       expect(db.ticket.count).toHaveBeenLastCalledWith({ where });
+    });
+
+    // One connection for the request, and the space named to the database once (docs/multi-tenant.md 3.3).
+    it('asks for the page and the count in one transaction of the space of the request', async () => {
+      const db = listDb([], 120);
+      const pages = contextsOf(db.ticket.findMany);
+      const counts = contextsOf(db.ticket.count);
+
+      await serviceOn(db).list({});
+
+      expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
+      // The 30 s each read had on its own, for each of the two: a slow search loads slowly instead of answering a 503.
+      expect(db.tenantTransaction.mock.calls[0][1]).toEqual(readTransaction(2));
+      expect([pages.length, counts.length]).toEqual([1, 1]);
+      expect(inOneTransaction([...pages, ...counts])).toBe(true);
     });
 
     // The database compares text by code point: by the name itself, "Óptica" and "acme" would go
@@ -205,7 +240,7 @@ describe('TicketsService', () => {
 
   describe('reminders', () => {
     it('shows promises that are due, forgotten cases oldest first and cases past their deadline', async () => {
-      const db = {
+      const db = fakeTenantPrisma({
         ticket: {
           findMany: jest
             .fn()
@@ -213,10 +248,14 @@ describe('TicketsService', () => {
             .mockResolvedValueOnce([row({ id: 2 })])
             .mockResolvedValueOnce([row({ id: 3 })]),
         },
-      };
+      });
 
       const result = await serviceOn(db).reminders();
 
+      // The three lists in one transaction: one connection for the bell (docs/multi-tenant.md 3.3),
+      // with the 30 s each list had on its own.
+      expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
+      expect(db.tenantTransaction.mock.calls[0][1]).toEqual(readTransaction(3));
       const [promises, forgotten, overdue] = db.ticket.findMany.mock.calls.map(([query]) => query as Record<string, unknown>);
       // "Due" is overdue, today or within the 3 days of advance notice: up to 14/11/2026.
       expect(promises).toMatchObject({
@@ -259,13 +298,23 @@ describe('TicketsService', () => {
   describe('an observation', () => {
     // Never the default of the column, space 1: an observation of another space could not point at the case.
     it('goes in the current space', async () => {
-      setCurrentSpaceId(3);
       const db = caseDb(row({ spaceId: 3 }));
 
-      await serviceOn(db).addNote(7, 'Se reinició el servicio', user);
+      await serviceOn(db, 48, 3).addNote(7, 'Se reinició el servicio', user);
 
       const [{ data }] = db.ticketNote.create.mock.calls[0] as [{ data: Record<string, unknown> }];
       expect(data).toMatchObject({ ticketId: 7, spaceId: 3 });
+    });
+
+    it('is written with the activity of the case, in one transaction', async () => {
+      const db = caseDb();
+      const notes = contextsOf(db.ticketNote.create);
+      const activity = contextsOf(db.ticket.update);
+
+      await serviceOn(db).addNote(7, 'Se reinició el servicio', user);
+
+      expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
+      expect(inOneTransaction([...notes, ...activity])).toBe(true);
     });
   });
 
@@ -480,14 +529,18 @@ describe('TicketsService', () => {
     // and an MCP server of v1, which reads the id from the digits of the code, finds the right case.
     it('gives the case, in its space, the number taken in the transaction that inserts it: by id, the id it is created with', async () => {
       const db = caseDb(row(), { id: 7 });
+      const contexts = [db.company.findUnique, db.$executeRaw, db.$queryRaw, db.ticket.create].map(contextsOf);
 
       expect(await created(db, {})).toMatchObject({ id: 7, number: 7, spaceId: SPACE });
-      expect(db.$transaction).toHaveBeenCalledTimes(1);
-      // It waits for a connection as long as a single query would: Prisma's 2 s would turn a busy pool into a 503.
-      expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), { maxWait: transactionMaxWait() });
-      // The lock of the numbering first, then the numbers, then the case: all in that one transaction.
+      // One transaction, with the defaults of tenantTransaction: it waits for a connection as long as
+      // a single query would (Prisma's 2 s would turn a busy pool into a 503), and may last 5 s.
+      expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
+      expect(db.tenantTransaction).toHaveBeenCalledWith(expect.any(Function));
+      // What the case points at, then the lock of the numbering, then the numbers, then the case: all in that one transaction.
+      expect(inOneTransaction(contexts.flat())).toBe(true);
       const moment = (mock: jest.Mock): number => mock.mock.invocationCallOrder[0];
-      expect(moment(db.$transaction)).toBeLessThan(moment(db.$executeRaw));
+      expect(moment(db.tenantTransaction)).toBeLessThan(moment(db.company.findUnique));
+      expect(moment(db.company.findUnique)).toBeLessThan(moment(db.$executeRaw));
       expect(moment(db.$executeRaw)).toBeLessThan(moment(db.$queryRaw));
       expect(moment(db.$queryRaw)).toBeLessThan(moment(db.ticket.create));
     });
@@ -647,10 +700,15 @@ describe('TicketsService', () => {
 
     it('writes the edit and its history lines together, signed by who made it', async () => {
       const db = caseDb();
+      // The case as it was, what the edit points at, the edit and its history: one transaction.
+      const contexts = [db.ticket.findUnique, db.company.findUnique, db.assignee.findMany, db.ticket.update, db.ticketHistory.createMany].map(contextsOf);
 
       await serviceOn(db).update(7, { companyId: 5, assigneeIds: [5] }, user);
 
-      expect(db.$transaction).toHaveBeenCalledTimes(1);
+      expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
+      // The first read of the case is the edit's; the one after it is the answer, read once the edit is in.
+      expect(inOneTransaction([contexts[0][0], ...contexts.slice(1).flat()])).toBe(true);
+      expect(contexts[0][1]?.tx).toBeUndefined();
       expect(db.ticket.update).toHaveBeenCalledWith({
         where: { id: 7 },
         data: {

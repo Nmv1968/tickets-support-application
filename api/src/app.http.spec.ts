@@ -17,9 +17,8 @@ import { closeOnStopSignals } from './app.setup';
 import { ADMIN_ONLY_MESSAGE, SESSION_OVER_MESSAGE } from './common/auth';
 import { BAD_PATH_MESSAGE, NO_ROUTE_MESSAGE } from './common/route-errors.filter';
 import { tokenPayload } from './common/session-token';
-import { startedApp } from './common/testing';
+import { fakeTenantPrisma, startedApp, withFakeDatabase } from './common/testing';
 import { DATABASE_DOWN_MESSAGE } from './health/health.service';
-import { PrismaService } from './prisma.service';
 import { SeedService } from './seed.service';
 
 // @nestjs/config is published as ES modules only, which Jest does not load here (jest.esm-transform.cjs
@@ -41,8 +40,10 @@ interface StoredUser {
 }
 
 /**
- * The tables these requests reach, in memory. Users are kept as stored; the writes of the routes
- * that must refuse are watched. `$transaction` fails as Prisma does for a record that does not exist.
+ * The tables these requests reach, in memory, as the one fake of every client of the database
+ * (`withFakeDatabase`): the root one, ScopedPrisma and TenantPrisma. Users are kept as stored; the
+ * writes of the routes that must refuse are watched. An update of a company fails as Prisma fails
+ * for a record that does not exist.
  */
 function fakeDatabase() {
   const users: StoredUser[] = [
@@ -54,7 +55,7 @@ function fakeDatabase() {
     users.find((user) => (where.id !== undefined ? user.id === where.id : user.username === where.username));
   const notFound = () => new Prisma.PrismaClientKnownRequestError('Record not found', { code: 'P2025', clientVersion: Prisma.prismaVersion.client });
 
-  return {
+  return fakeTenantPrisma({
     users,
     user: {
       findUnique: jest.fn(({ where }: { where: { id?: number; username?: string } }) => {
@@ -81,12 +82,11 @@ function fakeDatabase() {
     instanceSetting: { findUnique: jest.fn().mockResolvedValue({ key: 'defaultSpaceId', value: 1 }) },
     space: { findFirst: jest.fn().mockResolvedValue({ id: 1 }) },
     setting: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn().mockResolvedValue({}) },
-    company: { findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), update: jest.fn().mockReturnValue({}) },
+    company: { findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), update: jest.fn(() => Promise.reject(notFound())) },
     ticket: { findMany: jest.fn().mockResolvedValue([]) },
-    $transaction: jest.fn(() => Promise.reject(notFound())),
     // The query of the health check, which reads the catalog view pg_roles and no table of the app.
     $queryRaw: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
-  };
+  });
 }
 
 type FakeDatabase = ReturnType<typeof fakeDatabase>;
@@ -110,9 +110,7 @@ async function start(db: FakeDatabase, variables: Variables = {}): Promise<INest
     else process.env[name] = env[name];
   }
   try {
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
-      .overrideProvider(PrismaService)
-      .useValue(db)
+    const moduleRef = await withFakeDatabase(Test.createTestingModule({ imports: [AppModule] }), db)
       .overrideProvider(SeedService)
       .useValue({})
       .compile();
@@ -150,6 +148,7 @@ describe('the API as main.ts builds it, through HTTP', () => {
       const branding = await http().get('/api/branding');
       expect(branding.status).toBe(200);
       expect(branding.body).toEqual({ logoVersion: null });
+      expect((await http().head('/api/branding')).status).toBe(200);
 
       const answer = await login('admin', 'clave-admin');
       expect(answer.status).toBe(200);
@@ -269,7 +268,7 @@ describe('the API as main.ts builds it, through HTTP', () => {
   describe('a body the route does not accept', () => {
     it('gets a 400 with the Spanish message of the field, before the route reads anything', async () => {
       const agent = bearer(await tokenOf('ana'));
-      db.$transaction.mockClear();
+      db.tenantTransaction.mockClear();
 
       const company = await http().post('/api/companies').set(agent).send({ name: 'x'.repeat(201) });
       const note = await http().post('/api/tickets/1/notes').set(agent).send({ text: '' });
@@ -278,18 +277,20 @@ describe('the API as main.ts builds it, through HTTP', () => {
       expect(company.body).toEqual({ statusCode: 400, error: 'Bad Request', message: ['El nombre no puede tener más de 200 caracteres'] });
       expect(note.status).toBe(400);
       expect(note.body).toEqual({ statusCode: 400, error: 'Bad Request', message: ['La observación está vacía'] });
-      expect(db.$transaction).not.toHaveBeenCalled();
+      expect(db.tenantTransaction).not.toHaveBeenCalled();
+      expect(db.company.create).not.toHaveBeenCalled();
     });
 
     // Without it, a client could set what no screen offers, such as its own role.
     it('gets a 400 for a field the route does not take', async () => {
-      db.$transaction.mockClear();
+      db.tenantTransaction.mockClear();
 
       const answer = await http().post('/api/companies').set(bearer(await tokenOf('ana'))).send({ name: 'Empresa Demo', role: 'ADMIN' });
 
       expect(answer.status).toBe(400);
       expect(answer.body).toEqual({ statusCode: 400, error: 'Bad Request', message: ['El campo «role» no se admite'] });
-      expect(db.$transaction).not.toHaveBeenCalled();
+      expect(db.tenantTransaction).not.toHaveBeenCalled();
+      expect(db.company.create).not.toHaveBeenCalled();
     });
 
     it('gets a 400 for a new password shorter than six characters, and the password and the sessions stay', async () => {

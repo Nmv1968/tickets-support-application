@@ -1,9 +1,7 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { TEST_SPACE, catalogTable } from '../common/testing';
-import type { PrismaService } from '../prisma.service';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { TEST_SPACE, catalogTable, fakeTenantPrisma, inSpace } from '../common/testing';
 import { SupportTypesController } from './support-types.controller';
 import { SupportTypeInput, SupportTypesService } from './support-types.service';
 
@@ -16,9 +14,6 @@ interface Row {
 }
 
 describe('support types catalog', () => {
-  beforeEach(() => setCurrentSpaceId(TEST_SPACE));
-  afterEach(() => setCurrentSpaceId(undefined));
-
   const training: Row = { id: 1, name: 'Capacitación', color: '#0c7beb', active: true, _count: { tickets: 3 } };
   const failure: Row = { id: 2, name: 'Falla del sistema', color: '#e5484d', active: true, _count: { tickets: 0 } };
   const other: Row = { id: 3, name: 'Otro', color: '#64748b', active: false, _count: { tickets: 1 } };
@@ -30,20 +25,20 @@ describe('support types catalog', () => {
    * `nameKey` does.
    */
   const setup = (rows: Row[] = [other, failure, training]) => {
-    const db = { supportType: catalogTable('SupportType', 'nameKey', rows) };
-    return { db, controller: new SupportTypesController(new SupportTypesService(db as unknown as PrismaService)) };
+    const db = fakeTenantPrisma({ supportType: catalogTable('SupportType', 'nameKey', rows) });
+    return { db, controller: new SupportTypesController(new SupportTypesService(db.client)) };
   };
 
-  it('lists every type with its colour and the cases that carry it: the active first, then by name', async () => {
+  it('lists every type with its colour and the cases that carry it: the active first, then by name', () => inSpace(TEST_SPACE, async () => {
     expect(await setup().controller.list()).toEqual([
       { id: 1, name: 'Capacitación', color: '#0c7beb', active: true, tickets: 3 },
       { id: 2, name: 'Falla del sistema', color: '#e5484d', active: true, tickets: 0 },
       { id: 3, name: 'Otro', color: '#64748b', active: false, tickets: 1 },
     ]);
-  });
+  }));
 
   describe('a new type', () => {
-    it('is a name and a colour: the name without spare spaces, the colour in lowercase', async () => {
+    it('is a name and a colour: the name without spare spaces, the colour in lowercase', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       expect(await controller.create({ name: '  Error  de usuario ', color: '#1A2B3C' })).toEqual({
@@ -57,17 +52,17 @@ describe('support types catalog', () => {
         data: { name: 'Error de usuario', nameKey: 'error de usuario', color: '#1a2b3c', spaceId: 1 },
         include: { _count: { select: { tickets: true } } },
       });
-    });
+    }));
 
-    it.each([undefined, null, '', '   '])('needs a name: %p is refused', async (name) => {
+    it.each([undefined, null, '', '   '])('needs a name: %p is refused', (name) => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       await expect(controller.create({ name, color: '#1a2b3c' } as unknown as SupportTypeInput)).rejects.toThrow('El nombre es obligatorio');
       expect(db.supportType.create).not.toHaveBeenCalled();
-    });
+    }));
 
     // The label of a type is drawn in its colour, and there is no default one to fall back on.
-    it.each([undefined, null, ''])('needs a colour: %p is refused', async (color) => {
+    it.each([undefined, null, ''])('needs a colour: %p is refused', (color) => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       const refused = await controller.create({ name: 'Error de usuario', color } as unknown as SupportTypeInput).catch((error: unknown) => error);
@@ -75,10 +70,10 @@ describe('support types catalog', () => {
       expect(refused).toBeInstanceOf(BadRequestException);
       expect(refused).toHaveProperty('message', COLOR_REFUSED);
       expect(db.supportType.create).not.toHaveBeenCalled();
-    });
+    }));
 
     // The import and the assistants find a type by name, whatever its case or accents.
-    it.each(['Capacitación', 'CAPACITACION', ' capacitación ', 'falla  del sistema'])('cannot repeat a name: "%s" is already there', async (name) => {
+    it.each(['Capacitación', 'CAPACITACION', ' capacitación ', 'falla  del sistema'])('cannot repeat a name: "%s" is already there', (name) => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       const refused = await controller.create({ name, color: '#1a2b3c' }).catch((error: unknown) => error);
@@ -87,10 +82,10 @@ describe('support types catalog', () => {
       expect(refused).toHaveProperty('message', 'Ya existe un tipo de soporte con ese nombre');
       // The database refused it: nothing was added.
       expect(db.supportType.rows).toHaveLength(3);
-    });
+    }));
 
     // A deactivated type is in none of the lists that offer one. "Ya existe" alone would send the person looking for it in vain.
-    it.each(['Otro', ' OTRO '])('cannot repeat the name of a deactivated type, and says where to activate it ("%s")', async (name) => {
+    it.each(['Otro', ' OTRO '])('cannot repeat the name of a deactivated type, and says where to activate it ("%s")', (name) => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       const refused = await controller.create({ name, color: '#1a2b3c' }).catch((error: unknown) => error);
@@ -98,10 +93,10 @@ describe('support types catalog', () => {
       expect(refused).toBeInstanceOf(ConflictException);
       expect(refused).toHaveProperty('message', 'Ya existe un tipo de soporte con ese nombre, pero está inactivo. Actívalo en Configuración > Tipos de soporte.');
       expect(db.supportType.rows).toHaveLength(3);
-    });
+    }));
 
     // The unique index lets the first one in; the second is told the name is taken.
-    it('is added once when two requests bring the same new name at the same moment', async () => {
+    it('is added once when two requests bring the same new name at the same moment', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       const answers = await Promise.allSettled([controller.create({ name: 'Consulta', color: '#1a2b3c' }), controller.create({ name: 'CONSULTA', color: '#445566' })]);
@@ -115,11 +110,11 @@ describe('support types catalog', () => {
       expect(answers[0]).toEqual({ status: 'fulfilled', value: { id: 9, name: 'Consulta', color: '#1a2b3c', active: true, tickets: 0 } });
       expect(answers[1]).toMatchObject({ status: 'rejected', reason: { message: 'Ya existe un tipo de soporte con ese nombre' } });
       expect((answers[1] as PromiseRejectedResult).reason).toBeInstanceOf(ConflictException);
-    });
+    }));
 
     // The dashboard and its reports put the cases without a type in a row called "Sin tipo". A type
     // with that name would give them two rows with the same label and different counts.
-    it.each(['Sin tipo', 'SIN TIPO', ' sin   tipo '])('cannot be called "%s": that is how the reports name the cases without a type', async (name) => {
+    it.each(['Sin tipo', 'SIN TIPO', ' sin   tipo '])('cannot be called "%s": that is how the reports name the cases without a type', (name) => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       const refused = await controller.create({ name, color: '#1a2b3c' }).catch((error: unknown) => error);
@@ -127,54 +122,54 @@ describe('support types catalog', () => {
       expect(refused).toBeInstanceOf(BadRequestException);
       expect(refused).toHaveProperty('message', `"${name.replace(/\s+/g, ' ').trim()}" no puede ser el nombre de un tipo de soporte: en los reportes ya significa que el caso no tiene ninguno`);
       expect(db.supportType.create).not.toHaveBeenCalled();
-    });
+    }));
 
-    it('can have a name that only starts or ends like it', async () => {
+    it('can have a name that only starts or ends like it', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       await controller.create({ name: 'Sin tipo definido', color: '#1a2b3c' });
 
       expect(db.supportType.create).toHaveBeenCalledTimes(1);
-    });
+    }));
 
     // Only the name tells two types apart: the colour is not checked against the others.
-    it('can repeat the colour of another type', async () => {
+    it('can repeat the colour of another type', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       await controller.create({ name: 'Error de usuario', color: '#0c7beb' });
 
       expect(db.supportType.create).toHaveBeenCalledTimes(1);
-    });
+    }));
   });
 
   describe('an edit', () => {
-    it('renames, also to its own name written another way', async () => {
+    it('renames, also to its own name written another way', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       expect(await controller.update(1, { name: 'Capacitacion' })).toMatchObject({ id: 1, name: 'Capacitacion', color: '#0c7beb', tickets: 3 });
       expect(db.supportType.update.mock.calls[0][0]).toMatchObject({ where: { id: 1, spaceId: 1 }, data: { name: 'Capacitacion', nameKey: 'capacitacion' } });
-    });
+    }));
 
-    it('cannot take the name of another type', async () => {
+    it('cannot take the name of another type', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       await expect(controller.update(2, { name: 'capacitacion', color: '#000000' })).rejects.toThrow(new ConflictException('Ya existe un tipo de soporte con ese nombre'));
       // Nor the colour sent with the name: the database refused the whole write.
       expect(db.supportType.rows.find((row) => row.id === 2)).toMatchObject({ name: 'Falla del sistema', color: '#e5484d' });
-    });
+    }));
 
-    it('cannot take the name of a deactivated type either, and says where that one is', async () => {
+    it('cannot take the name of a deactivated type either, and says where that one is', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       await expect(controller.update(2, { name: 'otro' })).rejects.toThrow(
         'Ya existe un tipo de soporte con ese nombre, pero está inactivo. Actívalo en Configuración > Tipos de soporte.',
       );
       expect(db.supportType.rows.find((row) => row.id === 2)).toMatchObject({ name: 'Falla del sistema' });
-    });
+    }));
 
     // A rename used to be checked outside of any lock: two renames to the same new name at once
     // both found it free. The unique index lets only one of them in.
-    it('gives a new name to one type only when two renames to it arrive together', async () => {
+    it('gives a new name to one type only when two renames to it arrive together', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       const answers = await Promise.allSettled([controller.update(2, { name: 'Consulta' }), controller.update(3, { name: 'CONSULTA' })]);
@@ -182,9 +177,9 @@ describe('support types catalog', () => {
       expect(answers[0]).toMatchObject({ status: 'fulfilled', value: { id: 2, name: 'Consulta' } });
       expect(answers[1]).toMatchObject({ status: 'rejected', reason: new ConflictException('Ya existe un tipo de soporte con ese nombre') });
       expect(db.supportType.rows.map((row) => row.name)).toEqual(['Otro', 'Consulta', 'Capacitación']);
-    });
+    }));
 
-    it('cannot be renamed "Sin tipo"', async () => {
+    it('cannot be renamed "Sin tipo"', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       const refused = await controller.update(2, { name: 'sin tipo' }).catch((error: unknown) => error);
@@ -192,9 +187,9 @@ describe('support types catalog', () => {
       expect(refused).toBeInstanceOf(BadRequestException);
       expect(refused).toHaveProperty('message', '"sin tipo" no puede ser el nombre de un tipo de soporte: en los reportes ya significa que el caso no tiene ninguno');
       expect(db.supportType.update).not.toHaveBeenCalled();
-    });
+    }));
 
-    it('changes the colour, stored in lowercase, without touching the name', async () => {
+    it('changes the colour, stored in lowercase, without touching the name', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       expect(await controller.update(1, { color: '#AABBCC' })).toMatchObject({ id: 1, name: 'Capacitación', color: '#aabbcc' });
@@ -202,39 +197,39 @@ describe('support types catalog', () => {
       // Nothing to compare the name with: the other rows are not read.
       expect(db.supportType.findMany).not.toHaveBeenCalled();
       expect(db.supportType.findUnique).not.toHaveBeenCalled();
-    });
+    }));
 
-    it('deactivates and reactivates without touching the name or the colour', async () => {
+    it('deactivates and reactivates without touching the name or the colour', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       expect(await controller.update(1, { active: false })).toMatchObject({ id: 1, name: 'Capacitación', color: '#0c7beb', active: false, tickets: 3 });
       expect(db.supportType.update.mock.calls[0][0].data).toEqual({ name: undefined, nameKey: undefined, color: undefined, active: false });
-    });
+    }));
 
     // The checks of the request body let a null through, and the database takes it in none of the columns.
-    it('reads a null as "not sent"', async () => {
+    it('reads a null as "not sent"', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       await controller.update(1, { name: null, color: null, active: null } as unknown as SupportTypeInput);
 
       expect(db.supportType.update.mock.calls[0][0].data).toEqual({ name: undefined, nameKey: undefined, color: undefined, active: undefined });
-    });
+    }));
   });
 
   describe('a delete', () => {
-    it('removes a type no case carries', async () => {
+    it('removes a type no case carries', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       await controller.remove(2);
 
       expect(db.supportType.delete).toHaveBeenCalledWith({ where: { id: 2, spaceId: 1 } });
-    });
+    }));
 
     // Deleting it would take the label off those cases without anyone deciding so.
     it.each([
       [1, 'Capacitación está en 3 casos.'],
       [3, 'Otro está en 1 caso.'],
-    ])('refuses one that cases carry, and says what to do instead (%d)', async (id, start) => {
+    ])('refuses one that cases carry, and says what to do instead (%d)', (id, start) => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       const refused = await controller.remove(id).catch((error: unknown) => error);
@@ -245,9 +240,9 @@ describe('support types catalog', () => {
         `${start} Desactívalo para que no se ofrezca en los casos nuevos, o quítalo de esos casos antes de eliminarlo.`,
       );
       expect(db.supportType.delete).not.toHaveBeenCalled();
-    });
+    }));
 
-    it('answers 404 for a type that is not there', async () => {
+    it('answers 404 for a type that is not there', () => inSpace(TEST_SPACE, async () => {
       const { db, controller } = setup();
 
       const refused = await controller.remove(99).catch((error: unknown) => error);
@@ -255,7 +250,7 @@ describe('support types catalog', () => {
       expect(refused).toBeInstanceOf(NotFoundException);
       expect(refused).toHaveProperty('message', 'El tipo de soporte no existe');
       expect(db.supportType.delete).not.toHaveBeenCalled();
-    });
+    }));
   });
 
   describe('the request body', () => {

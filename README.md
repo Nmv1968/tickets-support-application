@@ -350,7 +350,10 @@ administradores, un cuerpo inválido recibe el 400 en español, un fallo de la b
 llega como un 500, una ruta que no existe, un cuerpo demasiado grande o una sesión terminada se
 explican en español, y una señal de detención cierra el API antes de terminar el proceso.
 `api/src/common/dto-messages.spec.ts` recorre todos los DTO del API, con un valor que rompe cada
-regla de cada campo, y falla si alguna respuesta llega en inglés.
+regla de cada campo, y falla si alguna respuesta llega en inglés. Otras dos fallan si una parte del
+API usa un cliente de la base de datos que no nombra el espacio o llama a una consulta de forma
+encadenada (`api/src/spaces/client-guard.spec.ts`), o si una ruta que recibe archivos no vuelve al
+espacio de su solicitud después de leerlos (`api/src/spaces/route-inventory.spec.ts`).
 
 Lo que solo se ve en un PostgreSQL de verdad va aparte: `cd api && npm run test:db` aplica todas
 las migraciones sobre una base vacía y sobre el respaldo de una instalación de la v1.0.0, y prepara
@@ -362,7 +365,9 @@ de 30 segundos se corta salvo en la importación de una hoja. Prueba además lo 
 espacios: que una fila solo apunte a otras de su espacio y nunca cambie de espacio, que los casos
 registrados a la vez (desde la web, el MCP y una importación) reciban cada uno su número, que un
 nombre repetido en un catálogo responda el aviso de ese catálogo y no un error, y dónde quedan los
-archivos de los adjuntos y el logo de cada espacio. Necesita un PostgreSQL 17 desechable que pida
+archivos de los adjuntos y el logo de cada espacio. Y que el API nunca lea ni escriba los datos de un
+espacio sin saber en cuál trabaja: una fila sin espacio se rechaza, y todo lo de una transacción va
+por su misma conexión y se deshace junto. Necesita un PostgreSQL 17 desechable que pida
 contraseña, y Docker; cómo levantarlo está en [CONTRIBUTING.md](CONTRIBUTING.md#api-api).
 
 Las pruebas de extremo a extremo (`e2e/`, con [Playwright](https://playwright.dev/) en Chromium)
@@ -559,7 +564,7 @@ Todo va en el archivo `.env` de la raíz, que nunca se sube al repositorio.
 | `APP_DB_USER` | Usuario de PostgreSQL con el que se conecta el API. El arranque lo crea si falta y le da sus permisos. Letras sin tilde, dígitos y `_`, hasta 63 caracteres, sin empezar con un dígito ni con `pg_`. Dos instalaciones sobre un mismo servidor de PostgreSQL necesitan nombres distintos. | `support_app` |
 | `APP_DB_PASSWORD` | Contraseña de ese usuario. Vacía, sale de `APP_SECRET` y cambia con él. El arranque la vuelve a poner cada vez: para cambiarla, cambia este valor (o `APP_SECRET`) y reinicia el API. Si la pones, de 32 caracteres o más y no `change-me` (en producción el arranque la rechaza), y sin caracteres que la preparación de contraseñas de SCRAM (SASLprep) cambia: espacios que no son el espacio común, letras de ancho completo, ligaduras o marcas invisibles. Letras, dígitos y signos ASCII sirven. | vacía |
 | `DB_CONNECTION_LIMIT` | Conexiones a la base de datos que el API usa a la vez, como máximo. Un número entero desde 1. | `10` |
-| `DB_POOL_TIMEOUT` | Segundos que una solicitud espera a que se libere una conexión antes de fallar. Un número entero desde 1: con `0` esperaría sin fin. | `10` |
+| `DB_POOL_TIMEOUT` | Segundos que una solicitud espera a que se libere una conexión antes de fallar con un 503 (ver «Base de datos»: una lectura no guardó nada; un cambio puede haber quedado guardado). Un número entero desde 1: con `0` esperaría sin fin. | `10` |
 | `JWT_SECRET` | Firma las sesiones. Cadena larga y aleatoria, de 32 caracteres o más. | obligatoria |
 | `JWT_EXPIRES_IN` | Cuánto dura una sesión antes de volver a ingresar: un número entero y `s`, `m`, `h` o `d` (segundos, minutos, horas o días), como `8h` o `7d`. | `12h` |
 | `APP_SECRET` | Cifra las API keys de IA guardadas. Cadena larga y aleatoria, de 32 caracteres o más. Si la cambias, hay que ingresar las keys otra vez. | obligatoria |
@@ -660,7 +665,13 @@ o `[arranque] …` si faltan las URLs.
   que migra y hace los respaldos, no los tiene.
 - **Conexiones.** El API usa como máximo `DB_CONNECTION_LIMIT` conexiones (10), y una solicitud
   espera `DB_POOL_TIMEOUT` segundos (10) a que se libere una. 10 deja margen bajo las 100 que acepta
-  PostgreSQL para las migraciones, los respaldos y un `psql`.
+  PostgreSQL para las migraciones, los respaldos y un `psql`. Si no se libera ninguna a tiempo, o una
+  consulta se pasa de su tiempo, la solicitud responde 503. Una consulta, o un cambio que se deshizo
+  entero, dice «El sistema está ocupado con otra operación y no se guardó nada. Intenta de nuevo en
+  unos momentos.». Un cambio que pudo quedar guardado, porque la falla llegó después, al leer lo que
+  ya había guardado, dice «El sistema está ocupado y no pudo terminar la operación. Revisa si el
+  cambio quedó guardado antes de intentarlo de nuevo.»: repetirlo sin revisar podría guardarlo dos
+  veces.
 - **Cambiar de usuario.** Si cambias `APP_DB_USER` (o el usuario de `DATABASE_URL`), el arranque
   prepara el nuevo, pero el anterior sigue existiendo con sus permisos sobre las tablas y sobre las
   que creen las migraciones futuras, y el log lo avisa. Para quitárselos, como el usuario dueño de las
@@ -1359,7 +1370,7 @@ api/
   src/branding/            logo de la empresa
   src/events/              aviso en vivo de cada cambio (Server-Sent Events)
   src/health/              GET /api/health: el API está en marcha y llega a su base de datos
-  src/spaces/              espacio de la instalación (por ahora uno solo) y numeración de los casos
+  src/spaces/              espacio de la instalación (por ahora uno solo), el espacio de cada solicitud, los clientes de la base de datos y la numeración de los casos
   src/common/              sesión, límites de solicitudes, validación de la entrada, cifrado, fechas, revisión de la configuración al arrancar, lo común a los catálogos de nombres, a los PDF, a las hojas de Excel y a los archivos que se descargan
 web/
   src/app/core/            cliente del API, sesión, tema, utilidades

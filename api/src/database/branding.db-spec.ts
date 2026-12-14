@@ -1,15 +1,18 @@
 import { PrismaClient } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { BrandingService } from '../branding/branding.service';
-import type { PrismaService } from '../prisma.service';
-import { setCurrentSpaceId } from '../spaces/current-space';
+import { inRequest, inSpace } from '../common/testing';
+import { setDefaultSpaceId } from '../spaces/current-space';
+import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
+import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { SCHEMA, createTestDatabase, describeDatabase, prismaCli } from './testing';
 import type { TestDatabase } from './testing';
 
 // The hash of the logo on its space (`Space.logoHash`, docs/multi-tenant.md 3.8 and 6.1, phase 1B)
 // over a real PostgreSQL: the migration 20261209120000_spaces leaves it empty, the start of the API
 // fills it in from the logo the space has, and the public address of the logo finds the space by it.
-// Run with `npm run test:db` (see database/testing.ts).
+// Through TenantPrisma, as the API runs it (phase 1C): the public routes have no space, and each read
+// names the space it is of. Run with `npm run test:db` (see database/testing.ts).
 
 /** Creating the database and applying every migration can take a while. */
 const SLOW_MS = 300_000;
@@ -20,7 +23,8 @@ const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('
 describeDatabase(__filename, 'the hash of the logo of each space', () => {
   let db: TestDatabase | undefined;
   let client: PrismaClient;
-  const service = (): BrandingService => new BrandingService(client as unknown as PrismaService);
+  let prisma: TenantPrisma;
+  const service = (): BrandingService => new BrandingService(prisma);
   const hashes = async (): Promise<{ id: number; logoHash: string | null }[]> =>
     client.space.findMany({ select: { id: true, logoHash: true }, orderBy: { id: 'asc' } });
 
@@ -29,17 +33,19 @@ describeDatabase(__filename, 'the hash of the logo of each space', () => {
     const deployed = prismaCli(['migrate', 'deploy', '--schema', SCHEMA], db.url);
     if (deployed.status !== 0) throw new Error(`prisma migrate deploy falló (código de salida ${deployed.status}):\n${deployed.output}`);
     client = new PrismaClient({ datasourceUrl: db.url });
+    prisma = createTenantPrisma(client, createScopedPrisma(client));
     await client.space.create({ data: { id: 2, slug: 'espacio-2', name: 'Espacio 2', lastTicketNumber: 0 } });
     await client.$executeRaw`SELECT setval(pg_get_serial_sequence('"Space"', 'id'), 2)`;
   }, SLOW_MS);
 
   afterAll(async () => {
-    setCurrentSpaceId(undefined);
     await client?.$disconnect();
     await db?.drop();
   }, SLOW_MS);
 
-  beforeEach(() => setCurrentSpaceId(1));
+  // The default space of the installation, the one of the public routes when the address names no logo.
+  beforeEach(() => setDefaultSpaceId(1));
+  afterEach(() => setDefaultSpaceId(undefined));
 
   // As an installation updated from v1 has it: the logo in the settings of space 1, written by v1,
   // and no hash on the space.
@@ -52,33 +58,44 @@ describeDatabase(__filename, 'the hash of the logo of each space', () => {
       { id: 2, logoHash: null },
     ]);
 
+    // As the API starts: outside any request.
     await service().onApplicationBootstrap();
 
     expect(await hashes()).toEqual([
       { id: 1, logoHash: version },
       { id: 2, logoHash: null },
     ]);
-    // Asked from space 2, as a person who has not logged in would ask: the hash finds space 1.
-    setCurrentSpaceId(2);
-    expect(await service().logoByHash(version)).toEqual({ mime: 'image/png', version, data: PNG });
+    // Asked as a person who has not logged in would ask, with no space: the hash finds space 1.
+    expect(await inRequest(() => service().logoByHash(version))).toEqual({ mime: 'image/png', version, data: PNG });
   });
 
   it('keeps the hash with each new logo and clears it with the logo, in the same transaction', async () => {
-    setCurrentSpaceId(2);
-    const logo = await service().setLogo(JPEG);
+    const logo = await inSpace(2, () => service().setLogo(JPEG));
     expect((await hashes()).find((space) => space.id === 2)?.logoHash).toBe(logo.version);
 
-    setCurrentSpaceId(1);
-    expect(await service().logoByHash(logo.version)).toEqual(logo);
+    // The public address, with no space: the hash finds space 2, not the default one.
+    expect(await inRequest(() => service().logoByHash(logo.version))).toEqual(logo);
 
-    setCurrentSpaceId(2);
-    await service().removeLogo();
+    await inSpace(2, () => service().removeLogo());
     expect((await hashes()).find((space) => space.id === 2)?.logoHash).toBeNull();
     expect(await client.setting.findUnique({ where: { spaceId_key: { spaceId: 2, key: 'logo' } } })).toBeNull();
   });
 
+  // What the login page asks before there is a session (GET /branding), with no space of its own.
+  it('reads the logo of the default space with no space in the context', async () => {
+    const own = await inSpace(1, () => service().logo(1));
+    expect(own?.mime).toBe('image/png');
+    const logo = await inSpace(2, () => service().setLogo(JPEG));
+
+    expect(await inRequest(() => service().defaultLogo())).toEqual(own);
+    setDefaultSpaceId(2);
+    expect(await inRequest(() => service().defaultLogo())).toEqual(logo);
+    expect(await service().logo(2)).toEqual(logo);
+  });
+
   it('clears a hash left behind by a hand edit of the settings, and ignores a deleted space', async () => {
     await client.space.update({ where: { id: 2 }, data: { logoHash: 'aaaaaaaaaaaaaaaa' } });
+    await client.setting.deleteMany({ where: { spaceId: 2 } });
     await client.space.create({ data: { id: 3, slug: 'espacio-3', name: 'Espacio 3', lastTicketNumber: 0, deletedAt: new Date(), logoHash: 'bbbbbbbbbbbbbbbb' } });
 
     await service().onApplicationBootstrap();

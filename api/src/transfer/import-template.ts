@@ -1,7 +1,8 @@
 import ExcelJS from 'exceljs';
 import { PRIORITIES, PRIORITY_LABEL, STATUS_LABEL, moduleFullName } from '../common/labels';
 import { EXCEL_FORMAT, paintHeader } from '../common/xlsx';
-import type { PrismaService } from '../prisma.service';
+import { readTransaction } from '../spaces/tenant-prisma';
+import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { TEXT_MAX } from '../tickets/ticket-input';
 import type { ColumnKey } from './sheet-import';
 
@@ -292,16 +293,22 @@ export function buildTemplate(values: TemplateValues): ExcelJS.Workbook {
 
 /**
  * The spreadsheet people fill in to import cases. Its lists offer what a new case can take:
- * the active entries of each catalog, in the order the screens show them.
+ * the active entries of each catalog, in the order the screens show them. The four catalogs are
+ * read in one transaction, one connection for them all (docs/multi-tenant.md 3.3), with the 30 s
+ * each read had on its own for each of them (`readTransaction`); the file is built after it ends.
  */
-export async function templateFile(prisma: PrismaService): Promise<Buffer> {
+export async function templateFile(prisma: TenantPrisma): Promise<Buffer> {
   const active = { where: { active: true }, select: { name: true } } as const;
-  const [companies, people, types, modules] = await Promise.all([
-    prisma.company.findMany(active),
-    prisma.assignee.findMany(active),
-    prisma.supportType.findMany(active),
-    prisma.systemModule.findMany({ where: { active: true }, select: { name: true, parent: { select: { name: true } } } }),
-  ]);
+  const [companies, people, types, modules] = await prisma.tenantTransaction(
+    (tx) =>
+      Promise.all([
+        tx.company.findMany(active),
+        tx.assignee.findMany(active),
+        tx.supportType.findMany(active),
+        tx.systemModule.findMany({ where: { active: true }, select: { name: true, parent: { select: { name: true } } } }),
+      ]),
+    readTransaction(4),
+  );
   // Sorted here and not by the database, whose order depends on its locale: "Ñ" after "Z", capitals first.
   const sorted = (names: string[]): string[] => names.sort((a, b) => a.localeCompare(b, 'es'));
   const names = (rows: { name: string }[]): string[] => sorted(rows.map((row) => row.name));

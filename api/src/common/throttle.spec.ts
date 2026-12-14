@@ -10,10 +10,10 @@ import type { App } from 'supertest/types';
 import { AuthController } from '../auth/auth.controller';
 import { AuthService } from '../auth/auth.service';
 import { EventsService } from '../events/events.service';
-import { PrismaService } from '../prisma.service';
+import { TenantPrisma } from '../spaces/tenant-prisma';
 import { retryAfterSeconds } from './retry-after';
 import { tokenPayload } from './session-token';
-import { startedApp } from './testing';
+import { fakeTenantPrisma, startedApp } from './testing';
 import { RATE_WINDOW_MS, THROTTLE_ENV, clientAddress, failedLoginLimit, requestTracker, throttleEnvValue, throttlerOptions, trustedProxyHops } from './throttle';
 
 @Controller('ping')
@@ -55,7 +55,12 @@ async function startApp(env: NodeJS.ProcessEnv): Promise<INestApplication<App>> 
     imports: [ThrottlerModule.forRoot(throttlerOptions(env, jwt))],
     controllers: [AuthController, PingController],
     providers: [
-      { provide: PrismaService, useValue: { user: { findUnique: ({ where }: { where: { username: string } }) => Promise.resolve(USERS.find((user) => user.username === where.username) ?? null) } } },
+      {
+        provide: TenantPrisma,
+        useValue: fakeTenantPrisma({
+          user: { findUnique: ({ where }: { where: { username: string } }) => Promise.resolve(USERS.find((user) => user.username === where.username) ?? null) },
+        }).client,
+      },
       { provide: JwtService, useValue: jwt },
       AuthService,
       EventsService,
