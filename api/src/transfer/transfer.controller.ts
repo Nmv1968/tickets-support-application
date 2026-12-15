@@ -12,7 +12,7 @@ import {
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
-import { CurrentUser } from '../common/auth';
+import { CurrentUser, Permission } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { datedFileName, download } from '../common/exports';
 import { FEW_FIELDS, MB, NO_FILE_MESSAGE, Uploads } from '../common/uploads';
@@ -33,6 +33,7 @@ export class TransferController {
    * responsibles and support types of the sheet that do not exist; without it, the rows that name
    * them are rejected.
    */
+  @Permission('importar', 'casos.editar')
   @Post('import')
   @HttpCode(HttpStatus.OK)
   @Uploads(IMPORT_LIMITS, FileInterceptor('file', { limits: IMPORT_LIMITS }))
@@ -49,6 +50,7 @@ export class TransferController {
   }
 
   /** Spreadsheet with the columns the import reads and what the system has to choose from, for people to fill in and import. */
+  @Permission('importar')
   @Get('import/template')
   async template(@Res({ passthrough: true }) res: Response): Promise<StreamableFile> {
     return download(res, await this.transfer.template(), 'plantilla-casos-soporte.xlsx');
@@ -56,12 +58,14 @@ export class TransferController {
 
   // Both exports take the filters of the list, and are answered once the file exists (`download`).
 
+  @Permission('casos.ver', 'exportar')
   @Get('export/xlsx')
   async xlsx(@Query() query: TicketQuery, @Res({ passthrough: true }) res: Response): Promise<StreamableFile> {
     const file = await this.transfer.xlsx(parseTicketFilters(query));
     return download(res, file, datedFileName('casos-soporte', 'xlsx'));
   }
 
+  @Permission('casos.ver', 'exportar')
   @Get('export/pdf')
   async pdf(@Query() query: TicketQuery, @Res({ passthrough: true }) res: Response): Promise<StreamableFile> {
     const file = await this.transfer.pdf(parseTicketFilters(query));

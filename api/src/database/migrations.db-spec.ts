@@ -36,6 +36,10 @@ interface Fixture {
   /** `last_value` of each sequence of the dump. */
   sequences: Record<string, number>;
   tickets: { codes: string[]; nextCode: string };
+  /** The users of v1, by id, with the role of each. */
+  users: { id: number; username: string; role: 'ADMIN' | 'AGENT'; active: boolean }[];
+  /** The assistant user of the MCP server, one of `users`. */
+  mcpUser: { username: string };
 }
 
 /** A first run, of the database itself, can pull the image of pg_restore and replay every migration. */
@@ -97,6 +101,9 @@ function expectSameAsSchema(db: TestDatabase): void {
   expectSucceeded(prismaCli(['migrate', 'diff', '--from-schema-datasource', SCHEMA, '--to-schema-datamodel', SCHEMA, '--exit-code'], db.url));
 }
 
+/** The version of the sessions of each user, by id: a session of v1 stands while it does not change. Both columns are in either schema. */
+const tokenVersions = (db: PrismaClient): Promise<{ id: number; tokenVersion: number }[]> => db.user.findMany({ select: { id: true, tokenVersion: true }, orderBy: { id: 'asc' } });
+
 const sha256 = (file: string): string => createHash('sha256').update(readFileSync(file)).digest('hex');
 
 /** The entries of `record` for `keys`, missing ones as undefined, so that a missing one shows in the comparison. */
@@ -136,6 +143,7 @@ describeDatabase(__filename, 'the migrations', () => {
     let db: TestDatabase | undefined;
     let client: PrismaClient | undefined;
     let before: string[];
+    let sessionsBefore: { id: number; tokenVersion: number }[];
     let invariantsBefore: Invariants;
     let deployed: CommandRun;
 
@@ -146,6 +154,7 @@ describeDatabase(__filename, 'the migrations', () => {
       if (restored.status !== 0) throw new Error(`pg_restore no pudo restaurar el respaldo de la v1 (código de salida ${restored.status}):\n${restored.output}`);
       client = new PrismaClient({ datasourceUrl: db.url });
       before = await appliedMigrations(client);
+      sessionsBefore = await tokenVersions(client);
       invariantsBefore = await readInvariants(client);
       deployed = deploy(db);
     }, SLOW_MS);
@@ -241,6 +250,50 @@ describeDatabase(__filename, 'the migrations', () => {
       // The next space does not take the id of space 1.
       const [sequence] = await db.$queryRaw<{ last: bigint; called: boolean }[]>`SELECT last_value AS last, is_called AS called FROM "Space_id_seq"`;
       expect(sequence).toEqual({ last: 1n, called: true });
+    });
+
+    // The migration 20261215120000_roles_memberships (docs/multi-tenant.md 6.1, step 3): the role of
+    // each user becomes a membership of space 1, with no session ended and nobody a superadmin yet
+    // (the API marks the admin of the .env as it starts).
+    it('give each user of v1 a membership of space 1 with the role they had, the inactive ones out of it', async () => {
+      const db = client!;
+      const names = { ADMIN: 'Administrador', AGENT: 'Agente' };
+      const members = await db.membership.findMany({
+        select: {
+          userId: true,
+          spaceId: true,
+          active: true,
+          removedAt: true,
+          role: { select: { spaceId: true, name: true, systemKey: true } },
+          user: { select: { username: true, active: true, isSuperadmin: true, isAssistant: true } },
+        },
+        orderBy: { userId: 'asc' },
+      });
+
+      expect(members).toEqual(
+        fixture.users.map(({ id, username, role, active }) => ({
+          userId: id,
+          spaceId: 1,
+          active,
+          removedAt: null,
+          role: { spaceId: 1, name: names[role], systemKey: role },
+          user: { username, active, isSuperadmin: false, isAssistant: false },
+        })),
+      );
+      // The fixture has what this test is about: both roles, someone inactive with each, the assistant.
+      expect(new Set(fixture.users.map((user) => `${user.role} ${user.active}`)).size).toBe(4);
+      expect(members.find((member) => member.user.username === fixture.mcpUser.username)?.role.systemKey).toBe('AGENT');
+      expect(await tokenVersions(db)).toEqual(sessionsBefore);
+    });
+
+    it('give space 1 its two system roles, without permissions of their own, and leave the next role its id', async () => {
+      const roles = await client!.spaceRole.findMany({ orderBy: { id: 'asc' } });
+      expect(roles).toEqual([
+        { id: 1, spaceId: 1, name: 'Administrador', nameKey: 'administrador', systemKey: 'ADMIN', permissions: [] },
+        { id: 2, spaceId: 1, name: 'Agente', nameKey: 'agente', systemKey: 'AGENT', permissions: [] },
+      ]);
+      const [sequence] = await client!.$queryRaw<{ last: bigint; called: boolean }[]>`SELECT last_value AS last, is_called AS called FROM "SpaceRole_id_seq"`;
+      expect(sequence).toEqual({ last: 2n, called: true });
     });
 
     // Equal counts and codes would not see a description emptied or a date moved one day by the

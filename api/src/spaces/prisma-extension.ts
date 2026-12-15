@@ -1,5 +1,5 @@
 import { Prisma } from '@prisma/client';
-import { spaceContext, storedId } from './space-context';
+import { readOnlyHelper, spaceContext, storedId } from './space-context';
 import type { SpaceStore } from './space-context';
 import type { ScopedClient, ScopedTx } from './tenant-prisma';
 
@@ -30,12 +30,16 @@ export const TENANT_MODELS: ReadonlySet<Prisma.ModelName> = new Set<Prisma.Model
   'Setting',
   'UserPreference',
   'AiProviderConfig',
+  'SpaceRole',
+  'Membership',
 ]);
 
 /**
- * The models of the whole installation: no `spaceId`, no filter. Inside `tenantTransaction` they still
- * go to its transaction. A query never follows a relation of theirs into a tenant model
- * (`refuseGlobalToTenant`): `User.created` or `Space.tickets` would reach the rows of every space.
+ * The models of the whole installation: no `spaceId`, no filter but the one of `forUser`. Inside
+ * `tenantTransaction` they still go to its transaction. A query never follows a relation of theirs
+ * into a tenant model (`refuseGlobalToTenant`): `User.created` or `Space.tickets` would reach the rows
+ * of every space. The one exception is `User.memberships`, for `JwtGuard` and the login
+ * (`ACCESS_RELATIONS`).
  */
 export const GLOBAL_MODELS: ReadonlySet<Prisma.ModelName> = new Set<Prisma.ModelName>(['Space', 'InstanceSetting', 'User']);
 
@@ -82,6 +86,18 @@ export const SAME_MODEL_KEYS: ReadonlySet<string> = new Set([
   'disconnect',
 ]);
 
+/**
+ * What a read of the access of a user may follow (docs/multi-tenant.md 3.5 and 1D), by model: from the
+ * user to their memberships, and from each one to its role and its space, no further. `JwtGuard` and
+ * the login read all of it in one query, before there is a space, under `forUser` (`SESSION_USER`).
+ * `allSpaces`, which reads every space, may do it for any user. From the role or the space, a relation
+ * back (`SpaceRole.memberships`) would reach the memberships of other users.
+ */
+const ACCESS_RELATIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['User', new Set(['memberships'])],
+  ['Membership', new Set(['role', 'space'])],
+]);
+
 const leadsGlobalToTenant = (from: string, to: string): boolean => GLOBAL_MODELS.has(from as Prisma.ModelName) && TENANT_MODELS.has(to as Prisma.ModelName);
 
 /** The error of a query that reaches a tenant model through a relation of a global one. */
@@ -90,6 +106,16 @@ const globalToTenantError = (what: string, from: string, field: string, to: stri
     `${what} sigue la relación ${from}.${field} hacia ${to}: desde un modelo global llegaría a las filas de cualquier espacio, sin el filtro del suyo. ` +
       `Consulta ${to} por su cuenta.`,
   );
+
+/** Why a query may not follow the relation `field` of `from`, or null when it may. `access`: it reads the access of a user (`ACCESS_RELATIONS`). */
+function relationRefusal(what: string, from: string, field: string, to: string, access: boolean): Error | null {
+  if (access && ACCESS_RELATIONS.get(from)?.has(field)) return null;
+  if (leadsGlobalToTenant(from, to)) return globalToTenantError(what, from, field, to);
+  if (!access) return null;
+  return new Error(
+    `${what} sigue la relación ${from}.${field} hacia ${to}: al leer el acceso de un usuario (allSpaces o forUser) solo se llega a sus membresías, y de cada una a su rol y a su espacio.`,
+  );
+}
 
 /**
  * Throws when the arguments of a query of `model` follow a relation from a global model to a tenant
@@ -101,19 +127,22 @@ const globalToTenantError = (what: string, from: string, field: string, to: stri
  * other tenant models stay in its space (their keys hold `spaceId`, docs/multi-tenant.md 3.7), and the
  * one to a global model is walked the same way: `Ticket.createdBy.created` is refused too.
  *
+ * With `access`, for a read of the access of a user, the query may follow `User.memberships` from the
+ * user it names, and from there only what `ACCESS_RELATIONS` lists.
+ *
  * Throws as well for a `cursor` below the top level of the arguments, the page of a relation in an
  * `include` or a `select`: Prisma finds the row a cursor names with a query of its own, without the
  * `where` the extension adds, so whether it finds one, and where its values sort, would tell about a
  * row of another space. No query of the API pages a relation; the top-level cursor gets the space in
  * `scopedArgs`.
  */
-export function refuseGlobalToTenant(what: string, model: string, args: unknown): void {
-  walkRelations(what, model, args, undefined);
+export function refuseGlobalToTenant(what: string, model: string, args: unknown, access = false): void {
+  walkRelations(what, model, args, undefined, access);
 }
 
-function walkRelations(what: string, model: string, value: unknown, parentKey: string | undefined): void {
+function walkRelations(what: string, model: string, value: unknown, parentKey: string | undefined, access: boolean): void {
   if (Array.isArray(value)) {
-    for (const item of value) walkRelations(what, model, item, parentKey);
+    for (const item of value) walkRelations(what, model, item, parentKey, access);
     return;
   }
   if (!isObject(value)) return;
@@ -127,13 +156,17 @@ function walkRelations(what: string, model: string, value: unknown, parentKey: s
       );
     }
     if (target !== undefined) {
-      if (leadsGlobalToTenant(model, target)) throw globalToTenantError(what, model, key, target);
-      walkRelations(what, target, child, key);
+      const refusal = relationRefusal(what, model, key, target, access);
+      if (refusal) throw refusal;
+      walkRelations(what, target, child, key, access);
     } else if (key === '_count' && child === true && (parentKey === 'select' || parentKey === 'include')) {
       // Every relation of the model: the count of each one that leads to a tenant model would cross spaces.
-      for (const [field, to] of relations ?? []) if (leadsGlobalToTenant(model, to)) throw globalToTenantError(what, model, field, to);
+      for (const [field, to] of relations ?? []) {
+        const refusal = relationRefusal(what, model, field, to, access);
+        if (refusal) throw refusal;
+      }
     } else if (SAME_MODEL_KEYS.has(key)) {
-      walkRelations(what, model, child, key);
+      walkRelations(what, model, child, key, access);
     }
   }
 }
@@ -165,13 +198,44 @@ type Row = Record<string, unknown>;
 
 const isObject = (value: unknown): value is Row => typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** `where` restricted to `spaceId`, as one more condition (AND): a space the query already names stays, and a different one finds nothing. */
-function whereInSpace(where: unknown, spaceId: number): Row {
-  if (where === undefined) return { spaceId };
+/** `where` restricted by `condition`, as one more condition (AND): what the query already asks stays, and finds nothing when it asks for another. */
+function whereAlso(where: unknown, condition: Row): Row {
+  if (where === undefined) return condition;
   if (!isObject(where)) throw new Error('La consulta tiene un where que no es un objeto.');
   const and: unknown[] = where.AND === undefined ? [] : Array.isArray(where.AND) ? where.AND : [where.AND];
-  return { ...where, AND: [...and, { spaceId }] };
+  return { ...where, AND: [...and, condition] };
 }
+
+/** `where` restricted to `spaceId`: a space the query already names stays, and a different one finds nothing. */
+const whereInSpace = (where: unknown, spaceId: number): Row => whereAlso(where, { spaceId });
+
+/** `args` as the arguments of a query, which is an object or nothing. */
+function givenArgs(args: unknown, what: string): Row {
+  if (args !== undefined && !isObject(args)) throw new Error(`${what} recibió argumentos que no son un objeto.`);
+  return args ?? {};
+}
+
+/**
+ * The arguments of a read under `forUser` restricted to the rows of its user: `column` is the one that
+ * says whose a row is. No cursor: Prisma finds its row without the `where` (see `cursorInSpace`), and
+ * it would tell about another user.
+ */
+function readOfOwnUser(args: unknown, column: 'id' | 'userId', store: SpaceStore, what: string): Row {
+  const userId = storedId(store, 'userId', what);
+  if (userId === null) throw new Error(`${what} con forUser y sin un usuario en el contexto.`);
+  const given = givenArgs(args, what);
+  if (given.cursor !== undefined) {
+    throw new Error(`${what} pagina con un cursor bajo forUser: Prisma busca la fila del cursor sin el filtro del usuario.`);
+  }
+  return { ...given, where: whereAlso(given.where, { [column]: userId }) };
+}
+
+/** The error of a write under `allSpaces` or `forUser` (`helper`), which only read. */
+const readOnlyError = (what: string, helper: string, global: boolean): Error =>
+  new Error(
+    `${what} escribe, y ${helper} es solo de lectura: ` +
+      (global ? 'un modelo global se escribe en la petición o con asConsole.' : 'las escrituras van con withSpace, un espacio a la vez.'),
+  );
 
 /** One new row in `spaceId`. A row that names another space is a bug of the caller: it fails, and nothing is written. */
 function rowInSpace(row: unknown, spaceId: number, model: string): Row {
@@ -232,10 +296,16 @@ function cursorInSpace(cursor: unknown, spaceId: number, what: string): Row {
  * create of upsert, each row of createMany and createManyAndReturn). Unchecked inputs only
  * (`companyId`, not `company: { connect }`). A global model goes as it came, with or without a store.
  *
+ * Under `forUser` there is no space: a read of User gets `AND id`, and one of Membership `AND userId`,
+ * with the user of `store`. No other tenant model runs there, SpaceRole neither: the role of each
+ * membership comes with it.
+ *
  * Fails closed, never runs a query of a team's data it is not sure of: without a store, without a
  * space, with a space that is not an id (undefined, NaN, a text: `storedId`), with a model or an
- * operation it does not know, with a write under `allSpaces`, and, for every model, with a relation
- * followed from a global model into a tenant one or a cursor inside a relation (`refuseGlobalToTenant`).
+ * operation it does not know, and, for every model, with a write under `allSpaces` or `forUser`, a
+ * relation followed from a global model into a tenant one or a cursor inside a relation
+ * (`refuseGlobalToTenant`). Only a read of User under those two, or of Membership under `forUser`, may
+ * follow the relations of `ACCESS_RELATIONS`.
  */
 export function scopedArgs(model: string, operation: string, args: unknown, store: SpaceStore | undefined): unknown {
   const global = GLOBAL_MODELS.has(model as Prisma.ModelName);
@@ -243,19 +313,24 @@ export function scopedArgs(model: string, operation: string, args: unknown, stor
     throw new Error(`El modelo ${model} no es de un espacio ni global (TENANT_MODELS y GLOBAL_MODELS de spaces/prisma-extension.ts): no se consulta.`);
   }
   const what = `${model}.${operation}`;
-  refuseGlobalToTenant(what, model, args);
-  if (global) return args;
+  const reads = READS.has(operation);
+  const readOnly = readOnlyHelper(store);
+  const ownRows = readOnly === 'forUser' && model === 'Membership';
+  refuseGlobalToTenant(what, model, args, reads && (ownRows || (readOnly !== null && model === 'User')));
+  if (global) {
+    if (!store || !readOnly) return args;
+    if (!reads) throw readOnlyError(what, readOnly, true);
+    return readOnly === 'forUser' && model === 'User' ? readOfOwnUser(args, 'id', store, what) : args;
+  }
   if (!store) {
     throw new Error(`${what} sin el contexto de un espacio: fuera de una petición se usa withSpace, allSpaces, forUser o asConsole (docs/multi-tenant.md 3.1).`);
   }
-  const reads = READS.has(operation);
   if (!reads && !FILTERED_WRITES.has(operation) && !CREATES.has(operation) && operation !== 'upsert') {
     throw new Error(`La operación ${what} no se conoce: no se sabe cómo acotarla a un espacio.`);
   }
-  if (store.allSpaces) {
-    if (reads) return args;
-    throw new Error(`${what} escribe, y allSpaces es solo de lectura: las escrituras van con withSpace, un espacio a la vez.`);
-  }
+  if (readOnly && !reads) throw readOnlyError(what, readOnly, false);
+  if (readOnly === 'allSpaces') return args;
+  if (ownRows) return readOfOwnUser(args, 'userId', store, what);
   const spaceId = storedId(store, 'spaceId', what);
   if (spaceId === null) {
     throw new Error(
@@ -263,8 +338,7 @@ export function scopedArgs(model: string, operation: string, args: unknown, stor
     );
   }
 
-  if (args !== undefined && !isObject(args)) throw new Error(`${what} recibió argumentos que no son un objeto.`);
-  const given: Row = args ?? {};
+  const given = givenArgs(args, what);
   if (CREATES.has(operation)) return { ...given, data: dataInSpace(given.data, spaceId, model) };
   if (operation === 'upsert') return { ...given, where: upsertWhereInSpace(given.where, spaceId, model), create: rowInSpace(given.create, spaceId, model) };
   const where = whereInSpace(given.where, spaceId);
@@ -345,10 +419,12 @@ async function inBatch(root: BatchRoot, store: SpaceStore, query: Prisma.PrismaP
  * - inside `tenantTransaction` (the store has `tx`), the call goes to that transaction, global models
  *   and raw SQL included;
  * - a tenant model gets the filter of `scopedArgs` and runs after `set_config`, in a batch of its own;
- * - raw SQL runs after `set_config` too, and needs a context, and one that is not `allSpaces`: SQL
- *   written by hand could write, and `allSpaces` only reads;
+ * - raw SQL runs after `set_config` too, and needs a context, and one that is neither `allSpaces` nor
+ *   `forUser`: SQL written by hand could write, and those two only read;
  * - a global model runs as it came, with or without a context, unless it follows a relation into a
- *   tenant model (`scopedArgs` refuses it, as it does inside the transaction).
+ *   tenant model (`scopedArgs` refuses it, as it does inside the transaction). Only a read of User
+ *   under `allSpaces` or `forUser` gets the batch too: it may bring memberships and roles, rows of
+ *   spaces, and the database knows the context of every query that reads them.
  * A fluent call (`findUnique(…).notes()`) fails: sent to the transaction it would answer the wrapper
  * `{ notes: […] }` instead of the list (spike S1). Inside the transaction, the hook of its own
  * client (ScopedPrisma's, `scopedOperation`) checks the arguments of the call.
@@ -361,8 +437,9 @@ export async function tenantOperation(root: BatchRoot, params: OperationParams):
   }
 
   const store = spaceContext.getStore();
-  if (model === undefined && store?.allSpaces) {
-    throw new Error(`${operation} corre SQL escrito a mano, que podría escribir, y allSpaces es solo de lectura: las escrituras van con withSpace, un espacio a la vez.`);
+  const readOnly = readOnlyHelper(store);
+  if (model === undefined && readOnly) {
+    throw new Error(`${operation} corre SQL escrito a mano, que podría escribir, y ${readOnly} es solo de lectura: las escrituras van con withSpace, un espacio a la vez.`);
   }
   if (store?.tx) return redirect(store.tx, model, operation, args);
 
@@ -375,6 +452,6 @@ export async function tenantOperation(root: BatchRoot, params: OperationParams):
   }
   // Throws before anything runs when the context or the arguments do not allow the query.
   const scoped = scopedArgs(model, operation, args, store);
-  if (GLOBAL_MODELS.has(model as Prisma.ModelName)) return query(scoped);
+  if (GLOBAL_MODELS.has(model as Prisma.ModelName) && !(readOnly && model === 'User')) return query(scoped);
   return inBatch(root, store as SpaceStore, query(scoped));
 }

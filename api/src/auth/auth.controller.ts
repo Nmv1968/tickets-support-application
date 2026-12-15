@@ -1,6 +1,6 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Ip, Post, UseFilters } from '@nestjs/common';
 import { IsString, MaxLength, MinLength } from 'class-validator';
-import { CurrentUser, Public } from '../common/auth';
+import { CurrentUser, NoSpace, Public } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { RetryAfterFilter } from '../common/retry-after';
 import { AuthService } from './auth.service';
@@ -29,13 +29,15 @@ export class AuthController {
     return this.auth.login(dto.username, dto.password, ip);
   }
 
-  /** The user of the session as stored now, role included: the web asks for it to know what to show. */
+  /** The user of the session as stored now, with their space and permissions: the web asks for it to know what to show. */
+  @NoSpace()
   @Get('me')
   me(@CurrentUser() user: AuthUser): AuthUser {
     return user;
   }
 
   /** Changes the password of the session's user, and answers the new token the session goes on with. */
+  @NoSpace()
   @Post('password')
   @HttpCode(HttpStatus.OK)
   changePassword(@CurrentUser() user: AuthUser, @Body() dto: ChangePasswordDto): Promise<{ token: string }> {

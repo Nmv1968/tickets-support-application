@@ -106,10 +106,14 @@ function filterNames(prisma: TenantPrisma, filters: TicketFilters): Promise<Filt
   return lookups > 1 ? prisma.tenantTransaction((tx) => namesOf(tx, filters), readTransaction(lookups)) : namesOf(prisma, filters);
 }
 
-/** The names behind the ids of `filters`, read with `db`. */
+/**
+ * The names behind the ids of `filters`, read with `db`. A user is looked for among the members of the
+ * space, the ones taken out of it too, whose cases are still there: the filter comes from the request,
+ * and an id of another space must not give its name.
+ */
 async function namesOf(db: ScopedClient, filters: TicketFilters): Promise<FilterNames> {
   const name = { select: { name: true } } as const;
-  const [assignee, company, module, supportType, createdBy] = await Promise.all([
+  const [assignee, company, module, supportType, member] = await Promise.all([
     typeof filters.assignee === 'number' ? db.assignee.findUnique({ where: { id: filters.assignee }, ...name }) : null,
     filters.companyId !== undefined ? db.company.findUnique({ where: { id: filters.companyId }, ...name }) : null,
     filters.moduleId !== undefined
@@ -119,13 +123,13 @@ async function namesOf(db: ScopedClient, filters: TicketFilters): Promise<Filter
         })
       : null,
     filters.supportType !== undefined ? db.supportType.findUnique({ where: { id: filters.supportType }, ...name }) : null,
-    filters.createdBy !== undefined ? db.user.findUnique({ where: { id: filters.createdBy }, ...name }) : null,
+    filters.createdBy !== undefined ? db.membership.findFirst({ where: { userId: filters.createdBy }, select: { user: name } }) : null,
   ]);
   return {
     assignee: assignee?.name ?? null,
     company: company?.name ?? null,
     module: module ? moduleFullName(module) : null,
     supportType: supportType?.name ?? null,
-    createdBy: createdBy?.name ?? null,
+    createdBy: member?.user.name ?? null,
   };
 }

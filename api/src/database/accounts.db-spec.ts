@@ -1,0 +1,348 @@
+import { Logger } from '@nestjs/common';
+import { PrismaClient, SystemRole } from '@prisma/client';
+import { compareSync, hashSync } from 'bcryptjs';
+import { ADMIN_ONLY_MESSAGE } from '../common/auth';
+import type { AuthUser } from '../common/auth';
+import { testUser } from '../common/testing';
+import { ensureDbRoles } from '../db-roles';
+import { EventsService } from '../events/events.service';
+import { SeedService } from '../seed.service';
+import { withSpace } from '../spaces/space-context';
+import { SpaceProvisioner } from '../spaces/space-provisioner';
+import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
+import type { TenantPrisma } from '../spaces/tenant-prisma';
+import { otherSpacesOf } from '../users/accounts';
+import { ADMINS_LOCK, workingSpaceAdmin } from '../users/admins';
+import { UsersService } from '../users/users.service';
+import { SCHEMA, createTestDatabase, describeDatabase, dropTestRoles, prismaCli, testName } from './testing';
+import type { TestDatabase } from './testing';
+
+// The users and the seed (docs/multi-tenant.md 6.1 and phase 1D) on a real PostgreSQL, through the role
+// the API connects as: a user made together with its membership, two administrators who take each other
+// away at the same moment, the spaces a user is in seen from one of them, and the start-up over the
+// accounts of two spaces. What each of them answers, case by case, is in users.controller.spec.ts and
+// seed.service.spec.ts. Run with `npm run test:db` (see database/testing.ts).
+
+/** Creating the database and applying every migration can take a while. */
+const SLOW_MS = 300_000;
+
+/** A secret as an installation has one, only for these tests. */
+const APP_SECRET = 'secreto-de-prueba-de-cuentas-'.padEnd(48, 'x');
+
+/** The password every account of these tests has, hashed the fast way. */
+const PASSWORD_HASH = hashSync('clave-de-prueba', 4);
+
+describeDatabase(__filename, 'the users and the seed', () => {
+  let db: TestDatabase | undefined;
+  /** The owner of the tables: prepares the data, and reads past any filter. */
+  let owner: PrismaClient;
+  /** The API: its role of the database, and TenantPrisma over it. */
+  let root: PrismaClient;
+  let prisma: TenantPrisma;
+  let users: UsersService;
+  let events: EventsService;
+  /** The name of the role of the API, made by these tests: the roles belong to the whole server. */
+  let appRole: string | undefined;
+
+  beforeAll(async () => {
+    db = await createTestDatabase('accounts');
+    const run = prismaCli(['migrate', 'deploy', '--schema', SCHEMA], db.url);
+    if (run.status !== 0) throw new Error(run.output);
+
+    appRole = testName('accountsapp');
+    const appUrl = await ensureDbRoles({ DIRECT_DATABASE_URL: db.url, APP_DB_USER: appRole, APP_SECRET });
+    owner = new PrismaClient({ datasourceUrl: db.url });
+    root = new PrismaClient({ datasourceUrl: appUrl });
+    prisma = createTenantPrisma(root, createScopedPrisma(root));
+    events = new EventsService();
+    users = new UsersService(prisma, events);
+
+    await owner.space.create({ data: { id: 2, slug: 'espacio-2', name: 'Espacio 2', lastTicketNumber: 0 } });
+    await owner.$executeRaw`SELECT setval(pg_get_serial_sequence('"Space"', 'id'), 2)`;
+    await new SpaceProvisioner(prisma).provision(2);
+  }, SLOW_MS);
+
+  // The roles of the server go last: one with grants in a database cannot be dropped while it exists.
+  afterAll(async () => {
+    await Promise.all([owner, root].map((client) => client?.$disconnect()));
+    await db?.drop();
+    if (appRole) await dropTestRoles([appRole]);
+  }, SLOW_MS);
+
+  const saved = { ...process.env };
+  let error: jest.SpyInstance;
+  beforeEach(async () => {
+    Object.assign(process.env, { ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'clave-admin', ADMIN_NAME: 'Administradora' });
+    Object.assign(process.env, { MCP_USERNAME: 'claude', MCP_PASSWORD: 'clave-asistente', MCP_NAME: 'Asistente' });
+    for (const level of ['log', 'warn'] as const) jest.spyOn(Logger.prototype, level).mockImplementation(() => undefined);
+    error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    await owner.membership.deleteMany();
+    await owner.user.deleteMany();
+  });
+  afterEach(() => {
+    process.env = { ...saved };
+    jest.restoreAllMocks();
+  });
+
+  /** The id of the system role `systemKey` of a space. */
+  const systemRole = async (spaceId: number, systemKey: SystemRole): Promise<number> =>
+    (await owner.spaceRole.findUniqueOrThrow({ where: { spaceId_systemKey: { spaceId, systemKey } } })).id;
+
+  /** Makes a user who can log in, with a membership of each space of `spaces`, and answers their id. */
+  async function person(
+    username: string,
+    spaces: { [spaceId: number]: SystemRole },
+    user: { active?: boolean; isSuperadmin?: boolean; isAssistant?: boolean } = {},
+  ): Promise<number> {
+    const { id } = await owner.user.create({ data: { username, name: username, passwordHash: PASSWORD_HASH, ...user } });
+    for (const [spaceId, key] of Object.entries(spaces)) {
+      await owner.membership.create({ data: { userId: id, spaceId: Number(spaceId), roleId: await systemRole(Number(spaceId), key) } });
+    }
+    return id;
+  }
+
+  /** What the database has of a user: the account, the version of its sessions, and the role and the state in each space. */
+  async function stored(username: string) {
+    const { tokenVersion, ...account } = await owner.user.findUniqueOrThrow({
+      where: { username },
+      select: {
+        name: true,
+        active: true,
+        isSuperadmin: true,
+        isAssistant: true,
+        tokenVersion: true,
+        passwordHash: true,
+        memberships: { orderBy: { spaceId: 'asc' }, select: { spaceId: true, active: true, removedAt: true, role: { select: { systemKey: true } } } },
+      },
+    });
+    return { ...account, sessions: tokenVersion };
+  }
+
+  /** Somebody who manages the users of a space. */
+  const manager = (id: number, overrides: Partial<AuthUser> = {}): AuthUser => testUser({ id, ...overrides });
+
+  describe('a new user', () => {
+    it('is made with its membership, with the next id of the sequence, by the role of the API', async () => {
+      const before = await person('ana.prueba', { 2: 'ADMIN' });
+
+      const made = await withSpace(2, () => users.create({ username: 'Luis.Prueba', name: 'Luis', password: 'secreto1' }));
+
+      expect(made).toMatchObject({ id: before + 1, username: 'luis.prueba', active: true, canLogin: true, superadmin: false, role: 'AGENT' });
+      expect(await stored('luis.prueba')).toMatchObject({
+        isSuperadmin: false,
+        isAssistant: false,
+        memberships: [{ spaceId: 2, active: true, removedAt: null, role: { systemKey: 'AGENT' } }],
+      });
+      // The sequence goes on from it: whoever is made without naming an id, as the owner does here, takes the next one.
+      expect(await person('marta.prueba', {})).toBe(before + 2);
+    });
+
+    it('is none when two take the same username at once but the first one: the other is told, and nothing is left of it', async () => {
+      const asked = { username: 'luis.prueba', name: 'Luis', password: 'secreto1' };
+      const results = await Promise.allSettled([1, 2].map((spaceId) => withSpace(spaceId, () => users.create(asked))));
+
+      const refused = results.filter((result) => result.status === 'rejected').map(({ reason }) => (reason as Error).message);
+      expect(refused).toEqual(['Ya existe un usuario con ese nombre de usuario']);
+      expect(await owner.user.count()).toBe(1);
+      expect(await owner.membership.count()).toBe(1);
+    });
+
+    it('is none with a role of another space', async () => {
+      const roleId = await systemRole(1, 'ADMIN');
+
+      await expect(withSpace(2, () => users.create({ username: 'luis.prueba', name: 'Luis', password: 'secreto1', roleId }))).rejects.toThrow('El rol no existe');
+
+      expect(await owner.user.count()).toBe(0);
+    });
+  });
+
+  describe('the spaces a user is in, seen from one of them', () => {
+    it('are counted whatever their state there is, though the models only show the one of the context', async () => {
+      const ana = await person('ana.prueba', { 1: 'ADMIN', 2: 'AGENT' });
+      const beto = await person('beto.prueba', { 1: 'AGENT' });
+      const count = (userId: number, spaceId: number): Promise<number> => withSpace(spaceId, () => prisma.tenantTransaction((tx) => otherSpacesOf(tx, userId, spaceId)));
+
+      expect(await withSpace(1, () => prisma.membership.count({ where: { userId: ana } }))).toBe(1);
+      expect([await count(ana, 1), await count(ana, 2)]).toEqual([1, 1]);
+      expect([await count(beto, 1), await count(beto, 2)]).toEqual([0, 1]);
+
+      await owner.membership.updateMany({ where: { userId: ana, spaceId: 2 }, data: { active: false, removedAt: new Date() } });
+      expect(await count(ana, 1)).toBe(1);
+    });
+
+    it('keep the administrators of one of them from their password, and not from their role there', async () => {
+      const admin = await person('jefa.prueba', { 2: 'ADMIN' });
+      const ana = await person('ana.prueba', { 1: 'ADMIN', 2: 'AGENT' });
+      const me = manager(admin);
+
+      await expect(withSpace(2, () => users.update(ana, { password: 'secreto2' }, me))).rejects.toThrow('Solo un superadministrador puede cambiar esta cuenta.');
+      expect((await stored('ana.prueba')).passwordHash).toBe(PASSWORD_HASH);
+
+      expect(await withSpace(2, () => users.update(ana, { role: 'ADMIN' }, me))).toMatchObject({ role: 'ADMIN' });
+      expect(await withSpace(2, () => users.update(ana, { active: false }, me))).toMatchObject({ active: false });
+      // In this space: in the other one everything is as it was, but the sessions, which are of the account.
+      expect(await stored('ana.prueba')).toMatchObject({
+        active: true,
+        sessions: 2,
+        memberships: [
+          { spaceId: 1, active: true, role: { systemKey: 'ADMIN' } },
+          { spaceId: 2, active: false, role: { systemKey: 'ADMIN' } },
+        ],
+      });
+
+      await expect(withSpace(2, () => users.update(ana, { password: 'secreto2' }, manager(admin, { superadmin: true })))).resolves.toBeDefined();
+    });
+  });
+
+  describe('the last administrator of a space', () => {
+    // Each edit, alone, leaves the other one. At the same moment, each would still see the other: the
+    // lock puts one after the other. Several rounds, because a round may happen to run in order anyway.
+    it('is left when two take each other away at the same moment', async () => {
+      // The administrators of the other space do not count for this one.
+      await person('otra.prueba', { 1: 'ADMIN' });
+      for (let round = 1; round <= 8; round++) {
+        const ids = [await person(`ana.${round}`, { 2: 'ADMIN' }), await person(`beto.${round}`, { 2: 'ADMIN' })];
+        const edit = round % 2 ? ({ role: 'AGENT' } as const) : { active: false };
+
+        const results = await Promise.allSettled(ids.map((id, index) => withSpace(2, () => users.update(id, edit, manager(ids[1 - index])))));
+
+        // By the time of the second edit, who asks for it is no longer an administrator.
+        const refused = results.filter((result) => result.status === 'rejected').map(({ reason }) => (reason as Error).message);
+        expect(refused).toEqual([ADMIN_ONLY_MESSAGE]);
+        expect(await owner.membership.count({ where: workingSpaceAdmin(2) })).toBe(1);
+        await owner.membership.deleteMany({ where: { spaceId: 2 } });
+      }
+    });
+
+    it('is left when a superadmin takes the two away at the same moment', async () => {
+      for (let round = 1; round <= 4; round++) {
+        const ids = [await person(`carla.${round}`, { 2: 'ADMIN' }), await person(`dario.${round}`, { 2: 'ADMIN' })];
+        const edit = round % 2 ? ({ role: 'AGENT' } as const) : { active: false };
+
+        const results = await Promise.allSettled(ids.map((id) => withSpace(2, () => users.update(id, edit, manager(ids[1] + 1, { superadmin: true })))));
+
+        const refused = results.filter((result) => result.status === 'rejected').map(({ reason }) => (reason as Error).message);
+        expect(refused).toEqual(['Debe quedar al menos un administrador activo. Haz administrador a otra persona antes.']);
+        expect(await owner.membership.count({ where: workingSpaceAdmin(2) })).toBe(1);
+        await owner.membership.deleteMany({ where: { spaceId: 2 } });
+      }
+    });
+
+    it('is looked for in one space at a time: the edits of another one do not wait', async () => {
+      const ana = await person('ana.prueba', { 1: 'AGENT', 2: 'AGENT' });
+      const promote = (spaceId: number) => withSpace(spaceId, () => users.update(ana, { role: 'ADMIN' }, manager(ana + 1, { superadmin: true })));
+      const pause = (ms: number): Promise<string> => new Promise((done) => setTimeout(() => done('waiting'), ms));
+
+      const { sameSpace } = await owner.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ADMINS_LOCK}::int, 2::int)`;
+        expect(await promote(1)).toMatchObject({ role: 'ADMIN' });
+        const sameSpace = promote(2);
+        expect(await Promise.race([sameSpace, pause(300)])).toBe('waiting');
+        return { sameSpace };
+      });
+
+      expect(await sameSpace).toMatchObject({ role: 'ADMIN' });
+    });
+  });
+
+  describe('the start-up', () => {
+    const start = (): Promise<void> => new SeedService(prisma, events, new SpaceProvisioner(prisma)).onApplicationBootstrap();
+
+    it('makes the two users of a new installation in the default space, and a second start changes nothing', async () => {
+      await start();
+
+      const admin = await stored('admin');
+      const assistant = await stored('claude');
+      expect(admin).toMatchObject({
+        name: 'Administradora',
+        active: true,
+        isSuperadmin: true,
+        isAssistant: false,
+        sessions: 0,
+        memberships: [{ spaceId: 1, active: true, removedAt: null, role: { systemKey: 'ADMIN' } }],
+      });
+      expect(assistant).toMatchObject({
+        name: 'Asistente',
+        active: true,
+        isSuperadmin: false,
+        isAssistant: true,
+        sessions: 0,
+        memberships: [{ spaceId: 1, active: true, removedAt: null, role: { systemKey: 'AGENT' } }],
+      });
+      expect([compareSync('clave-admin', admin.passwordHash!), compareSync('clave-asistente', assistant.passwordHash!)]).toEqual([true, true]);
+
+      await start();
+
+      expect([await stored('admin'), await stored('claude')]).toEqual([admin, assistant]);
+      expect(await owner.user.count()).toBe(2);
+      expect(error).not.toHaveBeenCalled();
+    });
+
+    // Whoever manages the second space could have made them, and knows their password.
+    it('adopts nobody who is in another space, as superadmin or as assistant, and goes on', async () => {
+      await person('jefa.prueba', { 1: 'ADMIN' });
+      await person('admin', { 1: 'ADMIN', 2: 'ADMIN' });
+      await person('claude', { 2: 'AGENT' });
+      const before = [await stored('admin'), await stored('claude')];
+
+      await expect(start()).resolves.toBeUndefined();
+
+      expect([await stored('admin'), await stored('claude')]).toEqual(before);
+      expect(await owner.user.count({ where: { OR: [{ isSuperadmin: true }, { isAssistant: true }] } })).toBe(0);
+      expect(error.mock.calls).toEqual([
+        [expect.stringContaining('El usuario "claude" de MCP_USERNAME pertenece a otro espacio y no se toca')],
+        [expect.stringContaining('El usuario "admin" de ADMIN_USERNAME pertenece a otro espacio y no se toca')],
+      ]);
+    });
+
+    it('marks the administrator of ADMIN_USERNAME after the update from v1, with the sessions open', async () => {
+      await person('admin', { 1: 'ADMIN' });
+      await person('claude', { 1: 'AGENT' });
+      process.env.MCP_PASSWORD = 'clave-de-prueba';
+
+      await start();
+
+      expect(await stored('admin')).toMatchObject({ isSuperadmin: true, sessions: 0, passwordHash: PASSWORD_HASH });
+      expect(await stored('claude')).toMatchObject({ isAssistant: true, sessions: 0, passwordHash: PASSWORD_HASH });
+    });
+
+    // MCP_USERNAME named the account of a person, and then it was corrected.
+    it('gives the mark of the assistant back when MCP_USERNAME changes, in the default space only', async () => {
+      const jefa = await person('jefa.prueba', { 1: 'ADMIN' }, { isSuperadmin: true });
+      const persona = await person('persona.prueba', { 1: 'ADMIN' });
+      await person('robot.prueba', { 2: 'AGENT' }, { isAssistant: true });
+      const promote = () => withSpace(1, () => users.update(persona, { role: 'ADMIN' }, manager(jefa, { superadmin: true })));
+
+      process.env.MCP_USERNAME = 'persona.prueba';
+      await start();
+      expect(await stored('persona.prueba')).toMatchObject({ isAssistant: true, sessions: 1, memberships: [{ spaceId: 1, role: { systemKey: 'AGENT' } }] });
+      await expect(promote()).rejects.toThrow('El usuario del asistente siempre tiene el rol Agente.');
+
+      process.env.MCP_USERNAME = 'claude';
+      await start();
+
+      expect(await stored('claude')).toMatchObject({ isAssistant: true });
+      expect(await stored('persona.prueba')).toMatchObject({ isAssistant: false, sessions: 1 });
+      expect(await stored('robot.prueba')).toMatchObject({ isAssistant: true, sessions: 0 });
+      expect(await promote()).toMatchObject({ role: 'ADMIN' });
+      expect(error).not.toHaveBeenCalled();
+    });
+
+    // Two containers of the API, or one restarted while the other still starts.
+    it('gives back the access once when two start at the same moment and nobody administers', async () => {
+      await person('admin', { 1: 'AGENT' }, { active: false });
+
+      await Promise.all([start(), start()]);
+
+      expect(await stored('admin')).toMatchObject({
+        active: true,
+        isSuperadmin: true,
+        sessions: 1,
+        passwordHash: PASSWORD_HASH,
+        memberships: [{ spaceId: 1, active: true, role: { systemKey: 'ADMIN' } }],
+      });
+      expect(await stored('claude')).toMatchObject({ isAssistant: true, sessions: 0 });
+      expect(error).not.toHaveBeenCalled();
+    });
+  });
+});

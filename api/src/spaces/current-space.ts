@@ -30,9 +30,8 @@ let defaultSpace: number | null | undefined;
 
 /**
  * The default space (`InstanceSetting.defaultSpaceId`), read once as the API starts: the space of
- * every request while there is only one (`JwtGuard`), and the one of the public routes and of the
- * seed. Throws before the read (so not from an `onModuleInit`, which may run before it), and when the
- * installation has none.
+ * the public routes and of the seed. Throws before the read (so not from an `onModuleInit`, which may
+ * run before it), and when the installation has none.
  */
 export function defaultSpaceId(): number {
   if (defaultSpace === undefined) {
@@ -48,9 +47,10 @@ export function defaultSpaceId(): number {
 }
 
 /**
- * The default space, or null when there is none or it was not read yet. For `JwtGuard`: a request of
- * an installation without one still runs, and only what needs a space fails (`currentSpaceId`), as
- * in phase 1B.
+ * The default space, or null when there is none or it was not read yet. For `spaceAccess`, which
+ * gives each session its space: a member works in the one of the membership, with or without a
+ * default one, and a superadmin who is a member of none still logs in, and only what needs a space
+ * fails (`currentSpaceId`).
  */
 export function defaultSpaceIdOrNull(): number | null {
   return defaultSpace ?? null;
@@ -66,7 +66,7 @@ export function setDefaultSpaceId(id: number | null | undefined): void {
 
 /**
  * Reads the default space as the API starts. Without one it logs an error and the API starts anyway,
- * as the seed does without one (docs/multi-tenant.md 6.1): the requests that need a space fail until
+ * as the seed does without one (docs/multi-tenant.md 6.1): what needs the default space fails until
  * the row is fixed and the API restarts. A database it cannot read stops the start, as it would at
  * any other step. InstanceSetting and Space are global: the read needs no context.
  */
@@ -82,7 +82,8 @@ export class DefaultSpaceLoader implements OnModuleInit {
     if (id === null) {
       this.logger.error(
         `No hay espacio por defecto: la fila ${DEFAULT_SPACE_SETTING} de InstanceSetting falta o nombra un espacio que no existe. ` +
-          'El API arranca, pero no podrá leer ni guardar casos, catálogos ni configuración hasta que la fila nombre un espacio y se reinicie.',
+          'El API arranca y cada usuario trabaja en el espacio del que es miembro, pero el logo de la pantalla de ingreso no se muestra ' +
+          'y un superadministrador que no es miembro de ninguno no tiene dónde trabajar, hasta que la fila nombre un espacio y se reinicie.',
       );
     }
   }

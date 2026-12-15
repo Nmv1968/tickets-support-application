@@ -11,7 +11,7 @@ import { AppModule } from './app.module';
 import { configureApp } from './app.setup';
 import { AssigneesService } from './assignees/assignees.service';
 import { CatalogsModule } from './catalogs.module';
-import { JwtGuard, RolesGuard } from './common/auth';
+import { JwtGuard, PermissionsGuard } from './common/auth';
 import { NamedCatalogService } from './common/named-catalog';
 import { startedApp } from './common/testing';
 import { bodyErrorsInSpanish } from './common/validation';
@@ -62,16 +62,16 @@ describe('AppModule', () => {
 
   // The limits per address are guards of their own (see common/throttle.ts): without them in the
   // module, every test of the limits would pass and no request of the API would be limited. The
-  // same goes for the routes only an administrator may use: without RolesGuard they answer anyone.
-  it('limits the requests of each address before it looks at the login token, and the role after it', () => {
+  // same goes for the permissions of the routes: without PermissionsGuard they answer anyone.
+  it('limits the requests of each address before it looks at the login token, and the permissions after it', () => {
     const guards = (Reflect.getMetadata('providers', AppModule) as { provide?: unknown; useClass?: unknown }[])
       .filter((provider) => provider.provide === APP_GUARD)
       .map((provider) => provider.useClass);
     const imports = Reflect.getMetadata('imports', AppModule) as { module?: unknown }[];
 
     // First: a flood of requests without a valid token is cut before each one reaches the database.
-    // Last: the role check reads the user the login check loaded.
-    expect(guards).toEqual([ThrottlerGuard, JwtGuard, RolesGuard]);
+    // Last: the check of the permissions reads the user the login check loaded.
+    expect(guards).toEqual([ThrottlerGuard, JwtGuard, PermissionsGuard]);
     expect(imports.map((imported) => imported.module)).toContain(ThrottlerModule);
   });
 

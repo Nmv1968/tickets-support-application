@@ -67,6 +67,11 @@ export interface UpgradeSnapshot {
   files: Record<string, string>;
   /** What Configuración > IA shows of each stored key ("…" and its last 4 characters), as the APP_SECRET opened it. */
   ai: { provider: string; keyHint: string | null }[];
+  /**
+   * The sessions open before the update: username → login token, as the API of the v1 signs it (its
+   * claim `role` included) with the version of the sessions the user had then. One per user with a password.
+   */
+  sessions: Record<string, string>;
 }
 
 /** The parts of e2e/fixtures/v1/fixture.json (scripts/fixture-v1.mjs) the suite reads. */
@@ -80,6 +85,7 @@ export interface Fixture {
   counts: Record<string, number>;
   sequences: Record<string, number>;
   tickets: { codes: string[]; deletedCodes: string[]; lastSequenceValue: number; nextCode: string; runningTimer: string[]; archived: string[] };
+  /** `canLogin` as the list of users gives it: whether the user has a password, active or not. */
   users: { id: number; username: string; name: string; role: Role; active: boolean; canLogin: boolean; password: string | null }[];
   sla: Record<string, number>;
   reminders: { staleHours: number; promiseSoonDays: number };
@@ -144,34 +150,77 @@ export function currentInvariants(): Invariants {
 /** A username as the API stores and looks it up (api/src/users/credentials.ts, loginName). */
 const loginName = (username: string): string => username.trim().toLowerCase();
 
-/** An administrator who can log in (api/src/users/admins.ts, WORKING_ADMIN). */
+/** An administrator of the space who can log in (api/src/users/admins.ts, workingSpaceAdmin). */
 export const canAdminister = (user: InvariantUser): boolean => user.role === 'ADMIN' && user.active && user.hasPassword;
 
+/** The accounts of a v1 once the API of this checkout has started on them for the first time. */
+export interface AccountsAfterStart {
+  /** By username. The role and the active state are those of the membership of space 1. */
+  users: InvariantUser[];
+  /** The usernames marked as superadmin: the admin of the .env, or nobody. */
+  superadmins: string[];
+  /** The usernames marked as the assistant of the MCP server: that of the .env, or nobody. */
+  assistants: string[];
+  /** Whose sessions from before the update are over. */
+  sessionsEnded: string[];
+}
+
 /**
- * The users as the start-up of the API leaves them, from how they were and the .env of the stack:
- * what api/src/seed.service.ts does, and the README says of ADMIN_USERNAME and MCP_PASSWORD.
- *   - With MCP_PASSWORD, the assistant (MCP_USERNAME) is an agent with that password; made if missing.
- *   - When no administrator can log in, and only then, the user of ADMIN_USERNAME becomes an active
- *     administrator: with its own password if it had one, with ADMIN_PASSWORD (and ADMIN_NAME) if
- *     not; made if missing. Without ADMIN_PASSWORD nothing is done.
+ * The accounts as the first start of the API after the update leaves them, from how they were and the
+ * .env of the stack: the table of seedSuperadmin and the rules of seedAssistantUser in
+ * docs/multi-tenant.md 6.1 (api/src/seed.service.ts). The migration marks nobody, so this start always
+ * looks for a superadmin.
+ *   - With MCP_PASSWORD, the user of MCP_USERNAME is the assistant, an agent with that password; made
+ *     if missing. Its sessions end only if its role or its password had to be put back: the password of
+ *     the backup is not known here, and it is taken as the one of the .env, as it is in the fixture.
+ *   - The user of ADMIN_USERNAME, when it is an administrator who can log in, is the superadmin and
+ *     its sessions go on. Missing, it is made with ADMIN_PASSWORD, as superadmin and administrator.
+ *     In any other state it stays as it was while another administrator can log in, and then nobody is
+ *     the superadmin; when none can, it becomes the superadmin and an active administrator, with its
+ *     own password if it had one and with ADMIN_PASSWORD (and ADMIN_NAME) if not, and its sessions end.
+ *     Without ADMIN_PASSWORD, what needs it is not done.
  * Nothing else of a user changes.
  */
-export function usersAfterStart(before: InvariantUser[], env: Readonly<Record<string, string>> = STACK_ENV): InvariantUser[] {
+export function accountsAfterStart(before: InvariantUser[], env: Readonly<Record<string, string>> = STACK_ENV): AccountsAfterStart {
   const users = before.map((user) => ({ ...user }));
+  const superadmins: string[] = [];
+  const assistants: string[] = [];
+  const sessionsEnded: string[] = [];
+
   if (env.MCP_PASSWORD) {
     const username = loginName(env.MCP_USERNAME || 'claude');
     const assistant = users.find((user) => user.username === username);
-    if (assistant) Object.assign(assistant, { role: 'AGENT', hasPassword: true });
-    else users.push({ username, name: env.MCP_NAME || 'Claude', role: 'AGENT', active: true, hasPassword: true });
+    if (!assistant) users.push({ username, name: env.MCP_NAME || 'Claude', role: 'AGENT', active: true, hasPassword: true });
+    else {
+      if (assistant.role !== 'AGENT' || !assistant.hasPassword) sessionsEnded.push(username);
+      Object.assign(assistant, { role: 'AGENT', hasPassword: true });
+    }
+    assistants.push(username);
   }
-  if (!users.some(canAdminister) && env.ADMIN_PASSWORD) {
-    const username = loginName(env.ADMIN_USERNAME || 'admin');
-    const admin = users.find((user) => user.username === username);
-    if (admin?.hasPassword) Object.assign(admin, { role: 'ADMIN', active: true });
-    else if (admin) Object.assign(admin, { name: env.ADMIN_NAME || 'Administrador', role: 'ADMIN', active: true, hasPassword: true });
-    else users.push({ username, name: env.ADMIN_NAME || 'Administrador', role: 'ADMIN', active: true, hasPassword: true });
+
+  const username = loginName(env.ADMIN_USERNAME || 'admin');
+  const admin = users.find((user) => user.username === username);
+  const fromEnv = { name: env.ADMIN_NAME || 'Administrador', hasPassword: true };
+  if (!admin) {
+    if (env.ADMIN_PASSWORD) {
+      users.push({ username, role: 'ADMIN', active: true, ...fromEnv });
+      superadmins.push(username);
+    }
+  } else if (canAdminister(admin)) {
+    superadmins.push(username);
+  } else if (!users.some(canAdminister) && (admin.hasPassword || env.ADMIN_PASSWORD)) {
+    Object.assign(admin, { role: 'ADMIN', active: true, ...(admin.hasPassword ? {} : fromEnv) });
+    superadmins.push(username);
+    sessionsEnded.push(username);
   }
-  return users.sort((a, b) => (a.username < b.username ? -1 : a.username > b.username ? 1 : 0));
+
+  users.sort((a, b) => (a.username < b.username ? -1 : a.username > b.username ? 1 : 0));
+  return { users, superadmins, assistants, sessionsEnded };
+}
+
+/** The users of `accountsAfterStart`, for what does not look at the marks nor at the sessions. */
+export function usersAfterStart(before: InvariantUser[], env: Readonly<Record<string, string>> = STACK_ENV): InvariantUser[] {
+  return accountsAfterStart(before, env).users;
 }
 
 /**

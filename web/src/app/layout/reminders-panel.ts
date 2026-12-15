@@ -132,9 +132,9 @@ export class RemindersPanel {
   protected readonly timeAgo = timeAgo;
   protected readonly formatHours = formatHours;
   protected readonly formatDateTime = formatDateTime;
-  /** Who turns the forgotten cases on: Configuración > Recordatorios is a tab of administrators. */
+  /** Who turns the forgotten cases on: an agent does not have the tab Configuración > Recordatorios. */
   protected readonly turnOn = computed(() =>
-    this.auth.isAdmin() ? 'Se activan en Configuración > Recordatorios.' : 'Un administrador puede activarlos en Configuración > Recordatorios.',
+    this.auth.can('config.sla') ? 'Se activan en Configuración > Recordatorios.' : 'Un administrador puede activarlos en Configuración > Recordatorios.',
   );
 
   /** Opens the case in the list screen, which shows its detail panel. */

@@ -2,15 +2,16 @@ import type { HttpTestingController } from '@angular/common/http/testing';
 import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import type { AuthUser } from '../../core/api';
+import type { AuthUser, Permission } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { answerCatalogs } from '../../testing/catalogs';
 import { httpTestBed } from '../../testing/http';
 import { buttonIn, toasts } from '../../testing/screen';
+import { sessionUser } from '../../testing/users';
 import { SettingsPage } from './settings';
 
-const admin: AuthUser = { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN' };
-const agent: AuthUser = { id: 2, username: 'ana', name: 'Ana', role: 'AGENT' };
+const admin = sessionUser({ username: 'admin', name: 'Admin', role: 'ADMIN' });
+const agent = sessionUser({ id: 2 });
 
 describe('SettingsPage, the tabs of Configuración', () => {
   let http: HttpTestingController;
@@ -32,6 +33,7 @@ describe('SettingsPage, the tabs of Configuración', () => {
   afterEach(() => http.verify());
 
   const tabs = (): HTMLButtonElement[] => [...el.querySelectorAll<HTMLButtonElement>('[role=tab]')];
+  const names = (): string[] => tabs().map((tab) => tab.textContent!.trim());
 
   function openTab(label: string): void {
     tabs()
@@ -227,5 +229,40 @@ describe('SettingsPage, the tabs of Configuración', () => {
       expect(el.querySelector('app-users-tab')).toBeNull();
       expect(el.querySelector('[role=tab][aria-selected=true]')?.textContent?.trim()).toBe('Responsables');
     }));
+  });
+
+  // Each tab is there for whoever the API lets do what is in it.
+  describe('for a role of the space alone', () => {
+    const withOnly = (...permissions: Permission[]): AuthUser => sessionUser({ role: null, spaceRole: { id: 50, name: 'Supervisor', systemKey: null }, permissions });
+
+    it('are the ones its permissions open, and their own account', () => {
+      const opens: [Permission, string[]][] = [
+        ['usuarios.gestionar', ['Usuarios']],
+        ['config.sla', ['SLA', 'Recordatorios']],
+        ['config.ia', ['IA']],
+        ['casos.ver', []],
+      ];
+      for (const [permission, own] of opens) {
+        open(withOnly(permission));
+        expect(names()).withContext(permission).toEqual([...own, 'Mi cuenta']);
+        fixture.destroy();
+        // SLA reads its policies as it opens, and IA its providers.
+        http.match(() => true);
+      }
+    });
+
+    it('never have the logo, whatever the permissions: it is for the administrators of the space', () => {
+      open({ ...admin, role: null });
+      expect(names()).not.toContain('Logo');
+      expect(names().length).toBe(9);
+    });
+  });
+
+  it('are all of them for a superadmin, a member of the space or not', () => {
+    for (const user of [sessionUser({ superadmin: true, permissions: admin.permissions }), sessionUser({ ...admin, superadmin: true, viaSuperadmin: true, spaceRole: null })]) {
+      open(user);
+      expect(names().length).withContext(String(user.viaSuperadmin)).toBe(10);
+      fixture.destroy();
+    }
   });
 });

@@ -5,11 +5,12 @@ import type { TestRequest } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { nextTask } from '../testing/screen';
-import type { AuthUser } from './api';
+import { SPACE_ROLES, sessionUser } from '../testing/users';
+import type { AuthUser, Permission } from './api';
 import { Auth, RELOAD_TAB, authInterceptor } from './auth';
 
-const ana: AuthUser = { id: 1, username: 'ana', name: 'Ana Torres', role: 'AGENT' };
-const luis: AuthUser = { id: 2, username: 'luis', name: 'Luis Mora', role: 'AGENT' };
+const ana = sessionUser({ name: 'Ana Torres' });
+const luis = sessionUser({ id: 2, username: 'luis', name: 'Luis Mora' });
 
 // Every tab of a browser shares the stored session, and each request takes its token from there.
 describe('Auth, with the same browser open in another tab', () => {
@@ -125,12 +126,27 @@ describe('Auth, with the same browser open in another tab', () => {
 });
 
 // What the screens show depends on it: an agent does not see what only an administrator may use.
-describe('Auth, the role of the session', () => {
-  const admin: AuthUser = { ...ana, role: 'ADMIN' };
+describe('Auth, what the session may do', () => {
+  const admin = sessionUser({ name: 'Ana Torres', role: 'ADMIN' });
+  const PERMISSIONS: readonly Permission[] = [
+    'casos.ver',
+    'casos.editar',
+    'casos.cerrar',
+    'casos.archivar',
+    'catalogos.editar',
+    'usuarios.gestionar',
+    'config.sla',
+    'config.ia',
+    'importar',
+    'exportar',
+    'dashboard.ver',
+  ];
+  /** The permissions an agent does not have. */
+  const ADMINISTRATION: readonly Permission[] = ['usuarios.gestionar', 'config.sla', 'config.ia'];
   let auth: Auth;
   let http: HttpTestingController;
 
-  function open(user: AuthUser | null): void {
+  function open(user: Partial<AuthUser> | null): void {
     localStorage.removeItem('st.token');
     localStorage.removeItem('st.user');
     if (user) {
@@ -152,22 +168,73 @@ describe('Auth, the role of the session', () => {
     localStorage.removeItem('st.user');
   });
 
-  it('is administrator only for a session of an administrator', () => {
+  const allowed = (): Permission[] => PERMISSIONS.filter((permission) => auth.can(permission));
+
+  it('is everything for an administrator, all but the users and the settings for an agent, and nothing without a session', () => {
     open(admin);
-    expect(auth.isAdmin()).toBeTrue();
+    expect(allowed()).toEqual([...PERMISSIONS]);
+    expect(auth.isSpaceAdmin()).toBeTrue();
 
     auth.user.set(ana);
-    expect(auth.isAdmin()).toBeFalse();
+    expect(allowed()).toEqual(PERMISSIONS.filter((permission) => !ADMINISTRATION.includes(permission)));
+    expect(auth.isSpaceAdmin()).toBeFalse();
+
     auth.user.set(null);
-    expect(auth.isAdmin()).toBeFalse();
+    expect(allowed()).toEqual([]);
+    expect(auth.isSpaceAdmin()).toBeFalse();
   });
 
-  // Stored by a version without roles: nothing says it is an administrator until the server does.
-  it('is no administrator for a session stored without a role', () => {
-    open({ id: 1, username: 'ana', name: 'Ana Torres' } as AuthUser);
+  // A role of the space's own has no key, and no role to guess anything from.
+  it('is exactly what the server says for any other role', () => {
+    open(sessionUser({ role: null, spaceRole: { id: 50, name: 'Supervisor', systemKey: null }, permissions: ['casos.ver', 'config.sla'] }));
 
-    expect(auth.user()?.id).toBe(1);
-    expect(auth.isAdmin()).toBeFalse();
+    expect(allowed()).toEqual(['casos.ver', 'config.sla']);
+    expect(auth.isSpaceAdmin()).toBeFalse();
+  });
+
+  // The logo goes with the role, not with a permission: a superadmin may change it wherever they are.
+  it('is that of an administrator of the space for a superadmin, a member of it or not', () => {
+    open(sessionUser({ superadmin: true, permissions: [...PERMISSIONS] }));
+    expect(auth.isSpaceAdmin()).toBeTrue();
+
+    auth.user.set(sessionUser({ superadmin: true, viaSuperadmin: true, role: 'ADMIN', spaceRole: null }));
+    expect(allowed()).toEqual([...PERMISSIONS]);
+    expect(auth.isSpaceAdmin()).toBeTrue();
+  });
+
+  // The first load after the update, until the server is read: nobody loses a tab meanwhile.
+  describe('in a session stored before there were permissions', () => {
+    const stored = { id: 1, username: 'ana', name: 'Ana Torres' };
+
+    for (const { systemKey, permissions } of SPACE_ROLES) {
+      it(`is what the role of ${systemKey} lets do`, () => {
+        open({ ...stored, role: systemKey });
+
+        expect(auth.user()).toEqual(jasmine.objectContaining({ ...stored, role: systemKey }));
+        expect(allowed()).toEqual(permissions);
+        expect(auth.isSpaceAdmin()).toBe(systemKey === 'ADMIN');
+      });
+    }
+
+    // Stored by a version without roles: nothing says it is an administrator until the server does.
+    it('is that of an agent without a role either', () => {
+      open(stored);
+
+      expect(auth.user()?.id).toBe(1);
+      expect(allowed()).toEqual(PERMISSIONS.filter((permission) => !ADMINISTRATION.includes(permission)));
+      expect(auth.isSpaceAdmin()).toBeFalse();
+    });
+
+    it('is what the server says as soon as it is read', async () => {
+      open({ ...stored, role: 'ADMIN' });
+
+      const read = auth.refresh();
+      http.expectOne({ method: 'GET', url: '/api/auth/me' }).flush(ana);
+      await read;
+
+      expect(auth.user()).toEqual(ana);
+      expect(auth.can('usuarios.gestionar')).toBeFalse();
+    });
   });
 
   it('reads the user of the session again, as the server has it now, and keeps it for the next load', async () => {
@@ -178,7 +245,7 @@ describe('Auth, the role of the session', () => {
     await read;
 
     expect(auth.user()).toEqual(admin);
-    expect(auth.isAdmin()).toBeTrue();
+    expect(auth.can('usuarios.gestionar')).toBeTrue();
     expect(JSON.parse(localStorage.getItem('st.user')!)).toEqual(admin);
   });
 
@@ -210,7 +277,7 @@ describe('Auth, the role of the session', () => {
     localStorage.setItem('st.user', JSON.stringify(admin));
     window.dispatchEvent(new StorageEvent('storage', { key: 'st.user', storageArea: localStorage }));
 
-    expect(auth.isAdmin()).toBeTrue();
+    expect(auth.can('usuarios.gestionar')).toBeTrue();
   });
 });
 

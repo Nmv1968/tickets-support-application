@@ -1,5 +1,6 @@
 import { Controller, Get, Query, Res, StreamableFile } from '@nestjs/common';
 import type { Response } from 'express';
+import { Permission } from '../common/auth';
 import { download } from '../common/exports';
 import { DashboardService } from './dashboard.service';
 import type { DashboardDto } from './dashboard.service';
@@ -9,6 +10,7 @@ export class DashboardController {
   constructor(private readonly dashboard: DashboardService) {}
 
   /** The numbers of the cases dated in the range. `archived=exclude` leaves the archived ones out. */
+  @Permission('dashboard.ver')
   @Get()
   get(@Query('from') from?: string, @Query('to') to?: string, @Query('archived') archived?: string): Promise<DashboardDto> {
     return this.dashboard.summary({ from, to, archived });
@@ -17,7 +19,8 @@ export class DashboardController {
   // The two files of the report cover the same cases as the screen: same period, same choice about
   // the archived ones. As the exports of the list, each is answered once it exists (`download`).
 
-  /** The report as a spreadsheet for analysis: the summaries, and every case in a table. */
+  /** The report as a spreadsheet for analysis: the summaries, and every case in a table, so it asks to see the cases too. */
+  @Permission('dashboard.ver', 'exportar', 'casos.ver')
   @Get('export/xlsx')
   async xlsx(
     @Res({ passthrough: true }) res: Response,
@@ -30,6 +33,7 @@ export class DashboardController {
   }
 
   /** The report as a document to read or print: the indicators, and each breakdown with its bars. */
+  @Permission('dashboard.ver', 'exportar')
   @Get('export/pdf')
   async pdf(
     @Res({ passthrough: true }) res: Response,

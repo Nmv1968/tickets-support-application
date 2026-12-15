@@ -1,6 +1,6 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { Api } from './api';
-import type { Assignee, Company, SupportType, SystemModule, User } from './api';
+import type { Assignee, Company, SupportType, SystemModule, User, UserName } from './api';
 import { Toast } from './toast';
 import { nameKey } from './ui';
 
@@ -15,7 +15,8 @@ export const NOBODY = { id: 'none', name: 'Sin asignar' } as const;
 export class Catalogs {
   private readonly api = inject(Api);
 
-  readonly users = signal<User[]>([]);
+  /** The users of the space, by name. The server gives the rest of each one only to whoever manages them (see UsersTab). */
+  readonly users = signal<(User | UserName)[]>([]);
   /** Everyone a case can be assigned to, active or not. They are not the users of the app. */
   readonly assignees = signal<Assignee[]>([]);
   /** Every client company, active or not. */

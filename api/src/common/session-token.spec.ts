@@ -29,8 +29,10 @@ describe('lifetime of a login token', () => {
 });
 
 describe('what a login token says', () => {
-  it('is the user, their role and the version of their sessions', () => {
-    expect(tokenPayload({ id: 5, role: 'AGENT', tokenVersion: 3 })).toEqual({ sub: 5, role: 'AGENT', ver: 3 });
+  // Nothing of what the user may do: that is read from the database in each request (JwtGuard).
+  it('is the user and the version of their sessions, and nothing else', () => {
+    expect(tokenPayload({ id: 5, tokenVersion: 3 })).toEqual({ sub: 5, ver: 3 });
+    expect(Object.keys(tokenPayload({ id: 5, tokenVersion: 3 }))).toEqual(['sub', 'ver']);
   });
 
   // Written with the change: the version the tokens of before carry is not the stored one any more.
@@ -45,22 +47,29 @@ describe('the token of an Authorization header', () => {
   const jwt = new JwtService({ secret: SECRET });
   const sign = (payload: object, secret = SECRET) => new JwtService({ secret }).signAsync(payload);
 
-  it('says the user, the role and the version when this API signed it and it has not expired', async () => {
-    const token = await sign({ sub: 5, role: 'AGENT', ver: 2 });
+  it('says the user, the version and the expiry when this API signed it and it has not expired', async () => {
+    const exp = Math.floor(Date.now() / 1000) + 3600;
 
-    expect(await verifiedPayload(jwt, `Bearer ${token}`)).toMatchObject({ sub: 5, role: 'AGENT', ver: 2 });
+    expect(await verifiedPayload(jwt, `Bearer ${await sign({ sub: 5, ver: 2, exp })}`)).toEqual({ sub: 5, ver: 2, exp });
+    expect(await verifiedPayload(jwt, `Bearer ${await sign({ sub: 5, ver: 2 })}`)).toEqual({ sub: 5, ver: 2, exp: undefined });
+  });
+
+  // The ones signed before the update, open when it is installed: they go on until they expire.
+  it('says the same for a token of v1, whose role nothing reads', async () => {
+    expect(await verifiedPayload(jwt, `Bearer ${await sign({ sub: 5, role: 'ADMIN', ver: 2 })}`)).toEqual({ sub: 5, ver: 2, exp: undefined });
   });
 
   it.each([
     ['no header', () => Promise.resolve(undefined)],
-    ['a token sent another way', async () => `Basic ${await sign({ sub: 5, role: 'AGENT', ver: 0 })}`],
-    ['a token without its scheme', async () => sign({ sub: 5, role: 'AGENT', ver: 0 })],
+    ['a token sent another way', async () => `Basic ${await sign({ sub: 5, ver: 0 })}`],
+    ['a token without its scheme', async () => sign({ sub: 5, ver: 0 })],
     ['text that is not a token', () => Promise.resolve('Bearer basura')],
-    ['a token signed with another secret', async () => `Bearer ${await sign({ sub: 5, role: 'AGENT', ver: 0 }, 'otro-secreto-de-otra-instalacion-de-32-caracteres')}`],
-    ['an expired token', async () => `Bearer ${await sign({ sub: 5, role: 'AGENT', ver: 0, exp: Math.floor(Date.now() / 1000) - 10 })}`],
-    ['a token without a user', async () => `Bearer ${await sign({ role: 'ADMIN', ver: 0 })}`],
+    ['a token signed with another secret', async () => `Bearer ${await sign({ sub: 5, ver: 0 }, 'otro-secreto-de-otra-instalacion-de-32-caracteres')}`],
+    ['an expired token', async () => `Bearer ${await sign({ sub: 5, ver: 0, exp: Math.floor(Date.now() / 1000) - 10 })}`],
+    ['a token without a user', async () => `Bearer ${await sign({ ver: 0 })}`],
     ['a token without a version, from before there were versions', async () => `Bearer ${await sign({ sub: 5, role: 'ADMIN' })}`],
-    ['a token whose user is not a number', async () => `Bearer ${await sign({ sub: '5', role: 'ADMIN', ver: 0 })}`],
+    ['a token whose user is not a number', async () => `Bearer ${await sign({ sub: '5', ver: 0 })}`],
+    ['a token whose user is not the id of one', async () => `Bearer ${await sign({ sub: 0, ver: 0 })}`],
   ])('is nothing for %s', async (_case, header) => {
     expect(await verifiedPayload(jwt, await header())).toBeNull();
   });
@@ -68,7 +77,7 @@ describe('the token of an Authorization header', () => {
 
 // JwtGuard asks it of every request, and an open stream of events at each heartbeat.
 describe('whether the session of a token stands', () => {
-  const token = { sub: 5, role: 'AGENT' as const, ver: 2 };
+  const token = { sub: 5, ver: 2 };
 
   it('stands for the user it names, active and with the version of the token', () => {
     expect(sessionStands({ active: true, tokenVersion: 2 }, token)).toBe(true);

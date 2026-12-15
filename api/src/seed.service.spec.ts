@@ -1,364 +1,566 @@
 import { Logger } from '@nestjs/common';
 import { compareSync, hashSync } from 'bcryptjs';
-import { EventsService } from './events/events.service';
 import { SeedService } from './seed.service';
 import { spaceContext } from './spaces/space-context';
 import type { SpaceProvisioner } from './spaces/space-provisioner';
-import type { TenantPrisma } from './spaces/tenant-prisma';
-import { WORKING_ADMIN } from './users/admins';
+import { ADMINS_LOCK } from './users/admins';
+import { fakeAccounts } from './users/testing';
+import type { AccountRow } from './users/testing';
 
-interface Row {
-  id?: number;
-  username: string;
-  name?: string;
-  passwordHash?: string | null;
-  active?: boolean;
-  role?: 'ADMIN' | 'AGENT';
-  tokenVersion?: number;
-}
-
-/** What `update` or `upsert` writes on a row, with the `{ increment }` of a number done as the database does it. */
-function written(row: Row, data: Record<string, unknown>): Row {
-  const next: Record<string, unknown> = { ...row };
-  for (const [key, value] of Object.entries(data)) {
-    const increment = value && typeof value === 'object' && 'increment' in value ? (value as { increment: number }).increment : null;
-    next[key] = increment === null ? value : (Number(next[key]) || 0) + increment;
-  }
-  return next as unknown as Row;
-}
-
-/** What the seed asks of the spaces, recorded: the spaces themselves have tests of their own (space-provisioner.spec.ts). */
-function fakeSpaces() {
-  return { provisionAll: jest.fn().mockResolvedValue(undefined), provision: jest.fn().mockResolvedValue(undefined) };
-}
-
-/** The default space of the installation, as the seed reads it: space 3, which is not the first one. */
-const defaultSpace = (id: number | null = 3) => ({
-  instanceSetting: { findUnique: () => Promise.resolve(id === null ? null : { value: id }) },
-  space: { findFirst: ({ where }: { where: { id: number } }) => Promise.resolve(where.id === id ? { id } : null) },
-});
+/** The default space of the installation: space 3, which is not the first one. */
+const DEFAULT_SPACE = 3;
 
 /**
- * The users table in memory, with what the seed asks of it. `count` only knows the questions the
- * seed asks (how many users there are, and how many administrators who can log in), and says so
- * if it is asked another one.
+ * The seed over the accounts `rows`, whose memberships are of the default space. `spaces` records what
+ * it asks of the spaces, which have tests of their own (space-provisioner.spec.ts).
  */
-function fakeDb(rows: Row[]) {
-  let lastId = 0;
-  const row = (values: Row): Row => ({ id: ++lastId, active: true, role: 'AGENT', passwordHash: null, tokenVersion: 0, ...values });
-  const users = new Map<string, Row>(rows.map((values) => [values.username, row(values)]));
-  const calls: string[] = [];
-  /** The context each write of the users ran in: whether as the console, and its space. */
-  const writers: { console: boolean; spaceId: number | null }[] = [];
-  const writer = (): void => {
-    const store = spaceContext.getStore();
-    writers.push({ console: store?.console ?? false, spaceId: store?.spaceId ?? null });
-  };
-  const user = {
-    count: jest.fn((args?: { where: unknown }) => {
-      if (args === undefined) return Promise.resolve(users.size);
-      expect(args.where).toEqual(WORKING_ADMIN);
-      calls.push('count');
-      return Promise.resolve([...users.values()].filter((stored) => stored.role === 'ADMIN' && stored.active && stored.passwordHash).length);
-    }),
-    findUnique: jest.fn(({ where }: { where: { username: string } }) => Promise.resolve(users.get(where.username) ?? null)),
-    upsert: jest.fn(({ where, create, update }: { where: { username: string }; create: Row; update: Partial<Row> }) => {
-      calls.push(`upsert ${where.username}`);
-      writer();
-      const existing = users.get(where.username);
-      users.set(where.username, existing ? written(existing, update) : row(create));
-      return Promise.resolve({ ...users.get(where.username) });
-    }),
-    update: jest.fn(({ where, data }: { where: { username: string }; data: Partial<Row> }) => {
-      calls.push(`update ${where.username}`);
-      writer();
-      users.set(where.username, written(users.get(where.username)!, data));
-      return Promise.resolve({ ...users.get(where.username) });
-    }),
-  };
-  const db = { user, ...defaultSpace() };
-  // Each user whose open streams of events were told to end, with the version of the sessions
-  // stored at that moment: the one the write left.
-  const events = new EventsService();
-  const ended: string[] = [];
-  events.sessionsEnded$.subscribe((id) => {
-    const stored = [...users.values()].find((candidate) => candidate.id === id);
-    ended.push(`${stored?.username} ${stored?.tokenVersion}`);
+function setup(rows: AccountRow[], defaultSpace: number | null = DEFAULT_SPACE) {
+  const accounts = fakeAccounts(rows, DEFAULT_SPACE);
+  const prisma = Object.assign(accounts.db.client, {
+    instanceSetting: { findUnique: () => Promise.resolve(defaultSpace === null ? null : { value: defaultSpace }) },
+    space: { findFirst: ({ where }: { where: { id: number } }) => Promise.resolve(where.id === defaultSpace ? { id: defaultSpace } : null) },
   });
-  const spaces = fakeSpaces();
-  return { users, calls, writers, ended, spaces, seed: new SeedService(db as unknown as TenantPrisma, events, spaces as unknown as SpaceProvisioner) };
+  const spaces = { provisionAll: jest.fn().mockResolvedValue(undefined), provision: jest.fn().mockResolvedValue(undefined) };
+  const seed = new SeedService(prisma, accounts.events, spaces as unknown as SpaceProvisioner);
+  return { ...accounts, spaces, start: () => seed.onApplicationBootstrap() };
 }
 
-describe('SeedService and the roles', () => {
-  const saved = { ...process.env };
-  let warn: jest.SpyInstance;
-  beforeEach(() => {
-    process.env.ADMIN_USERNAME = 'admin';
-    process.env.ADMIN_PASSWORD = 'clave-admin';
-    process.env.ADMIN_NAME = 'Administrador';
-    process.env.MCP_USERNAME = 'claude';
-    process.env.MCP_PASSWORD = 'clave-asistente';
-    delete process.env.MCP_NAME;
-    warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
-  });
-  afterEach(() => {
-    process.env = { ...saved };
-    jest.restoreAllMocks();
-  });
+const saved = { ...process.env };
+let log: jest.SpyInstance;
+let warn: jest.SpyInstance;
+let error: jest.SpyInstance;
+beforeEach(() => {
+  process.env.ADMIN_USERNAME = 'admin';
+  process.env.ADMIN_PASSWORD = 'clave-admin';
+  process.env.ADMIN_NAME = 'Administradora';
+  process.env.MCP_USERNAME = 'claude';
+  process.env.MCP_PASSWORD = 'clave-asistente';
+  delete process.env.MCP_NAME;
+  log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+  warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+  error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+});
+afterEach(() => {
+  process.env = { ...saved };
+  jest.restoreAllMocks();
+});
 
-  it('on the first start, makes the first user an administrator and the assistant an agent', async () => {
-    const { users, writers, seed } = fakeDb([]);
+/** The superadmin of an installation that needs nothing. */
+const JEFA: AccountRow = { username: 'jefa', passwordHash: 'x', role: 'ADMIN', isSuperadmin: true };
+/** Its assistant, as the seed leaves it. */
+const CLAUDE: AccountRow = { username: 'claude', name: 'Claude', passwordHash: hashSync('clave-asistente', 4), isAssistant: true, tokenVersion: 3 };
 
-    await seed.onApplicationBootstrap();
+describe('the first start', () => {
+  it('makes the first user a superadmin and administrator, and the assistant an agent', async () => {
+    const { user, member, ended, start } = setup([]);
 
-    // Outside any request, so it says what it works as: the console, which gives no space (docs/multi-tenant.md 3.1).
-    expect(writers).toEqual([
-      { console: true, spaceId: null },
-      { console: true, spaceId: null },
-    ]);
+    await start();
 
-    expect(users.get('admin')).toMatchObject({ name: 'Administrador', role: 'ADMIN', active: true });
-    expect(compareSync('clave-admin', users.get('admin')!.passwordHash!)).toBe(true);
-    expect(users.get('claude')).toMatchObject({ name: 'Claude', role: 'AGENT' });
-  });
-
-  // The migration made every user that existed an administrator, the assistant among them.
-  it('makes the assistant an agent again on every start, whatever it was made in the app', async () => {
-    const { users, seed } = fakeDb([
-      { username: 'admin', passwordHash: 'x', role: 'ADMIN' },
-      { username: 'claude', name: 'Asistente', passwordHash: 'x', role: 'ADMIN', active: false },
-    ]);
-
-    await seed.onApplicationBootstrap();
-
-    // Name and active state stay as edited; the password follows MCP_PASSWORD.
-    expect(users.get('claude')).toMatchObject({ name: 'Asistente', active: false, role: 'AGENT' });
-    expect(compareSync('clave-asistente', users.get('claude')!.passwordHash!)).toBe(true);
-    expect(users.get('admin')).toMatchObject({ passwordHash: 'x', role: 'ADMIN' });
-  });
-
-  it('leaves the users alone while an administrator can log in', async () => {
-    const { users, calls, seed } = fakeDb([
-      { username: 'jefa', passwordHash: 'x', role: 'ADMIN' },
-      { username: 'admin', passwordHash: 'y', role: 'AGENT' },
-    ]);
-
-    await seed.onApplicationBootstrap();
-
-    expect(calls).toEqual(['upsert claude', 'count']);
-    expect(users.get('admin')).toMatchObject({ passwordHash: 'y', role: 'AGENT' });
-  });
-
-  // The assistant was the only administrator: once it is an agent, the first user takes over.
-  it('makes the first user an administrator again when nobody else can administer, with the password it has', async () => {
-    const { users, calls, seed } = fakeDb([
-      { username: 'claude', passwordHash: 'x', role: 'ADMIN' },
-      { username: 'jefa', passwordHash: 'x', role: 'ADMIN', active: false },
-      { username: 'admin', passwordHash: 'la-suya', role: 'AGENT', active: false },
-    ]);
-
-    await seed.onApplicationBootstrap();
-
-    // The assistant first: it is the step that may leave nobody.
-    expect(calls).toEqual(['upsert claude', 'count', 'update admin']);
-    expect(users.get('admin')).toMatchObject({ passwordHash: 'la-suya', role: 'ADMIN', active: true });
-    expect(users.get('jefa')).toMatchObject({ role: 'ADMIN', active: false });
-  });
-
-  // A password or a role put back is a change like any other: the sessions open with the user end.
-  describe('the sessions of the assistant', () => {
-    it('end when its password had to follow MCP_PASSWORD again, or its role had to be put back', async () => {
-      const { users, seed } = fakeDb([
-        { username: 'admin', passwordHash: 'x', role: 'ADMIN' },
-        { username: 'claude', passwordHash: hashSync('la-de-antes', 4), role: 'AGENT', tokenVersion: 3 },
-      ]);
-
-      await seed.onApplicationBootstrap();
-      expect(users.get('claude')).toMatchObject({ role: 'AGENT', tokenVersion: 4 });
-      expect(compareSync('clave-asistente', users.get('claude')!.passwordHash!)).toBe(true);
-
-      users.set('claude', { ...users.get('claude')!, role: 'ADMIN' });
-      await seed.onApplicationBootstrap();
-      expect(users.get('claude')).toMatchObject({ role: 'AGENT', tokenVersion: 5 });
-    });
-
-    // The MCP server would log in again after every restart of the API, for nothing.
-    it('go on, and nothing is written, when its password and its role are already the ones', async () => {
-      const passwordHash = hashSync('clave-asistente', 4);
-      const { users, calls, seed } = fakeDb([
-        { username: 'admin', passwordHash: 'x', role: 'ADMIN' },
-        { username: 'claude', passwordHash, role: 'AGENT', tokenVersion: 3 },
-      ]);
-
-      await seed.onApplicationBootstrap();
-
-      expect(calls).toEqual(['count']);
-      expect(users.get('claude')).toMatchObject({ passwordHash, role: 'AGENT', tokenVersion: 3 });
-    });
-
-    it('start at the first version for an assistant made now', async () => {
-      const { users, seed } = fakeDb([{ username: 'admin', passwordHash: 'x', role: 'ADMIN' }]);
-
-      await seed.onApplicationBootstrap();
-
-      expect(users.get('claude')).toMatchObject({ role: 'AGENT', tokenVersion: 0 });
-    });
-  });
-
-  // Whatever the first user was before (an agent, inactive, someone whose password ADMIN_PASSWORD replaces), a session they had open ends.
-  it('ends the sessions of the first user when it becomes an administrator again', async () => {
-    const { users, seed } = fakeDb([
-      { username: 'admin', passwordHash: 'la-suya', role: 'AGENT', tokenVersion: 2 },
-      { username: 'jefa', passwordHash: null, role: 'ADMIN', tokenVersion: 0 },
-    ]);
-    process.env.ADMIN_USERNAME = 'admin';
-
-    await seed.onApplicationBootstrap();
-    expect(users.get('admin')).toMatchObject({ role: 'ADMIN', active: true, tokenVersion: 3 });
-
-    // Without a password of its own, it gets the one of ADMIN_PASSWORD.
-    const other = fakeDb([{ username: 'admin', passwordHash: null, role: 'AGENT', active: false, tokenVersion: 1 }]);
-    await other.seed.onApplicationBootstrap();
-    expect(other.users.get('admin')).toMatchObject({ role: 'ADMIN', active: true, tokenVersion: 2 });
-    expect(compareSync('clave-admin', other.users.get('admin')!.passwordHash!)).toBe(true);
-  });
-
-  // Every write that ends the sessions of a user is announced, here too, once it is done.
-  it('tells the streams of events of each user whose sessions it ends, after the write', async () => {
-    const { ended, seed } = fakeDb([
-      { username: 'claude', passwordHash: hashSync('la-de-antes', 4), role: 'ADMIN', tokenVersion: 3 },
-      { username: 'admin', passwordHash: 'la-suya', role: 'AGENT', tokenVersion: 2 },
-    ]);
-
-    await seed.onApplicationBootstrap();
-    expect(ended).toEqual(['claude 4', 'admin 3']);
-
-    // Without a password of its own, the first user gets the one of ADMIN_PASSWORD.
-    const other = fakeDb([{ username: 'admin', passwordHash: null, role: 'AGENT', active: false, tokenVersion: 1 }]);
-    await other.seed.onApplicationBootstrap();
-    // The assistant made now had no session to end.
-    expect(other.ended).toEqual(['admin 2']);
-  });
-
-  it('tells no stream when it writes nothing', async () => {
-    const { ended, seed } = fakeDb([
-      { username: 'admin', passwordHash: 'x', role: 'ADMIN' },
-      { username: 'claude', passwordHash: hashSync('clave-asistente', 4), role: 'AGENT', tokenVersion: 3 },
-    ]);
-
-    await seed.onApplicationBootstrap();
-
+    expect(user('admin')).toMatchObject({ name: 'Administradora', active: true, isSuperadmin: true, isAssistant: false, tokenVersion: 0 });
+    expect(compareSync('clave-admin', user('admin')!.passwordHash!)).toBe(true);
+    expect(member('admin')).toEqual({ role: 'Administrador', active: true, removedAt: null });
+    expect(user('claude')).toMatchObject({ name: 'Claude', active: true, isSuperadmin: false, isAssistant: true, tokenVersion: 0 });
+    expect(compareSync('clave-asistente', user('claude')!.passwordHash!)).toBe(true);
+    expect(member('claude')).toEqual({ role: 'Agente', active: true, removedAt: null });
+    expect(log).toHaveBeenCalledWith('Usuario inicial "admin" creado como superadministrador, con la contraseña de ADMIN_PASSWORD.');
+    // Nobody had a session.
     expect(ended).toEqual([]);
   });
 
-  it('only warns when nobody can administer and ADMIN_PASSWORD is not set', async () => {
-    delete process.env.ADMIN_PASSWORD;
-    const { users, seed } = fakeDb([{ username: 'claude', passwordHash: 'x', role: 'ADMIN' }]);
+  // Outside any request: each user and their membership in a transaction of the default space, under
+  // the lock of its administrators (docs/multi-tenant.md 3.1 and 3.3).
+  it('writes each user with their membership in one transaction of the default space', async () => {
+    const { db, calls, start } = setup([]);
+    const spacesOf: (number | null | undefined)[] = [];
+    const run = db.tenantTransaction.getMockImplementation()!;
+    db.tenantTransaction.mockImplementation((work, options) => {
+      spacesOf.push(spaceContext.getStore()?.spaceId);
+      return run(work, options);
+    });
 
-    await seed.onApplicationBootstrap();
+    await start();
 
-    expect(users.has('admin')).toBe(false);
-    expect(warn).toHaveBeenCalledWith(
-      'No hay ningún administrador que pueda iniciar sesión y ADMIN_PASSWORD no está definido: nadie puede administrar el sistema.',
-    );
+    const lock = `lock ${ADMINS_LOCK} ${DEFAULT_SPACE}`;
+    expect(calls).toEqual([lock, 'create user claude', 'create membership of claude', lock, 'create user admin', 'create membership of admin']);
+    expect(spacesOf).toEqual([DEFAULT_SPACE, DEFAULT_SPACE]);
+  });
+
+  it('makes no assistant without MCP_PASSWORD, and names the rest by default', async () => {
+    delete process.env.MCP_PASSWORD;
+    delete process.env.ADMIN_NAME;
+    delete process.env.ADMIN_USERNAME;
+    const { user, start } = setup([]);
+
+    await start();
+
+    expect(user('claude')).toBeUndefined();
+    expect(user('admin')?.name).toBe('Administrador');
+  });
+
+  it('leaves a later start nothing to write', async () => {
+    const { stored, ended, start } = setup([]);
+    await start();
+    const before = stored();
+
+    await start();
+
+    expect(stored()).toEqual(before);
+    expect(ended).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
   });
 });
 
-// What a space needs besides its data: the hours of the SLA, in every space on every start, and the
-// initial modules, in the default space of a new installation only (docs/multi-tenant.md 6.1).
-describe('SeedService and the spaces', () => {
-  const saved = { ...process.env };
-  beforeEach(() => {
-    process.env.ADMIN_USERNAME = 'admin';
-    process.env.ADMIN_PASSWORD = 'clave-admin';
+// The table of docs/multi-tenant.md 6.1. The first start after the update from v1 finds no superadmin:
+// the migration marks nobody.
+describe('the superadmin', () => {
+  it('is not looked for while one can log in, whatever the user of ADMIN_USERNAME is', async () => {
+    const { stored, start } = setup([JEFA, { username: 'admin', passwordHash: 'y' }, CLAUDE]);
+    const before = stored();
+
+    await start();
+
+    expect(stored()).toEqual(before);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  // The console is of who installs: a superadmin needs no membership.
+  it('counts as one without a membership of the default space', async () => {
+    const { stored, start } = setup([{ ...JEFA, role: null, otherSpaces: 1 }, CLAUDE]);
+    const before = stored();
+
+    await start();
+
+    expect(stored()).toEqual(before);
+  });
+
+  it('is the administrator of ADMIN_USERNAME after the update from v1: marked, with the sessions open, and without ADMIN_PASSWORD', async () => {
+    delete process.env.ADMIN_PASSWORD;
+    const { user, member, ended, start } = setup([
+      { username: 'admin', name: 'Ana', passwordHash: 'la-suya', role: 'ADMIN', tokenVersion: 4 },
+      { username: 'jefa', passwordHash: 'x', role: 'ADMIN' },
+      CLAUDE,
+    ]);
+
+    await start();
+
+    expect(user('admin')).toMatchObject({ name: 'Ana', passwordHash: 'la-suya', isSuperadmin: true, tokenVersion: 4 });
+    expect(member('admin')?.role).toBe('Administrador');
+    expect(user('jefa')?.isSuperadmin).toBe(false);
+    expect(ended).toEqual([]);
+    expect(log).toHaveBeenCalledWith('El usuario "admin" de ADMIN_USERNAME es ahora superadministrador.');
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('is found by the name the login finds it by', async () => {
+    process.env.ADMIN_USERNAME = ' Admin ';
+    const { user, start } = setup([{ username: 'admin', passwordHash: 'x', role: 'ADMIN' }]);
+
+    await start();
+
+    expect(user('admin')?.isSuperadmin).toBe(true);
+  });
+
+  it('is made when nobody has the username, although the team has other administrators', async () => {
+    const { user, member, start } = setup([{ username: 'jefa', passwordHash: 'x', role: 'ADMIN' }, CLAUDE]);
+
+    await start();
+
+    expect(user('admin')).toMatchObject({ isSuperadmin: true, active: true });
+    expect(member('admin')?.role).toBe('Administrador');
+    expect(user('jefa')?.isSuperadmin).toBe(false);
+  });
+
+  // Nobody opens again an account that an administrator closed.
+  it.each([
+    ['deactivated by the team', { role: 'ADMIN', passwordHash: 'x', member: { active: false } }],
+    ['deactivated in v1', { role: 'ADMIN', passwordHash: 'x', active: false, member: { active: false } }],
+    ['an agent', { role: 'AGENT', passwordHash: 'x' }],
+    ['an administrator without a password', { role: 'ADMIN', passwordHash: null }],
+    ['out of the space', { role: 'ADMIN', passwordHash: 'x', member: { removedAt: new Date('2026-12-01T10:00:00Z') } }],
+    ['in no space', { role: null, passwordHash: 'x' }],
+    ['a superadmin who was deactivated', { role: 'ADMIN', passwordHash: 'x', active: false, isSuperadmin: true }],
+  ] as [string, Partial<AccountRow>][])(
+    'is nobody while ADMIN_USERNAME is %s and another administrator can log in: a warning, and the team goes on',
+    async (_case, admin) => {
+      const { stored, ended, start } = setup([{ username: 'jefa', passwordHash: 'x', role: 'ADMIN' }, { username: 'admin', ...admin }, CLAUDE]);
+      const before = stored();
+
+      await start();
+
+      expect(stored()).toEqual(before);
+      expect(ended).toEqual([]);
+      expect(warn.mock.calls).toEqual([
+        [
+          'Ningún superadministrador puede iniciar sesión. El usuario "admin" de ADMIN_USERNAME no es un administrador activo con contraseña, ' +
+            'y no se toca porque queda otro que sí lo es: el equipo sigue igual, pero la instalación queda sin superadministrador. ' +
+            'Pon en ADMIN_USERNAME un administrador activo y reinicia el API.',
+        ],
+      ]);
+    },
+  );
+
+  // As v1 did: somebody has to be able to administer.
+  it.each([
+    ['deactivated', { role: 'ADMIN', active: false, member: { active: false } }],
+    ['an agent', { role: 'AGENT' }],
+    ['out of the space', { role: 'AGENT', member: { active: false, removedAt: new Date('2026-12-01T10:00:00Z') } }],
+    ['in no space', { role: null }],
+    ['a superadmin who was deactivated', { role: 'ADMIN', active: false, isSuperadmin: true }],
+    ['a superadmin of other spaces who was deactivated', { role: 'AGENT', active: false, isSuperadmin: true, otherSpaces: 1 }],
+  ] as [string, Partial<AccountRow>][])('is ADMIN_USERNAME, with the password it has, when it is %s and no administrator is left', async (_case, admin) => {
+    const { user, member, ended, start } = setup([
+      { username: 'jefa', passwordHash: 'x', role: 'ADMIN', member: { active: false } },
+      { username: 'admin', name: 'Ana', passwordHash: 'la-suya', tokenVersion: 2, ...admin },
+      CLAUDE,
+    ]);
+
+    await start();
+
+    expect(user('admin')).toMatchObject({ name: 'Ana', passwordHash: 'la-suya', active: true, isSuperadmin: true, tokenVersion: 3 });
+    expect(member('admin')).toEqual({ role: 'Administrador', active: true, removedAt: null });
+    expect(member('jefa')).toMatchObject({ active: false });
+    expect(ended).toEqual(['admin 3']);
+    expect(log).toHaveBeenCalledWith('No quedaba ningún administrador: el usuario "admin" vuelve a serlo, como superadministrador y con su contraseña de siempre.');
+  });
+
+  it('gets the password of ADMIN_PASSWORD when it had none', async () => {
+    const { user, ended, start } = setup([{ username: 'admin', passwordHash: null, active: false, tokenVersion: 1 }, CLAUDE]);
+
+    await start();
+
+    expect(user('admin')).toMatchObject({ name: 'Administradora', active: true, isSuperadmin: true, tokenVersion: 2 });
+    expect(compareSync('clave-admin', user('admin')!.passwordHash!)).toBe(true);
+    expect(ended).toEqual(['admin 2']);
+    expect(log).toHaveBeenCalledWith(
+      'No quedaba ningún administrador: el usuario "admin" vuelve a serlo, como superadministrador y con la contraseña de ADMIN_PASSWORD.',
+    );
+  });
+
+  // Whoever manages the other space could have made the user with that name, and knows its password.
+  it.each([
+    ['an administrator of the default space', { role: 'ADMIN', passwordHash: 'x' }],
+    ['an agent, with no administrator left', { role: 'AGENT', passwordHash: 'x' }],
+    ['not in the default space', { role: null, passwordHash: 'x' }],
+  ] as [string, Partial<AccountRow>][])('is never somebody with a membership in another space: %s', async (_case, admin) => {
+    const { stored, ended, start } = setup([{ username: 'admin', otherSpaces: 1, ...admin }, CLAUDE]);
+    const before = stored();
+
+    await start();
+
+    expect(stored()).toEqual(before);
+    expect(ended).toEqual([]);
+    expect(error.mock.calls).toEqual([
+      [
+        'El usuario "admin" de ADMIN_USERNAME pertenece a otro espacio y no se toca: la instalación queda sin superadministrador. ' +
+          'Pon en ADMIN_USERNAME un administrador que solo esté en el espacio por defecto, o un nombre que no use nadie, y reinicia el API.',
+      ],
+    ]);
+  });
+
+  describe('without ADMIN_PASSWORD', () => {
+    beforeEach(() => delete process.env.ADMIN_PASSWORD);
+
+    it.each([
+      ['nobody has the username', []],
+      ['its user has no password either', [{ username: 'admin', passwordHash: null, role: 'ADMIN' }]],
+    ] as [string, AccountRow[]][])('is not made when %s, and nobody can administer: a warning', async (_case, rows) => {
+      const { stored, start } = setup([...rows, CLAUDE]);
+      const before = stored();
+
+      await start();
+
+      expect(stored()).toEqual(before);
+      expect(warn.mock.calls).toEqual([['No hay ningún administrador que pueda iniciar sesión y ADMIN_PASSWORD no está definido: nadie puede administrar el sistema.']]);
+    });
+
+    it('is not made either for a team that has its administrator: the warning says so', async () => {
+      const { stored, start } = setup([{ username: 'jefa', passwordHash: 'x', role: 'ADMIN' }, CLAUDE]);
+      const before = stored();
+
+      await start();
+
+      expect(stored()).toEqual(before);
+      expect(warn.mock.calls).toEqual([
+        [
+          'Ningún superadministrador puede iniciar sesión, y ADMIN_PASSWORD no está definido para crear el usuario "admin" de ADMIN_USERNAME: ' +
+            'el equipo sigue igual, pero la instalación queda sin superadministrador.',
+        ],
+      ]);
+    });
+  });
+});
+
+describe('the assistant', () => {
+  // The migration marks nobody as the assistant, and v1 already kept its role and its password.
+  it('is marked on the first start after the update, and its sessions go on', async () => {
+    const { user, member, ended, start } = setup([JEFA, { ...CLAUDE, isAssistant: false }]);
+
+    await start();
+
+    expect(user('claude')).toMatchObject({ isAssistant: true, isSuperadmin: false, tokenVersion: 3 });
+    expect(member('claude')?.role).toBe('Agente');
+    expect(ended).toEqual([]);
+  });
+
+  it('is an agent again on every start, whatever it was made in the app, and never a superadmin', async () => {
+    for (const made of [{ role: 'ADMIN' }, { role: 'CUSTOM' }, { isSuperadmin: true }] as Partial<AccountRow>[]) {
+      const { user, member, ended, start } = setup([JEFA, { ...CLAUDE, name: 'Asistente', ...made }]);
+
+      await start();
+
+      expect(user('claude')).toMatchObject({ name: 'Asistente', isSuperadmin: false, isAssistant: true, tokenVersion: 4 });
+      expect(member('claude')?.role).toBe('Agente');
+      expect(ended).toEqual(['claude 4']);
+    }
+  });
+
+  // Name and active state are the team's; the password is the one of the .env.
+  it('takes the password of MCP_PASSWORD, and keeps its name and its state', async () => {
+    const { user, member, ended, start } = setup([JEFA, { ...CLAUDE, name: 'Asistente', passwordHash: hashSync('la-de-antes', 4), member: { active: false } }]);
+
+    await start();
+
+    expect(user('claude')).toMatchObject({ name: 'Asistente', tokenVersion: 4 });
+    expect(compareSync('clave-asistente', user('claude')!.passwordHash!)).toBe(true);
+    expect(member('claude')).toEqual({ role: 'Agente', active: false, removedAt: null });
+    expect(ended).toEqual(['claude 4']);
+  });
+
+  // The MCP server would log in again after every restart of the API, for nothing.
+  it('is not written when its password and its role are already the ones', async () => {
+    const { calls, stored, start } = setup([JEFA, CLAUDE]);
+    const before = stored();
+
+    await start();
+
+    expect(calls.filter((call) => !call.startsWith('lock'))).toEqual([]);
+    expect(stored()).toEqual(before);
+  });
+
+  it('gets its membership of the default space when it has none, with its sessions open', async () => {
+    const { user, member, ended, start } = setup([JEFA, { ...CLAUDE, role: null }]);
+
+    await start();
+
+    expect(member('claude')).toEqual({ role: 'Agente', active: true, removedAt: null });
+    expect(user('claude')?.tokenVersion).toBe(3);
+    expect(ended).toEqual([]);
+  });
+
+  it('is never made of somebody with a membership in another space, unless it was it already', async () => {
+    const { stored, start } = setup([JEFA, { ...CLAUDE, isAssistant: false, passwordHash: 'la-suya', otherSpaces: 1 }]);
+    const before = stored();
+
+    await start();
+
+    expect(stored()).toEqual(before);
+    expect(error.mock.calls).toEqual([
+      [
+        'El usuario "claude" de MCP_USERNAME pertenece a otro espacio y no se toca: no será el del asistente. ' +
+          'Pon en MCP_USERNAME un nombre que no use nadie y reinicia el API.',
+      ],
+    ]);
+
+    const other = setup([JEFA, { ...CLAUDE, role: 'ADMIN', otherSpaces: 1 }]);
+    await other.start();
+    expect(other.member('claude')?.role).toBe('Agente');
+  });
+
+  // MCP_USERNAME may name the account of a person by mistake: whoever reads the log finds out.
+  it('says in the log what it took from a user who was not it', async () => {
+    const { user, member, ended, start } = setup([JEFA, { ...CLAUDE, name: 'Persona', isAssistant: false, role: 'ADMIN', passwordHash: 'la-suya' }]);
+
+    await start();
+
+    expect(user('claude')).toMatchObject({ name: 'Persona', isAssistant: true, tokenVersion: 4 });
+    expect(compareSync('clave-asistente', user('claude')!.passwordHash!)).toBe(true);
+    expect(member('claude')?.role).toBe('Agente');
+    expect(ended).toEqual(['claude 4']);
+    expect(warn.mock.calls).toEqual([
+      [
+        'El usuario "claude" de MCP_USERNAME ya existía y ahora es el del asistente: quedó con la contraseña de MCP_PASSWORD, con el rol Agente y sin sus sesiones. ' +
+          'Si es la cuenta de una persona, pon en MCP_USERNAME un nombre que no use nadie y reinicia el API; después, devuélvele su contraseña y su rol en Configuración > Usuarios.',
+      ],
+    ]);
+
+    // Once it is the assistant, there is nothing to tell apart.
+    warn.mockClear();
+    await start();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  // Otherwise nobody could give that person their role back: the API refuses another one to the assistant.
+  it('is only the user of MCP_USERNAME: whoever was it before is an agent like any other', async () => {
+    const persona: AccountRow = { username: 'persona', passwordHash: 'la-suya', isAssistant: true, tokenVersion: 5 };
+    const { user, member, ended, start } = setup([JEFA, persona, { ...persona, username: 'ajena', otherSpaces: 1 }]);
+
+    await start();
+
+    expect(user('claude')).toMatchObject({ isAssistant: true });
+    expect(user('persona')).toMatchObject({ isAssistant: false, passwordHash: 'la-suya', active: true, tokenVersion: 5 });
+    expect(member('persona')).toEqual({ role: 'Agente', active: true, removedAt: null });
+    // The assistant of another space is of that space.
+    expect(user('ajena')?.isAssistant).toBe(true);
+    expect(ended).toEqual([]);
+    expect(log.mock.calls).toEqual([
+      [
+        'El usuario "persona" ya no es el del asistente, que ahora es "claude" (MCP_USERNAME): sigue como Agente, y su rol se puede cambiar en Configuración > Usuarios.',
+      ],
+    ]);
+  });
+
+  // Without MCP_PASSWORD the .env names no assistant, and there is nobody to put in its place.
+  it('stays the one it was when MCP_PASSWORD is empty, or when the user of MCP_USERNAME cannot be it', async () => {
+    const before: AccountRow = { ...CLAUDE, username: 'robot' };
+    const taken = setup([JEFA, before, { username: 'claude', passwordHash: 'x', otherSpaces: 1 }]);
+    await taken.start();
+    expect(taken.user('robot')?.isAssistant).toBe(true);
+    expect(error).toHaveBeenCalledTimes(1);
+
+    process.env.MCP_PASSWORD = '';
+    const none = setup([JEFA, before]);
+    await none.start();
+    expect(none.user('robot')?.isAssistant).toBe(true);
+    expect(none.user('claude')).toBeUndefined();
+  });
+
+  // It was the only administrator: once it is an agent, the first user takes over.
+  it('goes before the superadmin: making it an agent may leave nobody who administers', async () => {
+    const { user, member, ended, start } = setup([
+      { ...CLAUDE, isAssistant: false, role: 'ADMIN' },
+      { username: 'admin', passwordHash: 'la-suya', active: false, tokenVersion: 2 },
+    ]);
+
+    await start();
+
+    expect(member('claude')?.role).toBe('Agente');
+    expect(user('admin')).toMatchObject({ passwordHash: 'la-suya', active: true, isSuperadmin: true });
+    expect(member('admin')?.role).toBe('Administrador');
+    expect(ended).toEqual(['claude 4', 'admin 3']);
+  });
+});
+
+// A team that updates has to find its cases, whatever state its users are in.
+describe('a step that fails', () => {
+  it('is undone and logged, and neither the other step nor the start stops', async () => {
+    const { db, user, ended, start } = setup([JEFA, { ...CLAUDE, role: 'ADMIN' }]);
+    const before = { ...user('claude') };
+    db.user.update.mockRejectedValueOnce(new Error('the database went away'));
+
+    await expect(start()).resolves.toBeUndefined();
+
+    expect(user('claude')).toEqual(before);
+    // The streams hear only of what was written.
+    expect(ended).toEqual([]);
+    expect(error.mock.calls).toEqual([
+      [
+        'No se pudo preparar el usuario del asistente (MCP_USERNAME) y no se cambió nada: el API arranca igual y lo intenta de nuevo en el próximo arranque.',
+        expect.stringContaining('the database went away'),
+      ],
+    ]);
+    expect(db.user.count).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves the next start to make the user', async () => {
     delete process.env.MCP_PASSWORD;
-    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
-  });
-  afterEach(() => {
-    process.env = { ...saved };
-    jest.restoreAllMocks();
-  });
+    const { db, user, start } = setup([]);
+    db.membership.create.mockRejectedValueOnce(new Error('the database went away'));
 
-  it('completes the SLA of every space on every start, after the users', async () => {
-    const { spaces, calls, seed } = fakeDb([{ username: 'admin', passwordHash: 'x', role: 'ADMIN' }]);
+    await start();
+    expect(user('admin')).toBeUndefined();
+    expect(error).toHaveBeenCalledWith(
+      'No se pudo preparar el superadministrador (ADMIN_USERNAME) y no se cambió nada: el API arranca igual y lo intenta de nuevo en el próximo arranque.',
+      expect.any(String),
+    );
 
-    await seed.onApplicationBootstrap();
-    await seed.onApplicationBootstrap();
+    await start();
+    expect(user('admin')?.isSuperadmin).toBe(true);
+  });
+});
+
+// What a space needs besides its data: its system roles and the hours of the SLA, in every space on
+// every start, and the initial modules, in the default space of a new installation only
+// (docs/multi-tenant.md 6.1).
+describe('SeedService and the spaces', () => {
+  beforeEach(() => delete process.env.MCP_PASSWORD);
+
+  // Each user gets a role of the space: one that lacks its roles has them by then.
+  it('completes every space on every start, before the users', async () => {
+    const { spaces, calls, start } = setup([]);
+    spaces.provisionAll.mockImplementation(() => Promise.resolve(void calls.push('every space')));
+
+    await start();
+    await start();
 
     expect(spaces.provisionAll).toHaveBeenCalledTimes(2);
-    expect(calls).toEqual(['count', 'count']);
+    expect(calls.filter((call) => !call.startsWith('lock'))).toEqual(['every space', 'create user admin', 'create membership of admin', 'every space']);
   });
 
   // A new installation is one without users when the API starts: its first start. The modules go to
   // the default space, whatever its id.
   it('gives the default space of a new installation the initial modules', async () => {
-    const { spaces, users, seed } = fakeDb([]);
+    const { spaces, user, start } = setup([]);
 
-    await seed.onApplicationBootstrap();
+    await start();
 
-    expect(users.has('admin')).toBe(true);
-    expect(spaces.provision.mock.calls).toEqual([[3, { modules: true }]]);
+    expect(user('admin')).toBeDefined();
+    expect(spaces.provision.mock.calls).toEqual([[DEFAULT_SPACE, { modules: true }]]);
   });
 
   // Once a user is made, no later start is a new installation: a first start cut short after that
   // must have given the modules already.
-  it('gives the modules before it makes any user, so that a first start cut short afterwards keeps them', async () => {
-    const { spaces, users, calls, seed } = fakeDb([]);
-    spaces.provision.mockImplementation(() => {
-      calls.push('modules');
-      return Promise.resolve();
-    });
-    spaces.provisionAll.mockRejectedValueOnce(new Error('the database went away'));
+  it('gives the modules before it makes any user', async () => {
+    const { spaces, calls, start } = setup([]);
+    spaces.provision.mockImplementation(() => Promise.resolve(void calls.push('modules')));
 
-    await expect(seed.onApplicationBootstrap()).rejects.toThrow('the database went away');
-    expect(calls).toEqual(['modules', 'count', 'upsert admin']);
+    await start();
+
+    expect(calls[0]).toBe('modules');
 
     // The next start finds a user: it gives no modules again, and the space has them.
-    await seed.onApplicationBootstrap();
-    expect(users.has('admin')).toBe(true);
-    expect(spaces.provision.mock.calls).toEqual([[3, { modules: true }]]);
+    await start();
+    expect(spaces.provision.mock.calls).toEqual([[DEFAULT_SPACE, { modules: true }]]);
   });
 
   // Cut short before any user, the next start is still a new installation: it gives the modules again.
-  it('gives the modules on the next start when the first one failed before making any user', async () => {
-    const { spaces, users, seed } = fakeDb([]);
-    spaces.provision.mockRejectedValueOnce(new Error('the database went away'));
+  it.each(['provision', 'provisionAll'] as const)('gives the modules on the next start when the first one failed before making any user (%s)', async (step) => {
+    const { spaces, user, start } = setup([]);
+    spaces[step].mockRejectedValueOnce(new Error('the database went away'));
 
-    await expect(seed.onApplicationBootstrap()).rejects.toThrow('the database went away');
-    expect(users.size).toBe(0);
+    await expect(start()).rejects.toThrow('the database went away');
+    expect(user('admin')).toBeUndefined();
 
-    await seed.onApplicationBootstrap();
-    expect(users.has('admin')).toBe(true);
+    await start();
+    expect(user('admin')).toBeDefined();
     expect(spaces.provision.mock.calls).toEqual([
-      [3, { modules: true }],
-      [3, { modules: true }],
+      [DEFAULT_SPACE, { modules: true }],
+      [DEFAULT_SPACE, { modules: true }],
     ]);
   });
 
   // An installation that is updated already has its modules, or chose to have none: they stay as they are.
   it('gives no modules to any space of an installation that already has users', async () => {
-    const { spaces, seed } = fakeDb([{ username: 'jefa', passwordHash: 'x', role: 'ADMIN', active: false }]);
+    const { spaces, start } = setup([{ username: 'jefa', passwordHash: 'x', role: 'ADMIN', active: false }]);
 
-    await seed.onApplicationBootstrap();
+    await start();
 
     expect(spaces.provisionAll).toHaveBeenCalledTimes(1);
     expect(spaces.provision).not.toHaveBeenCalled();
   });
 
-  it('only warns when a new installation has no default space', async () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-    const events = new EventsService();
-    const spaces = fakeSpaces();
-    const db = {
-      ...defaultSpace(null),
-      user: { count: () => Promise.resolve(0), findUnique: () => Promise.resolve(null), upsert: () => Promise.resolve({ id: 1 }) },
-    };
+  // Without a space there is no role to give: the start goes on, and says what it left undone.
+  it('only warns when the installation has no default space', async () => {
+    process.env.MCP_PASSWORD = 'clave-asistente';
+    const { spaces, calls, start } = setup([], null);
 
-    await new SeedService(db as unknown as TenantPrisma, events, spaces as unknown as SpaceProvisioner).onApplicationBootstrap();
+    await start();
 
     expect(spaces.provisionAll).toHaveBeenCalledTimes(1);
     expect(spaces.provision).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith('No hay espacio por defecto: la instalación nueva arranca sin los módulos iniciales.');
+    expect(calls).toEqual([]);
+    expect(warn.mock.calls).toEqual([
+      ['No hay espacio por defecto: la instalación nueva arranca sin los módulos iniciales.'],
+      ['No hay espacio por defecto: el arranque no prepara el usuario de ADMIN_USERNAME ni el del asistente (MCP_USERNAME).'],
+    ]);
   });
 });
