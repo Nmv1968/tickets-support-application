@@ -14,7 +14,7 @@ import {
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
-import { AdminOnly, Public } from '../common/auth';
+import { Public, SpaceAdmin } from '../common/auth';
 import { FEW_FIELDS, MB, Uploads } from '../common/uploads';
 import { BrandingService } from './branding.service';
 
@@ -58,7 +58,7 @@ export class BrandingController {
     return new StreamableFile(logo.data);
   }
 
-  @AdminOnly()
+  @SpaceAdmin()
   @Put('logo')
   @Uploads(LOGO_LIMITS, FileInterceptor('file', { limits: LOGO_LIMITS }))
   async setLogo(@UploadedFile() file: Express.Multer.File | undefined): Promise<{ logoVersion: string }> {
@@ -66,7 +66,7 @@ export class BrandingController {
     return { logoVersion: (await this.branding.setLogo(file.buffer)).version };
   }
 
-  @AdminOnly()
+  @SpaceAdmin()
   @Delete('logo')
   @HttpCode(HttpStatus.NO_CONTENT)
   async removeLogo(): Promise<void> {

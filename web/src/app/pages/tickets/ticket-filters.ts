@@ -248,9 +248,9 @@ export class TicketFiltersPanel {
 
   protected readonly promiseOptions = PROMISE_OPTIONS;
   protected readonly archivedOptions = ARCHIVED_OPTIONS;
-  /** What "Olvidados" means. Configuración > Recordatorios, where its time is set, is a tab of administrators. */
+  /** What "Olvidados" means. An agent does not have the tab where its time is set, Configuración > Recordatorios. */
   protected readonly staleHint = computed(() =>
-    this.auth.isAdmin()
+    this.auth.can('config.sla')
       ? 'Abiertos y sin movimiento desde hace más del tiempo configurado en Configuración > Recordatorios'
       : 'Abiertos y sin movimiento desde hace más del tiempo que un administrador fija en Configuración > Recordatorios',
   );

@@ -2,17 +2,21 @@ import type { CanActivate, ExecutionContext, INestApplication } from '@nestjs/co
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { TestingModule, TestingModuleBuilder } from '@nestjs/testing';
 import { Prisma } from '@prisma/client';
+import type { SystemRole } from '@prisma/client';
 import type request from 'supertest';
 import type { App } from 'supertest/types';
 import { configureApp } from '../app.setup';
 import { PrismaService } from '../prisma.service';
 import { fillRequestStore, spaceContext } from '../spaces/space-context';
 import type { RequestWithStore, SpaceStore } from '../spaces/space-context';
+import type { SessionUser } from '../spaces/access';
+import { SYSTEM_ROLE_NAMES } from '../spaces/space-provisioner';
 import { ScopedPrisma, TenantPrisma, runTenantTransaction } from '../spaces/tenant-prisma';
 import type { ScopedTx, TenantTransactionOptions } from '../spaces/tenant-prisma';
 import type { AuthUser } from './auth';
 import { searchKey } from './labels';
 import type { NameKeyColumn } from './named-catalog';
+import { PERMISSION_KEYS, SYSTEM_PERMISSIONS } from './permissions';
 
 // What the tests of the API share, whatever part of it they are about. Only tests load this file:
 // the build leaves it out (tsconfig.build.json). What the tests of one folder share is in the
@@ -24,8 +28,61 @@ import type { NameKeyColumn } from './named-catalog';
  */
 export const day = (value: string): Date => new Date(`${value}T00:00:00.000Z`);
 
+/** The space every row of the fake tables of the catalogs is in, and the one the tests set as the space of the request. */
+export const TEST_SPACE = 1;
+
+/** The system role `systemKey` of the space TEST_SPACE, as a membership carries it: no permissions in its row, they come from the code. */
+export const systemRole = (systemKey: SystemRole) => ({ id: systemKey === 'ADMIN' ? 1 : 2, name: SYSTEM_ROLE_NAMES[systemKey], systemKey, permissions: [] });
+
+/**
+ * Who a test acts as: the user of a request once `JwtGuard` let it in, a member of TEST_SPACE with the
+ * system role `role` (ADMIN unless given) and its permissions, or every one for a superadmin. Any
+ * field given wins: `testUser({ role: 'AGENT' })`, `testUser({ permissions: ['casos.ver'] })`,
+ * `testUser({ superadmin: true, viaSuperadmin: true, spaceRole: null })`.
+ */
+export function testUser(overrides: Partial<AuthUser> = {}): AuthUser {
+  const { role = 'ADMIN', superadmin = false } = overrides;
+  const spaceRole = role && { id: systemRole(role).id, name: systemRole(role).name, systemKey: role };
+  const permissions = superadmin ? PERMISSION_KEYS : role ? SYSTEM_PERMISSIONS[role] : [];
+  return {
+    id: 1,
+    username: 'admin',
+    name: 'Admin',
+    superadmin,
+    space: { id: TEST_SPACE, slug: 'espacio-1', name: 'Espacio 1' },
+    role,
+    spaceRole,
+    permissions: [...permissions],
+    viaSuperadmin: false,
+    ...overrides,
+  };
+}
+
 /** The administrator a test acts as when who acts is not what it is about. */
-export const ADMIN_USER: AuthUser = { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN' };
+export const ADMIN_USER: AuthUser = testUser();
+
+/** An agent, for what an agent may not do. */
+export const AGENT_USER: AuthUser = testUser({ id: 2, username: 'ana', name: 'Ana', role: 'AGENT' });
+
+/** A membership of TEST_SPACE with the system role `role`, as the query of a session reads it (`SESSION_USER`). */
+export function storedMembership(role: SystemRole = 'ADMIN', overrides: Partial<SessionUser['memberships'][number]> = {}): SessionUser['memberships'][number] {
+  return {
+    active: true,
+    removedAt: null,
+    role: systemRole(role),
+    space: { id: TEST_SPACE, slug: 'espacio-1', name: 'Espacio 1', status: 'ACTIVE', deletedAt: null },
+    ...overrides,
+  };
+}
+
+/**
+ * The row of a user as the query of a session answers it (`SESSION_USER`), for the fake database of a
+ * test that logs in or goes through `JwtGuard`: active, no superadmin, with the membership that
+ * `storedMembership('ADMIN')` gives. `storedUser({ id: 2, memberships: [storedMembership('AGENT')] })`.
+ */
+export function storedUser<More extends object>(overrides: Partial<SessionUser> & More = {} as More): SessionUser & More {
+  return { id: 1, username: 'admin', name: 'Admin', active: true, isSuperadmin: false, tokenVersion: 0, memberships: [storedMembership()], ...overrides };
+}
 
 /** A statement written by hand (`$executeRaw`) as a fake of it reads it: its text with a ? for each value, spaces collapsed. */
 export const sqlText = (strings: TemplateStringsArray): string => strings.join('?').replace(/\s+/g, ' ').trim();
@@ -90,7 +147,7 @@ export function spaceGuard(spaceId: number = TEST_SPACE, user: AuthUser = ADMIN_
     canActivate: (context: ExecutionContext): boolean => {
       const req = context.switchToHttp().getRequest<RequestWithStore & { user?: AuthUser }>();
       req.user = user;
-      fillRequestStore(req, { spaceId, userId: user.id, superadmin: false, permissions: [] });
+      fillRequestStore(req, { spaceId, userId: user.id, superadmin: user.superadmin, permissions: user.permissions });
       return true;
     },
   };
@@ -111,7 +168,7 @@ export interface FakeTenantPrisma {
 }
 
 /**
- * A fake TenantPrisma over the fake tables of a test (`{ company: { findMany: jest.fn() }, :
+ * A fake TenantPrisma over the fake tables of a test (`{ company: { findMany: jest.fn() }, $queryRaw:
  * jest.fn() }`): the same object, with `tenantTransaction`, `client` and `tx` added. It does not filter
  * by space nor set anything in a database: what a test checks of the space is what the service
  * passes (`currentSpaceId()` in a compound key, in raw SQL), inside `inSpace`.
@@ -168,9 +225,6 @@ export interface CatalogRow {
   active: boolean;
   _count: { tickets: number };
 }
-
-/** The space every row of the fake tables of the catalogs is in, and the one the tests set as the space of the request. */
-export const TEST_SPACE = 1;
 
 /**
  * The table of a catalog of names (`company`, `assignee`, `supportType`) over `rows`, kept in

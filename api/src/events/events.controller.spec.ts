@@ -5,7 +5,10 @@ import type { MessageEvent } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as ts from 'typescript';
 import { SESSION_OVER_MESSAGE } from '../common/auth';
-import { fakeTenantPrisma, inRequest, inSpace } from '../common/testing';
+import { TEST_SPACE, fakeTenantPrisma, inRequest, inSpace, storedMembership, storedUser } from '../common/testing';
+import { SESSION_USER } from '../spaces/access';
+import type { SessionUser } from '../spaces/access';
+import { setDefaultSpaceId } from '../spaces/current-space';
 import { spaceContext } from '../spaces/space-context';
 import type { SpaceStore } from '../spaces/space-context';
 import { EventsController, HEARTBEAT_MS } from './events.controller';
@@ -16,18 +19,16 @@ const SECRET = 'secreto-de-las-pruebas-de-los-eventos-de-32-caracteres';
 const DAY_MS = 86_400_000;
 
 /** The space the streams of these tests open in, unless one says otherwise. */
-const SPACE = 1;
+const SPACE = TEST_SPACE;
 
-/** The users as stored: what a heartbeat reads. 5 and 6 are logged in, with the version of their tokens. */
-interface Stored {
-  active: boolean;
-  tokenVersion: number;
-}
+/** A membership of the space `id`. */
+const memberOf = (id: number) => storedMembership('AGENT', { space: { id, slug: `espacio-${id}`, name: `Espacio ${id}`, status: 'ACTIVE', deletedAt: null } });
 
 describe('the stream of events', () => {
   const jwt = new JwtService({ secret: SECRET });
-  let stored: Map<number, Stored>;
-  let db: { user: { findUnique: jest.Mock } };
+  /** The users as stored: what a heartbeat reads. 5 and 6 are logged in, with the version of their tokens. */
+  let stored: Map<number, SessionUser>;
+  let db: { user: { findUnique: jest.Mock }; space: { findFirst: jest.Mock } };
   /** The context each read of a user ran in. */
   let contexts: (SpaceStore | undefined)[];
   let events: EventsService;
@@ -38,8 +39,8 @@ describe('the stream of events', () => {
     // runs on the queues of Node, which stay real; the clock and the timers are the test's.
     jest.useFakeTimers({ now: new Date('2026-11-13T12:00:00Z'), doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] });
     stored = new Map([
-      [5, { active: true, tokenVersion: 2 }],
-      [6, { active: true, tokenVersion: 0 }],
+      [5, storedUser({ id: 5, tokenVersion: 2 })],
+      [6, storedUser({ id: 6, memberships: [memberOf(SPACE)] })],
     ]);
     contexts = [];
     db = {
@@ -50,6 +51,7 @@ describe('the stream of events', () => {
           return Promise.resolve(user ? { ...user } : null);
         }),
       },
+      space: { findFirst: jest.fn(({ where }: { where: { id: number } }) => Promise.resolve({ id: where.id, slug: 'espacio', name: 'Espacio' })) },
     };
     events = new EventsService();
     controller = new EventsController(events, jwt, fakeTenantPrisma(db).client);
@@ -58,10 +60,11 @@ describe('the stream of events', () => {
   afterEach(() => {
     jest.useRealTimers();
     jest.restoreAllMocks();
+    setDefaultSpaceId(undefined);
   });
 
   /** A token of a session of user `sub`, signed now with the version of the sessions `ver`, lasting `expiresIn` seconds. */
-  const tokenOf = (sub: number, ver: number, expiresIn = 12 * 3600) => jwt.signAsync({ sub, role: 'AGENT', ver }, { expiresIn });
+  const tokenOf = (sub: number, ver: number, expiresIn = 12 * 3600) => jwt.signAsync({ sub, ver }, { expiresIn });
 
   /**
    * The stream as Nest sends it: what it gives, and whether it has ended. Opened as a request of the
@@ -102,42 +105,56 @@ describe('the stream of events', () => {
     stream.close();
   });
 
-  // One read by the primary key per heartbeat: the stream asks nothing else of the database.
-  it('reads the state and the version of the sessions of its user at each heartbeat, and nothing more', async () => {
+  // One query per heartbeat, the one JwtGuard makes: the stream asks nothing else of the database.
+  it('reads its user at each heartbeat as JwtGuard does, and nothing more', async () => {
     const stream = await open(await tokenOf(5, 2));
     expect(db.user.findUnique).not.toHaveBeenCalled();
 
     await pass(HEARTBEAT_MS);
 
-    expect(db.user.findUnique.mock.calls).toEqual([[{ where: { id: 5 }, select: { active: true, tokenVersion: true } }]]);
+    expect(db.user.findUnique.mock.calls).toEqual([[{ where: { id: 5 }, select: SESSION_USER }]]);
+    expect(db.space.findFirst).not.toHaveBeenCalled();
     stream.close();
   });
 
   // A timer runs the heartbeat, outside the request the stream opened in (docs/multi-tenant.md 3.1):
-  // the space of the read is the one taken as the stream opened, named to it, never one found where the timer runs.
-  it('reads the user at each heartbeat in the space the stream opened in, outside any transaction', async () => {
-    const one = await open(await tokenOf(5, 2), 1);
-    const three = await open(await tokenOf(6, 0), 3);
+  // the read is of the user of the token (forUser), never in a context found where the timer runs.
+  it('reads the user at each heartbeat as the user of its token, outside any transaction', async () => {
+    const ana = await open(await tokenOf(5, 2));
+    const luis = await open(await tokenOf(6, 0));
 
     await pass(HEARTBEAT_MS);
 
-    expect(contexts.map((store) => ({ spaceId: store?.spaceId, tx: store?.tx }))).toEqual([
-      { spaceId: 1, tx: undefined },
-      { spaceId: 3, tx: undefined },
+    expect(contexts.map((store) => ({ userId: store?.userId, ownUser: store?.ownUser, spaceId: store?.spaceId, tx: store?.tx }))).toEqual([
+      { userId: 5, ownUser: true, spaceId: null, tx: undefined },
+      { userId: 6, ownUser: true, spaceId: null, tx: undefined },
     ]);
     expect(spaceContext.getStore()).toBeUndefined();
-    one.close();
-    three.close();
+    ana.close();
+    luis.close();
   });
 
-  // An installation without a default space still has its streams, as in phase 1B: the user is global.
-  it('reads the user without a space when the stream opened without one', async () => {
+  it('goes on for a superadmin without a membership while the stream is of the default space', async () => {
+    stored.set(5, storedUser({ id: 5, tokenVersion: 2, isSuperadmin: true, memberships: [] }));
+    setDefaultSpaceId(SPACE);
+    const stream = await open(await tokenOf(5, 2));
+
+    await pass(HEARTBEAT_MS);
+    expect(stream.seen).toEqual([PING]);
+
+    stored.set(5, storedUser({ id: 5, tokenVersion: 2, memberships: [] }));
+    await pass(HEARTBEAT_MS);
+    expect(stream.ended()).toBe(true);
+  });
+
+  // An installation without a default space still has its streams, for a superadmin who is a member of none.
+  it('goes on without a space when it opened without one', async () => {
+    stored.set(5, storedUser({ id: 5, tokenVersion: 2, isSuperadmin: true, memberships: [] }));
     const stream = await open(await tokenOf(5, 2), null);
 
     await pass(HEARTBEAT_MS);
 
     expect(stream.seen).toEqual([PING]);
-    expect(contexts.map((store) => store?.spaceId ?? null)).toEqual([null]);
     stream.close();
   });
 
@@ -147,15 +164,15 @@ describe('the stream of events', () => {
 
   // A slow database must not pile up reads: each stream has at most one waiting.
   it('skips the heartbeats that come while its read of the user is still waiting', async () => {
-    let answer: (user: Stored) => void = () => undefined;
-    db.user.findUnique.mockImplementationOnce(() => new Promise<Stored>((resolve) => (answer = resolve)));
+    let answer: (user: SessionUser) => void = () => undefined;
+    db.user.findUnique.mockImplementationOnce(() => new Promise<SessionUser>((resolve) => (answer = resolve)));
     const stream = await open(await tokenOf(5, 2));
 
     await pass(3 * HEARTBEAT_MS);
     expect(db.user.findUnique).toHaveBeenCalledTimes(1);
     expect(stream.seen).toEqual([]);
 
-    answer({ active: true, tokenVersion: 2 });
+    answer(stored.get(5)!);
     await pass(0);
     expect(stream.seen).toEqual([PING]);
     await pass(HEARTBEAT_MS);
@@ -208,11 +225,14 @@ describe('the stream of events', () => {
     expect(stream.ended()).toBe(true);
   });
 
-  // A change made straight in the database is announced to nobody: the heartbeat sees it.
+  // A change made straight in the database is announced to nobody: the heartbeat sees it. What
+  // JwtGuard would refuse now, or send to another space, is not for this stream any more.
   it.each([
     ['a newer version of the sessions', () => (stored.get(5)!.tokenVersion = 3)],
     ['the user inactive', () => (stored.get(5)!.active = false)],
     ['the user gone', () => stored.delete(5)],
+    ['the user deactivated in the space', () => (stored.get(5)!.memberships = [storedMembership('ADMIN', { active: false })])],
+    ['the user in another space', () => (stored.get(5)!.memberships = [memberOf(3)])],
   ])('ends at a heartbeat that finds %s, without a ping', async (_case, edit) => {
     const stream = await open(await tokenOf(5, 2));
     await pass(HEARTBEAT_MS);
@@ -264,7 +284,7 @@ describe('the stream of events', () => {
 describe('the places that end the sessions of a user', () => {
   const SRC = join(__dirname, '..');
   const sources = (readdirSync(SRC, { recursive: true }) as string[])
-    .filter((file) => file.endsWith('.ts') && !file.endsWith('.spec.ts'))
+    .filter((file) => file.endsWith('.ts') && !/[.-]spec\.ts$/.test(file))
     .map((file) => ({ file: file.replace(/\\/g, '/'), text: readFileSync(join(SRC, file), 'utf8') }));
   // The files that import END_SESSIONS, the write that ends the sessions of a user.
   const writers = sources.filter(({ text }) => /import \{[^}]*\bEND_SESSIONS\b[^}]*\} from/.test(text));
@@ -276,7 +296,8 @@ describe('the places that end the sessions of a user', () => {
   });
 
   /**
-   * Every place a source writes `tokenVersion`, as `file: code`: a field of an object given a value
+   * Every place a source writes `tokenVersion`, but the rows the tests make up (the testing.ts
+   * files, which the build leaves out), as `file: code`: a field of an object given a value
    * (`{ tokenVersion: { increment: 1 } }`, `{ tokenVersion: 0 }`, `{ tokenVersion }`), an assignment
    * to it (`user.tokenVersion = ...`, `++`), and any text that names it, as the SQL of a raw query
    * would (`SET "tokenVersion" = ...`). Reading it is not writing it: `select: { tokenVersion: true
@@ -284,7 +305,7 @@ describe('the places that end the sessions of a user', () => {
    */
   function tokenVersionWrites(): string[] {
     const found: string[] = [];
-    for (const { file, text } of sources) {
+    for (const { file, text } of sources.filter((source) => !/(^|\/)testing\.ts$/.test(source.file))) {
       const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
       const named = (name: ts.Node): boolean => (ts.isIdentifier(name) || ts.isStringLiteral(name)) && name.text === 'tokenVersion';
       const target = (node: ts.Expression): boolean =>

@@ -1,7 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import type { AuthUser } from '../common/auth';
 import { ticketCode } from '../common/labels';
-import { inSpace } from '../common/testing';
+import { ADMIN_USER, inSpace } from '../common/testing';
 import type { SettingsService } from '../settings/settings.service';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
@@ -157,7 +157,7 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
     prisma = createTenantPrisma(client, createScopedPrisma(client));
 
     const stored = await client.user.create({ data: { username: 'usuario-numeracion', name: 'Usuario Numeración' } });
-    user = { id: stored.id, username: stored.username, name: stored.name, role: 'ADMIN' };
+    user = { ...ADMIN_USER, id: stored.id, username: stored.username, name: stored.name };
     // Only what TicketsService reads of the settings: no reminders.
     const settings: Pick<SettingsService, 'staleHours' | 'reminderRules'> = {
       staleHours: () => Promise.resolve(0),

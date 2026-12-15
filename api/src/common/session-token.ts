@@ -1,11 +1,12 @@
 import type { JwtService } from '@nestjs/jwt';
-import type { Role } from '@prisma/client';
+import { isId } from '../spaces/space-context';
 
-/** What a login token says. */
+/**
+ * What a login token says. Nothing of what the user may do: the API reads it from the database
+ * (`sessionUser`). The tokens of v1 carry a `role` too, which nothing reads, and are still accepted.
+ */
 export interface TokenPayload {
   sub: number;
-  /** For whoever reads the token; the API reads the role from the database (`JwtGuard`). */
-  role: Role;
   /** `User.tokenVersion` when the token was signed: a token with any other is refused. */
   ver: number;
   /**
@@ -29,7 +30,8 @@ export async function verifiedPayload(jwt: JwtService, authorization: string | u
   } catch {
     return null;
   }
-  return Number.isInteger(payload.sub) && Number.isInteger(payload.ver) ? (payload as TokenPayload) : null;
+  const { sub, ver, exp } = payload;
+  return isId(sub) && typeof ver === 'number' && Number.isInteger(ver) ? { sub, ver, exp } : null;
 }
 
 /**
@@ -42,8 +44,8 @@ export function sessionStands<User extends { active: boolean; tokenVersion: numb
 }
 
 /** What the token of a session of this user says, as the user is stored now. */
-export function tokenPayload(user: { id: number; role: Role; tokenVersion: number }): TokenPayload {
-  return { sub: user.id, role: user.role, ver: user.tokenVersion };
+export function tokenPayload(user: { id: number; tokenVersion: number }): TokenPayload {
+  return { sub: user.id, ver: user.tokenVersion };
 }
 
 /**

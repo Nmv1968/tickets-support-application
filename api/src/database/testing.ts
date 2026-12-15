@@ -89,6 +89,28 @@ export async function withClient<T>(url: string, work: (db: PrismaClient) => Pro
   }
 }
 
+/** What Prisma says of a rejected statement: its code and what it names, or the message of an error it does not know. */
+export async function failureOf(work: Promise<unknown>): Promise<Record<string, unknown>> {
+  const error = await work.then(
+    () => undefined,
+    (thrown: unknown) => thrown,
+  );
+  if (error === undefined) return { failed: false };
+  if (error instanceof Prisma.PrismaClientKnownRequestError) return { code: error.code, meta: error.meta ?? {} };
+  if (error instanceof Error) return { message: error.message };
+  return { thrown: error };
+}
+
+/**
+ * The write fails on a trigger that raises `message` as a check_violation. A query of a model reports
+ * it as an error Prisma does not know, with the SQLSTATE and the message of PostgreSQL only in its text.
+ */
+export async function expectTriggerRefusal(work: Promise<unknown>, message: string): Promise<void> {
+  const failure = await failureOf(work);
+  const text = typeof failure.message === 'string' ? failure.message.replace(/\\/g, '') : JSON.stringify(failure);
+  expect(text).toContain(`code: "23514", message: "${message}"`);
+}
+
 /** A database a db-spec created for itself, on the server of `testServerUrl`. */
 export interface TestDatabase {
   name: string;

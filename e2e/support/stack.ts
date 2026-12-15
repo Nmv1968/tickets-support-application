@@ -82,6 +82,15 @@ async function nodeInApi(script: string, secrets: Record<string, string> = {}): 
   return result.stdout;
 }
 
+/** The lines the api container has written since it was made, its first start among them. */
+export async function apiLog(): Promise<string[]> {
+  const container = await apiContainer();
+  const result = await run('docker', ['logs', container]);
+  if (result.status !== 0) throw new Error(`docker logs ${container} falló:\n${result.stderr.trim()}`);
+  // What Nest writes goes to one or the other by its level.
+  return [result.stdout, result.stderr].flatMap((output) => output.split(/\r?\n/)).filter(Boolean);
+}
+
 /** How a slow upload is sent: `bytes` at a time, one piece every `everyMs` milliseconds. */
 export interface Pace {
   bytes: number;

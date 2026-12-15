@@ -5,16 +5,56 @@ import { Router } from '@angular/router';
 import type { CanActivateFn } from '@angular/router';
 import { catchError, from, switchMap, throwError } from 'rxjs';
 import { Api } from './api';
-import type { AuthUser } from './api';
+import type { AuthUser, Permission, Role } from './api';
 import { CLIENT_ID } from './client-id';
 
 const TOKEN_KEY = 'st.token';
 const USER_KEY = 'st.user';
 
+/**
+ * What the roles every space has let do, as the API has it (api/src/common/permissions.ts). Only for
+ * a session stored before there were permissions (see `readStoredUser`): the API says what any other
+ * session may do.
+ */
+export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
+  ADMIN: [
+    'casos.ver',
+    'casos.editar',
+    'casos.cerrar',
+    'casos.archivar',
+    'catalogos.editar',
+    'usuarios.gestionar',
+    'config.sla',
+    'config.ia',
+    'importar',
+    'exportar',
+    'dashboard.ver',
+  ],
+  AGENT: ['casos.ver', 'casos.editar', 'casos.cerrar', 'casos.archivar', 'catalogos.editar', 'importar', 'exportar', 'dashboard.ver'],
+};
+
+/** A user as any version of the app has stored them: at first without a role, then with one and without permissions. */
+type StoredUser = Pick<AuthUser, 'id' | 'username' | 'name'> & Partial<AuthUser>;
+
+/**
+ * The user of the session this browser has. For one stored before there were permissions, their role
+ * says what they may do, and without one they are an agent: the same tabs as before the update, until
+ * `refresh` reads the user again.
+ */
 function readStoredUser(): AuthUser | null {
   try {
     const raw = localStorage.getItem(USER_KEY);
-    return raw && localStorage.getItem(TOKEN_KEY) ? (JSON.parse(raw) as AuthUser) : null;
+    const stored = raw && localStorage.getItem(TOKEN_KEY) ? (JSON.parse(raw) as StoredUser | null) : null;
+    if (!stored) return null;
+    return {
+      superadmin: false,
+      space: null,
+      role: null,
+      spaceRole: null,
+      permissions: [...ROLE_PERMISSIONS[stored.role === 'ADMIN' ? 'ADMIN' : 'AGENT']],
+      viaSuperadmin: false,
+      ...stored,
+    };
   } catch {
     return null;
   }
@@ -33,12 +73,11 @@ export class Auth {
   private readonly reloadTab = inject(RELOAD_TAB);
 
   readonly user = signal<AuthUser | null>(readStoredUser());
-  /**
-   * Whether the screens show what only an administrator may use: they hide it from an agent, not
-   * just disable it. The API answers 403 to an agent anyway; this only spares them the buttons.
-   * False for a session stored before there were roles, until `refresh` reads the user again.
-   */
-  readonly isAdmin = computed(() => this.user()?.role === 'ADMIN');
+  /** Administrator of the space, or superadmin: what the API asks for to change the logo, which no permission gives. */
+  readonly isSpaceAdmin = computed(() => {
+    const user = this.user();
+    return !!user && (user.superadmin || user.role === 'ADMIN');
+  });
   /** The change of password under way in this tab: a request refused meanwhile waits for it (see `renewed`). */
   private renewal: Promise<unknown> = Promise.resolve();
 
@@ -56,6 +95,14 @@ export class Auth {
     };
     window.addEventListener('storage', onStorage);
     inject(DestroyRef).onDestroy(() => window.removeEventListener('storage', onStorage));
+  }
+
+  /**
+   * Whether the user may do what `permission` names. The screens hide what a person may not use,
+   * not just disable it. The API answers 403 anyway; this only spares them the buttons.
+   */
+  can(permission: Permission): boolean {
+    return this.user()?.permissions.includes(permission) ?? false;
   }
 
   get token(): string | null {

@@ -1,6 +1,6 @@
 import { searchKey } from '../common/labels';
 import { spaceContext } from './space-context';
-import { INITIAL_MODULES, INITIAL_SLA, SpaceProvisioner } from './space-provisioner';
+import { INITIAL_MODULES, INITIAL_SLA, SYSTEM_ROLE_NAMES, SpaceProvisioner } from './space-provisioner';
 import type { TenantPrisma } from './tenant-prisma';
 
 describe('SpaceProvisioner', () => {
@@ -17,6 +17,7 @@ describe('SpaceProvisioner', () => {
     };
     const db = {
       space: { findMany: jest.fn().mockResolvedValue(spaces.map((id) => ({ id }))) },
+      spaceRole: { createMany: jest.fn<Promise<{ count: number }>, [unknown]>(() => inContext({ count: 0 })) },
       slaPolicy: { createMany: jest.fn<Promise<{ count: number }>, [unknown]>(() => inContext({ count: 0 })) },
       systemModule: {
         count: jest.fn(({ where }: { where: { spaceId: number } }) => inContext(modules[where.spaceId] ?? 0)),
@@ -25,6 +26,27 @@ describe('SpaceProvisioner', () => {
     };
     return { db, contexts, provisioner: new SpaceProvisioner(db as unknown as TenantPrisma) };
   };
+
+  // The names and the keys the migration gave space 1, or a space would have two of each.
+  it('gives a space the system roles it lacks, without permissions, and keeps the ones it has', async () => {
+    const { db, contexts, provisioner } = setup();
+
+    await provisioner.provision(4);
+
+    expect(db.spaceRole.createMany.mock.calls).toEqual([
+      [
+        {
+          data: [
+            { spaceId: 4, systemKey: 'ADMIN', name: 'Administrador', nameKey: 'administrador' },
+            { spaceId: 4, systemKey: 'AGENT', name: 'Agente', nameKey: 'agente' },
+          ],
+          skipDuplicates: true,
+        },
+      ],
+    ]);
+    expect(SYSTEM_ROLE_NAMES).toEqual({ ADMIN: 'Administrador', AGENT: 'Agente' });
+    expect(contexts).toEqual([4, 4]);
+  });
 
   // In one statement that skips the priorities the space already has: hours a team changed stay.
   it('gives a space the hours of each priority it lacks, and keeps the ones it has', async () => {
@@ -54,7 +76,7 @@ describe('SpaceProvisioner', () => {
     await provisioner.provision(4, { modules: true });
 
     // Each statement in the space it writes, with no context of the caller (the start of the API has none).
-    expect(contexts).toEqual([4, 4, 4]);
+    expect(contexts).toEqual([4, 4, 4, 4]);
 
     const [[{ data, skipDuplicates }]] = db.systemModule.createMany.mock.calls as [[{ data: { spaceId: number; name: string; nameKey: string; parentId?: number }[]; skipDuplicates: boolean }]];
     expect(data).toHaveLength(19);
@@ -75,15 +97,17 @@ describe('SpaceProvisioner', () => {
   });
 
   // On every start, whatever the ids of the spaces: the first one need not be 1.
-  it('completes the SLA of every space that is not deleted, and never adds modules to them', async () => {
+  it('completes the system roles and the SLA of every space that is not deleted, and never adds modules to them', async () => {
     const { db, contexts, provisioner } = setup([2, 5]);
 
     await provisioner.provisionAll();
 
-    expect(contexts).toEqual([2, 5]);
+    expect(contexts).toEqual([2, 2, 5, 5]);
 
     expect(db.space.findMany).toHaveBeenCalledWith({ where: { deletedAt: null }, select: { id: true }, orderBy: { id: 'asc' } });
-    expect(db.slaPolicy.createMany.mock.calls.map(([{ data }]: [{ data: { spaceId: number }[] }]) => [...new Set(data.map((row) => row.spaceId))])).toEqual([[2], [5]]);
+    for (const table of [db.spaceRole, db.slaPolicy]) {
+      expect(table.createMany.mock.calls.map(([{ data }]: [{ data: { spaceId: number }[] }]) => [...new Set(data.map((row) => row.spaceId))])).toEqual([[2], [5]]);
+    }
     expect(db.systemModule.createMany).not.toHaveBeenCalled();
   });
 
@@ -92,6 +116,7 @@ describe('SpaceProvisioner', () => {
 
     await provisioner.provisionAll();
 
+    expect(db.spaceRole.createMany).not.toHaveBeenCalled();
     expect(db.slaPolicy.createMany).not.toHaveBeenCalled();
   });
 });

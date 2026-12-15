@@ -16,12 +16,13 @@ datasource db {
 // Spaces (docs/multi-tenant.md, 2 and 3.7). Every model of a team's data has `spaceId`, the space it
 // belongs to: Assignee, TicketAssignee, Company, SupportType, TicketSupportType, SystemModule,
 // SlaPolicy, Ticket, TicketNote, Attachment, TicketHistory, Setting, UserPreference and
-// AiProviderConfig. `spaceId` defaults to the space the transaction that writes the row names in the
-// setting app.space_id (migration 20261214120000_space_guc_defaults): without one it is NULL, and the
-// write fails. That default is written as PostgreSQL stores it, byte for byte, or `prisma migrate
-// diff` finds a difference (docs/multi-tenant-spikes.md, S3), and src/database/guc-defaults.db-spec.ts
-// checks it in every table. What the spaces need that this file cannot say, and `prisma migrate diff`
-// does not compare, is checked by src/database/spaces.db-spec.ts:
+// AiProviderConfig, and, for who works in it, SpaceRole and Membership. `spaceId` defaults to the
+// space the transaction that writes the row names in the setting app.space_id (migration
+// 20261214120000_space_guc_defaults): without one it is NULL, and the write fails. That default is
+// written as PostgreSQL stores it, byte for byte, or `prisma migrate diff` finds a difference
+// (docs/multi-tenant-spikes.md, S3), and src/database/guc-defaults.db-spec.ts checks it in every
+// table. What the spaces need that this file cannot say, and `prisma migrate diff` does not compare,
+// is checked by src/database/spaces.db-spec.ts and, for the system roles, memberships.db-spec.ts:
 //  - no row changes space: a trigger of 20261209120000_spaces refuses an UPDATE of `spaceId`;
 //  - a row points only at rows of its own space: each relation to a model of a space goes through
 //    the pair (id, spaceId), `spaceId` included in `fields`. Writes give the ids as scalars
@@ -41,9 +42,26 @@ enum Priority {
   CRITICAL
 }
 
-/// What a user may do. An agent works the cases and adds entries to the catalogs; an administrator
-/// also manages the users and the settings of the whole team (SLA, reminders, AI, logo).
-enum Role {
+/// What a role may let its users do in their space (docs/multi-tenant.md 4): a fixed list. The API
+/// and the web name each one as the database does ('casos.ver'); only the client of Prisma uses the
+/// names on the left (src/common/permissions.ts goes from one to the other).
+enum Permission {
+  CASOS_VER          @map("casos.ver")
+  CASOS_EDITAR       @map("casos.editar")
+  CASOS_CERRAR       @map("casos.cerrar")
+  CASOS_ARCHIVAR     @map("casos.archivar")
+  CATALOGOS_EDITAR   @map("catalogos.editar")
+  USUARIOS_GESTIONAR @map("usuarios.gestionar")
+  CONFIG_SLA         @map("config.sla")
+  CONFIG_IA          @map("config.ia")
+  IMPORTAR           @map("importar")
+  EXPORTAR           @map("exportar")
+  DASHBOARD_VER      @map("dashboard.ver")
+}
+
+/// The two roles every space has. An agent works the cases and adds entries to the catalogs; an
+/// administrator also manages the users and the settings of the space (SLA, reminders, AI, logo).
+enum SystemRole {
   ADMIN
   AGENT
 }
@@ -88,6 +106,8 @@ model Space {
   settings           Setting[]
   preferences        UserPreference[]
   aiProviders        AiProviderConfig[]
+  spaceRoles         SpaceRole[]
+  memberships        Membership[]
 
   @@index([logoHash])
 }
@@ -100,15 +120,19 @@ model InstanceSetting {
   value Json
 }
 
+/// Someone who logs in. Global: what they may do, and where, is in their memberships.
 model User {
   id           Int      @id @default(autoincrement())
   username     String   @unique
   name         String
   /// Null only on old rows: a user without a password cannot log in.
   passwordHash String?
+  /// False keeps them out of every space. Out of one space only: `Membership.active`.
   active       Boolean  @default(true)
-  /// A new user is an agent until an administrator says otherwise.
-  role         Role     @default(AGENT)
+  /// Enters any space with every permission. The API marks the admin of the .env as it starts.
+  isSuperadmin Boolean  @default(false)
+  /// The user the MCP server logs in with: always an agent.
+  isAssistant  Boolean  @default(false)
   /// Goes in every login token, and the token is refused once it no longer matches (`JwtGuard`). One
   /// more when the password, the role or the active state changes: the sessions open before end.
   tokenVersion Int      @default(0)
@@ -118,6 +142,51 @@ model User {
   notes       TicketNote[]
   history     TicketHistory[]
   preferences UserPreference[]
+  memberships Membership[]
+}
+
+/// A role of a space: what the users who have it may do there. Every space has the two system roles,
+/// "Administrador" and "Agente" (`systemKey`), made with it (src/spaces/space-provisioner.ts); a role
+/// without `systemKey` is one the team makes (phase 4). Named SpaceRole because `Role` was the enum
+/// of v1.
+model SpaceRole {
+  id          Int          @id @default(autoincrement())
+  spaceId     Int          @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
+  space       Space        @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  name        String
+  /// `searchKey(name)`, unique in its space: as `Assignee.nameKey`.
+  nameKey     String
+  /// Which system role it is, or null. A trigger of 20261215120000_roles_memberships refuses any
+  /// change to one, and lets it be deleted only with its space.
+  systemKey   SystemRole?
+  /// What the role lets do. Empty in a system role, whose permissions come from the code
+  /// (`SYSTEM_PERMISSIONS`): read them with `rolePermissions` (src/common/permissions.ts).
+  permissions Permission[] @default([])
+
+  memberships Membership[]
+
+  @@unique([spaceId, nameKey])
+  @@unique([spaceId, systemKey])
+  @@unique([id, spaceId])
+}
+
+/// One user in one space, with the role they have there.
+model Membership {
+  userId    Int
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  spaceId   Int       @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
+  space     Space     @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  roleId    Int
+  /// A role of this same space. Restrict: a role somebody has is not deleted.
+  role      SpaceRole @relation(fields: [roleId, spaceId], references: [id, spaceId], onDelete: Restrict)
+  /// False keeps the user out of this space, and of no other (`User.active` is for all of them).
+  active    Boolean   @default(true)
+  /// When they were taken out of the space. The row stays, so that their name still shows as the
+  /// author of what they did; the lists of users leave it out. Null: they are in it.
+  removedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@id([userId, spaceId])
 }
 
 /// People a case can be assigned to ("Responsable"). Managed from the UI. They are not users of

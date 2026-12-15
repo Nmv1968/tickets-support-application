@@ -4,6 +4,7 @@ import { answerCatalogs } from '../testing/catalogs';
 import type { CatalogsAnswer } from '../testing/catalogs';
 import { httpTestBed } from '../testing/http';
 import { toasts } from '../testing/screen';
+import { listedUser } from '../testing/users';
 import type { Assignee, Company, SupportType, SystemModule } from './api';
 import { Catalogs, companyCreator, findByName, offered } from './catalogs';
 import { errorMessage } from './ui';
@@ -45,14 +46,14 @@ describe('Catalogs', () => {
 
   it('reads the companies and the support types with the rest', fakeAsync(() => {
     load({
-      users: [{ id: 1, username: 'ana', name: 'Ana Torres', active: true, canLogin: true, role: 'AGENT' }],
+      users: [listedUser({ name: 'Ana Torres' })],
       assignees: [person(4, 'Ana')],
       companies: [company(1, 'Acme')],
       supportTypes: [type(2, 'Falla del sistema')],
       modules: [module(3, 'Ventas')],
     });
 
-    expect(catalogs.users().map((item) => item.username)).toEqual(['ana']);
+    expect(catalogs.users()).toEqual([listedUser({ name: 'Ana Torres' })]);
     expect(catalogs.assignees().map((item) => item.name)).toEqual(['Ana']);
     expect(catalogs.companies().map((item) => item.name)).toEqual(['Acme']);
     expect(catalogs.supportTypes().map((item) => item.name)).toEqual(['Falla del sistema']);

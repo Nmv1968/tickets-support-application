@@ -1,7 +1,7 @@
 import { ChangeDetectionStrategy, Component, ElementRef, Injector, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Api } from '../../core/api';
-import type { Role, User } from '../../core/api';
+import type { Role, SpaceRole, User } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { Catalogs } from '../../core/catalogs';
 import { focusAfterRender, focusProblem } from '../../core/focus';
@@ -15,7 +15,7 @@ import { ROLE_LABEL, ROLE_OPTIONS } from '../../core/ui';
 const USERNAME_MIN = 3;
 const PASSWORD_MIN = 6;
 
-/** The users of the app and their role. Only an administrator has this tab (see SettingsPage). */
+/** The users of the space and their role in it. Only whoever manages the users has this tab (see SettingsPage). */
 @Component({
   selector: 'app-users-tab',
   imports: [FormsModule, ...SELECT, Icon, SoftDisabled],
@@ -95,7 +95,8 @@ const PASSWORD_MIN = 6;
             </tr>
           </thead>
           <tbody>
-            @for (user of catalogs.users(); track user.id) {
+            @for (user of users(); track user.id) {
+              @let editable = canEdit(user);
               <!-- An inactive user says so in its badge, and its name is in the softer colour: still readable, as the rest of the row. -->
               <tr class="border-t border-line">
                 <td class="px-1.5 py-1">
@@ -103,10 +104,15 @@ const PASSWORD_MIN = 6;
                     Room for a name of some 24 characters, and the username under it rather than in a column of its own: the
                     row fits the card of a 1024 px screen, its buttons in two lines (see below). A phone scrolls the table sideways.
                   -->
-                  <input class="cell-control min-w-[25ch] cursor-text font-medium" [class.text-muted]="!user.active" [value]="user.name" [attr.aria-label]="'Nombre de ' + user.username" (change)="rename(user, $event)" />
+                  @if (editable) {
+                    <input class="cell-control min-w-[25ch] cursor-text font-medium" [class.text-muted]="!user.active" [value]="user.name" [attr.aria-label]="'Nombre de ' + user.username" (change)="rename(user, $event)" />
+                  } @else {
+                    <!-- In the place the field would give it. -->
+                    <div class="min-w-[25ch] border border-transparent px-1.5 py-1 text-sm font-medium wrap-anywhere" [class.text-muted]="!user.active">{{ user.name }}</div>
+                  }
                   <div class="px-1.5 pb-0.5 text-xs wrap-anywhere text-muted">{{ user.username }}</div>
                 </td>
-                <td class="px-3 py-2 whitespace-nowrap">{{ roleLabel[user.role] }}</td>
+                <td class="px-3 py-2 whitespace-nowrap">{{ user.spaceRole.name }}</td>
                 <td class="px-3 py-2">
                   @if (!user.active) {
                     <span class="badge bg-elevated text-muted">Inactivo</span>
@@ -119,7 +125,9 @@ const PASSWORD_MIN = 6;
                 <td class="px-3 py-1.5">
                   <!-- In two lines where that is what the table needs to fit its card; in one, scrolled to, where nothing would make it fit. -->
                   <div class="flex justify-end gap-1 @min-[44rem]:flex-wrap">
-                    @if (passwordFor() === user.id) {
+                    @if (!editable) {
+                      <!-- Nothing: the API would refuse every one of them (see canEdit). -->
+                    } @else if (passwordFor() === user.id) {
                       <input
                         class="input w-40 px-2 py-1"
                         type="password"
@@ -140,14 +148,16 @@ const PASSWORD_MIN = 6;
                       <button type="button" class="btn btn-soft px-2 py-1 text-xs" [attr.data-password-of]="user.id" [attr.aria-label]="'Contraseña de ' + user.name" (click)="askPassword(user)">
                         <app-icon name="key-outline" /> Contraseña
                       </button>
-                      <button
-                        type="button"
-                        class="btn btn-soft px-2 py-1 text-xs whitespace-nowrap"
-                        [attr.aria-label]="(user.role === 'ADMIN' ? 'Hacer agente a ' : 'Hacer administrador a ') + user.name"
-                        (click)="switchRole(user)"
-                      >
-                        {{ user.role === 'ADMIN' ? 'Hacer agente' : 'Hacer administrador' }}
-                      </button>
+                      @if (!user.assistant) {
+                        <button
+                          type="button"
+                          class="btn btn-soft px-2 py-1 text-xs whitespace-nowrap"
+                          [attr.aria-label]="(user.role === 'ADMIN' ? 'Hacer agente a ' : 'Hacer administrador a ') + user.name"
+                          (click)="switchRole(user)"
+                        >
+                          {{ user.role === 'ADMIN' ? 'Hacer agente' : 'Hacer administrador' }}
+                        </button>
+                      }
                       <button type="button" class="btn btn-soft px-2 py-1 text-xs" [attr.aria-label]="(user.active ? 'Desactivar a ' : 'Activar a ') + user.name" (click)="toggle(user)">
                         {{ user.active ? 'Desactivar' : 'Activar' }}
                       </button>
@@ -171,10 +181,13 @@ export class UsersTab {
   private readonly api = inject(Api);
   private readonly toast = inject(Toast);
   protected readonly auth = inject(Auth);
-  protected readonly catalogs = inject(Catalogs);
+  private readonly catalogs = inject(Catalogs);
 
+  /** The users, whole: the catalogs have only their names when they were read for someone who does not manage them. */
+  protected readonly users = computed(() => this.catalogs.users().filter((user): user is User => 'username' in user));
   protected readonly roles = ROLE_OPTIONS;
-  protected readonly roleLabel = ROLE_LABEL;
+  /** The roles of the space, read for the first write that needs the id of one (see roleId). */
+  private spaceRoles: SpaceRole[] = [];
   protected readonly name = signal('');
   protected readonly username = signal('');
   protected readonly password = signal('');
@@ -197,6 +210,30 @@ export class UsersTab {
 
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
   private readonly injector = inject(Injector);
+
+  constructor() {
+    // The session may have changed since the catalogs were read: an agent left and an administrator
+    // came in on the same tab, or the same person came back as one.
+    if (this.users().length < this.catalogs.users().length) this.catalogs.reload().catch((error: unknown) => this.toast.error(error));
+  }
+
+  /**
+   * Whether the session may change `user`: only a superadmin changes a superadmin, and the API
+   * refuses it to an administrator. Their own row says it of a superadmin whose session was stored
+   * before the update, and does not say it yet.
+   */
+  protected canEdit(user: User): boolean {
+    const me = this.auth.user();
+    return !user.superadmin || user.id === me?.id || !!me?.superadmin;
+  }
+
+  /** The id this space gives to one of the roles every space has: a user is given a role by its id. */
+  private async roleId(key: Role): Promise<number> {
+    if (!this.spaceRoles.length) this.spaceRoles = await this.api.roles();
+    const role = this.spaceRoles.find((candidate) => candidate.systemKey === key);
+    if (!role) throw new Error(`No se encontró el rol ${ROLE_LABEL[key]}. Recarga la página.`);
+    return role.id;
+  }
 
   private async run(action: () => Promise<unknown>, done: string): Promise<void> {
     try {
@@ -221,7 +258,7 @@ export class UsersTab {
     this.creating.set(true);
     try {
       await this.run(async () => {
-        await this.api.createUser({ name: this.name().trim(), username: this.username().trim(), password: this.password(), role: this.role() });
+        await this.api.createUser({ name: this.name().trim(), username: this.username().trim(), password: this.password(), roleId: await this.roleId(this.role()) });
         this.name.set('');
         this.username.set('');
         this.password.set('');
@@ -236,7 +273,7 @@ export class UsersTab {
 
   protected switchRole(user: User): void {
     const role: Role = user.role === 'ADMIN' ? 'AGENT' : 'ADMIN';
-    void this.run(() => this.api.updateUser(user.id, { role }), `Rol de ${user.name}: ${ROLE_LABEL[role]}`);
+    void this.run(async () => this.api.updateUser(user.id, { roleId: await this.roleId(role) }), `Rol de ${user.name}: ${ROLE_LABEL[role]}`);
   }
 
   protected rename(user: User, event: Event): void {

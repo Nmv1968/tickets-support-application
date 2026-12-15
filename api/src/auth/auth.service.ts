@@ -1,12 +1,13 @@
 import { BadRequestException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { compare } from 'bcryptjs';
-import { authUser } from '../common/auth';
+import { sessionUser } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { TooManyAttemptsException } from '../common/retry-after';
 import { END_SESSIONS, tokenPayload } from '../common/session-token';
 import { clientAddress, failedLoginLimit } from '../common/throttle';
 import { EventsService } from '../events/events.service';
+import { allSpaces } from '../spaces/space-context';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import { hashPassword, loginName } from '../users/credentials';
 import { AddressFailures } from './address-failures';
@@ -28,8 +29,9 @@ export const LOCKED_MESSAGE = 'Demasiados intentos fallidos con este usuario. Es
 
 /**
  * The login, and the change of the own password. Each 429 they throw says how long is left (`TooManyAttemptsException`).
- * Both read and write only the users, a global table: TenantPrisma runs them without a space, so the
- * login, a public route that has none, works as before (docs/multi-tenant.md 3.1).
+ * The users are a global table: neither needs a space. The login, a public route, looks for its user
+ * by the name (`allSpaces`, docs/multi-tenant.md 3.5), and then reads them as any request of their
+ * session will (`sessionUser`).
  */
 @Injectable()
 export class AuthService {
@@ -62,18 +64,21 @@ export class AuthService {
     const takeBack = this.addresses.fail(address);
     this.failures.fail(username);
 
-    const user = await this.prisma.user.findUnique({ where: { username } });
-    const usable = user?.active && user.passwordHash ? user.passwordHash : null;
+    // Until the password is the right one, the same work for every username: one SELECT of the account
+    // and one bcrypt. Their memberships are read after it, never in that query: Prisma runs more SELECTs
+    // for who has some than for who has none, and the time of the answer would tell which names exist.
+    const select = { id: true, active: true, passwordHash: true, tokenVersion: true };
+    const account = await allSpaces(() => this.prisma.user.findUnique({ where: { username }, select }));
+    const usable = account?.active ? account.passwordHash : null;
     const matches = await compare(password, usable ?? DUMMY_HASH);
-    if (!user || !usable || !matches) throw new UnauthorizedException('Usuario o contraseña incorrectos');
+    const session = account && usable && matches ? tokenPayload(account) : null;
+    // Null for who has no space to work in, as `JwtGuard` would find them: the same 401.
+    const user = session && (await sessionUser(this.prisma, session));
+    if (!session || !user) throw new UnauthorizedException('Usuario o contraseña incorrectos');
 
     takeBack();
     this.failures.clear(username);
-    return {
-      // The role goes in the token for whoever reads it; the API itself reads it from the database (JwtGuard).
-      token: await this.jwt.signAsync(tokenPayload(user)),
-      user: authUser(user),
-    };
+    return { token: await this.jwt.signAsync(session), user };
   }
 
   /**

@@ -175,7 +175,7 @@ jobs:
   e2e:
     name: End-to-end (Playwright, ${{ matrix.suite }})
     runs-on: ubuntu-latest
-    # upgrade makes three stacks one after another, the last one with thousands of cases: more time.
+    # upgrade makes four stacks one after another, the last one with thousands of cases: more time.
     timeout-minutes: ${{ matrix.suite == 'upgrade' && 40 || 30 }}
     strategy:
       fail-fast: false
@@ -231,11 +231,13 @@ jobs:
         run: node scripts/stack.mjs entrypoint-check
 
       # upgrade: the v1 backup of e2e/fixtures/v1, restored and updated by the API of this checkout,
-      # as an installation is updated. Three times, on a new stack each time: as it is; with the
+      # as an installation is updated. Four times, on a new stack each time: as it is; with the
       # admin of the .env deactivated while another administrator is active, which the start of the
-      # API must leave deactivated; and with thousands of cases more (many-cases), whose update must
-      # fit in the healthcheck of the api, or stack:upgrade fails (docs/multi-tenant.md, 6.4). The
-      # first pass also checks that the backup service still copies what an updated database holds.
+      # API must leave deactivated; with no active administrator at all, where the start gives the
+      # admin of the .env back its access, as superadmin; and with thousands of cases more
+      # (many-cases), whose update must fit in the healthcheck of the api, or stack:upgrade fails
+      # (docs/multi-tenant.md, 6.4). The first pass also checks that the backup service still copies
+      # what an updated database holds.
       # A failure stops the job there, so the logs and the report below are of the pass that failed.
       - name: Restore the v1 backup and update it
         if: matrix.suite == 'upgrade'
@@ -256,6 +258,15 @@ jobs:
         if: matrix.suite == 'upgrade'
         run: npx playwright test --project=upgrade
       - name: Remove the stack of the second pass
+        if: matrix.suite == 'upgrade'
+        run: npm run stack:down
+      - name: Restore the v1 backup without any active administrator, and update it
+        if: matrix.suite == 'upgrade'
+        run: npm run stack:upgrade:v1 -- --variant no-active-admin
+      - name: Tests (upgrade, no-active-admin)
+        if: matrix.suite == 'upgrade'
+        run: npx playwright test --project=upgrade
+      - name: Remove the stack of the third pass
         if: matrix.suite == 'upgrade'
         run: npm run stack:down
       - name: Restore the v1 backup with thousands of cases more, and update it

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { NextFunction, Request, Response } from 'express';
+import type { PermissionKey } from '../common/permissions';
 import type { ScopedTx } from './tenant-prisma';
 
 /**
@@ -18,14 +19,19 @@ export interface SpaceStore {
   spaceId: number | null;
   /** The user who asks, null for a public route and for work no user started. */
   userId: number | null;
-  /** Whether that user is a superadmin. Always false until phase 1D adds them. */
+  /** Whether that user is a superadmin. */
   superadmin: boolean;
-  /** What that user may do in the space. Empty until phase 1D fills it from the membership. */
-  permissions: readonly string[];
+  /** What that user may do in the space: the permissions of the role of their membership, or every one for a superadmin. */
+  permissions: readonly PermissionKey[];
   /** The address of the client (`req.ip`, after the trusted proxies), null outside a request. */
   ip: string | null;
   /** `allSpaces`: reads of tenant models see every space, writes to them are refused. */
   allSpaces: boolean;
+  /**
+   * `forUser`: the reads of User and Membership see only the rows of `userId`, and nothing is written.
+   * Set only by that helper: a request has a `userId` too, and reads the users and memberships of its space.
+   */
+  ownUser?: true;
   /** `asConsole`: the console of the superadmin. Gives no space by itself. */
   console: boolean;
   /**
@@ -140,6 +146,12 @@ function enter<T>(helper: string, store: Omit<SpaceStore, 'ip'>, work: () => T |
   return spaceContext.run({ ...store, ip: outer?.ip ?? null }, async () => await work());
 }
 
+/** The helper that makes `store` one that only reads, as the errors name it: null when the work in it may write. */
+export function readOnlyHelper(store: SpaceStore | undefined): 'allSpaces' | 'forUser' | null {
+  if (store?.allSpaces) return 'allSpaces';
+  return store?.ownUser ? 'forUser' : null;
+}
+
 /** A whole, positive id, or an error that names the helper. */
 function checkedId(helper: string, id: number): number {
   if (!isId(id)) throw new Error(`${helper} recibió un id que no es válido: ${shown(id)}.`);
@@ -158,21 +170,25 @@ export function withSpace<T>(spaceId: number, work: () => T | Promise<T>): Promi
 
 /**
  * Runs `work` reading every space (docs/multi-tenant.md 3.5): the reads of tenant models go without
- * the filter of a space, and any write to them is refused. For the mover of the attachments, the
- * exporter and the readings of the console. Not inside `tenantTransaction`.
+ * the filter of a space, and any write is refused. A read of User may bring its memberships, each with
+ * its role and its space. For the login, which looks for a user by name before it knows who it is, the
+ * mover of the attachments, the exporter and the readings of the console. Not inside
+ * `tenantTransaction`.
  */
 export function allSpaces<T>(work: () => T | Promise<T>): Promise<T> {
   return enter('allSpaces', { ...emptyStore(null), allSpaces: true }, work);
 }
 
 /**
- * Runs `work` for the user `userId`, before a space is known: the login and the guard read the user
- * and, from phase 1D, its memberships. Gives no space: a tenant model refuses to run in it. Not
- * inside `tenantTransaction`.
+ * Runs `work` for the user `userId`, before a space is known: `JwtGuard`, and the login once the password
+ * is the right one, read the user of a session and, in the same query, their memberships, each with its
+ * role and its space. Every read of User and
+ * of Membership finds only the rows of that user, whatever its `where` says. Gives no space: any other
+ * tenant model refuses to run in it, and so does any write. Not inside `tenantTransaction`.
  */
 export function forUser<T>(userId: number, work: () => T | Promise<T>): Promise<T> {
   const id = checkedId('forUser', userId);
-  return enter('forUser', { ...emptyStore(null), userId: id }, work);
+  return enter('forUser', { ...emptyStore(null), userId: id, ownUser: true }, work);
 }
 
 /**

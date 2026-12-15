@@ -62,6 +62,21 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
 - `npm run test:db` prueba también ese contexto contra PostgreSQL (`tenant-context` y
   `guc-defaults`), y una prueba e2e nueva, `tests/uploads-space.spec.ts`, comprueba que los archivos
   que se suben, también los que llegan lentos y en trozos, quedan en el espacio de la solicitud.
+- Superadministrador: la cuenta de quien administra la instalación, que los demás administradores no
+  pueden cambiar (ver **Cambiado**). Es el usuario de `ADMIN_USERNAME`, y lo marca el arranque.
+- Roles y membresías, la base para que un usuario tenga un rol en cada espacio
+  ([docs/multi-tenant.md](docs/multi-tenant.md), fase 1D): las tablas `SpaceRole` y `Membership`,
+  con los roles Administrador y Agente de siempre, y 11 permisos. La sesión (`GET /api/auth/me` y el
+  ingreso) trae además `space`, `spaceRole`, `permissions`, `superadmin` y `viaSuperadmin`;
+  `GET /api/users`, `spaceRole`, `superadmin` y `assistant`; y `GET /api/roles` lista los roles.
+  `role` sigue donde estaba, y `POST` y `PATCH /api/users` aceptan `roleId` o `role`.
+- `npm run test:db` prueba también los roles, las membresías y lo que el arranque hace con los
+  usuarios (`memberships` y `accounts`); una prueba e2e nueva, `tests/roles-space.spec.ts`, que
+  nadie toma la cuenta del superadministrador; y un `accounts.spec.ts` nuevo en las suites `fresh` y
+  `upgrade`, las cuentas de una instalación nueva y el rol, el estado y las sesiones de cada usuario
+  de la v1. `upgrade` tiene una pasada más en la CI (`no-active-admin`).
+- `npm run stack:upgrade` acepta `--admin-username <usuario>`, el `ADMIN_USERNAME` de la instalación
+  de la que sale la copia.
 
 ### Cambiado
 
@@ -165,6 +180,32 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   Ver CONTRIBUTING.
 - Una solicitud `HEAD` (o `OPTIONS`) cuenta como lectura: ya no avisa de un cambio a los demás
   navegadores.
+- **Otro administrador ya no puede cambiar la contraseña, el nombre, el estado ni el rol del
+  superadministrador**, el usuario de `ADMIN_USERNAME`: en Usuarios ve su fila sin botones, y el API
+  responde 403 «Solo un superadministrador puede cambiar esta cuenta.». Con el rol fijo del asistente
+  y los dos nombres de usuario reservados (más abajo), es lo único que un equipo nota de esta fase,
+  además de que el primer arranque crea el usuario de `ADMIN_USERNAME`, como administrador y
+  superadministrador, si todavía no existe, aunque el equipo ya tenga administradores. Si
+  el superadministrador olvida su contraseña, se recupera desde el servidor (README, **Usuarios y
+  roles**).
+- La migración `20261215120000_roles_memberships` pasa el rol de cada usuario a su membresía del
+  espacio 1 y quita `User.role`. Nadie pierde su rol, su estado ni su sesión abierta. "Desactivar", en
+  Usuarios, escribe ahora la membresía; `User.active` deja fuera de toda la instalación.
+- El arranque busca el usuario de `ADMIN_USERNAME` cuando ningún superadministrador puede ingresar, no
+  ya cuando ningún administrador puede: en el primer arranque después de actualizar lo hace
+  superadministrador si es un administrador activo, y lo crea si no existe. Conviene revisar
+  `ADMIN_USERNAME` antes de actualizar (README, **Actualizar**).
+- Al usuario asistente del MCP no se le puede dar otro rol que Agente (409), y su fila de Usuarios ya
+  no ofrece «Hacer administrador»; antes se podía, y el siguiente arranque lo devolvía a agente. Los
+  nombres de usuario de `ADMIN_USERNAME` y `MCP_USERNAME` no se pueden crear desde Usuarios,
+  aunque nadie los use: responden el 409 de un nombre repetido.
+- Si `MCP_USERNAME` nombra a un usuario que ya existía y no era el asistente, el arranque avisa en el
+  log que le puso la contraseña de `MCP_PASSWORD` y el rol Agente. Al cambiar `MCP_USERNAME`, el
+  asistente de antes pasa a ser un agente como los demás, al que se le puede dar otro rol.
+- `GET /api/users` responde a un agente solo el `id` y el nombre de cada usuario.
+- En `api/`, cada ruta declara quién puede usarla con un decorador de `src/common/auth.ts` (`@Member`,
+  `@Permission`…), en lugar de `@AdminOnly` solo en algunas; en `web/`, `Auth.can('<permiso>')`
+  reemplaza a `Auth.isAdmin()`. Ver CONTRIBUTING.
 
 ### Seguridad
 
@@ -218,6 +259,9 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   y una fila que nombra otro espacio no se escribe. Una consulta de los usuarios o de los espacios
   no llega por sus relaciones a los datos de un equipo, con o sin espacio. Las rutas que reciben
   archivos vuelven a entrar al contexto de la solicitud después de leerlos.
+- Una ruta del API que no dice quién puede usarla se rechaza a todos, y `npm test` falla si alguna
+  no lo dice. El token de una sesión ya no lleva el rol: el API lo lee de la base de datos en cada
+  solicitud, como antes, y los tokens ya emitidos siguen sirviendo.
 
 ## [1.0.0] - 2026-12-08
 

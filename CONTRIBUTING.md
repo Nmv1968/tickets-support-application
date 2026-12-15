@@ -306,26 +306,52 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   guarda o se compara un nombre se hace ahí, una vez; los módulos usan de ahí el nombre reservado
   y el nombre obligatorio.
 - Los datos de un equipo son de un espacio ([docs/multi-tenant.md](docs/multi-tenant.md), fases 1B
-  y 1C). Las 14 tablas de los casos, los catálogos y la configuración llevan `spaceId`; `User`,
-  `Space` e `InstanceSetting` son de toda la instalación. Por ahora hay un solo espacio, el que
-  nombra la fila `defaultSpaceId` de `InstanceSetting`: `DefaultSpaceLoader` lo lee una vez al
-  arrancar (`defaultSpaceId()` de `src/spaces/current-space.ts`, con `readDefaultSpaceId` de
-  `src/spaces/default-space.ts`), y nada da por hecho el id 1. Sin espacio por defecto, el API
-  arranca y lo registra como error, y todo lo que necesita un espacio falla.
+  a 1D). Las 14 tablas de los casos, los catálogos y la configuración llevan `spaceId`, y también
+  `SpaceRole` y `Membership`; `User`, `Space` e `InstanceSetting` son de toda la instalación. Por
+  ahora hay un solo espacio, el que nombra la fila `defaultSpaceId` de `InstanceSetting`:
+  `DefaultSpaceLoader` lo lee una vez al arrancar (`defaultSpaceId()` de
+  `src/spaces/current-space.ts`, con `readDefaultSpaceId` de `src/spaces/default-space.ts`), y nada
+  da por hecho el id 1. Es el de las rutas públicas y el del arranque, no el de una solicitud con
+  sesión, que trabaja en el de la membresía del usuario. Sin espacio por defecto, el API arranca y lo
+  registra como error, y falla lo que lo necesita.
+- Un usuario (`User`) es uno solo en toda la instalación: su nombre de usuario, su nombre y su
+  contraseña. En qué espacio trabaja, con qué rol y si está activo ahí lo dice su membresía
+  (`Membership`), y el rol es una fila de `SpaceRole` de ese mismo espacio. `User.active` en falso lo
+  deja fuera de todos los espacios; "Desactivar", en Usuarios, escribe `Membership.active`.
+  - Cada espacio tiene dos roles de sistema, Administrador y Agente, que crean la migración y
+    `SpaceProvisioner`. Se buscan por `systemKey` (`ADMIN` o `AGENT`), nunca por un id. Ningún
+    `UPDATE` los cambia: lo rechaza un trigger, que tampoco deja borrarlos sin su espacio. Por eso sus
+    permisos no están en su fila, que queda vacía, sino en `SYSTEM_PERMISSIONS`
+    (`src/common/permissions.ts`), y los de cualquier rol se leen con `rolePermissions(rol)`.
+  - Dónde trabaja un usuario y qué puede hacer ahí lo decide `spaceAccess` (`src/spaces/access.ts`),
+    para el ingreso, `JwtGuard` y el latido de los avisos en vivo. Hace falta una membresía activa, sin
+    baja (`removedAt`) y de un espacio activo; sin ella, la respuesta es el 401 de siempre, el de una
+    contraseña incorrecta en el ingreso. Un superadministrador (`User.isSuperadmin`) entra igual, al
+    espacio por defecto y con todos los permisos, aunque su membresía esté desactivada.
+  - Lo que se hace con una cuenta está en `src/users/`: `createAccount` crea el usuario con su
+    membresía, y `refuseProtectedAccount` es la única regla de quién puede cambiar a quién
+    (`accounts.ts`): solo un superadministrador cambia a otro, o la cuenta de quien también está en
+    otros espacios. Toda escritura que puede quitarle un administrador a un espacio toma antes su
+    candado, `lockAdmins` (`admins.ts`).
+  - Para listar o buscar usuarios se empieza por la membresía
+    (`membership.findMany({ where: { removedAt: null }, include: { user: true, role: true } })`):
+    `prisma.user` no se filtra por espacio, y un id de la solicitud puede ser de alguien de otro.
 - Cada solicitud corre en un contexto propio (`src/spaces/space-context.ts`, un `AsyncLocalStorage`):
   lo abre `spaceContextMiddleware`, que `configureApp` pone después de los lectores del cuerpo, y
-  `JwtGuard` le pone el usuario y el espacio (por ahora, el por defecto) y lo guarda también en la
+  `JwtGuard` le pone el usuario, el espacio de su membresía y sus permisos, y lo guarda también en la
   solicitud. `currentSpaceId()` responde el espacio del contexto, y lanza un error sin contexto, en
   uno sin espacio, como el de una ruta `@Public()`, o en uno cuyo espacio no es un id (`undefined`,
   `NaN`, un texto): Prisma descarta un filtro `undefined`, y la consulta leería todos los espacios.
   `TenantPrisma` y su `set_config` lo rechazan igual, y `fillRequestStore` no deja entrar un
   espacio ni un usuario así. Lo que corre fuera de una solicitud nombra su contexto:
   `withSpace(id, fn)` para leer y escribir en un espacio (lo que el arranque da a cada espacio, el
-  latido de los avisos en vivo, el logo de la pantalla de ingreso), `allSpaces(fn)` para leer de
-  todos sin escribir (el paso de los adjuntos a su carpeta), y `forUser(id, fn)` o
-  `asConsole(fn)`, sin espacio (el seed corre en `asConsole`). Esperan `fn` dentro del contexto,
-  y ninguno se usa dentro de una transacción: lanzan un error. En `allSpaces`, `TenantPrisma`
-  rechaza además el SQL escrito a mano y `tenantTransaction`, que podrían escribir. Dentro de un
+  logo de la pantalla de ingreso), `allSpaces(fn)` para leer de todos sin escribir (el paso de los
+  adjuntos a su carpeta, la búsqueda del usuario en el ingreso), `forUser(id, fn)` para leer solo a
+  un usuario y sus membresías, de cualquier espacio (`JwtGuard`, y el ingreso con la contraseña ya
+  comprobada), y `asConsole(fn)`, sin espacio (el arranque). Esperan `fn` dentro del contexto, y
+  ninguno se usa dentro de una transacción: lanzan un error. En `allSpaces` y en `forUser`,
+  `TenantPrisma` rechaza toda escritura, también de `User` y `Space`, y además el SQL escrito a mano
+  y `tenantTransaction`, que podrían escribir. Dentro de un
   temporizador o de un pipe de RxJS no se lee el contexto, que ahí puede faltar: se toma al empezar,
   como hace el flujo de `/api/events` con su espacio y su usuario, y lo que corre después lo nombra
   con `withSpace`.
@@ -341,7 +367,12 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   lanza un error. Las tablas globales van sin filtro, también sin contexto, pero una consulta que
   sigue una relación desde una de ellas hacia una tabla de un espacio (`include: { created: true }`
   en `User`, un `_count`, un filtro, un orden o una escritura anidada) lanza un error antes de
-  correr: esas filas serían de cualquier espacio. Se consulta esa tabla por su cuenta.
+  correr: esas filas serían de cualquier espacio. Se consulta esa tabla por su cuenta. La única
+  excepción es una lectura de `User` en `allSpaces` o en `forUser`, que puede traer `memberships` y, de
+  cada una, `role` y `space`, y nada más: `JwtGuard` y el ingreso leen así el usuario y su acceso en
+  una sola consulta de Prisma (`SESSION_USER`, en `forUser`). El ingreso, solo después de comprobar la
+  contraseña: antes lee únicamente la cuenta, porque Prisma hace más SELECT para quien tiene
+  membresías, y lo que tarda la respuesta diría qué usuarios existen.
   `TenantPrisma` no tiene `$transaction` ni las variantes `Unsafe` del SQL, ni admite llamadas
   encadenadas (`findUnique(…).notes()`): se usa `include` o `select`. Una tabla nueva va en
   `TENANT_MODELS` o en `GLOBAL_MODELS` de `src/spaces/prisma-extension.ts`, o toda consulta suya
@@ -439,11 +470,34 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   entre la revisión y la cuenta, y uno correcto lo descuenta: así, intentos enviados a la vez no
   pasan juntos la revisión. Un 429 propio se lanza con `TooManyAttemptsException`
   (`src/common/retry-after.ts`), que escribe `Retry-After` con los segundos que faltan.
-- Toda ruta pide una sesión, salvo las marcadas `@Public()`, y está abierta a los agentes, salvo las
-  marcadas `@AdminOnly()` (`src/common/auth.ts`). `RolesGuard` responde 403 con el rol que `JwtGuard`
-  leyó de la base de datos en esa misma solicitud, nunca con el del token. Una ruta nueva solo para
-  administradores se agrega también a la lista de `src/common/auth.spec.ts`, que falla si una ruta
-  gana o pierde la marca sin que nadie lo decida.
+- Toda ruta dice quién puede usarla con un decorador de `src/common/auth.ts`, en el método o en el
+  controlador (el del método gana):
+
+  | Decorador | Quién entra |
+  | --- | --- |
+  | `@Public()` | Cualquiera, sin sesión y sin espacio. |
+  | `@NoSpace()` | Quien tiene sesión, para lo que es del usuario y no de un espacio (Mi cuenta). |
+  | `@Member()` | Todos los que trabajan en el espacio. |
+  | `@Permission('casos.ver', …)` | Quien tiene todos esos permisos. |
+  | `@AnyPermission('casos.editar', …)` | Quien tiene al menos uno. |
+  | `@SpaceAdmin()` | El rol de sistema Administrador y los superadministradores: solo el logo, que ningún permiso cubre. |
+  | `@Superadmin()` | Los superadministradores: la consola, desde la fase 3. |
+
+  Se niega por defecto: `PermissionsGuard` rechaza a todos en una ruta sin decorador, también a un
+  superadministrador, y lo registra como error. Dos decoradores en la misma ruta no dejan arrancar el
+  API. Una ruta nueva lleva el suyo, según la matriz de la sección 4 de
+  [docs/multi-tenant.md](docs/multi-tenant.md), y su línea en `INVENTORY` de
+  `src/common/auth.spec.ts`, que falla si una ruta queda sin decorador o cambia de requisito sin que
+  nadie lo decida. Los permisos son 11 y fijos (`PERMISSION_KEYS`), y se nombran siempre por su clave
+  (`'casos.ver'`), también en la web; los nombres del enum de Prisma (`CASOS_VER`) solo se usan para
+  leer o escribir `SpaceRole.permissions`. `casos.editar`, `casos.cerrar`, `casos.archivar` e
+  `importar` traen consigo `casos.ver`.
+- `@CurrentUser()` da el usuario de la sesión (`AuthUser`), como `JwtGuard` lo leyó de la base de
+  datos en esa misma solicitud, nunca como lo dice el token: `superadmin`, `space`, `spaceRole`,
+  `permissions` (lo que se mira para decidir) y `viaSuperadmin`, si entró al espacio sin ser miembro.
+  `role` es el rol de sistema, `ADMIN` o `AGENT`, y `null` en un rol propio del espacio: queda para los
+  clientes de la v1. Quien no tiene el permiso recibe el 403 «Solo un administrador puede hacer
+  esto.», que citan `mcp/GUIA.md` y las pruebas.
 - Todo lo que cambia la contraseña, el rol o el estado activo de un usuario escribe además
   `END_SESSIONS` (`src/common/session-token.ts`) en el mismo `update`: sube su `tokenVersion`, y
   `JwtGuard` rechaza desde entonces todo token firmado antes. Un token se firma siempre con
@@ -477,7 +531,10 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   prueba mira lo que el servicio les pasa. Una prueba que llama a un servicio corre dentro de un
   espacio, `it('…', () => inSpace(TEST_SPACE, async () => { … }))`, o lo llama a través de
   `inRequests(servicio)`, que corre así cada uno de sus métodos; la de un guard corre en
-  `inRequest`. Una aplicación de prueba con un guard de mentira usa
+  `inRequest`. El usuario con el que actúa una prueba sale de `testUser({ role: 'AGENT' })`, de
+  `ADMIN_USER` o de `AGENT_USER`; la fila que leen el ingreso y `JwtGuard`, de `storedUser` con
+  `storedMembership`; y las tablas de usuarios, membresías y roles, con su rollback, de
+  `fakeAccounts(filas)` de `src/users/testing.ts`. Una aplicación de prueba con un guard de mentira usa
   `{ provide: APP_GUARD, useValue: spaceGuard() }`, que llena el contexto como `JwtGuard` (las rutas
   con archivos lo necesitan), y una que importa el `AppModule`, `withFakeDatabase`, que da el mismo
   objeto como los tres clientes. `src/app.http.spec.ts` arranca el `AppModule` entero, con
@@ -498,7 +555,10 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `tx`, ve lo que no se confirmó y se deshace con ella, el trabajo que queda corriendo falla, cada
   llamada se redirige una sola vez, y un `upsert` por la clave de su espacio es una sola sentencia)
   y el default de `spaceId` (`guc-defaults`: una fila sin espacio se rechaza, `set_config` dura
-  solo su transacción y no pasa a otra del pool, y los creates anidados toman el espacio del caso).
+  solo su transacción y no pasa a otra del pool, y los creates anidados toman el espacio del caso),
+  los roles y las membresías (`memberships`: lo que rechazan sus triggers y sus claves, y lo que se
+  lee en `forUser` y en `allSpaces`) y las cuentas (`accounts`: el alta, quien también está en otro
+  espacio, el último administrador con dos ediciones a la vez, y lo que hace el arranque).
   Con `npm run test:db -- tenant-context` corre solo uno. El `testRegex` de `npm test` busca
   `.spec.ts`, y `.db-spec.ts` no lo cumple. Cada archivo envuelve sus pruebas en
   `describeDatabase(__filename, ...)`: `src/common/dto-messages.spec.ts` carga todo `src/` para
@@ -506,7 +566,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   de datos. Cada uno trabaja en bases propias, que crea con `createTestDatabase('<etiqueta>')` (una
   etiqueta distinta por archivo, solo minúsculas y dígitos; las que ya se usan son `empty`, `v1`,
   las que empiezan por `roles`, `spaces`, `catalogs`, `numbering`, `attachments`, `branding`,
-  `tenant` y `guc`) y borra al terminar. Lo que comparten (el CLI de Prisma contra una base,
+  `tenant`, `guc`, `memberships` y `accounts`; `membershipsapp` y `accountsapp` son sus roles de
+  PostgreSQL) y borra al terminar. Lo que comparten (el CLI de Prisma contra una base,
   `pg_restore`, un cliente que se cierra solo) está en `src/database/testing.ts`. Para correrlas
   basta un PostgreSQL 17 desechable en un puerto libre, creado como el de `docker-compose.yml`, y
   Docker:
@@ -611,7 +672,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   En las pruebas se manejan como lo haría una persona, con las funciones de
   `src/app/testing/ng-select.ts`. Las demás ayudas de las pruebas (un caso de ejemplo, botones,
   campos, avisos, el texto de un elemento con `textOf`, y `httpTestBed()` para la prueba que
-  responde ella misma las peticiones al API) están en `src/app/testing/`. La ventana de Karma tiene
+  responde ella misma las peticiones al API, el usuario de la sesión con `sessionUser` y una fila de
+  Usuarios con `listedUser`) están en `src/app/testing/`. La ventana de Karma tiene
   el ancho de un teléfono y el alto de una laptop (`src/test.ts`):
   una prueba de una pantalla que se dibuja distinto en una pantalla ancha (`wideScreen()`, de
   `src/app/core/wide-screen.ts`) elige su ancho con `provideScreenWidth`. Una prueba de si algo cabe
@@ -636,14 +698,17 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   puntos suspensivos dejando el resto en un `title`.
 - Lo que no se puede deshacer (eliminar) pregunta antes con el servicio `Confirm`, no con el
   `confirm` del navegador.
-- Lo que solo puede usar un administrador (pestañas, botones) se oculta a un agente con
-  `Auth.isAdmin()`, no se deshabilita. El API responde 403 de todas formas: ocultarlo es para no
-  ofrecer lo que no va a funcionar. La configuración de la IA no se lee para saber si está lista:
-  para eso está `Catalogs.aiReady`, que sale de `GET /ai/status`. Un texto que manda a una pestaña
-  de administradores (Usuarios, SLA, Recordatorios, IA, Logo) le dice a un agente, que no la ve,
-  que eso lo hace un administrador, y su prueba revisa los dos roles. Un mensaje del API que llega
-  también a un agente (los de la IA sin configurar, en `ai.service.ts`) lo dice para cualquiera de
-  los dos: "Un administrador debe ... en Configuración > IA".
+- Lo que una persona no puede usar (pestañas, botones) se oculta con `Auth.can('<permiso>')`, el
+  mismo permiso que pide la ruta del API, o con `Auth.isSpaceAdmin()` para el logo; no se deshabilita.
+  Cada pestaña de Configuración declara lo que pide en `needs` (`settings.ts`). El API responde 403
+  de todas formas: ocultarlo es para no ofrecer lo que no va a funcionar. En Usuarios, la fila de un
+  superadministrador va sin botones para quien no lo es, y la del asistente, sin el de cambiar el
+  rol. La configuración de la IA no se lee para saber si está lista: para eso está
+  `Catalogs.aiReady`, que sale de `GET /ai/status`. Un texto que
+  manda a una pestaña de administradores (Usuarios, SLA, Recordatorios, IA, Logo) le dice a un agente,
+  que no la ve, que eso lo hace un administrador, y su prueba revisa los dos roles. Un mensaje del API
+  que llega también a un agente (los de la IA sin configurar, en `ai.service.ts`) lo dice para
+  cualquiera de los dos: "Un administrador debe ... en Configuración > IA".
 - El token de la sesión solo lo guarda `Auth` (`src/app/core/auth.ts`). Un 401 vuelve a la pantalla
   de ingreso, salvo cuando un cambio de contraseña acaba de dejar otro token (`Auth.changePassword`,
   en esta pestaña o en otra del mismo usuario): entonces la petición sale otra vez con el nuevo.
@@ -827,7 +892,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   que Docker ya tenga. El servicio `backup` nunca queda encendido: solo `npm run stack:backup-check`
   lo corre, hacia una carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que borra al
   terminar. Antes de correrlo deja en esa carpeta, sueltas en `adjuntos/`, copias como las que
-  dejaban los respaldos de la v1; después comprueba el dump, que `adjuntos/<espacio>/` tenga cada
+  dejaban los respaldos de la v1; después comprueba el dump (con los datos de los casos, los adjuntos,
+  los usuarios, sus membresías y sus roles), que `adjuntos/<espacio>/` tenga cada
   archivo de la carpeta de ese espacio en el volumen, con sus bytes, que cada copia de la v1 siga
   ahí y aparezca en `adjuntos/1/` como enlace del mismo archivo, sin ocupar el doble, y que, al
   arrancar, el servicio espere a que el API responda antes de su primer respaldo. Para ver que espera,
@@ -846,14 +912,18 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     actualizado por el API del checkout, como se actualiza una instalación
     (`npm run stack:upgrade:v1`). Compara la base y lo que responde el API con lo que había antes
     de arrancarlo (`.upgrade-<proyecto>.json`, con lo que imprime `scripts/upgrade-invariants.sql`)
-    y con `fixture.json`. Solo lee. Con `npm run stack:upgrade:v1 -- --variant <nombre>`, antes de
-    arrancar el API se aplica al respaldo una de las variantes de `fixture.json`:
+    y con `fixture.json`. El primero guarda también una sesión de cada usuario como las de la v1,
+    firmada con el `JWT_SECRET` de la pila, para comprobar cuáles siguen abiertas después de
+    actualizar (`tests/upgrade/accounts.spec.ts`). Solo lee. Con
+    `npm run stack:upgrade:v1 -- --variant <nombre>`, antes de arrancar el API se aplica al respaldo
+    una de las variantes de `fixture.json`:
     `env-admin-inactive`, `env-admin-agent` o `no-active-admin`, que cambian a los administradores,
     o `many-cases`, que agrega 20 000 casos con sus observaciones, historial, responsables y tipos
     de soporte, para medir la duración de la actualización frente al healthcheck del api. Con ella,
     la suite espera los conteos de `fixture.json` más lo que agrega la variante (su
     `variantEffects`), y los códigos nuevos después de los del respaldo. La integración continua
-    corre el respaldo tal cual, `env-admin-inactive` y `many-cases`.
+    corre el respaldo tal cual, `env-admin-inactive`, `no-active-admin` y `many-cases`. Un cambio en
+    lo que el arranque hace con los usuarios (`seed.service.ts`) pasa también por `env-admin-agent`.
 
   ```bash
   cd e2e
@@ -869,6 +939,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   npm run stack:backup-check        # el servicio backup sobre la base actualizada
   npm run stack:down
   npm run stack:upgrade:v1 -- --variant env-admin-inactive
+  npm run test:upgrade
+  npm run stack:down
+  npm run stack:upgrade:v1 -- --variant no-active-admin
   npm run test:upgrade
   npm run stack:down
   npm run stack:upgrade:v1 -- --variant many-cases   # la actualización de una instalación grande
@@ -960,11 +1033,14 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   cd e2e
   export E2E_PROJECT=support-e2e-copia E2E_PORT=4322
   npm run stack:upgrade -- --dump <copia.dump> --uploads <carpeta de adjuntos> \
-    --app-secret-file <archivo fuera del repositorio>
+    --app-secret-file <archivo fuera del repositorio> --admin-username <ADMIN_USERNAME de la instalación>
   npm run test:upgrade
   npm run stack:down
   ```
 
+  `--admin-username` es el `ADMIN_USERNAME` del `.env` de esa instalación: el arranque busca ahí al
+  superadministrador, y con el mismo nombre hace en la copia lo que hará en la instalación. Sin él
+  busca el usuario `admin`, y lo crea si la copia no lo tiene.
   El archivo de `--app-secret-file` trae el valor solo, o una línea `APP_SECRET=…` como un `.env`.
   Una línea `APP_SECRET=` con un `$` sin comillas simples (salvo `$$`), o con `$` o `\` entre
   comillas dobles, se rechaza: Docker Compose la cambia al leer el `.env`, así que el API no corre
@@ -995,9 +1071,14 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   tablas) y devuelve el JSON que arma la consulta; los valores van con `sqlText` y `sqlInt`.
   `slowRequest` manda una petición desde el contenedor del API, directo a él y en trozos, y
   `spaceFiles` mira la carpeta de adjuntos de un espacio. `support/multipart.ts` arma el cuerpo de
-  un formulario. `tests/uploads-space.spec.ts` comprueba que las 4 rutas con archivos escriben en el
-  espacio de la petición: de una vez por nginx, y en trozos de hasta 16 KB cada 5 ms directo al API,
-  porque nginx junta el cuerpo antes de pasarlo.
+  un formulario. `apiLog()` lee lo que escribió el contenedor del API. `support/accounts.ts` tiene la
+  forma de una sesión y de la lista de usuarios (`sessionOf`, `SpaceUser`), lo que guarda la base de
+  los espacios, los roles y las membresías (`storedAccounts`), y `markUser`, que hace
+  superadministrador o asistente a un usuario de la prueba: ninguna ruta lo hace.
+  `tests/roles-space.spec.ts` prueba con él que otro administrador no puede tomar la cuenta de un
+  superadministrador. `tests/uploads-space.spec.ts` comprueba que las 4 rutas con archivos escriben
+  en el espacio de la petición: de una vez por nginx, y en trozos de hasta 16 KB cada 5 ms directo al
+  API, porque nginx junta el cuerpo antes de pasarlo.
 - Sin esperas fijas: se espera lo que muestra la pantalla o la respuesta del API.
 - Las guardas de accesibilidad (`tests/accessibility.spec.ts`, axe con las reglas de WCAG 2.0, 2.1 y
   2.2, A y AA, en los dos temas, como administrador y como agente, a 1280 × 800) y de pantallas
@@ -1054,9 +1135,9 @@ hasta que llegue ahí (ver la pregunta 19 de [docs/multi-tenant.md](docs/multi-t
 - **End-to-end**: un job por suite (`main`, que es el proyecto `chromium`, `fresh` y `upgrade`),
   cada uno con su pila (`support-e2e-<suite>`), que comprueba el rol con el que se conecta su API
   al levantarla. El de `fresh`, después de sus pruebas, corre además
-  `node scripts/stack.mjs entrypoint-check`. El de `upgrade` hace tres pasadas, cada una en una
-  pila nueva: el respaldo tal cual (con `stack:backup-check`), `env-admin-inactive` y `many-cases`;
-  tiene 40 minutos, y los demás 30. Uno que falla no cancela los otros. Si falla,
+  `node scripts/stack.mjs entrypoint-check`. El de `upgrade` hace cuatro pasadas, cada una en una
+  pila nueva: el respaldo tal cual (con `stack:backup-check`), `env-admin-inactive`, `no-active-admin`
+  y `many-cases`; tiene 40 minutos, y los demás 30. Uno que falla no cancela los otros. Si falla,
   descarga el artefacto `playwright-report-<suite>` de la ejecución y ábrelo con
   `npx playwright show-report` (las trazas, con `npx playwright show-trace`).
 - **Dependencias e imágenes**: `npm audit --audit-level=high --omit=dev` en `api/`, `web/` y

@@ -24,11 +24,12 @@ const SLOW_MS = 300_000;
 /** How long a registration made while an import holds its numbers may take: it must not wait for it. */
 const NO_WAIT_MS = 5_000;
 
-/** The root client of a pool, TenantPrisma over it, and the statements the pool ran, in order. */
+/** The root client of a pool, TenantPrisma over it, and the statements the pool ran, in order, each with its parameters in `params`. */
 interface Clients {
   root: PrismaClient;
   prisma: TenantPrisma;
   statements: string[];
+  params: string[];
 }
 
 /** The clients of the API over `url`, with the pool `pool` (connection_limit, pool_timeout). */
@@ -36,10 +37,14 @@ function clientsOf(url: string, pool: Record<string, string>): Clients {
   const withPool = new URL(url);
   for (const [key, value] of Object.entries(pool)) withPool.searchParams.set(key, value);
   const statements: string[] = [];
+  const params: string[] = [];
   const logged = new PrismaClient({ datasourceUrl: withPool.href, log: [{ emit: 'event', level: 'query' }] });
-  logged.$on('query', (event) => statements.push(event.query));
+  logged.$on('query', (event) => {
+    statements.push(event.query);
+    params.push(event.params);
+  });
   const root = logged as unknown as PrismaClient;
-  return { root, prisma: createTenantPrisma(root, createScopedPrisma(root)), statements };
+  return { root, prisma: createTenantPrisma(root, createScopedPrisma(root)), statements, params };
 }
 
 /** Where a statement runs: its backend and its transaction. */
@@ -317,12 +322,15 @@ describeDatabase(__filename, 'TenantPrisma and tenantTransaction (docs/multi-ten
       expect(next).toEqual({ one: 1 });
     });
 
-    it('names the user to the database with forUser, and no space', async () => {
-      const [named] = await forUser(5, () =>
-        one.prisma.$queryRaw<{ user: string; space: string }[]>`SELECT current_setting('app.user_id', true) AS "user", current_setting('app.space_id', true) AS space`,
-      );
+    // The policies of phase 1F read them: app.space_id, app.user_id, app.all_spaces and app.console.
+    it('names the user to the database with forUser, and no space, before it reads them', async () => {
+      one.statements.length = 0;
+      one.params.length = 0;
 
-      expect(named).toEqual({ user: '5', space: '' });
+      await forUser(5, () => one.prisma.user.findMany({ select: { id: true } }));
+
+      expect(one.statements.map((statement) => /set_config|"User"|^\w+$/.exec(statement)?.[0])).toEqual(['BEGIN', 'set_config', '"User"', 'COMMIT']);
+      expect(one.params[1]).toBe('["","5","",""]');
     });
   });
 

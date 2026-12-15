@@ -2,13 +2,17 @@ import { BadRequestException, HttpException, HttpStatus, UnauthorizedException }
 import { HTTP_CODE_METADATA } from '@nestjs/common/constants';
 import { compare, compareSync, getRounds, hashSync } from 'bcryptjs';
 import type { JwtService } from '@nestjs/jwt';
-import type { AuthUser } from '../common/auth';
 import { TooManyAttemptsException } from '../common/retry-after';
+import { ADMIN_USER, AGENT_USER, storedMembership, storedUser, testUser } from '../common/testing';
 import { THROTTLE_ENV } from '../common/throttle';
 import { EventsService } from '../events/events.service';
+import { SESSION_USER } from '../spaces/access';
+import type { SessionUser } from '../spaces/access';
+import { setDefaultSpaceId } from '../spaces/current-space';
+import { spaceContext } from '../spaces/space-context';
+import type { SpaceStore } from '../spaces/space-context';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
-import { UsersController } from '../users/users.controller';
-import { UsersService } from '../users/users.service';
+import { hashPassword } from '../users/credentials';
 import { MAX_ADDRESSES } from './address-failures';
 import { AuthController } from './auth.controller';
 import { ADDRESS_LIMIT_MESSAGE, AuthService, DUMMY_HASH, LOCKED_MESSAGE } from './auth.service';
@@ -30,28 +34,46 @@ const ADDRESS_LIMIT = THROTTLE_ENV.LOGIN_RATE_LIMIT.fallback;
 describe('login', () => {
   // A low cost keeps the tests quick; the hash of a real user costs what DUMMY_HASH costs.
   const ANA_HASH = hashSync('secreto1', 4);
-  type Row = { id: number; username: string; name: string; active: boolean; passwordHash: string | null; role: 'ADMIN' | 'AGENT'; tokenVersion: number };
+  type Row = SessionUser & { passwordHash: string | null };
+  const agent = [storedMembership('AGENT')];
+  const suspended = { ...storedMembership().space, status: 'SUSPENDED' as const };
   const users: Record<string, Row> = {
-    ana: { id: 5, username: 'ana', name: 'Ana', active: true, passwordHash: ANA_HASH, role: 'AGENT', tokenVersion: 0 },
-    inactiva: { id: 6, username: 'inactiva', name: 'Inactiva', active: false, passwordHash: hashSync('secreto1', 4), role: 'ADMIN', tokenVersion: 1 },
-    nueva: { id: 7, username: 'nueva', name: 'Nueva', active: true, passwordHash: null, role: 'AGENT', tokenVersion: 0 },
+    ana: storedUser({ id: 5, username: 'ana', name: 'Ana', passwordHash: ANA_HASH, memberships: agent }),
+    inactiva: storedUser({ id: 6, username: 'inactiva', name: 'Inactiva', active: false, passwordHash: ANA_HASH, tokenVersion: 1 }),
+    nueva: storedUser({ id: 7, username: 'nueva', name: 'Nueva', passwordHash: null, memberships: agent }),
     // Her password was changed twice: the tokens of before carry 0 or 1.
-    jefa: { id: 8, username: 'jefa', name: 'Jefa', active: true, passwordHash: ANA_HASH, role: 'ADMIN', tokenVersion: 2 },
+    jefa: storedUser({ id: 8, username: 'jefa', name: 'Jefa', passwordHash: ANA_HASH, tokenVersion: 2 }),
+    // With the right password and nowhere to work: deactivated in their space, taken out of it, in one
+    // that is suspended, and in none.
+    'sin-acceso': storedUser({ id: 9, username: 'sin-acceso', passwordHash: ANA_HASH, memberships: [storedMembership('AGENT', { active: false })] }),
+    quitada: storedUser({ id: 10, username: 'quitada', passwordHash: ANA_HASH, memberships: [storedMembership('ADMIN', { removedAt: new Date() })] }),
+    suspendida: storedUser({ id: 11, username: 'suspendida', passwordHash: ANA_HASH, memberships: [storedMembership('ADMIN', { space: suspended })] }),
+    suelta: storedUser({ id: 12, username: 'suelta', passwordHash: ANA_HASH, memberships: [] }),
+    raiz: storedUser({ id: 13, username: 'raiz', name: 'Raíz', passwordHash: ANA_HASH, isSuperadmin: true, memberships: [] }),
   };
+  /** Ana as a route knows her, once she is logged in. */
+  const ana = { ...AGENT_USER, id: 5 };
 
   const byId = (id: number): Row | undefined => Object.values(users).find((row) => row.id === id);
 
   // The change of the own password is answered too, without storing it: the password of each user stays.
   const setup = () => {
+    /** The context each read of a login ran in. */
+    const contexts: (SpaceStore | undefined)[] = [];
     const db = {
+      space: { findFirst: jest.fn().mockResolvedValue({ id: 1, slug: 'espacio-1', name: 'Espacio 1' }) },
       user: {
-        findUnique: jest.fn(({ where }: { where: { username: string } }) => Promise.resolve(users[where.username] ?? null)),
+        // By the name, and then by the id of who it was.
+        findUnique: jest.fn(({ where }: { where: { username?: string; id?: number }; select: object }) => {
+          contexts.push(spaceContext.getStore());
+          return Promise.resolve((where.username === undefined ? byId(where.id!) : users[where.username]) ?? null);
+        }),
         findUniqueOrThrow: jest.fn(({ where }: { where: { id: number } }) => Promise.resolve(byId(where.id))),
         update: jest.fn(({ where }: { where: { id: number } }) => Promise.resolve({ ...byId(where.id), tokenVersion: 9 })),
       },
     };
     const jwt = { signAsync: jest.fn().mockResolvedValue('token-firmado') };
-    return { db, jwt, controller: new AuthController(new AuthService(db as unknown as TenantPrisma, jwt as unknown as JwtService, new EventsService())) };
+    return { db, jwt, contexts, controller: new AuthController(new AuthService(db as unknown as TenantPrisma, jwt as unknown as JwtService, new EventsService())) };
   };
 
   // The limit of failed logins per address is read when the service is created: the one of the
@@ -83,50 +105,117 @@ describe('login', () => {
 
     expect(await controller.login({ username: ' ANA ', password: 'secreto1' }, IP)).toEqual({
       token: 'token-firmado',
-      user: { id: 5, username: 'ana', name: 'Ana', role: 'AGENT' },
+      user: {
+        id: 5,
+        username: 'ana',
+        name: 'Ana',
+        superadmin: false,
+        space: { id: 1, slug: 'espacio-1', name: 'Espacio 1' },
+        role: 'AGENT',
+        spaceRole: { id: 2, name: 'Agente', systemKey: 'AGENT' },
+        permissions: AGENT_USER.permissions,
+        viaSuperadmin: false,
+      },
     });
   });
 
-  // The web shows what the role allows from the answer; the token says it too, for whoever reads it.
-  // And the version of the sessions of the user: once it goes up, the token is refused (JwtGuard).
-  it('says the role of the user in the answer, and the role and the version of the sessions in the token', async () => {
+  // The web shows what the permissions allow from the answer; the API reads them again in each request
+  // (JwtGuard). The token says only whose it is, and the version of the sessions of the user: once it
+  // goes up, the token is refused.
+  it('says the role of the user in the answer, and only the user and the version of the sessions in the token', async () => {
     const { controller, jwt } = setup();
 
     expect((await controller.login({ username: 'jefa', password: 'secreto1' }, IP)).user.role).toBe('ADMIN');
     expect((await controller.login({ username: 'ana', password: 'secreto1' }, IP)).user.role).toBe('AGENT');
 
-    expect(jwt.signAsync.mock.calls).toEqual([[{ sub: 8, role: 'ADMIN', ver: 2 }], [{ sub: 5, role: 'AGENT', ver: 0 }]]);
+    expect(jwt.signAsync.mock.calls).toEqual([[{ sub: 8, ver: 2 }], [{ sub: 5, ver: 0 }]]);
+  });
+
+  // Before anybody is known, a username of any space: what allSpaces is for, and only reads. Once the
+  // password says who it is, what JwtGuard reads of them, and as it does: forUser.
+  it('reads the account by its name, and their memberships only after the right password', async () => {
+    const { db, contexts, controller } = setup();
+
+    await controller.login({ username: 'ana', password: 'secreto1' }, IP);
+
+    expect(db.user.findUnique.mock.calls).toEqual([
+      [{ where: { username: 'ana' }, select: { id: true, active: true, passwordHash: true, tokenVersion: true } }],
+      [{ where: { id: 5 }, select: SESSION_USER }],
+    ]);
+    expect(contexts).toEqual([expect.objectContaining({ allSpaces: true, spaceId: null }), expect.objectContaining({ ownUser: true, userId: 5, spaceId: null, allSpaces: false })]);
+    expect(db.space.findFirst).not.toHaveBeenCalled();
+  });
+
+  // Somebody else changed their password, or took them out, while bcrypt worked on the one they typed.
+  it('lets nobody in whose sessions ended while the password was compared', async () => {
+    const { db, jwt, controller } = setup();
+    db.user.findUnique.mockResolvedValueOnce(users.ana).mockResolvedValueOnce({ ...users.ana, tokenVersion: 1 });
+
+    await expect(controller.login({ username: 'ana', password: 'secreto1' }, IP)).rejects.toThrow(UnauthorizedException);
+
+    expect(jwt.signAsync).not.toHaveBeenCalled();
+  });
+
+  it('lets a superadmin without a membership in the default space, with every permission', async () => {
+    const { controller } = setup();
+    setDefaultSpaceId(1);
+    try {
+      expect((await controller.login({ username: 'raiz', password: 'secreto1' }, IP)).user).toEqual(
+        testUser({ id: 13, username: 'raiz', name: 'Raíz', superadmin: true, viaSuperadmin: true, spaceRole: null }),
+      );
+    } finally {
+      setDefaultSpaceId(undefined);
+    }
   });
 
   // The user of the session as the login check read it from the database for this request.
-  it('answers /auth/me with the user of the session, role included', () => {
+  it('answers /auth/me with the user of the session, role and permissions included', () => {
     const { controller } = setup();
-    const me = { id: 8, username: 'jefa', name: 'Jefa', role: 'ADMIN' } as const;
 
-    expect(controller.me(me)).toEqual({ id: 8, username: 'jefa', name: 'Jefa', role: 'ADMIN' });
+    expect(controller.me(ADMIN_USER)).toEqual(ADMIN_USER);
   });
 
   describe('takes the same work for every username', () => {
-    it('compares with the hash of the user when the user can log in', async () => {
-      const { controller } = setup();
+    /** Each kind of user, with the hash the password is compared with. */
+    const kinds: [string, string, string][] = [
+      ['does not exist', 'nadie', DUMMY_HASH],
+      ['is inactive', 'inactiva', DUMMY_HASH],
+      ['has no password yet', 'nueva', DUMMY_HASH],
+      ['was deactivated in their space', 'sin-acceso', ANA_HASH],
+      ['was taken out of their space', 'quitada', ANA_HASH],
+      ['belongs to a suspended space', 'suspendida', ANA_HASH],
+      ['belongs to no space', 'suelta', ANA_HASH],
+    ];
 
-      await expect(controller.login({ username: 'ana', password: 'otra' }, IP)).rejects.toThrow(UnauthorizedException);
+    // The memberships take Prisma more SELECTs for who has some: read here, they would tell who exists.
+    it.each([['can log in', 'ana', ANA_HASH], ['is a superadmin without a membership', 'raiz', ANA_HASH], ...kinds])(
+      'reads only the account, and compares once, for a wrong password when the username %s',
+      async (_case, username, hash) => {
+        const { controller, db } = setup();
 
-      expect(compareMock.mock.calls).toEqual([['otra', ANA_HASH]]);
-    });
+        const error = await refusal(controller.login({ username, password: 'otra' }, IP));
 
-    it.each([
-      ['does not exist', 'nadie'],
-      ['is inactive', 'inactiva'],
-      ['has no password yet', 'nueva'],
-    ])('compares with the dummy hash when the username %s, and answers the same 401', async (_case, username) => {
-      const { controller } = setup();
+        expect(error).toBeInstanceOf(UnauthorizedException);
+        expect(db.user.findUnique.mock.calls).toEqual([[{ where: { username }, select: { id: true, active: true, passwordHash: true, tokenVersion: true } }]]);
+        expect(db.space.findFirst).not.toHaveBeenCalled();
+        expect(compareMock.mock.calls).toEqual([['otra', hash]]);
+      },
+    );
+
+    it.each(kinds)('answers the 401 of a wrong password to the right one when the username %s', async (_case, username, hash) => {
+      const { controller, db, jwt } = setup();
+      const wrongPassword = await refusal(controller.login({ username: 'ana', password: 'otra' }, IP));
+      compareMock.mockClear();
 
       const error = await refusal(controller.login({ username, password: 'secreto1' }, IP));
 
-      expect(compareMock.mock.calls).toEqual([['secreto1', DUMMY_HASH]]);
+      expect(compareMock.mock.calls).toEqual([['secreto1', hash]]);
       expect(error).toBeInstanceOf(UnauthorizedException);
       expect(error.message).toBe('Usuario o contraseña incorrectos');
+      // Nothing in the answer tells it from a wrong password.
+      expect(error.getResponse()).toEqual(wrongPassword.getResponse());
+      expect(db.space.findFirst).not.toHaveBeenCalled();
+      expect(jwt.signAsync).not.toHaveBeenCalled();
     });
 
     it('never lets the dummy hash in, whatever it is compared with', async () => {
@@ -138,32 +227,12 @@ describe('login', () => {
 
     // A cheaper dummy would answer an unknown username sooner than a real one.
     it('has a dummy hash as costly as the hash of every password the API stores', async () => {
-      const stored: string[] = [];
-      const db = {
-        user: {
-          findUnique: jest.fn().mockResolvedValue(null),
-          findUniqueOrThrow: jest.fn().mockResolvedValue({ id: 5, passwordHash: ANA_HASH }),
-          create: jest.fn(({ data }: { data: { passwordHash: string } }) => {
-            stored.push(data.passwordHash);
-            return Promise.resolve({ id: 6, username: 'luis', name: 'Luis', active: true, passwordHash: data.passwordHash, role: 'AGENT' });
-          }),
-          update: jest.fn(({ data }: { data: { passwordHash?: string } }) => {
-            if (data.passwordHash) stored.push(data.passwordHash);
-            return Promise.resolve({ id: 5, username: 'ana', name: 'Ana', active: true, passwordHash: data.passwordHash ?? null, role: 'AGENT' });
-          }),
-        },
-      };
-      const me: AuthUser = { id: 5, username: 'ana', name: 'Ana', role: 'ADMIN' };
-      const prisma = db as unknown as TenantPrisma;
+      const { db, controller } = setup();
+      await controller.changePassword(ana, { current: 'secreto1', next: 'secreto3' });
+      const [{ data }] = db.user.update.mock.calls[0] as unknown as [{ data: { passwordHash: string } }];
 
-      const events = new EventsService();
-      await new UsersController(new UsersService(prisma, events)).create({ username: 'luis', name: 'Luis', password: 'secreto1' });
-      // An administrator resets the password of someone else: their own is changed in Mi cuenta.
-      await new UsersController(new UsersService(prisma, events)).update(6, { password: 'secreto2' }, me);
-      await new AuthController(new AuthService(prisma, { signAsync: jest.fn() } as unknown as JwtService, events)).changePassword(me, { current: 'secreto1', next: 'secreto3' });
-
-      expect(stored).toHaveLength(3);
-      expect(stored.map((hash) => getRounds(hash))).toEqual([getRounds(DUMMY_HASH), getRounds(DUMMY_HASH), getRounds(DUMMY_HASH)]);
+      // The change of the own password, and what the users of Configuración and the seed store with.
+      for (const hash of [data.passwordHash, await hashPassword('secreto2')]) expect(getRounds(hash)).toBe(getRounds(DUMMY_HASH));
       expect(getRounds(DUMMY_HASH)).toBe(10);
       // A real bcrypt hash, which compare works through: a malformed one would answer at once.
       await expect(jest.requireActual<typeof import('bcryptjs')>('bcryptjs').compare('secreto1', DUMMY_HASH)).resolves.toBe(false);
@@ -172,8 +241,6 @@ describe('login', () => {
 
   // Whoever knew the old password, or kept a token signed with it, is out; this session goes on.
   describe('change of the own password', () => {
-    const ana: AuthUser = { id: 5, username: 'ana', name: 'Ana', role: 'AGENT' };
-
     const passwordSetup = () => {
       const db = {
         user: {
@@ -237,7 +304,7 @@ describe('login', () => {
       const { jwt, controller } = passwordSetup();
 
       expect(await controller.changePassword(ana, { current: 'secreto1', next: 'secreto9' })).toEqual({ token: 'token-nuevo' });
-      expect(jwt.signAsync.mock.calls).toEqual([[{ sub: 5, role: 'AGENT', ver: 1 }]]);
+      expect(jwt.signAsync.mock.calls).toEqual([[{ sub: 5, ver: 1 }]]);
     });
 
     // With 204 the body, and the new token in it, would never reach the browser.
@@ -261,7 +328,7 @@ describe('login', () => {
       const { db, jwt, controller } = passwordSetup();
       db.user.findUniqueOrThrow.mockResolvedValue(users.nueva);
 
-      const refused = await refusal(controller.changePassword({ id: 7, username: 'nueva', name: 'Nueva', role: 'AGENT' }, { current: '', next: 'secreto9' }));
+      const refused = await refusal(controller.changePassword({ ...AGENT_USER, id: 7, username: 'nueva' }, { current: '', next: 'secreto9' }));
 
       expect(refused).toBeInstanceOf(BadRequestException);
       expect(refused.message).toBe('La contraseña actual no es correcta');
@@ -439,7 +506,6 @@ describe('login', () => {
     // A wrong current password counts for the username only: this limit is for the logins.
     it('does not count the wrong current passwords of a change of the own password', async () => {
       const { controller } = setup();
-      const ana: AuthUser = { id: 5, username: 'ana', name: 'Ana', role: 'AGENT' };
       for (let i = 0; i < ADDRESS_LIMIT - 1; i++) await failFrom(controller);
       for (let i = 0; i < MAX_FAILURES - 1; i++) await refusal(controller.changePassword(ana, { current: 'mal', next: 'secreto9' }));
 
@@ -476,7 +542,7 @@ describe('login', () => {
 
       now = start + 15_200;
       const login = await refusal(controller.login({ username: 'ana', password: 'secreto1' }, IP));
-      const change = await refusal(controller.changePassword({ id: 5, username: 'ana', name: 'Ana', role: 'AGENT' }, { current: 'secreto1', next: 'secreto9' }));
+      const change = await refusal(controller.changePassword(ana, { current: 'secreto1', next: 'secreto9' }));
 
       expect(retryAfter(login)).toBe(45);
       expect(retryAfter(change)).toBe(45);
@@ -487,7 +553,6 @@ describe('login', () => {
 
   // Before, a session left open could try current passwords there with no end: each wrong one a 400.
   describe('guessing the current password in a change of the own password', () => {
-    const ana: AuthUser = { id: 5, username: 'ana', name: 'Ana', role: 'AGENT' };
     const change = (controller: AuthController, current: string) => controller.changePassword(ana, { current, next: 'secreto9' });
 
     it('locks the username at the fifth wrong one in a row, as five failed logins do, for both routes', async () => {

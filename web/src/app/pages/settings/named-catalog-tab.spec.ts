@@ -2,7 +2,6 @@ import type { HttpTestingController, TestRequest } from '@angular/common/http/te
 import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import type { User } from '../../core/api';
 import { Confirm } from '../../core/confirm';
 import { TOAST_MS, Toast } from '../../core/toast';
 import { answerCatalogs } from '../../testing/catalogs';
@@ -10,6 +9,7 @@ import type { CatalogsAnswer } from '../../testing/catalogs';
 import { httpTestBed } from '../../testing/http';
 import { buttonIn, isDisabled, screenOf, toasts } from '../../testing/screen';
 import { textOf } from '../../testing/text';
+import { listedUser } from '../../testing/users';
 import { ASSIGNEES, COMPANIES, NamedCatalogTab } from './named-catalog-tab';
 import type { NamedCatalog, NamedEntry } from './named-catalog-tab';
 
@@ -53,7 +53,7 @@ interface Case {
 }
 
 // A user with the name of a responsible: the two lists have nothing to do with each other.
-const userAna: User = { id: 1, username: 'ana', name: 'Ana', active: true, canLogin: true, role: 'AGENT' };
+const userAna = listedUser();
 
 const CASES: Case[] = [
   {

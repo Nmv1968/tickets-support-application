@@ -8,7 +8,6 @@ import type { INestApplication } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import { Prisma } from '@prisma/client';
-import type { Role } from '@prisma/client';
 import { hashSync } from 'bcryptjs';
 import request from 'supertest';
 import type { App } from 'supertest/types';
@@ -17,9 +16,10 @@ import { closeOnStopSignals } from './app.setup';
 import { ADMIN_ONLY_MESSAGE, SESSION_OVER_MESSAGE } from './common/auth';
 import { BAD_PATH_MESSAGE, NO_ROUTE_MESSAGE } from './common/route-errors.filter';
 import { tokenPayload } from './common/session-token';
-import { fakeTenantPrisma, startedApp, withFakeDatabase } from './common/testing';
+import { ADMIN_USER, AGENT_USER, fakeTenantPrisma, startedApp, storedMembership, storedUser, withFakeDatabase } from './common/testing';
 import { DATABASE_DOWN_MESSAGE } from './health/health.service';
 import { SeedService } from './seed.service';
+import type { SessionUser } from './spaces/access';
 
 // @nestjs/config is published as ES modules only, which Jest does not load here (jest.esm-transform.cjs
 // turns @nestjs/jwt alone into CommonJS), and the real one would read the .env files of whoever
@@ -29,27 +29,20 @@ jest.mock('@nestjs/config', () => ({ ConfigModule: { forRoot: () => ({ module: c
 const SECRET = 'secreto-de-las-pruebas-de-la-api-con-32-caracteres';
 const TWELVE_HOURS = 12 * 3600;
 
-interface StoredUser {
-  id: number;
-  username: string;
-  name: string;
-  active: boolean;
-  passwordHash: string | null;
-  role: Role;
-  tokenVersion: number;
-}
+type StoredUser = SessionUser & { passwordHash: string | null };
 
 /**
  * The tables these requests reach, in memory, as the one fake of every client of the database
- * (`withFakeDatabase`): the root one, ScopedPrisma and TenantPrisma. Users are kept as stored; the
+ * (`withFakeDatabase`): the root one, ScopedPrisma and TenantPrisma. Users are kept as stored, each
+ * with their one membership; the
  * writes of the routes that must refuse are watched. An update of a company fails as Prisma fails
  * for a record that does not exist.
  */
 function fakeDatabase() {
   const users: StoredUser[] = [
     // A low bcrypt cost keeps the logins quick.
-    { id: 1, username: 'admin', name: 'Admin', active: true, passwordHash: hashSync('clave-admin', 4), role: 'ADMIN', tokenVersion: 0 },
-    { id: 2, username: 'ana', name: 'Ana', active: true, passwordHash: hashSync('clave-ana', 4), role: 'AGENT', tokenVersion: 0 },
+    storedUser({ id: 1, username: 'admin', name: 'Admin', passwordHash: hashSync('clave-admin', 4) }),
+    storedUser({ id: 2, username: 'ana', name: 'Ana', passwordHash: hashSync('clave-ana', 4), memberships: [storedMembership('AGENT')] }),
   ];
   const find = (where: { id?: number; username?: string }): StoredUser | undefined =>
     users.find((user) => (where.id !== undefined ? user.id === where.id : user.username === where.username));
@@ -78,14 +71,24 @@ function fakeDatabase() {
         return Promise.resolve({ ...user });
       }),
     },
+    // The same memberships from the other side, as the edits of the users read them.
+    membership: {
+      // Who asks for the edit, read again in its transaction.
+      findUnique: jest.fn(({ where }: { where: { userId_spaceId: { userId: number } } }) => Promise.resolve(find({ id: where.userId_spaceId.userId })?.memberships[0] ?? null)),
+      findUniqueOrThrow: jest.fn(({ where }: { where: { userId_spaceId: { userId: number } } }) => {
+        const user = find({ id: where.userId_spaceId.userId });
+        return user ? Promise.resolve({ ...user.memberships[0], user: { ...user, isAssistant: false } }) : Promise.reject(notFound());
+      }),
+    },
     // The default space, which the API reads as it starts (DefaultSpaceLoader): space 1.
     instanceSetting: { findUnique: jest.fn().mockResolvedValue({ key: 'defaultSpaceId', value: 1 }) },
     space: { findFirst: jest.fn().mockResolvedValue({ id: 1 }) },
     setting: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn().mockResolvedValue({}) },
     company: { findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), update: jest.fn(() => Promise.reject(notFound())) },
     ticket: { findMany: jest.fn().mockResolvedValue([]) },
-    // The query of the health check, which reads the catalog view pg_roles and no table of the app.
-    $queryRaw: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
+    // The query of the health check, which only looks at whether there is an answer, and the count of
+    // the other spaces of a user, which are none.
+    $queryRaw: jest.fn().mockResolvedValue([{ count: 0 }]),
   });
 }
 
@@ -152,7 +155,7 @@ describe('the API as main.ts builds it, through HTTP', () => {
 
       const answer = await login('admin', 'clave-admin');
       expect(answer.status).toBe(200);
-      expect((answer.body as { user: unknown }).user).toEqual({ id: 1, username: 'admin', name: 'Admin', role: 'ADMIN' });
+      expect((answer.body as { user: unknown }).user).toEqual(ADMIN_USER);
     });
   });
 
@@ -188,10 +191,40 @@ describe('the API as main.ts builds it, through HTTP', () => {
 
       const me = await http().get('/api/auth/me').set(bearer(token));
       expect(me.status).toBe(200);
-      expect(me.body).toEqual({ id: 2, username: 'ana', name: 'Ana', role: 'AGENT' });
-      const payload = jwt.decode<{ sub: number; role: string; ver: number; iat: number; exp: number }>(token);
-      expect(payload).toMatchObject({ sub: 2, role: 'AGENT', ver: 0 });
+      expect(me.body).toEqual(AGENT_USER);
+      const payload = jwt.decode<{ sub: number; ver: number; iat: number; exp: number }>(token);
+      expect(payload).toEqual({ sub: 2, ver: 0, iat: expect.any(Number) as number, exp: expect.any(Number) as number });
       expect(payload.exp - payload.iat).toBe(TWELVE_HOURS);
+    });
+
+    // The sessions open when v1 is updated go on: the role their token says is not read.
+    it('answers with a token of v1, as the user is now', async () => {
+      const token = await jwt.signAsync({ sub: 2, role: 'ADMIN', ver: 0 });
+
+      const me = await http().get('/api/auth/me').set(bearer(token));
+
+      expect(me.status).toBe(200);
+      expect(me.body).toEqual(AGENT_USER);
+      expect((await http().get('/api/ai/config').set(bearer(token))).status).toBe(403);
+    });
+
+    // Deactivated in the space, the account itself stays active: they may still work in another one.
+    it('refuses the token and the login of a user left without a space, with the 401 of anybody else', async () => {
+      const token = await tokenOf('ana');
+      const wrong = await login('admin', 'clave-mala');
+      db.users[1].memberships[0].active = false;
+      try {
+        const refused = await http().get('/api/auth/me').set(bearer(token));
+        expect(refused.status).toBe(401);
+        expect(refused.body).toEqual({ statusCode: 401, error: 'Unauthorized', message: SESSION_OVER_MESSAGE });
+        const out = await login('ana', 'clave-ana');
+        expect(out.status).toBe(401);
+        expect(out.body).toEqual(wrong.body);
+      } finally {
+        db.users[1].memberships[0].active = true;
+      }
+      expect((await http().get('/api/auth/me').set(bearer(token))).status).toBe(200);
+      expect((await login('ana', 'clave-ana')).status).toBe(200);
     });
 
     it('refuses the token of a user deactivated since it was signed', async () => {

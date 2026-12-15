@@ -2,9 +2,10 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import type { Role } from '../../core/api';
+import type { AuthUser } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { textOf } from '../../testing/text';
+import { sessionUser } from '../../testing/users';
 import { NO_FILTERS, TicketFiltersPanel } from './ticket-filters';
 
 // What each filter does to the list is in tickets.spec.ts. Here, what "Olvidados" tells of itself:
@@ -12,9 +13,9 @@ import { NO_FILTERS, TicketFiltersPanel } from './ticket-filters';
 describe('TicketFiltersPanel', () => {
   beforeEach(() => TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([])] }));
 
-  /** The hint of "Olvidados", in a session of someone with `role`. */
-  function staleHint(role: Role): string {
-    TestBed.inject(Auth).user.set({ id: 1, username: 'ana', name: 'Ana', role });
+  /** The hint of "Olvidados", in a session of `user`. */
+  function staleHint(user: AuthUser): string {
+    TestBed.inject(Auth).user.set(user);
     const fixture = TestBed.createComponent(TicketFiltersPanel);
     fixture.componentRef.setInput('filters', NO_FILTERS);
     fixture.detectChanges();
@@ -22,17 +23,19 @@ describe('TicketFiltersPanel', () => {
     return label!.title;
   }
 
-  it('tells an administrator where the time of a forgotten case is set', () => {
-    expect(staleHint('ADMIN')).toBe('Abiertos y sin movimiento desde hace más del tiempo configurado en Configuración > Recordatorios');
+  it('tells an administrator where the time of a forgotten case is set, and anyone else who may set it', () => {
+    const where = 'Abiertos y sin movimiento desde hace más del tiempo configurado en Configuración > Recordatorios';
+    expect(staleHint(sessionUser({ role: null, permissions: ['casos.ver', 'config.sla'] }))).toBe(where);
+    expect(staleHint(sessionUser({ role: 'ADMIN' }))).toBe(where);
   });
 
   it('tells an agent that an administrator sets it', () => {
-    expect(staleHint('AGENT')).toBe('Abiertos y sin movimiento desde hace más del tiempo que un administrador fija en Configuración > Recordatorios');
+    expect(staleHint(sessionUser())).toBe('Abiertos y sin movimiento desde hace más del tiempo que un administrador fija en Configuración > Recordatorios');
   });
 
   // What a filter means was only in its title: shown under a mouse that stays on it, never to a keyboard or a finger.
   it('shows what each filter of a hint means with its "?", which the filter is described by', async () => {
-    TestBed.inject(Auth).user.set({ id: 1, username: 'ana', name: 'Ana', role: 'ADMIN' });
+    TestBed.inject(Auth).user.set(sessionUser({ role: 'ADMIN' }));
     const fixture = TestBed.createComponent(TicketFiltersPanel);
     fixture.componentRef.setInput('filters', NO_FILTERS);
     fixture.detectChanges();

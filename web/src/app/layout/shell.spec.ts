@@ -11,6 +11,7 @@ import { Live } from '../core/live';
 import { Reminders } from '../core/reminders';
 import { Theme } from '../core/theme';
 import { answerCatalogs } from '../testing/catalogs';
+import { sessionUser } from '../testing/users';
 import { resizeScreen } from '../testing/viewport';
 import { Shell } from './shell';
 
@@ -27,7 +28,7 @@ describe('Shell, with a session', () => {
 
   it('reads the user of the session again when it opens', async () => {
     localStorage.setItem('st.token', 'token-de-ana');
-    localStorage.setItem('st.user', JSON.stringify({ id: 1, username: 'ana', name: 'Ana', role: 'AGENT' }));
+    localStorage.setItem('st.user', JSON.stringify(sessionUser()));
     const live: Partial<Live> = { catalogs: signal(0), settings: signal(0), connected: signal(true), start: () => undefined, stop: () => undefined };
     const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refreshSoon: () => undefined };
     TestBed.configureTestingModule({
@@ -35,15 +36,15 @@ describe('Shell, with a session', () => {
     });
     const http = TestBed.inject(HttpTestingController);
     const auth = TestBed.inject(Auth);
-    expect(auth.isAdmin()).toBeFalse();
+    expect(auth.can('usuarios.gestionar')).toBeFalse();
 
     const fixture = TestBed.createComponent(Shell);
     fixture.detectChanges();
-    http.expectOne({ method: 'GET', url: '/api/auth/me' }).flush({ id: 1, username: 'ana', name: 'Ana', role: 'ADMIN' });
+    http.expectOne({ method: 'GET', url: '/api/auth/me' }).flush(sessionUser({ role: 'ADMIN' }));
     answerCatalogs(http);
     await fixture.whenStable();
 
-    expect(auth.isAdmin()).toBeTrue();
+    expect(auth.can('usuarios.gestionar')).toBeTrue();
     http.verify();
   });
 });
@@ -135,7 +136,7 @@ describe('Shell, the frame around every screen', () => {
   // The name was cut with an ellipsis, the rest of it nowhere, and the username only in its title.
   it('writes the whole name of who is in, on more lines where it needs them, and the username under it', async () => {
     const name = 'José Ñáñez Villavicencio-Quiñónez, agente de pruebas';
-    TestBed.inject(Auth).user.set({ id: 1, username: 'jose.nanez', name, role: 'AGENT' });
+    TestBed.inject(Auth).user.set(sessionUser({ username: 'jose.nanez', name }));
     await show();
     const user = el.querySelector<HTMLElement>('aside [data-user]')!;
 

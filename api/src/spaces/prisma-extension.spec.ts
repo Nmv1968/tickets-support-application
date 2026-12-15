@@ -117,6 +117,10 @@ const NOT_IDS: [string, unknown, string][] = [
   ['a fraction', 1.5, '1.5'],
 ];
 
+/** The operations of Prisma that read, and the ones that write. */
+const READS = ['findUnique', 'findUniqueOrThrow', 'findFirst', 'findFirstOrThrow', 'findMany', 'count', 'aggregate', 'groupBy'];
+const WRITES = ['create', 'createMany', 'createManyAndReturn', 'update', 'updateMany', 'updateManyAndReturn', 'upsert', 'delete', 'deleteMany'];
+
 /** ScopedPrisma over the client that never connects, with "the engine" after it. */
 function scopedClient() {
   const reached: Reached[] = [];
@@ -245,7 +249,7 @@ describe('scopedArgs, the filter of the space', () => {
     expect(() => scopedArgs('Company', 'findMany', {}, undefined)).toThrow('Company.findMany sin el contexto de un espacio');
     expect(() => scopedArgs('Company', 'findMany', {}, testStore(null))).toThrow('Company.findMany sin un espacio');
     expect(() => scopedArgs('Company', 'findMany', {}, testStore(null, { userId: 3 }))).toThrow('sin un espacio');
-    expect(() => scopedArgs('Membership', 'findMany', {}, store)).toThrow('El modelo Membership no es de un espacio ni global');
+    expect(() => scopedArgs('SinLista', 'findMany', {}, store)).toThrow('El modelo SinLista no es de un espacio ni global');
     expect(() => scopedArgs('Company', 'findRaw', {}, store)).toThrow('La operación Company.findRaw no se conoce');
     expect(() => scopedArgs('Company', 'findMany', 'todo', store)).toThrow('argumentos que no son un objeto');
   });
@@ -293,9 +297,25 @@ describe('scopedArgs, the filter of the space', () => {
 
     expect(scopedArgs('Attachment', 'findMany', args, everywhere)).toBe(args);
     expect(scopedArgs('Attachment', 'count', args, everywhere)).toBe(args);
-    for (const operation of ['create', 'createMany', 'update', 'updateMany', 'upsert', 'delete', 'deleteMany']) {
+    for (const operation of WRITES) {
       expect(() => scopedArgs('Attachment', operation, args, everywhere)).toThrow('allSpaces es solo de lectura');
+      expect(() => scopedArgs('Membership', operation, args, everywhere)).toThrow('allSpaces es solo de lectura');
+      // The global models too: the space to write in, or the console, is what such a write is missing.
+      expect(() => scopedArgs('User', operation, args, everywhere)).toThrow('allSpaces es solo de lectura');
     }
+  });
+
+  it('restricts the roles and the memberships of a space as any other model of it', () => {
+    expect(scopedArgs('SpaceRole', 'findMany', { orderBy: { id: 'asc' } }, store)).toEqual({ orderBy: { id: 'asc' }, where: { spaceId: 4 } });
+    expect(scopedArgs('Membership', 'findMany', { where: { removedAt: null }, include: { user: true, role: true } }, store)).toEqual({
+      where: { removedAt: null, AND: [{ spaceId: 4 }] },
+      include: { user: true, role: true },
+    });
+    expect(scopedArgs('Membership', 'update', { where: { userId_spaceId: { userId: 2, spaceId: 9 } }, data: { active: false } }, store)).toEqual({
+      where: { userId_spaceId: { userId: 2, spaceId: 9 }, AND: [{ spaceId: 4 }] },
+      data: { active: false },
+    });
+    expect(scopedArgs('Membership', 'create', { data: { userId: 2, roleId: 7 } }, store)).toEqual({ data: { userId: 2, roleId: 7, spaceId: 4 } });
   });
 });
 
@@ -316,6 +336,11 @@ describe('scopedArgs, the relations of the global models', () => {
     ['an order by a count', 'User', 'findMany', { orderBy: [{ name: 'asc' }, { history: { _count: 'desc' } }] }, 'User.history hacia TicketHistory'],
     ['a nested create', 'User', 'update', { where: { id: 1 }, data: { preferences: { create: { spaceId: 2, key: 'k', value: '1' } } } }, 'User.preferences hacia UserPreference'],
     ['a nested deleteMany', 'User', 'update', { where: { id: 1 }, data: { name: 'Ana', preferences: { deleteMany: { spaceId: 2 } } } }, 'User.preferences hacia UserPreference'],
+    ['the memberships of a user', 'User', 'findUnique', { where: { id: 1 }, include: { memberships: true } }, 'User.memberships hacia Membership'],
+    ['a filter of the memberships of a user', 'User', 'count', { where: { memberships: { some: { spaceId: 2 } } } }, 'User.memberships hacia Membership'],
+    ['a user made with their membership', 'User', 'create', { data: { username: 'ana', name: 'Ana', memberships: { create: { roleId: 1 } } } }, 'User.memberships hacia Membership'],
+    ['the memberships of a space', 'Space', 'findUnique', { where: { id: 2 }, include: { memberships: true } }, 'Space.memberships hacia Membership'],
+    ['the roles of a space', 'Space', 'findUnique', { where: { id: 2 }, select: { spaceRoles: true } }, 'Space.spaceRoles hacia SpaceRole'],
     ['a new space with its rows', 'Space', 'create', { data: { slug: 'otro', name: 'Otro', companies: { create: [{ name: 'Acme', sortKey: 'acme' }] } } }, 'Space.companies hacia Company'],
   ])('refuses a global model that follows a relation into a tenant one: %s', (_case, model, operation, args, message) => {
     expect(() => scopedArgs(model, operation, args, store)).toThrow(message);
@@ -339,6 +364,10 @@ describe('scopedArgs, the relations of the global models', () => {
     expect(() => scopedArgs('Ticket', 'findMany', { include: { createdBy: { include: { notes: true } } } }, testStore(null, { allSpaces: true }))).toThrow(
       'User.notes hacia TicketNote',
     );
+    // Their memberships of other spaces, from one of this space.
+    expect(refused('Membership', 'findMany', { include: { user: { include: { memberships: true } } } })).toThrow('User.memberships hacia Membership');
+    expect(refused('Membership', 'findMany', { where: { user: { memberships: { some: { spaceId: 2 } } } } })).toThrow('User.memberships hacia Membership');
+    expect(refused('Ticket', 'findMany', { include: { createdBy: { select: { memberships: { select: { spaceId: true } } } } } })).toThrow('User.memberships hacia Membership');
   });
 
   it('lets through what the API asks of them: their own fields, the global row of a tenant one, the relations between tenant models', () => {
@@ -353,9 +382,137 @@ describe('scopedArgs, the relations of the global models', () => {
       ['Company', 'findMany', { include: WITH_CASES, orderBy: { tickets: { _count: 'desc' } } }],
       ['Ticket', 'findMany', { where: { createdBy: { name: { contains: 'Ana' } } }, orderBy: { createdBy: { name: 'asc' } } }],
       ['Ticket', 'findFirst', { include: { space: { select: { slug: true } } } }],
+      ['Membership', 'findMany', { where: { removedAt: null, user: { active: true } }, include: { user: true, role: true }, orderBy: { user: { name: 'asc' } } }],
+      ['SpaceRole', 'findMany', { include: { _count: { select: { memberships: true } } } }],
     ];
 
     for (const [model, operation, args] of allowed) expect({ model, operation, error: errorOf(() => scopedArgs(model, operation, args, store)) }).toEqual({ model, operation, error: null });
+  });
+});
+
+// Before there is a space: JwtGuard and the login read the user of the session with their memberships,
+// in one query (forUser), which allSpaces may do for any user.
+describe('scopedArgs, the access of a user', () => {
+  const everywhere = testStore(null, { allSpaces: true });
+  const guard = testStore(null, { userId: 5, ownUser: true });
+
+  /** What both read: the user, and each membership with its role and its space. */
+  const access = {
+    id: true,
+    active: true,
+    isSuperadmin: true,
+    memberships: {
+      where: { removedAt: null },
+      orderBy: { spaceId: 'asc' },
+      select: {
+        active: true,
+        role: { select: { id: true, name: true, systemKey: true, permissions: true } },
+        space: { select: { id: true, slug: true, name: true, status: true, deletedAt: true } },
+      },
+    },
+  };
+
+  it('lets allSpaces read a user by name with their memberships, the role and the space of each, as it came', () => {
+    const args = { where: { username: 'ana' }, select: access };
+
+    expect(scopedArgs('User', 'findUnique', args, everywhere)).toBe(args);
+    expect(scopedArgs('User', 'findFirst', { where: { memberships: { some: { role: { systemKey: 'ADMIN' }, space: { deletedAt: null } } } } }, everywhere)).toEqual({
+      where: { memberships: { some: { role: { systemKey: 'ADMIN' }, space: { deletedAt: null } } } },
+    });
+  });
+
+  it('lets forUser read its user the same way, and adds AND id to every read of User', () => {
+    expect(scopedArgs('User', 'findUnique', { where: { id: 5 }, select: access }, guard)).toEqual({ where: { id: 5, AND: [{ id: 5 }] }, select: access });
+    // Another user is not found, whatever the query asks.
+    expect(scopedArgs('User', 'findUnique', { where: { id: 7 } }, guard)).toEqual({ where: { id: 7, AND: [{ id: 5 }] } });
+    expect(scopedArgs('User', 'findFirst', { where: { OR: [{ id: 7 }, { active: true }], AND: { name: 'Ana' } } }, guard)).toEqual({
+      where: { OR: [{ id: 7 }, { active: true }], AND: [{ name: 'Ana' }, { id: 5 }] },
+    });
+    for (const operation of READS) expect(scopedArgs('User', operation, undefined, guard)).toEqual({ where: { id: 5 } });
+  });
+
+  it('adds AND userId, and no space, to every read of Membership under forUser', () => {
+    expect(scopedArgs('Membership', 'findMany', { where: { active: true }, include: { role: true, space: true } }, guard)).toEqual({
+      where: { active: true, AND: [{ userId: 5 }] },
+      include: { role: true, space: true },
+    });
+    expect(scopedArgs('Membership', 'findUnique', { where: { userId_spaceId: { userId: 7, spaceId: 1 } } }, guard)).toEqual({
+      where: { userId_spaceId: { userId: 7, spaceId: 1 }, AND: [{ userId: 5 }] },
+    });
+    for (const operation of READS) expect(scopedArgs('Membership', operation, undefined, guard)).toEqual({ where: { userId: 5 } });
+  });
+
+  it('reads nothing else of the spaces under forUser, the roles on their own neither', () => {
+    for (const model of TENANT_MODELS) {
+      if (model !== 'Membership') expect(() => scopedArgs(model, 'findMany', {}, guard)).toThrow(`${model}.findMany sin un espacio`);
+    }
+    // The space of a membership comes with it, and the spaces are global anyway.
+    expect(scopedArgs('Space', 'findFirst', { where: { id: 1 } }, guard)).toEqual({ where: { id: 1 } });
+  });
+
+  it.each<[string, string, object, string]>([
+    ['the cases of the user', 'User', { include: { memberships: true, created: true } }, 'User.created hacia Ticket'],
+    ['the preferences of the user', 'User', { select: { preferences: true } }, 'User.preferences hacia UserPreference'],
+    ['a filter by their notes', 'User', { where: { notes: { some: {} } } }, 'User.notes hacia TicketNote'],
+    ['the count of every relation of the user', 'User', { include: { _count: true } }, 'User.created hacia Ticket'],
+    ['the other memberships of a role', 'User', { include: { memberships: { include: { role: { include: { memberships: true } } } } } }, 'SpaceRole.memberships hacia Membership'],
+    ['how many have a role', 'User', { include: { memberships: { include: { role: { select: { _count: true } } } } } }, 'SpaceRole.space hacia Space'],
+    ['how many have a role, by its name', 'User', { include: { memberships: { include: { role: { select: { _count: { select: { memberships: true } } } } } } } }, 'SpaceRole.memberships hacia Membership'],
+    ['a filter by who else has a role', 'User', { where: { memberships: { some: { role: { memberships: { some: { userId: 7 } } } } } } }, 'SpaceRole.memberships hacia Membership'],
+    ['an order by who else has a role', 'User', { include: { memberships: { orderBy: { role: { memberships: { _count: 'desc' } } } } } }, 'SpaceRole.memberships hacia Membership'],
+    ['the memberships of a space', 'User', { include: { memberships: { include: { space: { include: { memberships: true } } } } } }, 'Space.memberships hacia Membership'],
+    ['the roles of a space', 'User', { include: { memberships: { include: { space: { select: { spaceRoles: true } } } } } }, 'Space.spaceRoles hacia SpaceRole'],
+    ['the cases of a space', 'User', { include: { memberships: { include: { space: { include: { tickets: true } } } } } }, 'Space.tickets hacia Ticket'],
+    ['the way back to the user', 'User', { include: { memberships: { include: { user: { include: { memberships: true } } } } } }, 'Membership.user hacia User'],
+  ])('refuses, under allSpaces and under forUser, %s', (_case, model, args, message) => {
+    expect(() => scopedArgs(model, 'findFirst', args, everywhere)).toThrow(`User.findFirst sigue la relación ${message}`);
+    expect(() => scopedArgs(model, 'findFirst', args, guard)).toThrow(`User.findFirst sigue la relación ${message}`);
+  });
+
+  it('refuses the same from a membership read under forUser', () => {
+    expect(() => scopedArgs('Membership', 'findMany', { include: { role: { include: { memberships: true } } } }, guard)).toThrow('SpaceRole.memberships hacia Membership');
+    expect(() => scopedArgs('Membership', 'findMany', { where: { space: { memberships: { some: { userId: 7 } } } } }, guard)).toThrow('Space.memberships hacia Membership');
+    expect(() => scopedArgs('Membership', 'count', { where: { user: { created: { some: {} } } } }, guard)).toThrow('Membership.user hacia User');
+  });
+
+  it('refuses the memberships of a user anywhere but under those two, a request without a space included', () => {
+    const args = { where: { id: 5 }, select: access };
+
+    for (const store of [undefined, testStore(1, { userId: 5 }), testStore(null, { userId: 5 }), testStore(null, { console: true })]) {
+      expect(() => scopedArgs('User', 'findUnique', args, store)).toThrow('User.findUnique sigue la relación User.memberships hacia Membership');
+    }
+    // Nor from a row of a space that names a user, under allSpaces.
+    expect(() => scopedArgs('Ticket', 'findMany', { include: { createdBy: { include: { memberships: true } } } }, everywhere)).toThrow('User.memberships hacia Membership');
+  });
+
+  it('writes nothing under forUser, of a user, of their memberships nor nested in either', () => {
+    for (const operation of WRITES) {
+      expect(() => scopedArgs('User', operation, { where: { id: 5 }, data: { name: 'Ana' } }, guard)).toThrow(`User.${operation} escribe, y forUser es solo de lectura`);
+      expect(() => scopedArgs('Membership', operation, { where: { userId: 5 }, data: { active: true } }, guard)).toThrow(
+        `Membership.${operation} escribe, y forUser es solo de lectura`,
+      );
+      expect(() => scopedArgs('Company', operation, {}, guard)).toThrow('forUser es solo de lectura');
+      for (const store of [everywhere, guard]) {
+        expect(() => scopedArgs('User', operation, { where: { id: 5 }, data: { memberships: { updateMany: { where: {}, data: { active: true } } } } }, store)).toThrow(
+          'User.memberships hacia Membership',
+        );
+      }
+    }
+  });
+
+  // Prisma finds the row of a cursor without the where: one of another user would say where it sorts.
+  it('refuses a cursor under forUser', () => {
+    expect(() => scopedArgs('User', 'findMany', { cursor: { id: 7 } }, guard)).toThrow('User.findMany pagina con un cursor bajo forUser');
+    expect(() => scopedArgs('Membership', 'findMany', { cursor: { userId_spaceId: { userId: 7, spaceId: 1 } } }, guard)).toThrow('Membership.findMany pagina con un cursor bajo forUser');
+  });
+
+  it.each(NOT_IDS)('fails closed under forUser with a user that is not an id: %s', (_case, value, shown) => {
+    const store = { ...guard, userId: value as number };
+
+    for (const model of ['User', 'Membership']) {
+      expect(() => scopedArgs(model, 'findMany', {}, store)).toThrow(`${model}.findMany: el userId del contexto no es un id ni null (${shown})`);
+      expect(() => scopedArgs(model, 'findMany', {}, { ...guard, userId: null })).toThrow(`${model}.findMany con forUser y sin un usuario`);
+    }
   });
 });
 
@@ -441,6 +598,43 @@ describe('TenantPrisma, outside a transaction', () => {
     expect(reached).toEqual([{ model: 'Attachment', operation: 'findMany', args: {} }]);
   });
 
+  it('names its user to the database with forUser, and finds only the rows of that user', async () => {
+    const { client, reached, statements, batches } = tenantClient();
+
+    await forUser(5, () => client.user.findUnique({ where: { id: 5 }, select: { id: true, memberships: { include: { role: true, space: true } } } }));
+    await forUser(5, () => client.membership.findMany({ include: { space: true } }));
+
+    expect(reached).toEqual([
+      { model: 'User', operation: 'findUnique', args: { where: { id: 5, AND: [{ id: 5 }] }, select: { id: true, memberships: { include: { role: true, space: true } } } } },
+      { model: 'Membership', operation: 'findMany', args: { where: { userId: 5 }, include: { space: true } } },
+    ]);
+    // Both in a batch: the memberships and the roles of a user are rows of spaces, as any tenant model.
+    expect(batches).toEqual([2, 2]);
+    expect(statements.map((statement) => statement.values)).toEqual([
+      ['', '5', '', ''],
+      ['', '5', '', ''],
+    ]);
+  });
+
+  it('names allSpaces to the database for a user looked for by name, with their memberships', async () => {
+    const { client, reached, statements } = tenantClient();
+    const args = { where: { username: 'ana' }, include: { memberships: { include: { role: true, space: true } } } };
+
+    await allSpaces(() => client.user.findUnique(args));
+
+    expect(reached).toEqual([{ model: 'User', operation: 'findUnique', args }]);
+    expect(statements.map((statement) => statement.values)).toEqual([['', '', 'on', '']]);
+  });
+
+  it('refuses a write under forUser, before it runs', async () => {
+    const { client, reached, $transaction } = tenantClient();
+
+    await expect(forUser(5, () => client.user.update({ where: { id: 5 }, data: { name: 'Ana' } }))).rejects.toThrow('forUser es solo de lectura');
+    await expect(forUser(5, () => client.membership.updateMany({ data: { active: true } }))).rejects.toThrow('forUser es solo de lectura');
+    expect(reached).toEqual([]);
+    expect($transaction).not.toHaveBeenCalled();
+  });
+
   it('throws before anything runs without a context, and without a space', async () => {
     const { client, reached, $transaction } = tenantClient();
 
@@ -470,13 +664,14 @@ describe('TenantPrisma, outside a transaction', () => {
     expect($transaction).not.toHaveBeenCalled();
   });
 
-  it('refuses raw SQL under allSpaces, which could write, before it runs', async () => {
+  it('refuses raw SQL under allSpaces and forUser, which could write, before it runs', async () => {
     const { client, reached, statements, $transaction } = tenantClient();
 
     await expect(allSpaces(() => client.$executeRaw`UPDATE "Ticket" SET "customerReply" = ${'x'} WHERE "spaceId" = ${2}`)).rejects.toThrow(
       '$executeRaw corre SQL escrito a mano, que podría escribir, y allSpaces es solo de lectura',
     );
     await expect(allSpaces(() => client.$queryRaw`SELECT 1`)).rejects.toThrow('$queryRaw corre SQL escrito a mano');
+    await expect(forUser(5, () => client.$executeRaw`UPDATE "User" SET "name" = ${'x'}`)).rejects.toThrow('$executeRaw corre SQL escrito a mano, que podría escribir, y forUser es solo de lectura');
     expect(reached).toEqual([]);
     expect(statements).toEqual([]);
     expect($transaction).not.toHaveBeenCalled();
@@ -655,10 +850,11 @@ describe('TenantPrisma, inside tenantTransaction', () => {
   });
 
   // Its fn could write with raw SQL on tx, which goes straight to the connection, past every hook.
-  it('does not open under allSpaces, which only reads', async () => {
+  it('does not open under allSpaces nor forUser, which only read', async () => {
     const { client, scoped } = tenantClient();
 
     await expect(allSpaces(() => client.tenantTransaction(() => Promise.resolve()))).rejects.toThrow('tenantTransaction no se puede usar con allSpaces');
+    await expect(forUser(5, () => client.tenantTransaction(() => Promise.resolve()))).rejects.toThrow('tenantTransaction no se puede usar con forUser');
     expect(scoped.$transaction).not.toHaveBeenCalled();
   });
 
@@ -688,7 +884,7 @@ describe('the helpers of the context', () => {
   it('give each its own store, and never the space of the default one', async () => {
     await expect(withSpace(3, () => spaceContext.getStore())).resolves.toEqual(testStore(3));
     await expect(allSpaces(() => spaceContext.getStore())).resolves.toEqual(testStore(null, { allSpaces: true }));
-    await expect(forUser(7, () => spaceContext.getStore())).resolves.toEqual(testStore(null, { userId: 7 }));
+    await expect(forUser(7, () => spaceContext.getStore())).resolves.toEqual(testStore(null, { userId: 7, ownUser: true }));
     await expect(asConsole(() => spaceContext.getStore())).resolves.toEqual(testStore(null, { console: true }));
   });
 
@@ -720,11 +916,11 @@ describe('the helpers of the context', () => {
 
   it('fillRequestStore takes the four fields of the guard and nothing else', () => {
     const req = {} as RequestWithStore;
-    const given = { spaceId: 2, userId: 3, superadmin: false, permissions: ['ver'], allSpaces: true, console: true } as RequestSpace;
+    const given = { spaceId: 2, userId: 3, superadmin: false, permissions: ['casos.ver'], allSpaces: true, console: true } as RequestSpace;
 
     const store = spaceContext.run(testStore(null, { ip: '10.0.0.9' }), () => fillRequestStore(req, given));
 
-    expect(store).toEqual(testStore(2, { userId: 3, permissions: ['ver'], ip: '10.0.0.9' }));
+    expect(store).toEqual(testStore(2, { userId: 3, permissions: ['casos.ver'], ip: '10.0.0.9' }));
     expect(req[STORE]).toBe(store);
     // A null space and a null user are the ones of a store without them, as JwtGuard gives without a default space.
     expect(spaceContext.run(testStore(null), () => fillRequestStore(req, { spaceId: null, userId: null, superadmin: false, permissions: [] }))).toEqual(testStore(null));
