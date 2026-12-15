@@ -13,7 +13,7 @@ import { EventsService } from '../events/events.service';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import { retryAfterSeconds } from './retry-after';
 import { tokenPayload } from './session-token';
-import { fakeTenantPrisma, startedApp } from './testing';
+import { fakeTenantPrisma, startedApp, storedUser } from './testing';
 import { RATE_WINDOW_MS, THROTTLE_ENV, clientAddress, failedLoginLimit, requestTracker, throttleEnvValue, throttlerOptions, trustedProxyHops } from './throttle';
 
 @Controller('ping')
@@ -37,8 +37,8 @@ const USER_MESSAGE = 'Demasiadas solicitudes con este usuario. Espera un minuto 
 
 /** The two users of the fake database; a low bcrypt cost keeps the logins quick. */
 const USERS = [
-  { id: 1, username: 'ana', name: 'Ana', active: true, passwordHash: hashSync('clave-ana', 4), role: 'AGENT' as const, tokenVersion: 0 },
-  { id: 2, username: 'luis', name: 'Luis', active: true, passwordHash: hashSync('clave-luis', 4), role: 'AGENT' as const, tokenVersion: 0 },
+  storedUser({ id: 1, username: 'ana', name: 'Ana', passwordHash: hashSync('clave-ana', 4) }),
+  storedUser({ id: 2, username: 'luis', name: 'Luis', passwordHash: hashSync('clave-luis', 4) }),
 ];
 
 /** Signs the tokens of the app under test, as JwtModule does with JWT_SECRET. */
@@ -58,7 +58,11 @@ async function startApp(env: NodeJS.ProcessEnv): Promise<INestApplication<App>> 
       {
         provide: TenantPrisma,
         useValue: fakeTenantPrisma({
-          user: { findUnique: ({ where }: { where: { username: string } }) => Promise.resolve(USERS.find((user) => user.username === where.username) ?? null) },
+          // By the name, and then by the id of who it was.
+          user: {
+            findUnique: ({ where }: { where: { username?: string; id?: number } }) =>
+              Promise.resolve(USERS.find((user) => user.username === where.username || user.id === where.id) ?? null),
+          },
         }).client,
       },
       { provide: JwtService, useValue: jwt },

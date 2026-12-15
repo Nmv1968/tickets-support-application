@@ -4,6 +4,7 @@ import { ChangeDetectionStrategy, Component } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
+import { sessionUser } from '../testing/users';
 import { Auth } from './auth';
 import { UnsavedChanges, unsavedChangesGuard } from './unsaved-changes';
 
@@ -41,7 +42,7 @@ describe('UnsavedChanges, on leaving a screen', () => {
     });
     router = TestBed.inject(Router);
     unsaved = TestBed.inject(UnsavedChanges);
-    TestBed.inject(Auth).user.set({ id: 1, username: 'ana', name: 'Ana Torres', role: 'AGENT' });
+    TestBed.inject(Auth).user.set(sessionUser({ name: 'Ana Torres' }));
     answer = true;
     asked = 0;
     await RouterTestingHarness.create('/casos');

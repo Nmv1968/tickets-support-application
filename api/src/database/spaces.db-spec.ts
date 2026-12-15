@@ -4,7 +4,7 @@ import { readDefaultSpaceId } from '../spaces/default-space';
 import { allocateTicketNumbers } from '../spaces/ticket-numbers';
 import type { TicketSlot } from '../spaces/ticket-numbers';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
-import { SCHEMA, createTestDatabase, describeDatabase, prismaCli } from './testing';
+import { SCHEMA, createTestDatabase, describeDatabase, expectTriggerRefusal, failureOf, prismaCli } from './testing';
 import type { TestDatabase } from './testing';
 
 // The spaces as the migration 20261209120000_spaces leaves the database (docs/multi-tenant.md, phase
@@ -12,20 +12,24 @@ import type { TestDatabase } from './testing';
 // trigger that keeps a row in its space, NULLS NOT DISTINCT, the actions of the foreign keys of two
 // columns), the keys that became unique per space, and the numbering of the cases
 // (src/spaces/ticket-numbers.ts). Connected as the owner of the tables: no row-level security yet
-// (phase 1F), and foreign keys and triggers hold for any role. The migration over the backup of a v1
-// installation is in migrations.db-spec.ts. Run with `npm run test:db` (see database/testing.ts).
+// (phase 1F), and foreign keys and triggers hold for any role. The roles and the memberships of
+// 20261215120000_roles_memberships are tables of a space too; what only they have is in
+// memberships.db-spec.ts. The migration over the backup of a v1 installation is in
+// migrations.db-spec.ts. Run with `npm run test:db` (see database/testing.ts).
 
 /** Creating the database and applying every migration can take a while. */
 const SLOW_MS = 300_000;
 
-/** The 14 tables of a space (docs/multi-tenant.md 2). */
+/** The 16 tables of a space (docs/multi-tenant.md 2): the 14 of a team's data, its roles and its memberships. */
 const SPACE_TABLES = [
   'AiProviderConfig',
   'Assignee',
   'Attachment',
   'Company',
+  'Membership',
   'Setting',
   'SlaPolicy',
+  'SpaceRole',
   'SupportType',
   'SystemModule',
   'Ticket',
@@ -39,6 +43,12 @@ const SPACE_TABLES = [
 /** The rows of one space this spec writes in `beforeAll`, one of each table. */
 interface SpaceRows {
   space: number;
+  /** A user of the space, the same in both, with the role `role`. */
+  user: number;
+  /** A user of no space. */
+  outsider: number;
+  /** A role of the team, not one of the system. */
+  role: number;
   company: number;
   assignee: number;
   supportType: number;
@@ -52,18 +62,6 @@ interface SpaceRows {
   history: number;
 }
 
-/** What Prisma says of a rejected write: its code and what it names, or the message of an error it does not know. */
-async function failureOf(work: Promise<unknown>): Promise<Record<string, unknown>> {
-  const error = await work.then(
-    () => undefined,
-    (thrown: unknown) => thrown,
-  );
-  if (error === undefined) return { failed: false };
-  if (error instanceof Prisma.PrismaClientKnownRequestError) return { code: error.code, meta: error.meta ?? {} };
-  if (error instanceof Error) return { message: error.message };
-  return { thrown: error };
-}
-
 /** The write fails on the foreign key `constraint`, P2003, which the API answers as a 400 (prisma-exception.filter.ts). */
 async function expectForeignKeyRefusal(work: Promise<unknown>, constraint: string): Promise<void> {
   expect(await failureOf(work)).toMatchObject({ code: 'P2003', meta: { constraint } });
@@ -74,15 +72,9 @@ async function expectUniqueRefusal(work: Promise<unknown>): Promise<void> {
   expect(await failureOf(work)).toMatchObject({ code: 'P2002' });
 }
 
-/**
- * The write fails on the trigger that keeps a row in its space. A query of a model reports it as an
- * error Prisma does not know, with the SQLSTATE and the message of PostgreSQL only in its text.
- */
-async function expectSpaceKept(work: Promise<unknown>, table: string): Promise<void> {
-  const failure = await failureOf(work);
-  const text = typeof failure.message === 'string' ? failure.message.replace(/\\/g, '') : JSON.stringify(failure);
-  expect(text).toContain(`code: "23514", message: "Una fila de "${table}" no puede cambiar de espacio (spaceId 1 a 2)."`);
-}
+/** The write fails on the trigger that keeps a row in its space. */
+const expectSpaceKept = (work: Promise<unknown>, table: string): Promise<void> =>
+  expectTriggerRefusal(work, `Una fila de "${table}" no puede cambiar de espacio (spaceId 1 a 2).`);
 
 /** The data of a new case of `rows.space` with its own company, with the number `number` and no id. */
 const newCase = (rows: SpaceRows, number: number): Prisma.TicketUncheckedCreateInput => ({
@@ -115,7 +107,7 @@ async function createCases(db: PrismaClient, rows: SpaceRows, count: number): Pr
  * unique in the installation are unique in each space. The children of the case are created nested,
  * as the API creates them, without a `spaceId` of their own.
  */
-async function seedSpace(db: PrismaClient, space: number, user: number): Promise<SpaceRows> {
+async function seedSpace(db: PrismaClient, space: number, user: number, outsider: number): Promise<SpaceRows> {
   const company = await db.company.create({ data: { spaceId: space, name: 'Empresa Uno', sortKey: 'empresa uno' } });
   const assignee = await db.assignee.create({ data: { spaceId: space, name: 'Responsable Uno', nameKey: 'responsable uno' } });
   const supportType = await db.supportType.create({ data: { spaceId: space, name: 'Falla', nameKey: 'falla', color: '#aa0000' } });
@@ -126,7 +118,10 @@ async function seedSpace(db: PrismaClient, space: number, user: number): Promise
   await db.aiProviderConfig.create({ data: { spaceId: space, provider: 'fake', model: 'modelo-falso' } });
   await db.userPreference.create({ data: { spaceId: space, userId: user, key: 'columnas', value: ['fecha'] } });
 
-  const rows = { space, company: company.id, assignee: assignee.id, supportType: supportType.id, module: module.id, submodule: submodule.id } as SpaceRows;
+  const role = await db.spaceRole.create({ data: { spaceId: space, name: 'Consulta', nameKey: 'consulta', permissions: ['CASOS_VER'] } });
+  await db.membership.create({ data: { spaceId: space, userId: user, roleId: role.id } });
+
+  const rows = { space, user, outsider, role: role.id, company: company.id, assignee: assignee.id, supportType: supportType.id, module: module.id, submodule: submodule.id } as SpaceRows;
   const ticket = await db.$transaction(async (tx) => {
     const [slot] = await allocateTicketNumbers(tx, space, 1);
     return tx.ticket.create({
@@ -223,6 +218,11 @@ const CROSS_SPACE: [constraint: string, insert: CrossWrite, update: CrossWrite][
     (db, own, other) => db.systemModule.create({ data: { spaceId: own.space, name: 'Notas de crédito', nameKey: 'notas de credito', parentId: other.module } }),
     (db, own, other) => db.systemModule.update({ where: { id: own.submodule }, data: { parentId: other.module } }),
   ],
+  [
+    'Membership_roleId_spaceId_fkey',
+    (db, own, other) => db.membership.create({ data: { spaceId: own.space, userId: own.outsider, roleId: other.role } }),
+    (db, own, other) => db.membership.update({ where: { userId_spaceId: { userId: own.user, spaceId: own.space } }, data: { roleId: other.role } }),
+  ],
 ];
 
 /** The foreign keys of the tables of a space, as PostgreSQL writes them (pg_get_constraintdef). */
@@ -231,6 +231,8 @@ const FOREIGN_KEYS: Record<string, string> = {
     SPACE_TABLES.map((table) => [`${table}.${table}_spaceId_fkey`, 'FOREIGN KEY ("spaceId") REFERENCES "Space"(id) ON UPDATE CASCADE ON DELETE RESTRICT']),
   ),
   'Attachment.Attachment_ticketId_spaceId_fkey': 'FOREIGN KEY ("ticketId", "spaceId") REFERENCES "Ticket"(id, "spaceId") ON UPDATE CASCADE ON DELETE CASCADE',
+  'Membership.Membership_roleId_spaceId_fkey': 'FOREIGN KEY ("roleId", "spaceId") REFERENCES "SpaceRole"(id, "spaceId") ON UPDATE CASCADE ON DELETE RESTRICT',
+  'Membership.Membership_userId_fkey': 'FOREIGN KEY ("userId") REFERENCES "User"(id) ON UPDATE CASCADE ON DELETE CASCADE',
   'SystemModule.SystemModule_parentId_spaceId_fkey': 'FOREIGN KEY ("parentId", "spaceId") REFERENCES "SystemModule"(id, "spaceId") ON UPDATE CASCADE ON DELETE RESTRICT',
   'Ticket.Ticket_companyId_spaceId_fkey': 'FOREIGN KEY ("companyId", "spaceId") REFERENCES "Company"(id, "spaceId") ON UPDATE CASCADE ON DELETE RESTRICT',
   'Ticket.Ticket_createdById_fkey': 'FOREIGN KEY ("createdById") REFERENCES "User"(id) ON UPDATE CASCADE ON DELETE SET NULL',
@@ -251,8 +253,8 @@ const FOREIGN_KEYS: Record<string, string> = {
 
 /** What this spec does the same way on every table of a space. */
 interface SpaceTableClient {
-  count(args: { where: { spaceId: number } }): Promise<number>;
-  updateMany(args: { where: { spaceId: number }; data: { spaceId: number } }): Promise<{ count: number }>;
+  count(args: { where: { spaceId: number; systemKey?: null } }): Promise<number>;
+  updateMany(args: { where: { spaceId: number; systemKey?: null }; data: { spaceId: number } }): Promise<{ count: number }>;
 }
 
 /** The client of the table `table` of a space (`db.ticketNote` for TicketNote). */
@@ -282,8 +284,9 @@ describeDatabase(__filename, 'the spaces (migration 20261209120000_spaces)', () 
     // The id given above did not move the sequence, as in the migration.
     await client.$executeRaw`SELECT setval(pg_get_serial_sequence('"Space"', 'id'), 2)`;
     user = (await client.user.create({ data: { username: 'usuario-espacios', name: 'Usuario Espacios' } })).id;
-    one = await seedSpace(client, 1, user);
-    two = await seedSpace(client, 2, user);
+    const outsider = (await client.user.create({ data: { username: 'usuario-sin-espacio', name: 'Usuario Sin Espacio' } })).id;
+    one = await seedSpace(client, 1, user, outsider);
+    two = await seedSpace(client, 2, user, outsider);
   }, SLOW_MS);
 
   afterAll(async () => {
@@ -350,6 +353,10 @@ describeDatabase(__filename, 'the spaces (migration 20261209120000_spaces)', () 
       await expectForeignKeyRefusal(client.systemModule.delete({ where: { id: two.module } }), 'SystemModule_parentId_spaceId_fkey');
       expect(await client.systemModule.count({ where: { id: { in: [used.id, two.module] } } })).toBe(2);
       await client.ticket.delete({ where: { id: created.id } });
+    });
+
+    it('a role somebody has cannot be deleted (P2003)', async () => {
+      await expectForeignKeyRefusal(client.spaceRole.delete({ where: { id: two.role } }), 'Membership_roleId_spaceId_fkey');
     });
 
     it('a company, a responsible or a support type with cases cannot be deleted (P2003)', async () => {
@@ -419,9 +426,11 @@ describeDatabase(__filename, 'the spaces (migration 20261209120000_spaces)', () 
       const before = await Promise.all([rows.count({ where: { spaceId: 1 } }), rows.count({ where: { spaceId: 2 } })]);
       await expectSpaceKept(rows.updateMany({ where: { spaceId: 1 }, data: { spaceId: 2 } }), table);
       expect(await Promise.all([rows.count({ where: { spaceId: 1 } }), rows.count({ where: { spaceId: 2 } })])).toEqual(before);
-      // Writing the same space again is not a change.
-      const same = await rows.updateMany({ where: { spaceId: 1 }, data: { spaceId: 1 } });
-      expect(same.count).toBe(before[0]);
+      // Writing the same space again is not a change. The system roles refuse any write (memberships.db-spec.ts).
+      const where = table === 'SpaceRole' ? { spaceId: 1, systemKey: null } : { spaceId: 1 };
+      const same = await rows.updateMany({ where, data: { spaceId: 1 } });
+      expect(same.count).toBe(await rows.count({ where }));
+      expect(same.count).toBeGreaterThan(0);
     });
 
     // What a `connect` of Prisma writes (spike S2): the id and the space of the row it connects. Without
@@ -469,6 +478,16 @@ describeDatabase(__filename, 'the spaces (migration 20261209120000_spaces)', () 
         id: repeated.id,
       });
       await client.ticket.delete({ where: { id: repeated.id } });
+    });
+
+    it('the name of a role repeats across spaces, never in one, and a user has one membership in each', async () => {
+      // seedSpace gave both spaces a role "Consulta", and the same user.
+      await expectUniqueRefusal(client.spaceRole.create({ data: { spaceId: 2, name: 'CONSULTA', nameKey: 'consulta' } }));
+      await expectUniqueRefusal(client.membership.create({ data: { spaceId: 2, userId: user, roleId: two.role } }));
+      expect(await client.membership.findMany({ where: { userId: user }, select: { spaceId: true, roleId: true }, orderBy: { spaceId: 'asc' } })).toEqual([
+        { spaceId: 1, roleId: one.role },
+        { spaceId: 2, roleId: two.role },
+      ]);
     });
 
     it('settings, SLA, AI providers and preferences have one row per key in each space', async () => {

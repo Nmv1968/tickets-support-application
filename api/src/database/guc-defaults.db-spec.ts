@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { Prisma, PrismaClient } from '@prisma/client';
-import { SCHEMA, createTestDatabase, describeDatabase, prismaCli } from './testing';
+import { SCHEMA, createTestDatabase, describeDatabase, failureOf, prismaCli } from './testing';
 import type { TestDatabase } from './testing';
 
 // The default of `spaceId` since the migration 20261214120000_space_guc_defaults (docs/multi-tenant.md,
@@ -20,14 +20,16 @@ const SLOW_MS = 300_000;
  */
 const SPACE_DEFAULT = "(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer";
 
-/** The 14 tables of a space (docs/multi-tenant.md 2). */
+/** The 16 tables of a space (docs/multi-tenant.md 2): the 14 of a team's data, its roles and its memberships. */
 const SPACE_TABLES = [
   'AiProviderConfig',
   'Assignee',
   'Attachment',
   'Company',
+  'Membership',
   'Setting',
   'SlaPolicy',
+  'SpaceRole',
   'SupportType',
   'SystemModule',
   'Ticket',
@@ -43,6 +45,7 @@ type SpaceTable = (typeof SPACE_TABLES)[number];
 /** Rows of space 2, written with their space, that the rows of the tests point at. */
 interface Rows {
   user: number;
+  role: number;
   company: number;
   assignee: number;
   supportType: number;
@@ -73,8 +76,10 @@ const WRITES: Record<SpaceTable, Write> = {
       ...spaceOnly,
     }),
   Company: (db) => db.company.create({ data: { name: 'Empresa Guc', sortKey: 'empresa guc' }, ...spaceOnly }),
+  Membership: (db, rows) => db.membership.create({ data: { userId: rows.user, roleId: rows.role }, ...spaceOnly }),
   Setting: (db) => db.setting.create({ data: { key: 'guc', value: 'valor' }, ...spaceOnly }),
   SlaPolicy: (db) => db.slaPolicy.create({ data: { priority: 'LOW', hours: 72 }, ...spaceOnly }),
+  SpaceRole: (db) => db.spaceRole.create({ data: { name: 'Rol Guc', nameKey: 'rol guc' }, ...spaceOnly }),
   SupportType: (db) => db.supportType.create({ data: { name: 'Consulta Guc', nameKey: 'consulta guc', color: '#0000aa' }, ...spaceOnly }),
   SystemModule: (db) => db.systemModule.create({ data: { name: 'Inventario', nameKey: 'inventario' }, ...spaceOnly }),
   Ticket: (db, rows) => db.ticket.create({ data: newCase(rows, 101), ...spaceOnly }),
@@ -87,18 +92,6 @@ const WRITES: Record<SpaceTable, Write> = {
 
 /** The statement that names the space of its transaction, as the API runs it: the id as text (S4). */
 const setSpace = (db: PrismaClient, space: string): Prisma.PrismaPromise<number> => db.$executeRaw`SELECT set_config('app.space_id', ${space}, true)`;
-
-/** What Prisma says of a rejected statement: its code and what it names, or the message of an error it does not know. */
-async function failureOf(work: Promise<unknown>): Promise<Record<string, unknown>> {
-  const error = await work.then(
-    () => undefined,
-    (thrown: unknown) => thrown,
-  );
-  if (error === undefined) return { failed: false };
-  if (error instanceof Prisma.PrismaClientKnownRequestError) return { code: error.code, meta: error.meta ?? {} };
-  if (error instanceof Error) return { message: error.message };
-  return { thrown: error };
-}
 
 /** A write of a model without a space fails on the NOT NULL of `spaceId`: P2011. */
 async function expectNoSpaceRefusal(work: Promise<unknown>): Promise<void> {
@@ -145,7 +138,8 @@ describeDatabase(__filename, 'the space of a new row (migration 20261214120000_s
     const company = await client.company.create({ data: { spaceId: 2, name: 'Empresa Base', sortKey: 'empresa base' } });
     const assignee = await client.assignee.create({ data: { spaceId: 2, name: 'Responsable Base', nameKey: 'responsable base' } });
     const supportType = await client.supportType.create({ data: { spaceId: 2, name: 'Falla Base', nameKey: 'falla base', color: '#aa0000' } });
-    const partial = { user: user.id, company: company.id, assignee: assignee.id, supportType: supportType.id, ticket: 0 };
+    const role = await client.spaceRole.create({ data: { spaceId: 2, name: 'Rol Base', nameKey: 'rol base' } });
+    const partial = { user: user.id, role: role.id, company: company.id, assignee: assignee.id, supportType: supportType.id, ticket: 0 };
     const ticket = await client.ticket.create({ data: { ...newCase(partial, 1), spaceId: 2 } });
     rows = { ...partial, ticket: ticket.id };
   }, SLOW_MS);

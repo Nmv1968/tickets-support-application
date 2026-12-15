@@ -3,10 +3,10 @@ import type { MessageEvent } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { NEVER, defer, exhaustMap, filter, interval, map, merge, switchMap, takeUntil, takeWhile, timer } from 'rxjs';
 import type { Observable } from 'rxjs';
-import { sessionOver } from '../common/auth';
-import { sessionStands, verifiedPayload } from '../common/session-token';
+import { Member, sessionOver, sessionUser } from '../common/auth';
+import { verifiedPayload } from '../common/session-token';
 import type { TokenPayload } from '../common/session-token';
-import { requireStore, withSpace } from '../spaces/space-context';
+import { requireStore } from '../spaces/space-context';
 import type { SpaceStore } from '../spaces/space-context';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import { EventsService } from './events.service';
@@ -64,11 +64,13 @@ export class EventsController {
    *
    * JwtGuard looks at the token only when the stream opens, so the stream itself ends with its
    * session: when the API ends the sessions of the user (`EventsService.sessionsEnded`), when the
-   * token expires, and at a heartbeat that finds the user inactive or with another version of the
-   * sessions than the token's, as after a change made straight in the database. The browser opens
-   * it again, and JwtGuard answers 401 to a session that is over. Every stream ends too when the API
-   * closes (`EventsService.closing$`): the server could not close while one is open.
+   * token expires, and at a heartbeat that finds what JwtGuard would refuse now, as after a change
+   * made straight in the database: the user inactive, another version of the sessions than the
+   * token's, no space left to work in, or another one than the stream's. The browser opens it again,
+   * and JwtGuard answers 401 to a session that is over. Every stream ends too when the API closes
+   * (`EventsService.closing$`): the server could not close while one is open.
    */
+  @Member()
   @Sse()
   async stream(@Headers('authorization') authorization: string | undefined): Promise<Observable<MessageEvent>> {
     // Taken as the stream opens, never inside the pipes below.
@@ -94,16 +96,13 @@ export class EventsController {
   }
 
   /**
-   * Whether the session of the token still stands as the user is stored now: one read by primary key.
-   * A timer runs it, outside the request: in the space of the stream, named here (`withSpace`). A
-   * stream of an installation without a default space has none; the user is global, and is read
-   * without one, as JwtGuard reads it.
+   * Whether JwtGuard would still let the session of the token in, and to the space of the stream: the
+   * same question, with the same query (`sessionUser`). A timer runs it, outside the request.
    */
   private async stands(token: TokenPayload, viewer: StreamViewer): Promise<boolean> {
-    const read = () => this.prisma.user.findUnique({ where: { id: token.sub }, select: { active: true, tokenVersion: true } });
     try {
-      const user = await (viewer.spaceId === null ? read() : withSpace(viewer.spaceId, read));
-      return sessionStands(user, token);
+      const user = await sessionUser(this.prisma, token);
+      return user !== null && (user.space?.id ?? null) === viewer.spaceId;
     } catch (error) {
       // Unknown is not standing: the stream ends, and opening it again goes through JwtGuard.
       this.logger.warn(`No se pudo comprobar la sesión de un flujo de eventos, que se cierra: ${error instanceof Error ? error.message : String(error)}`);

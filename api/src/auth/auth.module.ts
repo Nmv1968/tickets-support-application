@@ -1,14 +1,12 @@
 import { Module } from '@nestjs/common';
 import { EventsModule } from '../events/events.module';
-import { UsersController } from '../users/users.controller';
-import { UsersService } from '../users/users.service';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 
 /**
- * The login and the users who log in. Both end the sessions of a user, and tell the live streams
- * so through `EventsService`. The checks every request goes through (JwtGuard, RolesGuard) are
- * global: see AppModule.
+ * The login, and the change of the own password, which ends the sessions of the user and tells the
+ * live streams so through `EventsService`. The checks every request goes through (JwtGuard,
+ * PermissionsGuard) are global: see AppModule. The users themselves are in UsersModule.
  */
-@Module({ imports: [EventsModule], controllers: [AuthController, UsersController], providers: [AuthService, UsersService] })
+@Module({ imports: [EventsModule], controllers: [AuthController], providers: [AuthService] })
 export class AuthModule {}

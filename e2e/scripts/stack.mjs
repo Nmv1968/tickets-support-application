@@ -7,10 +7,11 @@
 //                                         installation that uses it
 //   node scripts/stack.mjs down           removes it: containers, volumes, network and the images it built
 //   node scripts/stack.mjs logs           shows what its services wrote
-//   node scripts/stack.mjs upgrade --dump <file> --uploads <dir> [--app-secret-file <file>] [--variant <name>]
+//   node scripts/stack.mjs upgrade --dump <file> --uploads <dir> [--app-secret-file <file>] [--admin-username <name>] [--variant <name>]
 //                                         a new stack that starts from a backup of an older version (a dump and
 //                                         the folder of the attachments, as backup/backup.sh leaves them) and is
-//                                         updated by the API of this checkout, as an installation is updated
+//                                         updated by the API of this checkout, as an installation is updated.
+//                                         --admin-username: the ADMIN_USERNAME of the installation a copy comes from
 //   node scripts/stack.mjs psql [args]    psql in its database; `-f <file>` reads a file of this machine
 //   node scripts/stack.mjs backup-check   runs the backup service of the stack once, over copies left as v1 left them,
 //                                         checks what it left, and that as it starts it waits for the API
@@ -38,7 +39,7 @@
 //
 // In Node and not in a shell script: it runs the same in PowerShell, Git Bash and Linux.
 import { spawnSync } from 'node:child_process';
-import { createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
+import { createDecipheriv, createHash, createHmac, randomBytes, scryptSync } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -624,16 +625,19 @@ const FIXTURE_ENV_KEYS = ['ADMIN_USERNAME', 'ADMIN_PASSWORD', 'ADMIN_NAME', 'MCP
 /**
  * The .env of an upgraded stack. Database password and JWT secret are new, as on any stack; the
  * APP_SECRET is the one of the backup. With a fixture, the users of the .env too, so the start-up
- * finds them as it found them on the v1. Without one (a real copy), the assistant is left alone
- * (no MCP_PASSWORD) and ADMIN_PASSWORD only counts if nobody there can administer.
+ * finds them as it found them on the v1. Without one (a real copy), the assistant is left alone (no
+ * MCP_PASSWORD), and the start-up looks for the superadmin under `adminUsername`, or "admin" when it
+ * is null: an active administrator of the copy with that name becomes it, and a copy without that user
+ * gets a new one, with ADMIN_PASSWORD (docs/multi-tenant.md 6.1). Given the one of the installation, the
+ * start does there what it will do on the installation.
  */
-function upgradeEnv(port, appSecret, fixture) {
+function upgradeEnv(port, appSecret, fixture, adminUsername) {
   const fromFixture = fixture ? Object.fromEntries(FIXTURE_ENV_KEYS.filter((key) => key in fixture.env).map((key) => [key, String(fixture.env[key])])) : {};
   return {
     POSTGRES_PASSWORD: secret(24),
     JWT_SECRET: secret(32),
     APP_SECRET: appSecret,
-    ADMIN_USERNAME: 'admin',
+    ADMIN_USERNAME: adminUsername ?? 'admin',
     ADMIN_PASSWORD: secret(16),
     ADMIN_NAME: 'Administrador E2E',
     MCP_PASSWORD: '',
@@ -655,6 +659,22 @@ function decryptSecret(appSecret, stored) {
   } catch {
     return null;
   }
+}
+
+/** How long the API of the v1 signs a login token for when JWT_EXPIRES_IN is not set, as here (12h). */
+const V1_TOKEN_SECONDS = 12 * 3600;
+
+/**
+ * The login token the API of the v1 gives this user (api/src/common/session-token.ts of v1.0.0): HS256
+ * with the JWT_SECRET of the stack, and the claims `sub`, `role` and `ver`, the version of the sessions
+ * of the user. Signed here, so that the suite has sessions from before the update without building
+ * and starting the v1.
+ */
+function v1Token(jwtSecret, { id, role, tokenVersion }) {
+  const part = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const now = Math.floor(Date.now() / 1000);
+  const signed = `${part({ alg: 'HS256', typ: 'JWT' })}.${part({ sub: id, role, ver: tokenVersion, iat: now, exp: now + V1_TOKEN_SECONDS })}`;
+  return `${signed}.${createHmac('sha256', jwtSecret).update(signed).digest('base64url')}`;
 }
 
 /** Shell, in a container: the sha256 of each file of the folder %s itself, as `sha256sum` prints them. */
@@ -697,17 +717,17 @@ async function waitForDatabase(values) {
  *      README restores a backup taken before an update, and applies the variant of fixture.json if
  *      one was asked for;
  *   3. saves the snapshot (.upgrade-<project>.json): what scripts/upgrade-invariants.sql reads, the
- *      sha256 of each attachment and the AI keys as the APP_SECRET opens them, before any code of
- *      this checkout touches the database;
+ *      sha256 of each attachment, the AI keys as the APP_SECRET opens them and a login token of each
+ *      user, before any code of this checkout touches the database;
  *   4. copies the attachments into the uploads volume, owned by the user the API runs as;
  *   5. starts api and web: the start of the API applies its pending migrations and gives the role it
  *      connects as its grants on the restored tables (api/docker-entrypoint.sh), and the wait for it
  *      is measured against its healthcheck.
  */
 async function upgrade(argv) {
-  const options = parseOptions(argv, { dump: 'value', uploads: 'value', 'app-secret-file': 'value', variant: 'value' });
+  const options = parseOptions(argv, { dump: 'value', uploads: 'value', 'app-secret-file': 'value', 'admin-username': 'value', variant: 'value' });
   if (!options.dump || !options.uploads) {
-    fail('Uso: node scripts/stack.mjs upgrade --dump <archivo> --uploads <carpeta> [--app-secret-file <archivo>] [--variant <nombre>]');
+    fail('Uso: node scripts/stack.mjs upgrade --dump <archivo> --uploads <carpeta> [--app-secret-file <archivo>] [--admin-username <usuario>] [--variant <nombre>]');
   }
   checkProject();
   const dump = resolve(options.dump);
@@ -719,6 +739,8 @@ async function upgrade(argv) {
   const variant = options.variant ?? null;
   if (variant && !fixture) fail(`--variant solo existe para un fixture: no hay un fixture.json junto a ${basename(dump)}.`);
   if (variant && !Object.hasOwn(fixture.variants ?? {}, variant)) fail(`El fixture no tiene la variante "${variant}". Tiene: ${Object.keys(fixture.variants ?? {}).join(', ')}.`);
+  const adminUsername = options['admin-username'] ?? null;
+  if (adminUsername && fixture) fail('--admin-username es para la copia de una instalación: un fixture trae el ADMIN_USERNAME con el que se hizo.');
   let appSecret;
   if (options['app-secret-file']) appSecret = readAppSecret(resolve(options['app-secret-file']));
   else if (fixture?.appSecret) appSecret = fixture.appSecret;
@@ -738,13 +760,16 @@ async function upgrade(argv) {
     fail(`El proyecto "${project}" ya existe. Bórralo antes con "npm run stack:down" (con E2E_PROJECT=${project}), o usa otro proyecto.`);
   }
 
-  const values = upgradeEnv(port, appSecret, fixture);
+  const values = upgradeEnv(port, appSecret, fixture, adminUsername);
   writeEnvFile(values);
   rmSync(snapshotFile, { force: true });
   rmSync(authDir, { recursive: true, force: true });
   const left = `La pila quedó a medias: "npm run stack:down" (con E2E_PROJECT=${project}) la borra.`;
   log(`Actualización desde ${shownPath(dump)}${variant ? `, variante "${variant}"` : ''}, proyecto "${project}", puerto ${port}.`);
   log(`APP_SECRET de ${options['app-secret-file'] ? shownPath(resolve(options['app-secret-file'])) : shownPath(fixture.file)}.`);
+  if (!fixture && !adminUsername) {
+    log('AVISO: sin --admin-username, el arranque busca al superadministrador con el usuario "admin", y lo crea si la copia no lo tiene. Da el ADMIN_USERNAME de la instalación para ver lo que hará ahí.');
+  }
 
   // 1. The images first: a build that fails ends the run before anything else is made.
   log('Construyendo api y web de este checkout…');
@@ -790,6 +815,13 @@ async function upgrade(argv) {
   });
   const unreadable = keys.filter(({ apiKeyEnc }, index) => apiKeyEnc && ai[index].keyHint === null).map(({ provider }) => provider);
   if (unreadable.length) log(`AVISO: el APP_SECRET dado no descifra la clave de IA de: ${unreadable.join(', ')}.`);
+  // A session of each user who had a password to log in with, inactive ones included: the suite checks
+  // which ones go on after the update. The role through to_jsonb, as upgrade-invariants.sql reads it:
+  // the backup of a version without that column gives a null, which the API never looks at.
+  const people = JSON.parse(
+    psqlQuery(values, `SELECT coalesce(json_agg(json_build_object('id', u.id, 'username', u.username, 'role', to_jsonb(u) ->> 'role', 'tokenVersion', u."tokenVersion") ORDER BY u.id), '[]') FROM "User" u WHERE u."passwordHash" IS NOT NULL;`),
+  );
+  const sessions = Object.fromEntries(people.map((user) => [user.username, v1Token(values.JWT_SECRET, user)]));
   const snapshot = {
     format: 1,
     about: 'Lo que tenía la base de datos antes de que el API de este checkout arrancara sobre ella. Lo escribe e2e/scripts/stack.mjs upgrade; lo leen las pruebas del proyecto "upgrade".',
@@ -802,6 +834,7 @@ async function upgrade(argv) {
     invariants,
     files,
     ai,
+    sessions,
   };
   writeFileSync(snapshotFile, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
   log(
@@ -993,7 +1026,8 @@ function backupCheck() {
 
     const list = inBackup(['pg_restore', '--list', `/backups/${dumps[0]}`]);
     if (list.status !== 0) fail(`pg_restore --list no lee ${dumps[0]}:\n${list.stderr.trim()}`);
-    const tables = ['Ticket', 'Attachment', 'User', '_prisma_migrations'];
+    // The memberships and their roles with the users: without them, nobody logs in to what it restores.
+    const tables = ['Ticket', 'Attachment', 'User', 'Membership', 'SpaceRole', '_prisma_migrations'];
     const withoutData = tables.filter((table) => !new RegExp(`TABLE DATA public "?${table}"?(\\s|$)`, 'm').test(list.stdout));
     if (withoutData.length) fail(`${dumps[0]} no tiene los datos de: ${withoutData.join(', ')}.`);
     // Without grants (pg_dump --no-privileges): they name the role of the API, and a dump with them

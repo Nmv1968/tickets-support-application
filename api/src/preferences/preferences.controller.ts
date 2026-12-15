@@ -1,7 +1,7 @@
 import { BadRequestException, Body, Controller, Get, HttpCode, HttpStatus, Injectable, Param, Put } from '@nestjs/common';
 import type { PipeTransform } from '@nestjs/common';
 import { Allow } from 'class-validator';
-import { CurrentUser } from '../common/auth';
+import { CurrentUser, Member } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { PreferencesService } from './preferences.service';
 
@@ -31,11 +31,13 @@ export class PreferencesController {
   constructor(private readonly preferences: PreferencesService) {}
 
   /** Null when the user never saved that preference. */
+  @Member()
   @Get(':key')
   async get(@Param('key', PreferenceKeyPipe) key: string, @CurrentUser() user: AuthUser): Promise<{ value: unknown }> {
     return { value: await this.preferences.get(user.id, key) };
   }
 
+  @Member()
   @Put(':key')
   @HttpCode(HttpStatus.NO_CONTENT)
   save(@Param('key', PreferenceKeyPipe) key: string, @Body() dto: PreferenceInput, @CurrentUser() user: AuthUser): Promise<void> {

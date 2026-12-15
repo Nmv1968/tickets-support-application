@@ -15,6 +15,11 @@
 --   1B: the code of a case comes from its number (Ticket.number), through `code` below. Every table
 --       of a space got "spaceId", and Ticket "number": no column this file names changed, so the
 --       lists of columns of contentMd5, notesMd5 and historyMd5 stay as they were.
+--   1D: the role of a user, and whether they are active, come from their membership of space 1,
+--       where the update puts every user of the v1, through `membership` below. The v1 has them in
+--       "User": there `users` reads both from it. Who is a superadmin or the assistant (two new
+--       columns of "User") is not here: the v1 has nothing to compare it with, and the start-up
+--       marks them, not the migration.
 --
 -- What it does not compare, on purpose:
 --   - the number of rows of _prisma_migrations: an update adds its own. `migrations` lists the
@@ -32,6 +37,24 @@ WITH code AS (
   SELECT t.id, 'SOP-' || lpad(k.num::text, greatest(5, length(k.num::text)), '0') AS code
   FROM "Ticket" t
   CROSS JOIN LATERAL (SELECT coalesce((to_jsonb(t) ->> 'number')::int, t.id) AS num) k
+),
+membership AS (
+  -- The membership of space 1 of each user, with the system role it names (ADMIN, AGENT: the two
+  -- roles of the v1). Since 1D; the v1 has neither table, and a query that names a table that does
+  -- not exist fails even where it would not read it. So its text goes to query_to_xml, which runs it
+  -- only where to_regclass finds the table, and answers one XML with one JSON in it.
+  SELECT (row_of ->> 'userId')::int AS "userId", row_of ->> 'role' AS role, (row_of ->> 'active')::boolean AS active
+  FROM (
+    SELECT CASE WHEN to_regclass('"Membership"') IS NOT NULL THEN
+      (xpath('/row/rows/text()', query_to_xml($q$
+        SELECT json_agg(json_build_object('userId', m."userId", 'role', r."systemKey", 'active', m.active AND m."removedAt" IS NULL)) AS rows
+        FROM "Membership" m
+        JOIN "SpaceRole" r ON r.id = m."roleId"
+        WHERE m."spaceId" = 1
+      $q$, false, true, '')))[1]::text::json
+    END AS rows
+  ) found
+  CROSS JOIN LATERAL json_array_elements(found.rows) AS row_of
 )
 SELECT json_build_object(
   -- Rows of every table of the v1 but _prisma_migrations.
@@ -68,9 +91,9 @@ SELECT json_build_object(
   -- dates and timestamps in ISO 8601 whatever the DateStyle of the session, so psql (the suite) and
   -- Prisma (the db-spec) get the same. The columns go one by one, never row(t.*): a column a phase
   -- adds (spaceId and number, 1B) must not change them. A phase that changes or moves one of them
-  -- (1D with the users) changes these lines in its pull request. People go by username, as the
-  -- users below. Left out: updatedAt, which any write moves, and searchText, derived from other
-  -- columns and free to be computed again.
+  -- changes these lines in its pull request. People go by username, as the users below. Left out:
+  -- updatedAt, which any write moves, and searchText, derived from other columns and free to be
+  -- computed again.
   'cases', (
     SELECT coalesce(json_agg(json_build_object(
       'code', code.code,
@@ -152,15 +175,19 @@ SELECT json_build_object(
     FROM "_prisma_migrations"
     WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
   ),
+  -- What each user may do, and whether they can work. The role of the v1 is a column of "User", read
+  -- through to_jsonb(u) as the number of a case in `code`: without that column and without a
+  -- membership, a user comes out with no role and inactive, and the comparison fails.
   'users', (
     SELECT coalesce(json_agg(json_build_object(
-      'username', username,
-      'name', name,
-      'role', role,
-      'active', active,
-      'hasPassword', "passwordHash" IS NOT NULL
-    ) ORDER BY username), '[]')
-    FROM "User"
+      'username', u.username,
+      'name', u.name,
+      'role', coalesce(to_jsonb(u) ->> 'role', membership.role),
+      'active', u.active AND coalesce(membership.active, to_jsonb(u) ->> 'role' IS NOT NULL),
+      'hasPassword', u."passwordHash" IS NOT NULL
+    ) ORDER BY u.username), '[]')
+    FROM "User" u
+    LEFT JOIN membership ON membership."userId" = u.id
   ),
   'sla', (SELECT coalesce(json_object_agg(priority, hours ORDER BY priority), '{}') FROM "SlaPolicy"),
   -- md5 of each value: the logo is a few KB of base64.

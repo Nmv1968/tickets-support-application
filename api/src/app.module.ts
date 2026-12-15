@@ -7,7 +7,7 @@ import { AiModule } from './ai/ai.module';
 import { AuthModule } from './auth/auth.module';
 import { BrandingModule } from './branding/branding.module';
 import { CatalogsModule } from './catalogs.module';
-import { JwtGuard, RolesGuard } from './common/auth';
+import { JwtGuard, PermissionsGuard } from './common/auth';
 import { PrismaExceptionFilter } from './common/prisma-exception.filter';
 import { RouteErrorsFilter } from './common/route-errors.filter';
 import { jwtOptions } from './common/session-token';
@@ -24,6 +24,7 @@ import { SpaceProvisioner } from './spaces/space-provisioner';
 import { SpacesModule } from './spaces/spaces.module';
 import { TicketsModule } from './tickets/tickets.module';
 import { TransferModule } from './transfer/transfer.module';
+import { UsersModule } from './users/users.module';
 
 /**
  * The API: one module per part of it, and here what goes for every request (the guards, the
@@ -40,10 +41,11 @@ import { TransferModule } from './transfer/transfer.module';
     // JwtService of the login check: a request with a valid token counts for its user.
     ThrottlerModule.forRootAsync({ inject: [JwtService], useFactory: (jwt: JwtService) => throttlerOptions(process.env, jwt) }),
     PrismaModule,
-    // Right after the database: it reads the default space as the API starts, which every request
-    // and the seed work in (currentSpaceId).
+    // Right after the database: it reads the default space as the API starts (defaultSpaceId), the one
+    // of the public logo and of a superadmin who is a member of no space.
     SpacesModule,
     AuthModule,
+    UsersModule,
     CatalogsModule,
     TicketsModule,
     AiModule,
@@ -62,8 +64,8 @@ import { TransferModule } from './transfer/transfer.module';
     // checks the signature of the token itself to tell whose budget a request spends.
     { provide: APP_GUARD, useClass: ThrottlerGuard },
     { provide: APP_GUARD, useClass: JwtGuard },
-    // After the login check, whose user it reads: an @AdminOnly() route answers 403 to an agent.
-    { provide: APP_GUARD, useClass: RolesGuard },
+    // After the login check, whose user it reads: a route answers 403 to who lacks the permission it asks for.
+    { provide: APP_GUARD, useClass: PermissionsGuard },
     { provide: APP_INTERCEPTOR, useClass: ChangeEventsInterceptor },
     { provide: APP_FILTER, useClass: PrismaExceptionFilter },
     // Also for the requests no route takes: Nest answers those through the global filters too.

@@ -1,6 +1,6 @@
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Query } from '@nestjs/common';
 import { IsString, MaxLength, MinLength } from 'class-validator';
-import { CurrentUser } from '../common/auth';
+import { AnyPermission, CurrentUser, Permission } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
 import { parseTicketFilters } from './ticket-filters';
@@ -20,12 +20,14 @@ export class NoteDto {
 export class TicketsController {
   constructor(private readonly tickets: TicketsService) {}
 
+  @Permission('casos.ver')
   @Get()
   list(@Query() query: TicketQuery): Promise<{ items: TicketListDto[]; total: number; page: number; pageSize: number }> {
     return this.tickets.list(parseTicketFilters(query));
   }
 
   /** Delivery promises due, forgotten cases and SLA-overdue cases, for the notification bell. */
+  @Permission('casos.ver')
   @Get('reminders')
   reminders(): ReturnType<TicketsService['reminders']> {
     return this.tickets.reminders();
@@ -37,21 +39,25 @@ export class TicketsController {
    * only while the space numbers by id. 404 for a code that names no case and for a text that is not
    * a code. Before `:id`, as `reminders`, so that the path is never read as an id.
    */
+  @Permission('casos.ver')
   @Get('by-code/:code')
   getByCode(@Param('code') code: string): Promise<TicketDetailDto> {
     return this.tickets.getByCode(code);
   }
 
+  @Permission('casos.ver')
   @Get(':id')
   get(@Param('id', IdPipe) id: number): Promise<TicketDetailDto> {
     return this.tickets.get(id);
   }
 
+  @Permission('casos.editar')
   @Post()
   create(@Body() dto: TicketInput, @CurrentUser() user: AuthUser): Promise<TicketDetailDto> {
     return this.tickets.create(dto, user);
   }
 
+  @AnyPermission('casos.editar', 'casos.cerrar', 'casos.archivar')
   @Patch(':id')
   update(
     @Param('id', IdPipe) id: number,
@@ -61,12 +67,14 @@ export class TicketsController {
     return this.tickets.update(id, dto, user);
   }
 
+  @Permission('casos.archivar')
   @Delete(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
   remove(@Param('id', IdPipe) id: number): Promise<void> {
     return this.tickets.remove(id);
   }
 
+  @Permission('casos.editar')
   @Post(':id/notes')
   addNote(
     @Param('id', IdPipe) id: number,
@@ -76,6 +84,7 @@ export class TicketsController {
     return this.tickets.addNote(id, dto.text, user);
   }
 
+  @Permission('casos.editar')
   @Delete(':id/notes/:noteId')
   removeNote(
     @Param('id', IdPipe) id: number,
@@ -84,11 +93,13 @@ export class TicketsController {
     return this.tickets.removeNote(id, noteId);
   }
 
+  @Permission('casos.editar')
   @Post(':id/timer/start')
   startTimer(@Param('id', IdPipe) id: number): Promise<TicketDetailDto> {
     return this.tickets.startTimer(id);
   }
 
+  @Permission('casos.editar')
   @Post(':id/timer/stop')
   stopTimer(@Param('id', IdPipe) id: number): Promise<TicketDetailDto> {
     return this.tickets.stopTimer(id);

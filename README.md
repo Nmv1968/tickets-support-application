@@ -130,9 +130,9 @@ pesada que acepta necesita con margen.
 5. Abre <http://localhost:4300> e ingresa con el `ADMIN_USERNAME` y el `ADMIN_PASSWORD` que pusiste
    en `.env`.
 
-El primer arranque crea las tablas, el usuario inicial (un administrador), un catálogo de módulos
-de ejemplo y los SLA por defecto. Desde **Configuración** se crean los demás usuarios y se ajusta el
-resto (ver [Usuarios y roles](#usuarios-y-roles)).
+El primer arranque crea las tablas, el usuario inicial (administrador y superadministrador), un
+catálogo de módulos de ejemplo y los SLA por defecto. Desde **Configuración** se crean los demás
+usuarios y se ajusta el resto (ver [Usuarios y roles](#usuarios-y-roles)).
 
 Si el API no arranca, `docker compose logs api` dice por qué. Lo habitual es un valor de `.env` que
 sigue en `change-me`: el API se niega a iniciar así.
@@ -249,6 +249,30 @@ espacio dentro del volumen, `/data/uploads/1/`, y lo dice en su log; desde enton
 respaldos los copia a `backups/adjuntos/1/` (ver [Respaldos](#respaldos)). Un servidor MCP de una
 versión anterior sigue funcionando con este API.
 
+Al actualizar desde una versión sin superadministrador, como la v1.0.0, nadie pierde su rol ni su
+sesión: la migración `20261215120000_roles_memberships` deja a cada usuario en «Espacio 1» con el
+rol que tenía, activo o no. Lo nuevo es el **superadministrador**, la cuenta que solo otro
+superadministrador puede cambiar (ver [Usuarios y roles](#usuarios-y-roles)). El arranque lo busca
+en el usuario de `ADMIN_USERNAME` siempre que ningún superadministrador pueda ingresar, y eso pasa
+en el primer arranque después de actualizar. Lo que hace depende de cómo está ese usuario:
+
+| El usuario de `ADMIN_USERNAME` | Qué hace el arranque |
+| --- | --- |
+| Es un administrador activo y con contraseña | Pasa a superadministrador. Su contraseña y sus sesiones siguen igual. |
+| No existe | Lo crea, con `ADMIN_PASSWORD`, como administrador y superadministrador. |
+| Está desactivado, es agente o no tiene contraseña, y otro administrador puede ingresar | No lo toca: el equipo sigue igual, pero la instalación queda sin superadministrador, y el log lo avisa. |
+| Lo mismo, y ningún administrador puede ingresar | Vuelve a ser un administrador activo, ahora superadministrador, con la contraseña que tenía o, si no tenía, con `ADMIN_PASSWORD`. Sus sesiones se cierran. |
+
+Antes de actualizar, revisa que `ADMIN_USERNAME` nombre a quien debe ser el superadministrador: si en
+`.env` quedó un nombre que nadie usa, el arranque crea ese usuario. Después,
+`docker compose logs api` dice qué hizo. Si avisa que la instalación quedó sin superadministrador,
+pon en `ADMIN_USERNAME` el usuario de un administrador activo y vuelve a crear el contenedor con
+`docker compose up -d`. No lo dejes para después: mientras no haya superadministrador, cualquier
+administrador puede, en **Configuración > Usuarios**, activar la cuenta que nombra `ADMIN_USERNAME`,
+ponerle una contraseña y pasarla a administrador, y el siguiente arranque la hace superadministrador.
+Mientras un superadministrador pueda ingresar, los demás arranques no cambian a nadie por esto,
+aunque cambies `ADMIN_USERNAME`.
+
 El paso 2 hace un respaldo (ver [Respaldos](#respaldos)) y lo copia, dentro del contenedor, a
 `antes-de-actualizar-AAAA-MM-DD.dump`, con la fecha de hoy, en la misma carpeta de respaldos. La
 copia hace falta porque el respaldo del día, `soporte-AAAA-MM-DD.dump`, se vuelve a escribir cada 6
@@ -349,6 +373,8 @@ responde sin sesión y las demás piden un token vigente, un agente recibe 403 e
 administradores, un cuerpo inválido recibe el 400 en español, un fallo de la base de datos no
 llega como un 500, una ruta que no existe, un cuerpo demasiado grande o una sesión terminada se
 explican en español, y una señal de detención cierra el API antes de terminar el proceso.
+`api/src/common/auth.spec.ts` tiene la lista de todas las rutas con el permiso que pide cada una, y
+falla si una ruta no dice quién puede usarla o lo cambia sin que nadie lo decida.
 `api/src/common/dto-messages.spec.ts` recorre todos los DTO del API, con un valor que rompe cada
 regla de cada campo, y falla si alguna respuesta llega en inglés. Otras dos fallan si una parte del
 API usa un cliente de la base de datos que no nombra el espacio o llama a una consulta de forma
@@ -365,7 +391,9 @@ de 30 segundos se corta salvo en la importación de una hoja. Prueba además lo 
 espacios: que una fila solo apunte a otras de su espacio y nunca cambie de espacio, que los casos
 registrados a la vez (desde la web, el MCP y una importación) reciban cada uno su número, que un
 nombre repetido en un catálogo responda el aviso de ese catálogo y no un error, y dónde quedan los
-archivos de los adjuntos y el logo de cada espacio. Y que el API nunca lea ni escriba los datos de un
+archivos de los adjuntos y el logo de cada espacio. También los usuarios: que cada uno de la v1.0.0
+conserve su rol y su estado, que los dos roles de cada espacio no se puedan cambiar, y lo que hace el
+arranque con el superadministrador y el asistente. Y que el API nunca lea ni escriba los datos de un
 espacio sin saber en cuál trabaja: una fila sin espacio se rechaza, y todo lo de una transacción va
 por su misma conexión y se deshace junto. Necesita un PostgreSQL 17 desechable que pida
 contraseña, y Docker; cómo levantarlo está en [CONTRIBUTING.md](CONTRIBUTING.md#api-api).
@@ -425,7 +453,7 @@ base de datos del API sobre un PostgreSQL de verdad (`prisma migrate deploy`, `n
 `npm run test:db`), que el esquema de la base de datos coincida con sus migraciones, la compilación
 de la web y las tres suites de extremo a extremo (`main`, `fresh` y `upgrade`), en paralelo y cada
 una en su pila; la de `fresh` corre además `entrypoint-check`, y la de `upgrade` actualiza el
-respaldo de la v1.0.0 tres veces, la última con 20 000 casos más, para ver que la actualización de
+respaldo de la v1.0.0 cuatro veces, la última con 20 000 casos más, para ver que la actualización de
 una instalación grande cabe en el tiempo que Docker le da al API para arrancar. Cuando una falla, su
 informe de Playwright y sus trazas quedan como artefacto de la ejecución
 (`playwright-report-<suite>`). Un job aparte, "Dependencias e imágenes", busca vulnerabilidades
@@ -568,8 +596,8 @@ Todo va en el archivo `.env` de la raíz, que nunca se sube al repositorio.
 | `JWT_SECRET` | Firma las sesiones. Cadena larga y aleatoria, de 32 caracteres o más. | obligatoria |
 | `JWT_EXPIRES_IN` | Cuánto dura una sesión antes de volver a ingresar: un número entero y `s`, `m`, `h` o `d` (segundos, minutos, horas o días), como `8h` o `7d`. | `12h` |
 | `APP_SECRET` | Cifra las API keys de IA guardadas. Cadena larga y aleatoria, de 32 caracteres o más. Si la cambias, hay que ingresar las keys otra vez. | obligatoria |
-| `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_NAME` | Primer usuario, administrador. Se crea en el primer arranque; después solo si ningún administrador activo puede ingresar (entonces ese usuario vuelve a ser administrador, y si ya tiene contraseña la conserva). | `admin`, obligatoria, `Administrador` |
-| `MCP_USERNAME`, `MCP_NAME`, `MCP_PASSWORD` | Usuario para asistentes de IA por MCP, con rol de agente. Deja `MCP_PASSWORD` vacía para no crearlo. | `claude`, `Claude`, vacía |
+| `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_NAME` | Primer usuario, administrador y superadministrador. Se crea en el primer arranque; después, el arranque solo lo mira si ningún superadministrador puede ingresar (ver la tabla de [Actualizar](#actualizar)), y si ya tiene contraseña la conserva. | `admin`, obligatoria, `Administrador` |
+| `MCP_USERNAME`, `MCP_NAME`, `MCP_PASSWORD` | Usuario para asistentes de IA por MCP, con rol de agente. Deja `MCP_PASSWORD` vacía para no crearlo. Nadie puede crear en **Configuración > Usuarios** un usuario con este nombre ni con el de `ADMIN_USERNAME`: son del arranque. | `claude`, `Claude`, vacía |
 | `WEB_PORT` | Puerto donde se publica la web. | `4300` |
 | `LOGIN_RATE_LIMIT` | Ingresos fallidos por minuto desde una misma dirección IP; pasado ese número, se rechaza todo ingreso desde ella hasta que termine el minuto. Los ingresos correctos no cuentan. Con Docker Desktop, todos los equipos llegan desde una sola dirección y el límite es de toda la instalación (ver [Seguridad](#seguridad)). | `20` |
 | `API_RATE_LIMIT` | Solicitudes por minuto a todo el API: de cada usuario, con su sesión; de cada dirección IP, las que llegan sin sesión (el ingreso entre ellas). Un token que el API ya no acepta (de antes de un cambio de contraseña, por ejemplo) cuenta aparte del de las sesiones vigentes. | `1000` |
@@ -585,7 +613,7 @@ o `JWT_SECRET` o `APP_SECRET` tengan menos de 32 caracteres. Tampoco inicia si `
 `API_RATE_LIMIT` no son un número entero desde 1, si `TRUST_PROXY_HOPS` no lo es desde 0, si
 `JWT_EXPIRES_IN` no es un número entero con su unidad (`12h`; un número solo, como `3600`, no vale), o si
 `MCP_USERNAME` y `ADMIN_USERNAME` son el mismo usuario (el del asistente es un agente y el inicial, un
-administrador). Y antes de iniciar el API, el arranque del contenedor se detiene si `APP_DB_USER`
+superadministrador). Y antes de iniciar el API, el arranque del contenedor se detiene si `APP_DB_USER`
 no sirve como nombre, si es `support`, o si nombra un usuario de PostgreSQL que no sirve para el API:
 con SUPERUSER, BYPASSRLS, REPLICATION (lee por decodificación lógica todos los cambios de todas las
 tablas), CREATEROLE o CREATEDB, dueño de la base, del esquema o de alguna tabla (o miembro del
@@ -956,7 +984,7 @@ Cómo se comporta el asistente:
   usuario al arrancar. Todo lo que hace queda en el historial de cada caso con ese nombre.
 - Ese usuario es un agente (ver [Usuarios y roles](#usuarios-y-roles)): trabaja los casos y agrega
   entradas a los catálogos, pero no administra usuarios ni cambia el SLA, los recordatorios, la IA o
-  el logo. El API lo deja como agente en cada arranque, aunque alguien lo haya hecho administrador.
+  el logo. Nadie puede darle otro rol.
 - No tiene herramienta para eliminar casos. Sí puede archivar uno, o desarchivarlo, cuando se lo
   pides. Sus búsquedas dejan fuera los casos archivados, salvo que le pidas verlos, y encuentran
   también los casos de una empresa, un responsable o un tipo de soporte inactivo.
@@ -1312,11 +1340,20 @@ periodo; nunca entrega un archivo incompleto.
   salvo que quien lo crea elija otro rol.
 - **Administrador.** Además, crea y edita usuarios (sus contraseñas y su rol incluidos) y cambia el
   SLA, los recordatorios, la IA y el logo.
+- **Superadministrador.** Es el administrador de `ADMIN_USERNAME`, el de quien instala. Trabaja como
+  cualquier administrador, pero su cuenta solo la cambia él: otro administrador no puede ponerle otro
+  nombre u otra contraseña, desactivarlo ni cambiarle el rol. En **Configuración > Usuarios**, los
+  demás administradores ven su fila sin botones, y el API responde «Solo un superadministrador puede
+  cambiar esta cuenta.». Así, nadie toma desde la aplicación la cuenta de quien administra la
+  instalación.
 - **Siempre queda un administrador.** Nadie cambia su propio rol ni se desactiva a sí mismo, y el API
   no deja pasar a agente ni desactivar al último administrador activo. El rol se cambia en
   **Configuración > Usuarios**.
-- **El usuario asistente** del MCP es un agente. El API lo deja así en cada arranque, aunque alguien
-  lo haya hecho administrador.
+- **El usuario asistente** del MCP es siempre un agente: en Usuarios no se le puede dar otro rol, y en
+  cada arranque el API lo deja así. Es el de `MCP_USERNAME`: si cambias ese nombre, el de antes queda
+  como un agente más.
+- **Lo que ve un agente de los demás.** Solo los nombres, para saber quién registró cada caso. El
+  nombre de usuario, el rol y el estado de cada uno los ve quien administra los usuarios.
 - **Sesiones.** Una sesión dura 12 horas (`JWT_EXPIRES_IN`); después, la web vuelve a la pantalla de
   ingreso. Una contraseña nueva, otro rol o desactivar a un usuario cierra todas las sesiones que
   tenga abiertas, en cualquier navegador o equipo. La actualización en vivo termina con la sesión:
@@ -1324,8 +1361,41 @@ periodo; nunca entrega un archivo incompleto.
   25 segundos) si se cambió algo directamente en la base de datos; la pantalla abierta vuelve sola
   al ingreso, sin esperar a que la persona haga algo. Cada uno cambia su propia contraseña en
   **Configuración > Mi cuenta**, con la actual, y sigue en la sesión desde la que la cambió; en
-  Usuarios, un administrador cambia la de los demás. Cinco intentos seguidos con una contraseña
-  actual incorrecta bloquean un minuto a ese usuario, como cinco ingresos fallidos.
+  Usuarios, un administrador cambia la de los demás, salvo la de un superadministrador, que solo la
+  cambia otro superadministrador. Cinco intentos seguidos con una contraseña actual incorrecta
+  bloquean un minuto a ese usuario, como cinco ingresos fallidos.
+
+Si el superadministrador olvida su contraseña, ningún administrador puede ponerle otra desde la
+aplicación: la recupera quien tiene acceso al servidor, en la base de datos
+(`docker compose exec db psql -U support -d support`), con el nombre de su usuario en lugar de
+`admin`.
+
+- Si otro administrador puede ingresar, esto lo deja como un administrador más:
+
+  ```sql
+  UPDATE "User" SET "isSuperadmin" = false WHERE username = 'admin';
+  ```
+
+  El otro le pone una contraseña nueva en **Configuración > Usuarios**, y
+  `docker compose restart api` lo vuelve a hacer superadministrador. Esa contraseña la conoce
+  también quien la puso: al ingresar, cámbiala en **Configuración > Mi cuenta**.
+- Si no queda ningún otro, esto le quita la contraseña, y `docker compose restart api` le pone la de
+  `ADMIN_PASSWORD`:
+
+  ```sql
+  UPDATE "User" SET "passwordHash" = NULL WHERE username = 'admin';
+  ```
+
+Si `MCP_USERNAME` nombró por error la cuenta de una persona, el arranque la convirtió en el usuario
+asistente, con la contraseña de `MCP_PASSWORD` y el rol Agente; el log del API lo avisa. Para
+devolvérsela, pon en `MCP_USERNAME` un nombre que no use nadie y vuelve a crear el contenedor con
+`docker compose up -d`: la cuenta deja de ser la del asistente, y un administrador le pone su
+contraseña y su rol en **Configuración > Usuarios**. Si lo que haces es dejar `MCP_PASSWORD` vacía, el
+arranque no toca a nadie, y la marca se quita en la base de datos, como arriba:
+
+```sql
+UPDATE "User" SET "isAssistant" = false WHERE username = 'persona';
+```
 
 ## Arquitectura
 
@@ -1364,14 +1434,14 @@ api/
   src/ai/                  proveedores de IA, borrador de casos y respuestas
   src/transfer/            importación, plantilla y exportación (Excel, PDF)
   src/dashboard/           métricas y su reporte (Excel, PDF)
-  src/users/               usuarios
+  src/users/               usuarios del espacio, sus roles y quién puede cambiar cada cuenta
   src/preferences/         preferencias de cada usuario (las columnas de la lista de casos…)
   src/settings/            recordatorios
   src/branding/            logo de la empresa
   src/events/              aviso en vivo de cada cambio (Server-Sent Events)
   src/health/              GET /api/health: el API está en marcha y llega a su base de datos
   src/spaces/              espacio de la instalación (por ahora uno solo), el espacio de cada solicitud, los clientes de la base de datos y la numeración de los casos
-  src/common/              sesión, límites de solicitudes, validación de la entrada, cifrado, fechas, revisión de la configuración al arrancar, lo común a los catálogos de nombres, a los PDF, a las hojas de Excel y a los archivos que se descargan
+  src/common/              sesión, permisos de cada ruta, límites de solicitudes, validación de la entrada, cifrado, fechas, revisión de la configuración al arrancar, lo común a los catálogos de nombres, a los PDF, a las hojas de Excel y a los archivos que se descargan
 web/
   src/app/core/            cliente del API, sesión, tema, utilidades
   src/app/layout/          menú y campana de avisos
@@ -1391,9 +1461,16 @@ docker-compose.yml
   cuenta ve y edita todos los casos y los catálogos.
 - **Roles.** Los usuarios, las contraseñas de los demás, el SLA, los recordatorios, el proveedor de
   IA (sus keys y sus URL) y el logo son solo de los administradores (ver
-  [Usuarios y roles](#usuarios-y-roles)). El API responde 403 a un agente en esas rutas, con el rol
-  que el usuario tiene guardado en ese momento y no con el que tenía al iniciar sesión; la web,
-  además, le oculta esas pestañas y botones. El usuario asistente del MCP es un agente.
+  [Usuarios y roles](#usuarios-y-roles)). Cada ruta del API dice qué permiso pide, y una que no lo
+  dijera se rechaza a todos. El API responde 403 a un agente en esas rutas, con el rol que el usuario
+  tiene guardado en ese momento y no con el que tenía al iniciar sesión; la web, además, le oculta
+  esas pestañas y botones. El usuario asistente del MCP es un agente.
+- **La cuenta del superadministrador** solo la cambia él: con su contraseña, su nombre, su rol o su
+  estado en manos de otro administrador, ese administrador podría tomarla (ver
+  [Usuarios y roles](#usuarios-y-roles)). Los nombres de usuario de `ADMIN_USERNAME` y
+  `MCP_USERNAME` no se pueden crear desde la aplicación: quien los creara sabría la contraseña de una
+  cuenta que un arranque posterior toma como suya. Una instalación que quedó sin superadministrador
+  no tiene esta protección hasta que haya uno (ver [Actualizar](#actualizar)).
 - **HTTP sin cifrar.** Úsala en una red interna o detrás de un proxy con HTTPS.
 - **Cabeceras de seguridad** en cada respuesta del nginx de la web (`web/security-headers.conf`):
   una `Content-Security-Policy` que solo deja correr los scripts de la propia aplicación (ni

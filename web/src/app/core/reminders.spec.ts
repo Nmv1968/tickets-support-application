@@ -2,6 +2,7 @@ import type { HttpTestingController, TestRequest } from '@angular/common/http/te
 import { TestBed, fakeAsync, tick } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { httpTestBed } from '../testing/http';
+import { sessionUser } from '../testing/users';
 import type { ReminderList, Ticket } from './api';
 import { Auth } from './auth';
 import { Reminders } from './reminders';
@@ -20,7 +21,7 @@ describe('Reminders', () => {
 
   beforeEach(() => {
     http = httpTestBed(provideRouter([]));
-    TestBed.inject(Auth).user.set({ id: 7, username: 'ana', name: 'Ana', role: 'AGENT' });
+    TestBed.inject(Auth).user.set(sessionUser({ id: 7 }));
     reminders = TestBed.inject(Reminders);
   });
 

@@ -1,15 +1,14 @@
 import { BadRequestException, Logger } from '@nestjs/common';
 import { ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
 import { Prisma } from '@prisma/client';
-import type { AuthUser } from '../common/auth';
-import { fakeTenantPrisma, inSpace, sqlText } from '../common/testing';
+import { fakeTenantPrisma, inSpace, sqlText, testUser } from '../common/testing';
 import { spaceContext } from '../spaces/space-context';
 import { PreferenceKeyPipe, PreferencesController } from './preferences.controller';
 import { PREFERENCE_DEPTH_MAX, PREFERENCE_VALUE_MAX, PreferencesService } from './preferences.service';
 
 describe('preferences of a user', () => {
-  const ana: AuthUser = { id: 1, username: 'ana', name: 'Ana Torres', role: 'AGENT' };
-  const jose: AuthUser = { id: 2, username: 'jose', name: 'José Pérez', role: 'AGENT' };
+  const ana = testUser({ id: 1, username: 'ana', name: 'Ana Torres', role: 'AGENT' });
+  const jose = testUser({ id: 2, username: 'jose', name: 'José Pérez', role: 'AGENT' });
 
   interface Row {
     userId: number;

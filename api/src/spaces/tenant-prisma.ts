@@ -3,7 +3,7 @@ import type { PrismaClient } from '@prisma/client';
 import { transactionMaxWait } from '../prisma.service';
 import { scopedOperation, setConfigStatement, tenantOperation } from './prisma-extension';
 import type { BatchRoot, OperationParams } from './prisma-extension';
-import { requireStore, spaceContext, storedId } from './space-context';
+import { readOnlyHelper, requireStore, spaceContext, storedId } from './space-context';
 import type { SpaceStore } from './space-context';
 
 // The two clients of the database that the code of the API uses (docs/multi-tenant.md 3.2 and 3.3),
@@ -78,7 +78,10 @@ export function readTransaction(reads: number): TenantTransactionOptions {
  * TenantPrisma)`). Each query of a tenant model goes to the space of the context, with `AND spaceId`
  * in its `where` and `spaceId` in its new rows, after `set_config` of that space in the same batch.
  * Without a context, or without a space, it throws before anything runs. The global models (User,
- * Space, InstanceSetting) go without a filter.
+ * Space, InstanceSetting) go without a filter, and follow no relation into the models of a space. The
+ * one exception is who is logging in: under `forUser` a read finds only that user and their
+ * memberships, and there, as under `allSpaces`, a read of User may bring its memberships, each with its
+ * role and its space (`ACCESS_RELATIONS` of prisma-extension.ts).
  *
  * No `$transaction`: use `tenantTransaction`, which gives the work one connection and one space. No
  * fluent calls (`findUnique(…).notes()`): use `include` or `select`.
@@ -89,7 +92,8 @@ export interface TenantPrisma extends ScopedClient {
    * with `set_config` once at its start. Inside `fn`, every call of TenantPrisma, from any service,
    * goes to `tx`: the same connection and the same rollback. `fn` awaits every query it starts: work
    * left running after `fn` ends fails, the transaction is closed by then. Not inside another one: a
-   * nested call throws. Nor under `allSpaces`, which only reads: `fn` could write with raw SQL on `tx`.
+   * nested call throws. Nor under `allSpaces` or `forUser`, which only read: `fn` could write with raw
+   * SQL on `tx`.
    */
   tenantTransaction<T>(fn: (tx: ScopedTx) => Promise<T>, options?: TenantTransactionOptions): Promise<T>;
 }
@@ -167,9 +171,9 @@ export function transactionsOn(scoped: ScopedPrisma): TransactionOpener {
 
 /**
  * The body of `tenantTransaction`, over any opener: the real one and the fake of the tests share
- * it. Needs a context, refuses to nest and to run under `allSpaces`, and runs `fn` in a copy of the
- * store with `tx`, awaited inside it (a query of Prisma reads the context when it is awaited).
- * `allSpaces` only reads: the hooks refuse its writes through the models and the raw SQL of
+ * it. Needs a context, refuses to nest and to run under `allSpaces` or `forUser`, and runs `fn` in a
+ * copy of the store with `tx`, awaited inside it (a query of Prisma reads the context when it is
+ * awaited). Those two only read: the hooks refuse their writes through the models and the raw SQL of
  * TenantPrisma, but not the raw SQL `fn` would run on `tx`, which goes straight to the connection.
  */
 export async function runTenantTransaction<T>(open: TransactionOpener, fn: (tx: ScopedTx) => Promise<T>, options: TenantTransactionOptions = {}): Promise<T> {
@@ -177,8 +181,9 @@ export async function runTenantTransaction<T>(open: TransactionOpener, fn: (tx: 
   if (store.tx) {
     throw new Error('tenantTransaction no se puede anidar: la función ya corre dentro de una transacción. Usa el tx que recibió, o TenantPrisma, que ya va a ella.');
   }
-  if (store.allSpaces) {
-    throw new Error('tenantTransaction no se puede usar con allSpaces, que es solo de lectura: lee con consultas sueltas, o escribe con withSpace, un espacio a la vez.');
+  const readOnly = readOnlyHelper(store);
+  if (readOnly) {
+    throw new Error(`tenantTransaction no se puede usar con ${readOnly}, que es solo de lectura: lee con consultas sueltas, o escribe con withSpace, un espacio a la vez.`);
   }
   // Before a connection is taken: its set_config would refuse them anyway (`setConfigStatement`).
   storedId(store, 'spaceId', 'tenantTransaction');

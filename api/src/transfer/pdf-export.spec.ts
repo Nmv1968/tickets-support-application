@@ -173,15 +173,16 @@ describe('pdf', () => {
       ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow()]) },
       company: named('ACME'),
       supportType: named('Capacitación'),
-      user: named('José Pérez'),
+      membership: { findFirst: jest.fn().mockResolvedValue({ user: { name: 'José Pérez' } }) },
     });
-    const lookups = [db.company.findUnique, db.supportType.findUnique, db.user.findUnique].map(inTransactionCalls);
+    const lookups = [db.company.findUnique, db.supportType.findUnique, db.membership.findFirst].map(inTransactionCalls);
 
     await serviceOn(db).pdf({ companyId: 9, supportType: 5, createdBy: 3, archived: 'only' });
 
     expect(db.company.findUnique).toHaveBeenCalledWith({ where: { id: 9 }, select: { name: true } });
     expect(db.supportType.findUnique).toHaveBeenCalledWith({ where: { id: 5 }, select: { name: true } });
-    expect(db.user.findUnique).toHaveBeenCalledWith({ where: { id: 3 }, select: { name: true } });
+    // The users are of every space: only a member of this one is named.
+    expect(db.membership.findFirst).toHaveBeenCalledWith({ where: { userId: 3 }, select: { user: { select: { name: true } } } });
     // Several names, one transaction: one connection for them all (docs/multi-tenant.md 3.3), with
     // the 30 s each lookup had on its own.
     expect(db.tenantTransaction).toHaveBeenCalledTimes(1);

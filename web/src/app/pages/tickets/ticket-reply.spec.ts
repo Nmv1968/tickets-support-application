@@ -3,10 +3,11 @@ import { provideHttpClientTesting } from '@angular/common/http/testing';
 import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import type { Role } from '../../core/api';
+import type { AuthUser } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { isDisabled, screenOf, toasts } from '../../testing/screen';
 import { textOf } from '../../testing/text';
+import { sessionUser } from '../../testing/users';
 import { TicketReply } from './ticket-reply';
 
 interface State {
@@ -33,12 +34,11 @@ describe('TicketReply', () => {
 
   beforeEach(() => {
     TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([])] });
-    signIn('AGENT');
+    signIn(sessionUser());
   });
 
-  /** The session is of someone with `role`. */
-  function signIn(role: Role): void {
-    TestBed.inject(Auth).user.set({ id: 1, username: 'ana', name: 'Ana', role });
+  function signIn(user: AuthUser): void {
+    TestBed.inject(Auth).user.set(user);
   }
 
   function create(state: Partial<State> = {}): void {
@@ -107,7 +107,7 @@ describe('TicketReply', () => {
 
     // The reason was only in the tooltip of a disabled button: a keyboard could not reach the button, nor a finger the tooltip.
     it('tells an administrator where to turn it on when no AI provider is active, on screen and tied to the button, and nothing about the changes', fakeAsync(() => {
-      signIn('ADMIN');
+      signIn(sessionUser({ role: 'ADMIN' }));
       create({ aiReady: false, unsaved: true });
 
       expect(isDisabled(button('Generar con IA'))).toBeTrue();
@@ -127,12 +127,21 @@ describe('TicketReply', () => {
       expect(reason()).toBe('Para redactarlo con IA, un administrador debe activar un proveedor en Configuración > IA.');
     }));
 
+    // It goes with the permission of the tab, and not with being an administrator.
+    it('tells whoever may configure the AI where to turn it on', fakeAsync(() => {
+      signIn(sessionUser({ role: null, permissions: ['casos.ver', 'casos.editar', 'config.ia'] }));
+      create({ aiReady: false });
+
+      expect(button('Generar con IA').title).toBe('Activa un proveedor en Configuración > IA');
+      expect(reason()).toBe('Para redactarlo con IA, activa un proveedor en Configuración > IA.');
+    }));
+
     it('follows the role of the session when it changes on screen', fakeAsync(() => {
       create({ aiReady: false });
       expect(button('Generar con IA').title).toBe('Un administrador debe activar un proveedor en Configuración > IA');
 
       // Made administrator meanwhile: the shell reads the user again (Auth.refresh).
-      signIn('ADMIN');
+      signIn(sessionUser({ role: 'ADMIN' }));
       render();
       expect(button('Generar con IA').title).toBe('Activa un proveedor en Configuración > IA');
     }));

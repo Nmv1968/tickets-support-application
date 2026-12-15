@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, ElementRef, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import type { Permission } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { Icon } from '../../core/icon';
 import type { IconName } from '../../core/icons';
@@ -101,21 +102,27 @@ export class SettingsPage {
   private readonly toast = inject(Toast);
   private readonly auth = inject(Auth);
 
-  /** `admin`: only an administrator sees the tab. An agent has the catalogs and their own account. */
-  private readonly allTabs: { id: TabId; label: string; icon: IconName; admin?: true }[] = [
-    { id: 'users', label: 'Usuarios', icon: 'account-multiple-outline', admin: true },
-    { id: 'assignees', label: 'Responsables', icon: 'account-hard-hat-outline' },
-    { id: 'companies', label: 'Empresas', icon: 'domain' },
-    { id: 'supportTypes', label: 'Tipos de soporte', icon: 'tag-multiple-outline' },
-    { id: 'modules', label: 'Módulos', icon: 'view-grid-outline' },
-    { id: 'sla', label: 'SLA', icon: 'timer-cog-outline', admin: true },
-    { id: 'reminders', label: 'Recordatorios', icon: 'bell-cog-outline', admin: true },
-    { id: 'ai', label: 'IA', icon: 'creation-outline', admin: true },
+  /**
+   * `needs`: what it takes to see the tab, the same the API asks of what is done in it: a permission
+   * or, for the logo, to be an administrator of the space. Everyone has their own account. An agent
+   * has the catalogs besides.
+   */
+  private readonly allTabs: { id: TabId; label: string; icon: IconName; needs: Permission | 'space-admin' | null }[] = [
+    { id: 'users', label: 'Usuarios', icon: 'account-multiple-outline', needs: 'usuarios.gestionar' },
+    { id: 'assignees', label: 'Responsables', icon: 'account-hard-hat-outline', needs: 'catalogos.editar' },
+    { id: 'companies', label: 'Empresas', icon: 'domain', needs: 'catalogos.editar' },
+    { id: 'supportTypes', label: 'Tipos de soporte', icon: 'tag-multiple-outline', needs: 'catalogos.editar' },
+    { id: 'modules', label: 'Módulos', icon: 'view-grid-outline', needs: 'catalogos.editar' },
+    { id: 'sla', label: 'SLA', icon: 'timer-cog-outline', needs: 'config.sla' },
+    { id: 'reminders', label: 'Recordatorios', icon: 'bell-cog-outline', needs: 'config.sla' },
+    { id: 'ai', label: 'IA', icon: 'creation-outline', needs: 'config.ia' },
     // "Logo" and not "Empresa": the companies of the catalog are the clients, and have their own tab.
-    { id: 'branding', label: 'Logo', icon: 'image-outline', admin: true },
-    { id: 'account', label: 'Mi cuenta', icon: 'account-key-outline' },
+    { id: 'branding', label: 'Logo', icon: 'image-outline', needs: 'space-admin' },
+    { id: 'account', label: 'Mi cuenta', icon: 'account-key-outline', needs: null },
   ];
-  protected readonly tabs = computed(() => (this.auth.isAdmin() ? this.allTabs : this.allTabs.filter((item) => !item.admin)));
+  protected readonly tabs = computed(() =>
+    this.allTabs.filter(({ needs }) => needs === null || (needs === 'space-admin' ? this.auth.isSpaceAdmin() : this.auth.can(needs))),
+  );
   /** The tab chosen. */
   protected readonly tab = signal<TabId>('users');
   /** The tab on screen: the one chosen while this user has it, the first one they have otherwise. */

@@ -3,11 +3,12 @@ import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import type { Role, Ticket } from '../core/api';
+import type { AuthUser, Ticket } from '../core/api';
 import { Auth } from '../core/auth';
 import { Reminders } from '../core/reminders';
 import { ticket } from '../testing/fixtures';
 import { textOf } from '../testing/text';
+import { sessionUser } from '../testing/users';
 import { resizeScreen } from '../testing/viewport';
 import { RemindersPanel } from './reminders-panel';
 
@@ -22,27 +23,32 @@ describe('RemindersPanel', () => {
     TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Reminders, useValue: reminders }] });
   });
 
-  /** What the drawer says, opened in a session of someone with `role`. */
-  function openAs(role: Role): string {
-    TestBed.inject(Auth).user.set({ id: 1, username: 'ana', name: 'Ana', role });
+  /** What the drawer says, opened in a session of `user`. */
+  function openAs(user: AuthUser): string {
+    TestBed.inject(Auth).user.set(user);
     const fixture = TestBed.createComponent(RemindersPanel);
     fixture.detectChanges();
     return textOf(fixture.nativeElement as HTMLElement);
   }
 
   it('tells an administrator where the forgotten cases are turned on', () => {
-    expect(openAs('ADMIN')).toContain('Los recordatorios están apagados. Se activan en Configuración > Recordatorios.');
+    expect(openAs(sessionUser({ role: 'ADMIN' }))).toContain('Los recordatorios están apagados. Se activan en Configuración > Recordatorios.');
   });
 
   it('tells an agent that an administrator turns them on', () => {
-    const text = openAs('AGENT');
+    const text = openAs(sessionUser());
     expect(text).toContain('Los recordatorios están apagados. Un administrador puede activarlos en Configuración > Recordatorios.');
     expect(text).not.toContain('Se activan en');
   });
 
+  // It goes with the permission of the tab, and not with being an administrator.
+  it('tells whoever may set them where they are turned on', () => {
+    expect(openAs(sessionUser({ role: null, permissions: ['casos.ver', 'config.sla'] }))).toContain('Se activan en Configuración > Recordatorios.');
+  });
+
   it('says nothing of turning them on while they are on', () => {
     staleHours.set(48);
-    for (const role of ['ADMIN', 'AGENT'] as const) expect(openAs(role)).withContext(role).not.toContain('apagados');
+    for (const role of ['ADMIN', 'AGENT'] as const) expect(openAs(sessionUser({ role }))).withContext(role).not.toContain('apagados');
   });
 });
 
@@ -57,7 +63,7 @@ describe('RemindersPanel on the screen', () => {
   function open(): void {
     const reminders: Partial<Reminders> = { staleHours: signal(48), promiseSoonDays: signal(0), promises: signal<Ticket[]>(cases), stale: signal<Ticket[]>(cases), overdue: signal<Ticket[]>([]) };
     TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Reminders, useValue: reminders }] });
-    TestBed.inject(Auth).user.set({ id: 1, username: 'ana', name: 'Ana', role: 'ADMIN' });
+    TestBed.inject(Auth).user.set(sessionUser({ role: 'ADMIN' }));
     const fixture = TestBed.createComponent(RemindersPanel);
     fixture.detectChanges();
     el = fixture.nativeElement as HTMLElement;
@@ -95,7 +101,7 @@ describe('RemindersPanel, its cards to who hears them', () => {
     const due = ticket({ id: 1, code: 'SOP-00001', company: 'Acme', description: 'No imprime', promisedDate: '2026-11-05', promiseState: 'overdue' });
     const reminders: Partial<Reminders> = { staleHours: signal(48), promiseSoonDays: signal(0), promises: signal<Ticket[]>([due]), stale: signal<Ticket[]>([due]), overdue: signal<Ticket[]>([]) };
     TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Reminders, useValue: reminders }] });
-    TestBed.inject(Auth).user.set({ id: 1, username: 'ana', name: 'Ana', role: 'ADMIN' });
+    TestBed.inject(Auth).user.set(sessionUser({ role: 'ADMIN' }));
     const fixture = TestBed.createComponent(RemindersPanel);
     fixture.detectChanges();
     const el = fixture.nativeElement as HTMLElement;
@@ -127,7 +133,7 @@ describe('RemindersPanel, its cards to who hears them', () => {
     const nobody = ticket({ id: 2, code: 'SOP-00002', promisedDate: '2026-11-05', promiseState: 'overdue' });
     const reminders: Partial<Reminders> = { staleHours: signal(48), promiseSoonDays: signal(0), promises: signal<Ticket[]>([team, nobody]), stale: signal<Ticket[]>([]), overdue: signal<Ticket[]>([]) };
     TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Reminders, useValue: reminders }] });
-    TestBed.inject(Auth).user.set({ id: 1, username: 'ana', name: 'Ana', role: 'ADMIN' });
+    TestBed.inject(Auth).user.set(sessionUser({ role: 'ADMIN' }));
     const fixture = TestBed.createComponent(RemindersPanel);
     fixture.detectChanges();
     const cards = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>('button[appReminderCard]'));

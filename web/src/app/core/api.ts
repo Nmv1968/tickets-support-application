@@ -9,21 +9,66 @@ export type Priority = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 /** `overdue` the promised day passed, `today` it is today, `soon` within the advance notice, `later` further away. */
 export type PromiseState = 'overdue' | 'today' | 'soon' | 'later';
 
-/** An agent works the cases and the catalogs; an administrator also manages users and the settings of the team. */
+/** What a role lets do, each by the key the API gives it. The API asks for the same ones, and answers 403 without them. */
+export type Permission =
+  | 'casos.ver'
+  | 'casos.editar'
+  | 'casos.cerrar'
+  | 'casos.archivar'
+  | 'catalogos.editar'
+  | 'usuarios.gestionar'
+  | 'config.sla'
+  | 'config.ia'
+  | 'importar'
+  | 'exportar'
+  | 'dashboard.ver';
+
+/** The roles every space has. An agent works the cases and the catalogs; an administrator also manages users and the settings of the team. */
 export type Role = 'ADMIN' | 'AGENT';
+
+/** The role of a user in a space. */
+export interface UserRole {
+  id: number;
+  name: string;
+  /** Which one it is of the roles every space has; null for a role of this space alone. */
+  systemKey: Role | null;
+}
+
+/** A role of the space, and what it lets do. */
+export interface SpaceRole extends UserRole {
+  permissions: Permission[];
+}
 
 export interface AuthUser {
   id: number;
   username: string;
   name: string;
-  role: Role;
+  /** Has every permission, in every space. */
+  superadmin: boolean;
+  /** The space the session works in. */
+  space: { id: number; slug: string; name: string } | null;
+  /** The role in that space when it is one every space has. A superadmin who is not a member of it is an administrator there. */
+  role: Role | null;
+  /** The role in that space. Null for a superadmin who is not a member of it. */
+  spaceRole: UserRole | null;
+  /** What the user may do in that space. The screens ask `Auth.can`. */
+  permissions: Permission[];
+  /** In that space for being a superadmin, without being a member of it. */
+  viaSuperadmin: boolean;
 }
 
-export interface User extends AuthUser {
+/** A user of the space, as whoever manages the users reads it. */
+export interface User extends Pick<AuthUser, 'id' | 'username' | 'name' | 'superadmin' | 'role'> {
+  spaceRole: UserRole;
+  /** The user of the MCP server, whose role is always the one of an agent: the API answers 409 to any other. */
+  assistant: boolean;
   active: boolean;
   /** False for a user without a password, until one is set. */
   canLogin: boolean;
 }
+
+/** A user of the space, as everyone else reads it: the name, for who registered a case. */
+export type UserName = Pick<User, 'id' | 'name'>;
 
 /** A person a case can be assigned to ("Responsable"). A name in a list of its own: not a user of the app. */
 export interface Assignee {
@@ -429,14 +474,20 @@ export class Api {
   }
 
   // Users
-  users(): Promise<User[]> {
+  /** Each user whole for whoever may manage them; only their names for everyone else. */
+  users(): Promise<(User | UserName)[]> {
     return this.get('users');
   }
-  createUser(input: { username: string; name: string; password: string; role: Role }): Promise<User> {
+  createUser(input: { username: string; name: string; password: string; roleId: number }): Promise<User> {
     return this.send('POST', 'users', input);
   }
-  updateUser(id: number, input: { name?: string; active?: boolean; password?: string; role?: Role }): Promise<User> {
+  updateUser(id: number, input: { name?: string; active?: boolean; password?: string; roleId?: number }): Promise<User> {
     return this.send('PATCH', `users/${id}`, input);
+  }
+
+  // Roles
+  roles(): Promise<SpaceRole[]> {
+    return this.get('roles');
   }
 
   // Responsibles

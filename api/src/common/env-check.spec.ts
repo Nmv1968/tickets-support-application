@@ -125,12 +125,12 @@ describe('checkEnv', () => {
     });
   });
 
-  // The start-up makes the assistant an agent and the first user an administrator: one user would
-  // change role on every start, and the assistant would be an administrator half of the time.
+  // The start-up makes the assistant an agent and the first user the superadmin: one user would change
+  // on every start, and the assistant would be a superadmin half of the time.
   describe('the assistant user and the first user', () => {
     const same = (username: string): string =>
       `MCP_USERNAME y ADMIN_USERNAME son el mismo usuario ("${username}") en el archivo .env. El del asistente es un agente y el ` +
-      'inicial un administrador: usa un nombre distinto para cada uno.';
+      'inicial un superadministrador: usa un nombre distinto para cada uno.';
 
     it('refuses to start, in any environment, when they are the same user, however it is written', () => {
       for (const NODE_ENV of ['production', undefined]) {

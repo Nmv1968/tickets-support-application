@@ -1,5 +1,8 @@
 import { BadRequestException, Logger, NotFoundException, StreamableFile } from '@nestjs/common';
+import type { ExecutionContext } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import type { Response } from 'express';
+import { isPublicRoute } from '../common/auth';
 import { fakeTenantPrisma, inRequest, inSpace } from '../common/testing';
 import type { FakeTenantPrisma } from '../common/testing';
 import { setDefaultSpaceId } from '../spaces/current-space';
@@ -40,14 +43,19 @@ function calledWithin<T extends object>(target: T, context: (method: string) => 
 /** A BrandingService over `prisma`, each call made from a request of `requestSpace`. */
 const inRequests = (prisma: TenantPrisma): BrandingService => calledWithin(new BrandingService(prisma), () => asRequest);
 
+/** Whether the route `method` of the controller is @Public(), as the guards read it. */
+const isPublic = (method: string): boolean =>
+  isPublicRoute(new Reflector(), {
+    getHandler: () => (BrandingController.prototype as unknown as Record<string, object>)[method],
+    getClass: () => BrandingController,
+  } as unknown as ExecutionContext);
+
 /**
  * `controller` as requests reach it: a public route without a session, and so without a space
  * (`JwtGuard` leaves before giving one), and the others from a request of `requestSpace`.
  */
 const asRoutes = (controller: BrandingController): BrandingController =>
-  calledWithin(controller, (method) =>
-    Reflect.getMetadata('isPublic', (BrandingController.prototype as unknown as Record<string, object>)[method]) === true ? inRequest : asRequest,
-  );
+  calledWithin(controller, (method) => (isPublic(method) ? inRequest : asRequest));
 
 /** A row of the table of the spaces, with what BrandingService reads and writes of it. */
 interface SpaceRow {
@@ -451,9 +459,6 @@ describe('BrandingController', () => {
 
   // The login page and the browser tab icon ask before there is a session; changing the logo needs one.
   it('lets anyone read the logo, and only a logged-in person change it', () => {
-    const isPublic = (method: keyof BrandingController): boolean =>
-      Reflect.getMetadata('isPublic', (BrandingController.prototype as Record<keyof BrandingController, object>)[method]) === true;
-
     expect(isPublic('info')).toBe(true);
     expect(isPublic('logo')).toBe(true);
     expect(isPublic('setLogo')).toBe(false);

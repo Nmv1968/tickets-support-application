@@ -1,143 +1,329 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { compareSync } from 'bcryptjs';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import type { ClassConstructor } from 'class-transformer';
-import { ADMIN_USER, TEST_SPACE, fakeTenantPrisma, inRequests, sqlText } from '../common/testing';
-import { EventsService } from '../events/events.service';
-import type { ScopedTx } from '../spaces/tenant-prisma';
-import { WORKING_ADMIN } from './admins';
+import type { AuthUser } from '../common/auth';
+import { SYSTEM_PERMISSIONS } from '../common/permissions';
+import { ADMIN_USER, AGENT_USER, TEST_SPACE, inRequests, testUser, uniqueViolation } from '../common/testing';
+import { ADMINS_LOCK, WORKING_SUPERADMIN, workingSpaceAdmin } from './admins';
+import { CUSTOM_ROLE, fakeAccounts } from './testing';
+import type { AccountRow } from './testing';
 import { UsersController } from './users.controller';
-import { ADMINS_LOCK, UsersService } from './users.service';
+import { UsersService } from './users.service';
 
 type UserChanges = Parameters<UsersController['update']>[1];
 
-/** The role each user has before the edit: 1 is the administrator of the session, 5 an agent. */
-const STORED_ROLES: Record<number, 'ADMIN' | 'AGENT'> = { 1: 'ADMIN', 5: 'AGENT' };
+/** The administrator of the session, user 1. */
+const me = ADMIN_USER;
+/** The superadmin of the session, the same user 1: an administrator of the space, as the one of the .env is. */
+const superadmin = testUser({ superadmin: true });
 
-/**
- * The controller and its service over a fake database that holds user 5 and records what is written
- * to it. Its transactions run over the same fake (`fakeTenantPrisma`): what one writes is what the
- * calls record.
- */
-const setup = () => {
-  const db = fakeTenantPrisma({
-    user: {
-      findUnique: jest.fn().mockResolvedValue(null),
-      findUniqueOrThrow: jest.fn(({ where }: { where: { id: number } }) => Promise.resolve({ role: STORED_ROLES[where.id] })),
-      create: jest.fn().mockResolvedValue({ id: 6, username: 'luis', name: 'Luis', active: true, passwordHash: 'x', role: 'AGENT' }),
-      update: jest.fn().mockResolvedValue({ id: 5, username: 'ana', name: 'Ana', active: true, passwordHash: null, role: 'AGENT' }),
-      // The administrators who can log in, once the edit is written: the one of the session, at least.
-      count: jest.fn().mockResolvedValue(1),
-    },
-    $executeRaw: jest.fn().mockResolvedValue(1),
-  });
-  const events = new EventsService();
-  /** The users whose open streams of events were told to end, in order. */
-  const ended: number[] = [];
-  events.sessionsEnded$.subscribe((userId) => ended.push(userId));
-  return { db, events, ended, controller: inRequests(new UsersController(new UsersService(db.client, events))) };
+/** The user of the session, and ana, who is user 5: an agent unless `ana` says otherwise. */
+const people = (ana: Partial<AccountRow> = {}): AccountRow[] => [
+  { id: 1, username: 'admin', name: 'Admin', passwordHash: 'x', role: 'ADMIN' },
+  { id: 5, username: 'ana', name: 'Ana', passwordHash: 'x', ...ana },
+];
+
+/** The controller and its service over the accounts `rows`, each call as a request of TEST_SPACE. */
+const setup = (rows: AccountRow[] = people()) => {
+  const accounts = fakeAccounts(rows);
+  return { ...accounts, controller: inRequests(new UsersController(new UsersService(accounts.db.client, accounts.events))) };
 };
 
-const me = ADMIN_USER;
+/** What `work` was refused with. */
+const refusalOf = (work: Promise<unknown>): Promise<unknown> =>
+  work.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+
+const saved = { ...process.env };
+beforeEach(() => {
+  process.env.ADMIN_USERNAME = 'admin';
+  process.env.MCP_USERNAME = 'claude';
+});
+afterEach(() => {
+  process.env = { ...saved };
+});
 
 describe('user edit', () => {
   // The checks of the request body let a null through, and the database does not take it in "active".
   it('reads a null as "not sent"', async () => {
-    const { db, controller } = setup();
+    const { calls, stored, controller } = setup();
+    const before = stored();
 
-    await controller.update(5, { name: null, active: null, password: null, role: null } as unknown as UserChanges, me);
+    await controller.update(5, { name: null, active: null, password: null, role: null, roleId: null } as unknown as UserChanges, me);
 
-    expect(db.user.update).toHaveBeenCalledWith({ where: { id: 5 }, data: { name: undefined, active: undefined, role: undefined, passwordHash: undefined } });
+    expect(calls).toEqual([]);
+    expect(stored()).toEqual(before);
   });
 
-  it('deactivates and reactivates a person', async () => {
-    const { db, controller } = setup();
+  // In this space: the block of the user, which would be for every space, stays as it was.
+  it('deactivates and reactivates a person in the space, on their membership', async () => {
+    const { user, member, controller } = setup();
 
-    await controller.update(5, { active: false }, me);
-    expect(db.user.update).toHaveBeenLastCalledWith({ where: { id: 5 }, data: { active: false, tokenVersion: { increment: 1 } } });
+    expect(await controller.update(5, { active: false }, me)).toMatchObject({ active: false });
+    expect(member('ana')).toMatchObject({ active: false });
+    expect(user('ana')).toMatchObject({ active: true, tokenVersion: 1 });
 
-    await controller.update(5, { active: true }, me);
-    expect(db.user.update).toHaveBeenLastCalledWith({ where: { id: 5 }, data: { active: true } });
+    expect(await controller.update(5, { active: true }, me)).toMatchObject({ active: true });
+    expect(member('ana')).toMatchObject({ active: true });
+    expect(user('ana')).toMatchObject({ active: true, tokenVersion: 1 });
+  });
+
+  // The update from v1 leaves both inactive for somebody who was deactivated there.
+  it('reactivates the user too, when it was the whole user that was deactivated', async () => {
+    const { user, member, controller } = setup(people({ active: false, member: { active: false } }));
+
+    expect(await controller.update(5, { active: true }, me)).toMatchObject({ active: true });
+
+    expect(user('ana')).toMatchObject({ active: true, tokenVersion: 0 });
+    expect(member('ana')).toMatchObject({ active: true });
   });
 
   // A user is somebody who logs in. Who attends the cases is the catalog of responsibles, apart from this one.
   it('answers with the user alone and their role: nothing says which responsible they are', async () => {
-    const { controller } = setup();
+    const { controller } = setup(people({ passwordHash: null }));
 
-    expect(await controller.update(5, { name: 'Ana' }, me)).toEqual({ id: 5, username: 'ana', name: 'Ana', active: true, canLogin: false, role: 'AGENT' });
+    expect(await controller.update(5, { name: ' Ana María ' }, me)).toEqual({
+      id: 5,
+      username: 'ana',
+      name: 'Ana María',
+      active: true,
+      canLogin: false,
+      superadmin: false,
+      assistant: false,
+      spaceRole: { id: 2, name: 'Agente', systemKey: 'AGENT' },
+      role: 'AGENT',
+    });
     expect(await controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' })).toEqual({
       id: 6,
       username: 'luis',
       name: 'Luis',
       active: true,
       canLogin: true,
+      superadmin: false,
+      assistant: false,
+      spaceRole: { id: 2, name: 'Agente', systemKey: 'AGENT' },
       role: 'AGENT',
     });
   });
 
-  it('creates a user with the username in lowercase and the name without the spaces around it', async () => {
-    const { db, controller } = setup();
+  it('finds only who is in the space: for anybody else, 404 before anything is written', async () => {
+    const { calls, controller } = setup([
+      ...people({ member: { removedAt: new Date('2026-12-01T10:00:00Z') } }),
+      { id: 6, username: 'luis', role: null, otherSpaces: 1 },
+    ]);
 
-    await controller.create({ username: 'Luis', name: ' Luis ', password: 'secreto1' });
-
-    expect(db.user.findUnique).toHaveBeenCalledWith({ where: { username: 'luis' } });
-    expect(db.user.create.mock.calls).toMatchObject([[{ data: { username: 'luis', name: 'Luis' } }]]);
-    // Only these columns are written: the password goes in hashed, never as it was typed.
-    const [{ data }] = db.user.create.mock.calls[0] as [{ data: Record<string, string> }];
-    expect(Object.keys(data).sort()).toEqual(['name', 'passwordHash', 'role', 'username']);
-    expect(data.passwordHash).not.toContain('secreto1');
-  });
-
-  it('refuses a username that is already taken', async () => {
-    const { db, controller } = setup();
-    db.user.findUnique.mockResolvedValue({ id: 5, username: 'ana' });
-
-    await expect(controller.create({ username: 'ANA', name: 'Ana', password: 'secreto1' })).rejects.toThrow('Ya existe un usuario con ese nombre de usuario');
-    expect(db.user.create).not.toHaveBeenCalled();
+    for (const id of [5, 6, 99]) {
+      for (const changes of [{ name: 'Otro' }, { active: false }, { role: 'ADMIN' }] as UserChanges[]) {
+        await expect(controller.update(id, changes, me)).rejects.toMatchObject({ code: 'P2025' });
+      }
+    }
+    expect(calls.filter((call) => !call.startsWith('lock'))).toEqual([]);
   });
 
   it('does not let a person deactivate their own user', async () => {
-    const { db, controller } = setup();
+    const { calls, controller } = setup();
 
     await expect(controller.update(1, { active: false }, me)).rejects.toThrow('No puedes desactivar tu propio usuario');
-    expect(db.user.update).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+  });
+});
+
+describe('a new user', () => {
+  it('has the username in lowercase and the name without the spaces around it', async () => {
+    const { db, user, controller } = setup();
+
+    await controller.create({ username: 'Luis', name: ' Luis ', password: 'secreto1' });
+
+    expect(user('luis')).toMatchObject({ username: 'luis', name: 'Luis' });
+    // Only these columns are written: the password goes in hashed, never as it was typed.
+    const [{ data }] = db.user.createMany.mock.calls[0];
+    expect(data.map((row) => Object.keys(row).sort())).toEqual([['id', 'name', 'passwordHash', 'username']]);
+    expect(user('luis')?.passwordHash).not.toContain('secreto1');
+    expect(compareSync('secreto1', user('luis')!.passwordHash!)).toBe(true);
+  });
+
+  // With the policies of phase 1F no space sees a user without a membership, and an INSERT that
+  // answers the row (the `create` of Prisma) fails: the id goes first, and nothing is read back.
+  it('is written with its membership in one transaction, with an id taken from the sequence first', async () => {
+    const { db, calls, controller } = setup();
+
+    await controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' });
+
+    expect(calls).toEqual(['create user luis', 'create membership of luis']);
+    expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
+    expect(db.membership.create).toHaveBeenCalledWith({ data: { userId: 6, spaceId: TEST_SPACE, roleId: 2 } });
+  });
+
+  it('is refused with a username that is already taken', async () => {
+    const { calls, controller } = setup();
+
+    const refused = await refusalOf(controller.create({ username: 'ANA', name: 'Ana', password: 'secreto1' }));
+
+    expect(refused).toBeInstanceOf(ConflictException);
+    expect(refused).toHaveProperty('message', 'Ya existe un usuario con ese nombre de usuario');
+    expect(calls).toEqual([]);
+  });
+
+  it('gets the same answer when somebody takes the username in the meantime', async () => {
+    const { db, stored, controller } = setup();
+    const before = stored();
+    db.user.createMany.mockRejectedValueOnce(uniqueViolation('User', 'username'));
+
+    await expect(controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' })).rejects.toThrow('Ya existe un usuario con ese nombre de usuario');
+    expect(stored()).toEqual(before);
+
+    // Any other failure is not said to be that.
+    db.user.createMany.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('x', { code: 'P2028', clientVersion: 'x' }));
+    await expect(controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' })).rejects.toMatchObject({ code: 'P2028' });
+  });
+
+  // Whoever made them would know the password of a user the start-up makes superadmin or assistant.
+  it.each([
+    ['ADMIN_USERNAME', 'jefa', 'Jefa'],
+    ['MCP_USERNAME', 'asistente', ' Asistente '],
+  ])('cannot have the username of %s, which answers as one that is taken', async (variable, name, written) => {
+    process.env[variable] = written;
+    const { calls, controller } = setup();
+
+    const refused = await refusalOf(controller.create({ username: name.toUpperCase(), name: 'Otra', password: 'secreto1' }));
+
+    expect(refused).toBeInstanceOf(ConflictException);
+    expect(refused).toHaveProperty('message', 'Ya existe un usuario con ese nombre de usuario');
+    expect(calls).toEqual([]);
+  });
+
+  it('cannot have the ones the start-up uses when the .env names none', async () => {
+    delete process.env.ADMIN_USERNAME;
+    delete process.env.MCP_USERNAME;
+    const { controller } = setup([{ id: 1, username: 'jefa', passwordHash: 'x', role: 'ADMIN' }]);
+
+    for (const username of ['admin', 'claude']) {
+      await expect(controller.create({ username, name: 'Otra', password: 'secreto1' })).rejects.toBeInstanceOf(ConflictException);
+    }
+  });
+});
+
+describe('the list of users', () => {
+  const rows: AccountRow[] = [
+    { id: 1, username: 'admin', name: 'Admin', passwordHash: 'x', role: 'ADMIN', isSuperadmin: true },
+    { id: 2, username: 'zoe', name: 'Zoe', passwordHash: 'x' },
+    { id: 3, username: 'blas', name: 'Blas', member: { active: false } },
+    { id: 4, username: 'eva', name: 'Eva', role: 'CUSTOM' },
+    { id: 5, username: 'aldo', name: 'Aldo', active: false, isAssistant: true },
+    { id: 6, username: 'ida', name: 'Ida', member: { removedAt: new Date('2026-12-01T10:00:00Z') } },
+    { id: 7, username: 'otra', name: 'Otra', role: null, otherSpaces: 1 },
+  ];
+
+  it('is the members of the space, the active ones first, for who manages them', async () => {
+    const { controller } = setup(rows);
+
+    const agent = { id: 2, name: 'Agente', systemKey: 'AGENT' };
+    expect(await controller.list(me)).toEqual([
+      {
+        id: 1,
+        username: 'admin',
+        name: 'Admin',
+        active: true,
+        canLogin: true,
+        superadmin: true,
+        assistant: false,
+        role: 'ADMIN',
+        spaceRole: { id: 1, name: 'Administrador', systemKey: 'ADMIN' },
+      },
+      {
+        id: 4,
+        username: 'eva',
+        name: 'Eva',
+        active: true,
+        canLogin: false,
+        superadmin: false,
+        assistant: false,
+        role: null,
+        spaceRole: { id: 7, name: 'Consulta', systemKey: null },
+      },
+      { id: 2, username: 'zoe', name: 'Zoe', active: true, canLogin: true, superadmin: false, assistant: false, role: 'AGENT', spaceRole: agent },
+      { id: 5, username: 'aldo', name: 'Aldo', active: false, canLogin: false, superadmin: false, assistant: true, role: 'AGENT', spaceRole: agent },
+      { id: 3, username: 'blas', name: 'Blas', active: false, canLogin: false, superadmin: false, assistant: false, role: 'AGENT', spaceRole: agent },
+    ]);
+  });
+
+  // The list of cases says who registered each one: the names, and nothing else.
+  it('is only their names, in the same order, for who does not', async () => {
+    const { controller } = setup(rows);
+    const names = [
+      { id: 1, name: 'Admin' },
+      { id: 4, name: 'Eva' },
+      { id: 2, name: 'Zoe' },
+      { id: 5, name: 'Aldo' },
+      { id: 3, name: 'Blas' },
+    ];
+
+    expect(await controller.list(AGENT_USER)).toEqual(names);
+    // It is the permission that counts, not the name of the role.
+    expect(await controller.list(testUser({ role: null, permissions: ['casos.ver'] }))).toEqual(names);
+    expect((await controller.list(testUser({ role: null, permissions: ['usuarios.gestionar'] })))[0]).toHaveProperty('username', 'admin');
   });
 });
 
 describe('role of a user', () => {
   // Nobody loses or gains power by being created: an administrator says who else is one.
   it('is agent for a new user unless the administrator says otherwise', async () => {
-    const { db, controller } = setup();
+    const { member, controller } = setup();
 
     await controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' });
     await controller.create({ username: 'marta', name: 'Marta', password: 'secreto1', role: 'ADMIN' });
+    await controller.create({ username: 'nora', name: 'Nora', password: 'secreto1', roleId: 1 });
+    // Both sent: the id wins.
+    await controller.create({ username: 'olga', name: 'Olga', password: 'secreto1', roleId: CUSTOM_ROLE.id, role: 'ADMIN' });
 
-    expect(db.user.create.mock.calls.map(([{ data }]: [{ data: { role: string } }]) => data.role)).toEqual(['AGENT', 'ADMIN']);
+    expect(['luis', 'marta', 'nora', 'olga'].map((username) => member(username)?.role)).toEqual(['Agente', 'Administrador', 'Administrador', 'Consulta']);
   });
 
-  it('is changed by an administrator, for someone else', async () => {
-    const { db, controller } = setup();
-    db.user.findUniqueOrThrow.mockResolvedValueOnce({ role: 'AGENT' }).mockResolvedValueOnce({ role: 'ADMIN' });
+  it.each([
+    ['its id', { roleId: 1 }, { roleId: 2 }],
+    ['the name v1 gave it', { role: 'ADMIN' }, { role: 'AGENT' }],
+  ] as [string, UserChanges, UserChanges][])('is changed by an administrator, for someone else, by %s', async (_case, promotion, demotion) => {
+    const { user, member, controller } = setup();
 
-    await controller.update(5, { role: 'ADMIN' }, me);
-    expect(db.user.update).toHaveBeenLastCalledWith({ where: { id: 5 }, data: { role: 'ADMIN', tokenVersion: { increment: 1 } } });
+    expect(await controller.update(5, promotion, me)).toMatchObject({ role: 'ADMIN', spaceRole: { id: 1, name: 'Administrador' } });
+    expect(member('ana')?.role).toBe('Administrador');
+    expect(user('ana')?.tokenVersion).toBe(1);
 
-    await controller.update(5, { role: 'AGENT' }, me);
-    expect(db.user.update).toHaveBeenLastCalledWith({ where: { id: 5 }, data: { role: 'AGENT', tokenVersion: { increment: 1 } } });
+    expect(await controller.update(5, demotion, me)).toMatchObject({ role: 'AGENT', spaceRole: { id: 2, name: 'Agente' } });
+    expect(member('ana')?.role).toBe('Agente');
+    expect(user('ana')?.tokenVersion).toBe(2);
+  });
+
+  it('is none that the space does not have', async () => {
+    const { stored, controller } = setup();
+    const before = stored();
+
+    for (const work of [controller.update(5, { roleId: 99 }, me), controller.create({ username: 'luis', name: 'Luis', password: 'secreto1', roleId: 99 })]) {
+      const refused = await refusalOf(work);
+      expect(refused).toBeInstanceOf(BadRequestException);
+      expect(refused).toHaveProperty('message', 'El rol no existe');
+    }
+    expect(stored()).toEqual(before);
   });
 
   // Whoever does it would lose the screen to undo it, and may be the last administrator.
   it('is never changed by the person themselves', async () => {
-    const { db, controller } = setup();
+    const { user, member, controller } = setup();
 
-    const refused = await controller.update(1, { role: 'AGENT' }, me).catch((error: unknown) => error);
-
-    expect(refused).toBeInstanceOf(BadRequestException);
-    expect(refused).toHaveProperty('message', 'No puedes cambiar tu propio rol. Otro administrador puede hacerlo.');
-    expect(db.user.update).not.toHaveBeenCalled();
-    // Their own name, password or the role they already have are still theirs to send.
-    await controller.update(1, { name: 'Admin', role: 'ADMIN' }, me);
-    expect(db.user.update).toHaveBeenCalledWith({ where: { id: 1 }, data: { name: 'Admin', role: 'ADMIN' } });
+    for (const changes of [{ role: 'AGENT' }, { roleId: 2 }, { roleId: CUSTOM_ROLE.id }] as UserChanges[]) {
+      const refused = await refusalOf(controller.update(1, changes, me));
+      expect(refused).toBeInstanceOf(BadRequestException);
+      expect(refused).toHaveProperty('message', 'No puedes cambiar tu propio rol. Otro administrador puede hacerlo.');
+    }
+    expect(member('admin')?.role).toBe('Administrador');
+    // Their own name, or the role they already have, are still theirs to send.
+    await controller.update(1, { name: 'Jefa', role: 'ADMIN' }, me);
+    expect(user('admin')).toMatchObject({ name: 'Jefa', tokenVersion: 0 });
   });
 
   it('refuses a role that does not exist, in Spanish', async () => {
@@ -152,37 +338,170 @@ describe('role of a user', () => {
     expect(await errors(createDto, { username: 'luis', name: 'Luis', password: 'secreto1', role: 'OWNER' })).toEqual([message]);
     expect(await errors(updateDto, { role: 'admin' })).toEqual([message]);
     expect(await errors(updateDto, { role: 'AGENT' })).toEqual([]);
+    // An id that no role can have: the database would not take the number.
+    for (const roleId of [0, 2_147_483_648]) expect(await errors(updateDto, { roleId })).toEqual(['El rol no existe']);
+    expect(await errors(createDto, { username: 'luis', name: 'Luis', password: 'secreto1', roleId: 7 })).toEqual([]);
+  });
+});
+
+// The user the MCP server logs in with works the cases, never the users or the settings. The
+// start-up would make it an agent again; until then it would have been something else.
+describe('the role of the assistant', () => {
+  const assistant = people({ isAssistant: true });
+
+  it.each([
+    ['administrator', { role: 'ADMIN' }],
+    ['administrator, by its id', { roleId: 1 }],
+    ['a role of the team', { roleId: CUSTOM_ROLE.id }],
+  ] as [string, UserChanges][])('cannot be %s: 409, also to a superadmin', async (_case, changes) => {
+    const { stored, ended, controller } = setup(assistant);
+    const before = stored();
+
+    for (const who of [me, superadmin]) {
+      const refused = await refusalOf(controller.update(5, changes, who));
+      expect(refused).toBeInstanceOf(ConflictException);
+      expect(refused).toHaveProperty('message', 'El usuario del asistente siempre tiene el rol Agente.');
+    }
+    expect(stored()).toEqual(before);
+    expect(ended).toEqual([]);
+  });
+
+  it('may be sent as it is, and the rest of it is edited as of anybody', async () => {
+    const { user, member, controller } = setup(assistant);
+
+    await controller.update(5, { role: 'AGENT', name: 'Asistente' }, me);
+    await controller.update(5, { active: false }, me);
+
+    expect(user('ana')?.name).toBe('Asistente');
+    expect(member('ana')).toMatchObject({ role: 'Agente', active: false });
+  });
+});
+
+// Q5 of docs/multi-tenant.md: with the password of one of these accounts, an administrator of a space
+// would enter the console, or another space.
+describe('the accounts an administrator of the space does not edit', () => {
+  const expectRefused = async (rows: AccountRow[], changes: UserChanges, who: AuthUser = me): Promise<void> => {
+    const { stored, ended, controller } = setup(rows);
+    const before = stored();
+    const refused = await refusalOf(controller.update(5, changes, who));
+    expect(refused).toBeInstanceOf(ForbiddenException);
+    expect(refused).toHaveProperty('message', 'Solo un superadministrador puede cambiar esta cuenta.');
+    expect(stored()).toEqual(before);
+    expect(ended).toEqual([]);
+  };
+
+  it.each([
+    ['a new password', { password: 'secreto2' }],
+    ['a new name', { name: 'Otra' }],
+    ['a deactivation', { active: false }],
+    ['an activation', { active: true }],
+    ['another role', { role: 'AGENT' }],
+    ['another role, by its id', { roleId: 2 }],
+  ] as [string, UserChanges][])('are a superadmin, with %s', async (_case, changes) => {
+    await expectRefused(people({ isSuperadmin: true, role: 'ADMIN' }), changes);
+    // Whatever their role in the space is.
+    await expectRefused(people({ isSuperadmin: true, role: 'AGENT' }), changes);
+    // Every permission of the space does not make a superadmin of who asks.
+    await expectRefused(people({ isSuperadmin: true, role: 'ADMIN' }), changes, testUser({ role: null, permissions: [...SYSTEM_PERMISSIONS.ADMIN] }));
+  });
+
+  it.each([
+    ['a new password', { password: 'secreto2' }],
+    ['a new name', { name: 'Otra' }],
+    ['a new name and another role', { name: 'Otra', role: 'ADMIN' }],
+  ] as [string, UserChanges][])('are somebody who is in other spaces too, with %s', async (_case, changes) => {
+    await expectRefused(people({ otherSpaces: 1 }), changes);
+  });
+
+  // "Activar" would take away a block that is for every space.
+  it('are somebody of other spaces deactivated in all of them, with an activation', async () => {
+    await expectRefused(people({ otherSpaces: 2, active: false, member: { active: false } }), { active: true });
+  });
+
+  // What they are in this space is still of its administrators.
+  it('are still given another role, deactivated and activated in this space when they are in others', async () => {
+    const { user, member, ended, controller } = setup(people({ otherSpaces: 1 }));
+
+    await controller.update(5, { role: 'ADMIN' }, me);
+    await controller.update(5, { active: false }, me);
+    expect(member('ana')).toMatchObject({ role: 'Administrador', active: false });
+    await controller.update(5, { active: true }, me);
+
+    expect(member('ana')).toMatchObject({ role: 'Administrador', active: true });
+    expect(user('ana')?.active).toBe(true);
+    expect(ended).toEqual(['ana 1', 'ana 2']);
+  });
+
+  it('are open to a superadmin', async () => {
+    for (const ana of [{ isSuperadmin: true, role: 'ADMIN' }, { otherSpaces: 2 }] as Partial<AccountRow>[]) {
+      const { user, member, controller } = setup(people({ ...ana, active: false, member: { active: false } }));
+
+      await controller.update(5, { password: 'secreto2', name: 'Otra', active: true }, superadmin);
+      await controller.update(5, { role: 'AGENT' }, superadmin);
+
+      expect(user('ana')).toMatchObject({ name: 'Otra', active: true });
+      expect(compareSync('secreto2', user('ana')!.passwordHash!)).toBe(true);
+      expect(member('ana')).toMatchObject({ role: 'Agente', active: true });
+    }
+  });
+
+  // The administrator of a team of one space, superadmin or not, still changes their own name here, as in v1.
+  it('are not their own, for their name', async () => {
+    for (const [isSuperadmin, who] of [
+      [false, me],
+      [true, superadmin],
+    ] as const) {
+      const { user, controller } = setup([{ id: 1, username: 'admin', name: 'Admin', passwordHash: 'x', role: 'ADMIN', isSuperadmin }]);
+      await controller.update(1, { name: 'Jefa' }, who);
+      expect(user('admin')?.name).toBe('Jefa');
+    }
   });
 });
 
 // The tokens signed before carry the old version of the user and are refused (JwtGuard): a session
 // open with a password that is no longer the one, or by someone demoted or deactivated, ends there.
 describe('the sessions a user has open', () => {
-  const ENDS = { tokenVersion: { increment: 1 } };
-  const written = (db: ReturnType<typeof setup>['db']): Record<string, unknown> => (db.user.update.mock.calls.at(-1) as [{ data: Record<string, unknown> }])[0].data;
-
   it.each([
     ['a password reset by an administrator', { password: 'secreto2' }],
     ['a deactivation', { active: false }],
     ['a promotion to administrator', { role: 'ADMIN' }],
-  ] as [string, UserChanges][])('end with %s, in the same write', async (_case, changes) => {
-    const { db, controller } = setup();
+    ['several changes at once', { password: 'secreto2', active: false, role: 'ADMIN' }],
+  ] as [string, UserChanges][])('end with %s, once, in the transaction that writes it', async (_case, changes) => {
+    const { db, user, calls, controller } = setup();
 
     await controller.update(5, changes, me);
 
-    expect(db.user.update).toHaveBeenCalledTimes(1);
-    expect(written(db)).toMatchObject(ENDS);
+    expect(user('ana')?.tokenVersion).toBe(1);
+    expect(calls).toContain('update user ana');
+    expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  // The guard let the request in before: another administrator changed who asks while this edit waited for the lock.
+  it.each([
+    ['demoted', { role: 'AGENT' }],
+    ['deactivated in the space', { member: { active: false } }],
+    ['taken out of the space', { member: { removedAt: new Date() } }],
+    ['deactivated', { active: false }],
+  ] as [string, Partial<AccountRow>][])('are out of reach of an administrator just %s', async (_case, now) => {
+    const [admin, ana] = people();
+    const { stored, controller } = setup([{ ...admin, ...now }, ana]);
+    const before = stored();
+
+    const refused = await refusalOf(controller.update(5, { role: 'ADMIN' }, me));
+
+    expect(refused).toBeInstanceOf(ForbiddenException);
+    expect(refused).toHaveProperty('message', 'Solo un administrador puede hacer esto.');
+    expect(stored()).toEqual(before);
   });
 
   // Undone with the rest if it would leave no administrator: the sessions go on then.
   it('end with a demotion, inside the transaction that checks the last administrator', async () => {
-    const { db, controller } = setup();
-    db.user.findUniqueOrThrow.mockResolvedValue({ role: 'ADMIN' });
+    const { user, calls, controller } = setup(people({ role: 'ADMIN' }));
 
     await controller.update(5, { role: 'AGENT' }, me);
 
-    expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
-    expect(written(db)).toEqual({ role: 'AGENT', ...ENDS });
+    expect(user('ana')?.tokenVersion).toBe(1);
+    expect(calls).toEqual([`lock ${ADMINS_LOCK} ${TEST_SPACE}`, 'update membership of ana', 'update user ana', 'count administrators']);
   });
 
   it.each([
@@ -190,40 +509,33 @@ describe('the sessions a user has open', () => {
     ['the user active again', { active: true }],
     ['the role the user already has', { role: 'AGENT' }],
   ] as [string, UserChanges][])('go on with %s', async (_case, changes) => {
-    const { db, controller } = setup();
+    const { user, controller } = setup();
 
     await controller.update(5, changes, me);
 
-    expect(written(db)).not.toHaveProperty('tokenVersion');
+    expect(user('ana')?.tokenVersion).toBe(0);
   });
 
   it('go on when the administrator sends their own name and role', async () => {
-    const { db, controller } = setup();
+    const { user, controller } = setup();
 
-    await controller.update(1, { name: 'Admin', role: 'ADMIN' }, me);
+    await controller.update(1, { name: 'Jefa', role: 'ADMIN' }, me);
 
-    expect(written(db)).not.toHaveProperty('tokenVersion');
+    expect(user('admin')).toMatchObject({ name: 'Jefa', tokenVersion: 0 });
   });
 
   // Written here, it would end the very session that sent it. Mi cuenta asks for the current one
   // and answers the token this session goes on with.
   it('are not ended by an administrator resetting their own password here: that is done in Mi cuenta', async () => {
-    const { db, controller } = setup();
+    const { calls, controller } = setup();
 
-    const refused = await controller.update(1, { password: 'secreto2' }, me).catch((error: unknown) => error);
+    for (const who of [me, superadmin]) {
+      const refused = await refusalOf(controller.update(1, { password: 'secreto2' }, who));
 
-    expect(refused).toBeInstanceOf(BadRequestException);
-    expect(refused).toHaveProperty('message', 'Tu propia contraseña se cambia en Configuración > Mi cuenta, con la contraseña actual.');
-    expect(db.user.update).not.toHaveBeenCalled();
-  });
-
-  it('are looked at on a user that exists: one that does not answers before anything is written', async () => {
-    const { db, controller } = setup();
-    const missing = new Error('El registro no existe');
-    db.user.findUniqueOrThrow.mockRejectedValue(missing);
-
-    await expect(controller.update(99, { role: 'ADMIN' }, me)).rejects.toBe(missing);
-    expect(db.user.update).not.toHaveBeenCalled();
+      expect(refused).toBeInstanceOf(BadRequestException);
+      expect(refused).toHaveProperty('message', 'Tu propia contraseña se cambia en Configuración > Mi cuenta, con la contraseña actual.');
+    }
+    expect(calls).toEqual([]);
   });
 });
 
@@ -233,35 +545,25 @@ describe('the open streams of events of a user', () => {
   it.each([
     ['a password reset by an administrator', { password: 'secreto2' }],
     ['a deactivation', { active: false }],
-    ['a promotion to administrator', { role: 'ADMIN' }],
-    ['a demotion to agent', { role: 'AGENT' }],
-  ] as [string, UserChanges][])('end with %s, once it is written', async (_case, changes) => {
-    const { db, events, ended, controller } = setup();
-    db.user.findUniqueOrThrow.mockResolvedValue({ role: changes.role === 'AGENT' ? 'ADMIN' : 'AGENT' });
-    // The write, and the transaction that holds it when there is one, done a moment later, as a
-    // database does. Committed: the write once done, or the transaction once done.
-    const later = <T>(value: T): Promise<T> => new Promise((done) => setImmediate(() => done(value)));
+    ['a promotion to administrator', { roleId: 1 }],
+    ['a demotion to agent', { roleId: 2 }],
+  ] as [string, UserChanges][])('end with %s, once the transaction is done', async (_case, changes) => {
+    const { db, events, ended, controller } = setup(people({ role: changes.roleId === 2 ? 'ADMIN' : 'AGENT' }));
+    // Committed: the transaction done, a moment after its last write, as a database does.
     let committed = false;
-    db.user.update.mockImplementationOnce(() =>
-      later({ id: 5, username: 'ana', name: 'Ana', active: true, passwordHash: null, role: 'AGENT' }).then((row) => {
-        if (db.tenantTransaction.mock.calls.length === 0) committed = true;
-        return row;
-      }),
-    );
-    db.tenantTransaction.mockImplementationOnce((work: (tx: ScopedTx) => Promise<unknown>) =>
-      work(db.tx)
-        .then(later)
-        .then((result) => {
-          committed = true;
-          return result;
-        }),
-    );
+    const run = db.tenantTransaction.getMockImplementation()!;
+    db.tenantTransaction.mockImplementationOnce(async (work, options) => {
+      const result = await run(work, options);
+      await new Promise((done) => setImmediate(done));
+      committed = true;
+      return result;
+    });
     let committedWhenAnnounced: boolean | undefined;
     events.sessionsEnded$.subscribe(() => (committedWhenAnnounced = committed));
 
     await controller.update(5, changes, me);
 
-    expect(ended).toEqual([5]);
+    expect(ended).toEqual(['ana 1']);
     expect(committedWhenAnnounced).toBe(true);
   });
 
@@ -277,17 +579,6 @@ describe('the open streams of events of a user', () => {
     expect(ended).toEqual([]);
   });
 
-  // The transaction undid the edit: the sessions go on, and so do their streams.
-  it('go on when the edit would leave no administrator', async () => {
-    const { db, ended, controller } = setup();
-    db.user.count.mockResolvedValue(0);
-
-    await expect(controller.update(5, { active: false }, me)).rejects.toBeInstanceOf(BadRequestException);
-
-    expect(db.user.update).toHaveBeenCalledTimes(1);
-    expect(ended).toEqual([]);
-  });
-
   it('go on when the edit is refused before anything is written', async () => {
     const { ended, controller } = setup();
 
@@ -298,63 +589,95 @@ describe('the open streams of events of a user', () => {
   });
 });
 
-// Without an administrator nobody can manage users or settings again, short of a restart (SeedService).
+// Without an administrator nobody can manage the users or the settings of the space again, but a superadmin.
 describe('the last administrator', () => {
-  const lastOneMessage = 'Debe quedar al menos un administrador activo. Haz administrador a otra persona antes.';
+  /** Ana, the only administrator who can log in: who asks is a superadmin who is not a member of the space. */
+  const alone: AccountRow[] = [
+    { id: 5, username: 'ana', name: 'Ana', passwordHash: 'x', role: 'ADMIN' },
+    { id: 6, username: 'sin.clave', role: 'ADMIN' },
+    { id: 7, username: 'inactiva', role: 'ADMIN', passwordHash: 'x', member: { active: false } },
+    { id: 8, username: 'bloqueada', role: 'ADMIN', passwordHash: 'x', active: false },
+    { id: 9, username: 'quitada', role: 'ADMIN', passwordHash: 'x', member: { removedAt: new Date('2026-12-01T10:00:00Z') } },
+    { id: 10, username: 'agente', passwordHash: 'x' },
+  ];
+  const visitor = testUser({ superadmin: true, viaSuperadmin: true, spaceRole: null });
 
   it.each([
     ['made an agent', { role: 'AGENT' }],
+    ['given a role of the team', { roleId: CUSTOM_ROLE.id }],
     ['deactivated', { active: false }],
   ] as [string, UserChanges][])('cannot be %s: the edit is undone and the person is told why', async (_case, changes) => {
-    const { db, controller } = setup();
-    // Written, there would be no administrator left.
-    db.user.count.mockResolvedValue(0);
+    const { stored, ended, calls, controller } = setup(alone);
+    const before = stored();
 
-    const refused = await controller.update(5, changes, me).catch((error: unknown) => error);
+    const refused = await refusalOf(controller.update(5, changes, visitor));
 
     expect(refused).toBeInstanceOf(BadRequestException);
-    expect(refused).toHaveProperty('message', lastOneMessage);
-    // Asked inside the transaction that wrote the edit, after it: thrown there, it undoes the edit.
-    expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
-    expect(db.user.count).toHaveBeenCalledWith({ where: WORKING_ADMIN });
-    expect(db.user.update.mock.invocationCallOrder[0]).toBeLessThan(db.user.count.mock.invocationCallOrder[0]);
+    expect(refused).toHaveProperty('message', 'Debe quedar al menos un administrador activo. Haz administrador a otra persona antes.');
+    // Asked inside the transaction that wrote the edit, after it: thrown there, it undoes the edit, and the sessions go on.
+    expect(calls.slice(-2)).toEqual(['update user ana', 'count administrators']);
+    expect(stored()).toEqual(before);
+    expect(ended).toEqual([]);
+  });
+
+  it('may stop being one once there is another who can log in', async () => {
+    const { member, controller } = setup(alone);
+
+    await controller.update(10, { role: 'ADMIN' }, visitor);
+    await controller.update(5, { role: 'AGENT' }, visitor);
+
+    expect(member('ana')?.role).toBe('Agente');
+  });
+
+  // A superadmin may put in order a space that has no administrator left.
+  it('is not asked for by an edit that takes no administrator away', async () => {
+    const { calls, member, controller } = setup(alone.slice(1));
+
+    await controller.update(10, { active: false }, visitor);
+    await controller.update(7, { role: 'AGENT' }, visitor);
+
+    expect(member('agente')?.active).toBe(false);
+    expect(calls).not.toContain('count administrators');
   });
 
   // Two administrators who demote each other at once would each still see the other. The lock is
   // the one of the space of the request (docs/multi-tenant.md 3.3): another space's edits do not wait.
-  it('is counted under a lock that every such edit of the space takes, before it writes', async () => {
-    const { db, controller } = setup();
-
-    await controller.update(5, { role: 'AGENT' }, me);
-    await controller.update(5, { active: false }, me);
-
-    expect(db.$executeRaw).toHaveBeenCalledTimes(2);
-    const [sql, ...values] = db.$executeRaw.mock.calls[0] as [TemplateStringsArray, ...number[]];
-    expect(sqlText(sql)).toBe('SELECT pg_advisory_xact_lock(?::int, ?::int)');
-    expect(values).toEqual([ADMINS_LOCK, TEST_SPACE]);
-    expect(ADMINS_LOCK).toBe(7310);
-    expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.user.update.mock.invocationCallOrder[0]);
-    // In the transaction that writes, with the time a transaction has unless it says otherwise.
-    expect(db.tenantTransaction.mock.calls.map(([, options]) => options)).toEqual([undefined, undefined]);
-  });
-
-  it('counts only the active administrators who can log in', () => {
-    expect(WORKING_ADMIN).toEqual({ role: 'ADMIN', active: true, passwordHash: { not: null } });
-  });
-
-  // Nothing of these takes an administrator away: no lock, no count.
   it.each([
-    ['a new name', { name: 'Ana María' }],
-    ['a new password', { password: 'secreto2' }],
-    ['the role of administrator', { role: 'ADMIN' }],
-    ['the user active again', { active: true }],
-  ] as [string, UserChanges][])('is not looked for to write %s', async (_case, changes) => {
-    const { db, controller } = setup();
+    ['another role', { role: 'AGENT' }],
+    ['a deactivation', { active: false }],
+    ['an activation', { active: true }],
+  ] as [string, UserChanges][])('is counted under a lock that %s takes before it reads anything', async (_case, changes) => {
+    const { db, calls, controller } = setup(people({ role: 'ADMIN' }));
 
     await controller.update(5, changes, me);
 
-    expect(db.tenantTransaction).not.toHaveBeenCalled();
-    expect(db.user.count).not.toHaveBeenCalled();
-    expect(db.user.update).toHaveBeenCalledTimes(1);
+    expect(ADMINS_LOCK).toBe(7310);
+    expect(calls[0]).toBe(`lock 7310 ${TEST_SPACE}`);
+    expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.membership.findUniqueOrThrow.mock.invocationCallOrder[0]);
+    // With the time a transaction has unless it says otherwise.
+    expect(db.tenantTransaction.mock.calls.map(([, options]) => options)).toEqual([undefined]);
+  });
+
+  // Nothing of these takes an administrator away.
+  it.each([
+    ['a new name', { name: 'Ana María' }],
+    ['a new password', { password: 'secreto2' }],
+  ] as [string, UserChanges][])('is not looked for, nor the lock taken, to write %s', async (_case, changes) => {
+    const { calls, controller } = setup();
+
+    await controller.update(5, changes, me);
+
+    expect(calls).toEqual(['update user ana']);
+  });
+
+  it('counts only the active administrators who can log in', () => {
+    expect(workingSpaceAdmin(3)).toEqual({
+      spaceId: 3,
+      active: true,
+      removedAt: null,
+      role: { systemKey: 'ADMIN' },
+      user: { active: true, passwordHash: { not: null } },
+    });
+    expect(WORKING_SUPERADMIN).toEqual({ isSuperadmin: true, active: true, passwordHash: { not: null } });
   });
 });

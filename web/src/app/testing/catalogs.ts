@@ -1,10 +1,11 @@
 import type { HttpRequest } from '@angular/common/http';
 import type { HttpTestingController, TestRequest } from '@angular/common/http/testing';
-import type { Assignee, Company, SupportType, SystemModule, User } from '../core/api';
+import type { Assignee, Company, SupportType, SystemModule, User, UserName } from '../core/api';
 
 /** What the server answers to the read of the shared catalogs. A catalog a spec leaves out is empty. */
 export interface CatalogsAnswer {
-  users?: User[];
+  /** Whole for whoever manages the users; only their names for everyone else. */
+  users?: (User | UserName)[];
   assignees?: Assignee[];
   companies?: Company[];
   supportTypes?: SupportType[];

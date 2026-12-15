@@ -13,6 +13,7 @@ import { httpTestBed } from '../../testing/http';
 import { clearSelect, closeSelect, openSelect, optionTexts, removeChosen, typeInSelect } from '../../testing/ng-select';
 import { isDisabled, said, screenOf, toasts } from '../../testing/screen';
 import { textOf } from '../../testing/text';
+import { sessionUser } from '../../testing/users';
 import { resizeScreen } from '../../testing/viewport';
 import { todayIso } from '../../core/ui';
 import { TicketPanel } from './ticket-panel';
@@ -2624,7 +2625,7 @@ describe('TicketPanel', () => {
         ['AGENT', 'Un administrador debe activar un proveedor en Configuración > IA'],
       ] as const) {
         it(`cannot be pressed, and says how it is turned on, when no AI provider is active (${role})`, fakeAsync(() => {
-          TestBed.inject(Auth).user.set({ id: 1, username: 'ana', name: 'Ana', role });
+          TestBed.inject(Auth).user.set(sessionUser({ role }));
           catalogs.aiReady.set(false);
           open();
 

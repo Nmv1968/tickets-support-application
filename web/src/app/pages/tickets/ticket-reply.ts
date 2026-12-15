@@ -75,14 +75,14 @@ export class TicketReply {
   readonly generate = output<void>();
 
   protected readonly help = computed(() => {
-    // Configuración > IA is a tab of administrators: an agent is told who turns the AI on.
-    if (!this.aiReady()) return this.auth.isAdmin() ? 'Activa un proveedor en Configuración > IA' : 'Un administrador debe activar un proveedor en Configuración > IA';
+    // An agent does not have the tab Configuración > IA, and is told who turns the AI on.
+    if (!this.aiReady()) return this.auth.can('config.ia') ? 'Activa un proveedor en Configuración > IA' : 'Un administrador debe activar un proveedor en Configuración > IA';
     return this.unsaved() ? 'Actualiza o descarta los cambios primero: la IA redacta con el caso guardado' : 'Redacta el mensaje con el caso y sus observaciones';
   });
   /** Why "Generar con IA" cannot be used, written under the box: a tooltip is out of reach of a keyboard and of a finger. */
   protected readonly aiHint = computed(() => {
     if (!this.aiReady()) {
-      return this.auth.isAdmin()
+      return this.auth.can('config.ia')
         ? 'Para redactarlo con IA, activa un proveedor en Configuración > IA.'
         : 'Para redactarlo con IA, un administrador debe activar un proveedor en Configuración > IA.';
     }

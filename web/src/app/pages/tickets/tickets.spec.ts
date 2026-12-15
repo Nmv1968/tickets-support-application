@@ -6,7 +6,7 @@ import { DeferBlockBehavior, DeferBlockState, TestBed, fakeAsync, flushMicrotask
 import type { DeferBlockFixture } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { SAID_MS } from '../../core/announcer';
-import type { Company, Ticket, TicketDetail, User } from '../../core/api';
+import type { Company, Ticket, TicketDetail, UserName } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { Catalogs } from '../../core/catalogs';
 import { Confirm } from '../../core/confirm';
@@ -19,16 +19,18 @@ import { clearSelect, closeSelect, ngSelect, optionTexts, removeChosen, typeInSe
 import { heardOnFocus, isDisabled, paste, said, screenOf, toasts } from '../../testing/screen';
 import { DESKTOP, PHONE, ScreenWidth, provideScreenWidth } from '../../testing/screen-width';
 import { textOf } from '../../testing/text';
+import { sessionUser } from '../../testing/users';
 import { resizeScreen } from '../../testing/viewport';
 import { TicketsPage } from './tickets';
 
 const OTHER = ticket({ id: 8, code: 'SOP-00008', companyId: 5, company: 'Bodega Sur', description: 'No abre la caja' });
 
-// The users of the catalog, for "Registrado por". The other catalogs the filters and the form of a
-// new case offer are the ones of the specs (see testing/fixtures).
-const USERS: User[] = [
-  { id: 1, username: 'ana', name: 'Ana', active: true, canLogin: true, role: 'AGENT' },
-  { id: 2, username: 'luis', name: 'Luis', active: true, canLogin: true, role: 'AGENT' },
+// The users of the catalog, for "Registrado por": their names and nothing else, which is all the
+// server tells an agent. The other catalogs the filters and the form of a new case offer are the
+// ones of the specs (see testing/fixtures).
+const USERS: UserName[] = [
+  { id: 1, name: 'Ana' },
+  { id: 2, name: 'Luis' },
 ];
 
 /** The headers of the table for someone who never chose their columns. */
@@ -63,7 +65,7 @@ describe('TicketsPage', () => {
     http = httpTestBed(provideRouter([]), provideScreenWidth(DESKTOP));
     events = TestBed.inject(TicketEvents);
     // The list is behind the login: there is always someone logged in.
-    TestBed.inject(Auth).user.set({ id: 1, username: 'ana', name: 'Ana', role: 'AGENT' });
+    TestBed.inject(Auth).user.set(sessionUser());
     catalogs = TestBed.inject(Catalogs);
     catalogs.users.set(USERS);
     catalogs.companies.set(COMPANIES);
@@ -1039,7 +1041,7 @@ describe('TicketsPage', () => {
 
       // Ana leaves and Luis logs in, in the same browser. He never chose his columns.
       fixture.destroy();
-      TestBed.inject(Auth).user.set({ id: 2, username: 'luis', name: 'Luis', role: 'AGENT' });
+      TestBed.inject(Auth).user.set(sessionUser({ id: 2, username: 'luis', name: 'Luis' }));
       open();
       expect(headers()).toEqual(STARTING_COLUMNS);
 
@@ -1052,7 +1054,7 @@ describe('TicketsPage', () => {
 
       // And she finds hers again.
       fixture.destroy();
-      TestBed.inject(Auth).user.set({ id: 1, username: 'ana', name: 'Ana', role: 'AGENT' });
+      TestBed.inject(Auth).user.set(sessionUser());
       create();
       expect(headers()).not.toContain('Registro');
       expect(headers()).toContain('Empresa');
@@ -1369,7 +1371,7 @@ describe('TicketsPage', () => {
 
       // Another user of the same browser has them as they left them: closed, having never opened them.
       fixture.destroy();
-      TestBed.inject(Auth).user.set({ id: 2, username: 'luis', name: 'Luis', role: 'AGENT' });
+      TestBed.inject(Auth).user.set(sessionUser({ id: 2, username: 'luis', name: 'Luis' }));
       open();
       expect(filters()).toBeNull();
     }));
@@ -2712,7 +2714,7 @@ describe('TicketsPage, with the code of its dialogs still on its way', () => {
       deferBlockBehavior: DeferBlockBehavior.Manual,
     });
     http = TestBed.inject(HttpTestingController);
-    TestBed.inject(Auth).user.set({ id: 1, username: 'ana', name: 'Ana', role: 'AGENT' });
+    TestBed.inject(Auth).user.set(sessionUser());
   });
 
   afterEach(() => {

@@ -2,7 +2,7 @@ import type { InTransaction, ScopedClient } from './tenant-prisma';
 
 /**
  * Key of the advisory lock of the numbering of a space (`pg_advisory_xact_lock_shared(7312, spaceId)`):
- * 7310 is the one of the users (users.service.ts) and 7311 the one of db-roles.ts. Every allocation
+ * 7310 is the one of the administrators (users/admins.ts) and 7311 the one of db-roles.ts. Every allocation
  * takes it shared, so allocations never wait for each other. The change of a space from numbering by
  * id to its counter (phase 2, docs/multi-tenant.md 3.9) takes it exclusive: it waits until no
  * transaction is between reserving an id and inserting its case, and none starts until it ends, so

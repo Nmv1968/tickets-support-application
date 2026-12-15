@@ -13,7 +13,7 @@ import {
 } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
-import { AdminOnly } from '../common/auth';
+import { AnyPermission, Member, Permission } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
 import { FEW_FIELDS, MB, Uploads } from '../common/uploads';
 import { TicketsService } from '../tickets/tickets.service';
@@ -67,41 +67,43 @@ export class AiController {
   /**
    * Whether the AI can be asked for something now: an active provider with a model chosen. For
    * every user, to offer the AI actions; the configuration itself, with the key and the address,
-   * is for administrators.
+   * is for who has `config.ia`.
    */
+  @Member()
   @Get('status')
   async status(): Promise<{ ready: boolean }> {
     return { ready: await this.ai.ready() };
   }
 
-  @AdminOnly()
+  @Permission('config.ia')
   @Get('config')
   config(): Promise<ProviderConfigDto[]> {
     return this.ai.config();
   }
 
-  @AdminOnly()
+  @Permission('config.ia')
   @Put('config/:provider')
   @HttpCode(HttpStatus.NO_CONTENT)
   save(@Param('provider') provider: string, @Body() dto: SaveConfigDto): Promise<void> {
     return this.ai.save(providerId(provider), dto);
   }
 
-  @AdminOnly()
+  @Permission('config.ia')
   @Post('models')
   @HttpCode(HttpStatus.OK)
   models(@Body() dto: ModelsDto): Promise<AiModelInfo[]> {
     return run(() => this.ai.models(providerId(dto.provider), { apiKey: dto.apiKey, baseUrl: dto.baseUrl }));
   }
 
-  @AdminOnly()
+  @Permission('config.ia')
   @Post('test/:provider')
   @HttpCode(HttpStatus.OK)
   test(@Param('provider') provider: string): Promise<{ ok: boolean; message: string; ms: number }> {
     return run(() => this.ai.test(providerId(provider)));
   }
 
-  /** Drafts the message for the client of one case and returns the updated case. */
+  /** Drafts the message for the client of one case and returns the updated case. Who only closes cases writes it too. */
+  @AnyPermission('casos.editar', 'casos.cerrar')
   @Post('reply/:ticketId')
   @HttpCode(HttpStatus.OK)
   async reply(@Param('ticketId', IdPipe) ticketId: number): Promise<TicketDetailDto> {
@@ -109,6 +111,7 @@ export class AiController {
     return this.tickets.get(ticketId);
   }
 
+  @Permission('casos.editar')
   @Post('analyze')
   @HttpCode(HttpStatus.OK)
   @Uploads(ANALYZE_LIMITS, FilesInterceptor('images', MAX_IMAGES, { limits: ANALYZE_LIMITS }))

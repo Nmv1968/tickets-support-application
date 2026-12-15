@@ -37,7 +37,7 @@ export const APP_ROLE_TIMEOUTS = { statementTimeout: '30s', idleInTransactionSes
  * replicas, a restart while another start runs) would otherwise both find the role missing and both
  * create it, and one would fail with a duplicate key in pg_authid. It is a lock of the database, so it
  * does not keep apart two installations on one server: those need different APP_DB_USER (below).
- * ADMINS_LOCK of users.service.ts is 7310.
+ * ADMINS_LOCK of users/admins.ts is 7310.
  */
 const DB_ROLES_LOCK = 7311;
 
