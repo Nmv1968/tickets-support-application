@@ -3,7 +3,9 @@ import { Prisma } from '@prisma/client';
 import { ASSIGNEES } from '../assignees/assignees.service';
 import { spaceContext } from '../spaces/space-context';
 import { NamedCatalogService, RENAME_TRANSACTION_TIMEOUT, entryDto, labelOfNone, requiredName, tidyName, usableName } from './named-catalog';
-import { TEST_SPACE, fakeAudit, fakeTenantPrisma, inSpace, uniqueViolation } from './testing';
+import { PERMISSION_KEYS } from './permissions';
+import type { PermissionKey } from './permissions';
+import { TEST_SPACE, catalogTable, fakeAudit, fakeTenantPrisma, inSpace, testUser, uniqueViolation } from './testing';
 
 // What the catalogs share. The routes of `NamedCatalogService` are gone through by the specs of
 // the companies, the responsibles and the support types, each with its own rules; here is what
@@ -57,6 +59,23 @@ describe('an entry as the API answers it', () => {
 
   it('puts the fields of its own of a catalog after the name', () => {
     expect(JSON.stringify(entryDto(row, { color: '#1a2b3c' }))).toBe('{"id":3,"name":"Acme","color":"#1a2b3c","active":false,"tickets":2}');
+  });
+});
+
+// Every member gets the list, whatever their role: the screens need the names. How many cases a company reports
+// is for who sees the cases or their figures, and for who edits the catalogs (docs/multi-tenant.md 4).
+describe('the number of cases of each entry', () => {
+  const ana = { id: 1, name: 'Ana', active: true, _count: { tickets: 3 } };
+  const listFor = (permissions: PermissionKey[]): Promise<object[]> =>
+    inSpace(TEST_SPACE, () => {
+      const db = fakeTenantPrisma({ assignee: catalogTable('Assignee', 'nameKey', [ana]) });
+      return new NamedCatalogService(db.client, fakeAudit().service, ASSIGNEES).list(testUser({ role: null, permissions }));
+    });
+
+  it.each(PERMISSION_KEYS.map((key) => [key, ['casos.ver', 'dashboard.ver', 'catalogos.editar'].includes(key)] as const))('with only %s: %p', async (key, counted) => {
+    const entry = { id: 1, name: 'Ana', active: true };
+    // As it is sent: without the field, and not with an empty one.
+    expect(JSON.stringify(await listFor([key]))).toBe(JSON.stringify([counted ? { ...entry, tickets: 3 } : entry]));
   });
 });
 

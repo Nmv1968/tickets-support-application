@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { TEST_SPACE, catalogTable, fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
+import { ADMIN_USER, TEST_SPACE, catalogTable, fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
 import { SupportTypesController } from './support-types.controller';
 import { SupportTypeInput, SupportTypesService } from './support-types.service';
 
@@ -31,7 +31,7 @@ describe('support types catalog', () => {
   };
 
   it('lists every type with its colour and the cases that carry it: the active first, then by name', () => inSpace(TEST_SPACE, async () => {
-    expect(await setup().controller.list()).toEqual([
+    expect(await setup().controller.list(ADMIN_USER)).toEqual([
       { id: 1, name: 'Capacitación', color: '#0c7beb', active: true, tickets: 3 },
       { id: 2, name: 'Falla del sistema', color: '#e5484d', active: true, tickets: 0 },
       { id: 3, name: 'Otro', color: '#64748b', active: false, tickets: 1 },

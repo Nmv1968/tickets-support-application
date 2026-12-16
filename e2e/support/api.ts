@@ -1,8 +1,9 @@
 import { expect, request as playwrightRequest } from '@playwright/test';
 import type { APIRequestContext, APIResponse } from '@playwright/test';
-import type { SessionUser, UserRole } from './accounts';
+import type { SessionUser, SpaceRole, UserRole } from './accounts';
 import { BASE_URL } from './env';
 
+/** The two roles every space has, by the key they had in the v1. A team may have others, which have none. */
 export type Role = 'ADMIN' | 'AGENT';
 
 /** A space of the installation, as its superadmins read it. */
@@ -25,13 +26,19 @@ export interface Session {
   multiSpace: boolean;
 }
 
-/** A user as the list of users gives it. */
+/** A user of the space, as whoever manages the users reads it (GET /users). */
 export interface User {
   id: number;
   username: string;
   name: string;
+  /** In this space: each one a user is in has its own. */
   active: boolean;
-  role: Role;
+  canLogin: boolean;
+  superadmin: boolean;
+  assistant: boolean;
+  spaceRole: UserRole;
+  /** The role of the v1: null when theirs is one of the team. */
+  role: Role | null;
 }
 
 export interface Company {
@@ -89,13 +96,15 @@ export interface FileUpload {
   buffer: Buffer;
 }
 
-/** A user made for one test, with the password to log in as it. An agent unless the test says otherwise. */
+/** A role as a test names it: one of the two of every space by its key, one of the team as the API answers it. */
+export type RoleChoice = Role | Pick<UserRole, 'id'>;
+
+/** A user made for one test, with the password to log in as it. */
 export interface TestUser {
   id: number;
   username: string;
   name: string;
   password: string;
-  role?: Role;
 }
 
 /** Fails with the message of the API, not just a status, when it refused. */
@@ -236,8 +245,25 @@ export class Api {
     return (await body<{ totals: { total: number } }>(await this.http.get('/api/dashboard', { params: { from, to } }))).totals.total;
   }
 
-  async createUser(user: Omit<TestUser, 'id'>): Promise<TestUser> {
-    const created = await body<{ id: number }>(await this.http.post('/api/users', { data: user }));
+  /** The roles of the space this session works in: the two of every space, and then the ones of the team. */
+  async roles(): Promise<SpaceRole[]> {
+    return body<SpaceRole[]>(await this.http.get('/api/roles'));
+  }
+
+  /** The id of one of the two roles every space has, in the space this session works in. */
+  async roleId(systemKey: Role): Promise<number> {
+    return (await this.roles()).find((role) => role.systemKey === systemKey)!.id;
+  }
+
+  /** A role of the team, which lets do this and nothing else. */
+  async createRole(name: string, permissions: string[]): Promise<SpaceRole> {
+    return body<SpaceRole>(await this.http.post('/api/roles', { data: { name, permissions } }));
+  }
+
+  /** A user who is in the space this session works in, and in no other. An agent unless the test says otherwise. */
+  async createUser(user: Omit<TestUser, 'id'>, role?: RoleChoice): Promise<TestUser> {
+    const roleId = typeof role === 'string' ? await this.roleId(role) : role?.id;
+    const created = await body<{ id: number }>(await this.http.post('/api/users', { data: { ...user, roleId } }));
     return { ...user, id: created.id };
   }
 
@@ -262,9 +288,9 @@ export class Api {
   }
 
   /** Puts a user in the space with that role, or gives them that role if they are in it already. */
-  async addMember(space: Space, user: { id: number }, role: Role = 'AGENT'): Promise<void> {
+  async addMember(space: Space, user: { id: number }, role: RoleChoice = 'AGENT'): Promise<void> {
     const roles = await this.get<UserRole[]>(`/api/admin/spaces/${space.id}/roles`);
-    const roleId = roles.find((item) => item.systemKey === role)?.id;
+    const roleId = typeof role === 'string' ? roles.find((item) => item.systemKey === role)?.id : role.id;
     await succeeded(await this.http.put(`/api/admin/spaces/${space.id}/members/${user.id}`, { data: { roleId } }));
   }
 

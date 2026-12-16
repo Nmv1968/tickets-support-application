@@ -1,6 +1,7 @@
 import { inject } from '@angular/core';
 import { RedirectCommand, Router } from '@angular/router';
 import type { CanActivateFn, GuardResult } from '@angular/router';
+import type { Permission } from './api';
 import { Auth, CHANGE_PASSWORD_URL } from './auth';
 import type { LoginState } from './auth';
 import { SPACES_URL, SpaceSession, withoutSpace } from './space';
@@ -98,8 +99,24 @@ export const homeRedirect: CanActivateFn = (_route, { url }) => {
   const { auth, space, to, toLogin, known } = guard();
   return known(url, () => {
     if (!auth.user()) return toLogin(url);
-    return to(space.needed() ? SPACES_URL : space.link(withoutSpace(url)));
+    if (space.needed()) return to(SPACES_URL);
+    // What the address asks of the list of cases goes on to it, and nowhere else.
+    return to(space.can('casos.ver') ? space.link(withoutSpace(url)) : space.home());
   });
+};
+
+/**
+ * A screen that shows what `permission` lets do, inside one of the guards above, which know the person by
+ * then. Who lacks it goes to the first screen they may see (`SpaceSession.home`), and no data is asked for. Only
+ * a link to a case says why: the person came for something in particular, and lands somewhere else.
+ */
+export const permissionGuard = (permission: Permission): CanActivateFn => {
+  return (route) => {
+    const { space, to } = guard();
+    if (space.can(permission)) return true;
+    if (route.queryParamMap.has('caso')) inject(Toast).error('No tienes permiso para ver los casos de este enlace. Un administrador puede dártelo.');
+    return to(space.home());
+  };
 };
 
 /** `/espacios`: for whoever is logged in, when there is something to choose. */
@@ -107,7 +124,7 @@ export const spacesGuard: CanActivateFn = (_route, { url }) => {
   const { auth, space, to, toLogin, known } = guard();
   return known(url, () => {
     if (!auth.user()) return toLogin(url);
-    return space.needed() || space.slug() ? true : to('/casos');
+    return space.needed() || space.slug() ? true : to(space.home());
   });
 };
 

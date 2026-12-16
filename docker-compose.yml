@@ -65,6 +65,13 @@ services:
       # The hosts of the internal network the AI may be at. Not set: an Ollama on this machine, at the
       # address the README gives for it. Set to nothing: none (hence the "-" and not ":-").
       AI_ALLOWED_HOSTS: ${AI_ALLOWED_HOSTS-host.docker.internal:11434}
+      # When the API gives notice of failed logins, and where else it sends its alerts. Empty: the
+      # defaults of the API, and nowhere else (see .env.example).
+      ALERT_USER_FAILURES: ${ALERT_USER_FAILURES:-}
+      ALERT_ADDRESS_FAILURES: ${ALERT_ADDRESS_FAILURES:-}
+      ALERT_WINDOW_MINUTES: ${ALERT_WINDOW_MINUTES:-}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_WEBHOOK_ALLOWED_HOSTS: ${ALERT_WEBHOOK_ALLOWED_HOSTS:-}
       UPLOAD_DIR: /data/uploads
       PORT: 3000
       TZ: ${TZ:-America/Guayaquil}

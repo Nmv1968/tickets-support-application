@@ -1,11 +1,12 @@
 import { A11yModule } from '@angular/cdk/a11y';
 import { HttpErrorResponse } from '@angular/common/http';
 import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, Injector, computed, effect, inject, input, model, output, signal, untracked, viewChild } from '@angular/core';
-import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { Say } from '../../core/announcer';
 import { Api } from '../../core/api';
 import type { TicketAssignee, TicketDetail, TicketInput, TicketSupportType } from '../../core/api';
+import { caseEvents } from '../../core/case-events';
+import { caseRights } from '../../core/case-rights';
 import { AssigneeSelect, CompanySelect, ModuleSelect, PrioritySelect, StatusSelect, SupportTypeSelect } from '../../core/case-selects';
 import { Catalogs, offered } from '../../core/catalogs';
 import { Confirm } from '../../core/confirm';
@@ -16,11 +17,11 @@ import { latest } from '../../core/loading';
 import { SoftDisabled } from '../../core/soft-disabled';
 import { Status } from '../../core/status';
 import { StatusBadge } from '../../core/status-badge';
-import { TicketEvents } from '../../core/ticket-events';
 import { Toast } from '../../core/toast';
-import { PROMISE_CLASS, errorMessage, formatDateTime, promiseText, todayIso } from '../../core/ui';
+import { PROMISE_CLASS, STATUS_LABEL, errorMessage, formatDateTime, promiseText, todayIso } from '../../core/ui';
 import { UnsavedChanges } from '../../core/unsaved-changes';
 import { TicketAttachments } from './ticket-attachments';
+import { TicketFacts } from './ticket-facts';
 import { NO_NOT_NUMBER, afterSave, changed, changesOf, draftOf, isDirty, problemsOf, tidied, withVersion } from './ticket-form';
 import type { Draft, NotNumber, Problems, Unreadable } from './ticket-form';
 import { TicketHistory } from './ticket-history';
@@ -34,6 +35,10 @@ import { TicketTimes } from './ticket-times';
  * field of the case (observations, attachments, the timer, the AI reply, archiving, deleting)
  * has its own button and acts at once. An observation typed and not added with its button is
  * the one thing "Actualizar" saves besides the draft: it would otherwise be lost on the way out.
+ *
+ * Each part is as far as the person may go in it (see caseRights). Who may not edit a case reads its
+ * fields as text (TicketFacts), with no field, button or word about what they may not do. Who may only
+ * resolve cases has, besides, the status and, when they resolve one, the reply for the client.
  */
 @Component({
   selector: 'app-ticket-panel',
@@ -47,6 +52,7 @@ import { TicketTimes } from './ticket-times';
     ModuleSelect,
     SupportTypeSelect,
     StatusBadge,
+    TicketFacts,
     TicketTimes,
     TicketNotes,
     TicketReply,
@@ -72,7 +78,7 @@ import { TicketTimes } from './ticket-times';
       [attr.aria-busy]="stored() ? null : 'true'"
       cdkTrapFocus
       [cdkTrapFocusAutoCapture]="true"
-      (dragover)="$event.preventDefault()"
+      (dragover)="onDragOver($event)"
       (drop)="onDrop($event)"
     >
       <header class="flex items-start gap-2 border-b border-line px-4 py-3">
@@ -100,7 +106,7 @@ import { TicketTimes } from './ticket-times';
             <!-- What the two badges mean, written out: a tooltip is out of reach of a keyboard and of a finger. -->
             @if (t.stale) {
               <p class="basis-full text-2xs text-muted" id="tp-stale-detail">
-                Olvidado: último movimiento el {{ formatDateTime(t.lastActivityAt) }}. Agrega una observación o actualiza el caso para quitar el aviso.
+                Olvidado: último movimiento el {{ formatDateTime(t.lastActivityAt) }}.{{ rights.edit() ? ' Agrega una observación o actualiza el caso para quitar el aviso.' : '' }}
               </p>
             }
             @if (t.archivedAt) {
@@ -118,153 +124,172 @@ import { TicketTimes } from './ticket-times';
       @if (stored(); as t) {
         @if (draft(); as d) {
           <div class="overlay-body space-y-5 p-4">
-            <!-- One column below xs, where half of the panel cut the responsible or the module chosen (see styles.css). -->
-            <section class="grid grid-cols-1 gap-3 xs:grid-cols-2" aria-label="Datos del caso">
-              <!-- The hint of a label is behind its "?", and is the description of its field too (see Hint). -->
-              <div>
-                <div class="label flex items-center gap-1">
-                  <label for="tp-date" title="Día en que el cliente reportó el problema">Fecha del caso</label>
-                  <app-hint textId="tp-date-hint" about="Fecha del caso" text="Día en que el cliente reportó el problema" />
-                </div>
-                <input
-                  id="tp-date"
-                  class="input aria-[invalid=true]:border-danger"
-                  type="date"
-                  [max]="today"
-                  [ngModel]="d.date"
-                  (ngModelChange)="set('date', $event)"
-                  [attr.aria-invalid]="problems().date ? 'true' : null"
-                  [attr.aria-describedby]="problems().date ? 'tp-date-error tp-date-hint' : 'tp-date-hint'"
-                />
-                @if (problems().date; as problem) {
-                  <p class="field-error" id="tp-date-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
-                }
-              </div>
-              <div>
-                <div class="label flex items-center gap-1">
-                  <label for="tp-time" title="Hora en que el cliente reportó el problema. Opcional">Hora del caso</label>
-                  <app-hint textId="tp-time-hint" about="Hora del caso" text="Hora en que el cliente reportó el problema. Opcional" />
-                </div>
-                <!-- At the top: the field keeps the height of the one of the date beside it, the "×" of a phone (44 px) is higher. -->
-                <div class="flex items-start gap-1.5">
+            @if (rights.edit()) {
+              <!-- One column below xs, where half of the panel cut the responsible or the module chosen (see styles.css). -->
+              <section class="grid grid-cols-1 gap-3 xs:grid-cols-2" aria-label="Datos del caso">
+                <!-- The hint of a label is behind its "?", and is the description of its field too (see Hint). -->
+                <div>
+                  <div class="label flex items-center gap-1">
+                    <label for="tp-date" title="Día en que el cliente reportó el problema">Fecha del caso</label>
+                    <app-hint textId="tp-date-hint" about="Fecha del caso" text="Día en que el cliente reportó el problema" />
+                  </div>
                   <input
-                    #caseTime
-                    id="tp-time"
-                    class="input min-w-0 flex-1 aria-[invalid=true]:border-danger"
-                    type="time"
-                    [ngModel]="d.time"
-                    (ngModelChange)="set('time', $event)"
-                    (input)="watchTime(caseTime)"
-                    (keyup)="watchTime(caseTime)"
-                    [attr.aria-invalid]="problems().time ? 'true' : null"
-                    [attr.aria-describedby]="problems().time ? 'tp-time-error tp-time-hint' : 'tp-time-hint'"
+                    id="tp-date"
+                    class="input aria-[invalid=true]:border-danger"
+                    type="date"
+                    [max]="today"
+                    [ngModel]="d.date"
+                    (ngModelChange)="set('date', $event)"
+                    [attr.aria-invalid]="problems().date ? 'true' : null"
+                    [attr.aria-describedby]="problems().date ? 'tp-date-error tp-date-hint' : 'tp-date-hint'"
                   />
-                  @if (d.time || timeHalfTyped()) {
-                    <button type="button" class="btn btn-ghost btn-icon px-2" aria-label="Quitar la hora del caso" title="Quitar la hora" (click)="clearTime()">
-                      <app-icon name="close" />
-                    </button>
+                  @if (problems().date; as problem) {
+                    <p class="field-error" id="tp-date-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
                   }
                 </div>
-                @if (problems().time; as problem) {
-                  <p class="field-error" id="tp-time-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
-                }
-              </div>
-              <div class="xs:col-span-2">
-                <div class="label flex items-center gap-1">
-                  <span id="tp-registered-label" title="Momento en que se registró el ticket, y quién lo registró. Los pone el sistema y no se editan">Fecha de registro</span>
-                  <app-hint textId="tp-registered-hint" about="Fecha de registro" text="Momento en que se registró el ticket, y quién lo registró. Los pone el sistema y no se editan" />
-                </div>
-                <!-- Whole, on more lines where it does not fit in one: cut, the name of who registered it was only in the title. -->
-                <div class="input bg-elevated text-muted" aria-labelledby="tp-registered-label" aria-describedby="tp-registered-hint" [title]="t.createdByName ? 'Registrado por ' + t.createdByName : ''">
-                  {{ formatDateTime(t.createdAt) }}{{ t.createdByName ? ' · ' + t.createdByName : '' }}
-                </div>
-              </div>
-              <div class="xs:col-span-2">
-                <label class="label" for="tp-company">Empresa</label>
-                <!--
-                  A case always has a company: the select cannot be emptied. "Crear empresa «X»" adds it
-                  to the catalog at once and chooses it in the draft: the case gets it with "Actualizar".
-                -->
-                <app-company-select
-                  inputId="tp-company"
-                  creatable
-                  [clearable]="false"
-                  [items]="companyOptions()"
-                  [value]="d.companyId"
-                  (valueChange)="set('companyId', $event)"
-                />
-              </div>
-              <div class="xs:col-span-2">
-                <label class="label" for="tp-description">Descripción</label>
-                <textarea
-                  id="tp-description"
-                  class="input min-h-24 resize-y aria-[invalid=true]:border-danger"
-                  maxlength="5000"
-                  required
-                  [ngModel]="d.description"
-                  (ngModelChange)="set('description', $event)"
-                  [attr.aria-invalid]="problems().description ? 'true' : null"
-                  [attr.aria-describedby]="problems().description ? 'tp-description-error' : null"
-                ></textarea>
-                @if (problems().description; as problem) {
-                  <p class="field-error" id="tp-description-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
-                }
-              </div>
-              <div>
-                <label class="label" for="tp-status">Estado</label>
-                <app-status-select inputId="tp-status" [value]="d.status" (valueChange)="set('status', $event)" />
-              </div>
-              <div>
-                <label class="label" for="tp-assignee">Responsables</label>
-                <app-assignee-select inputId="tp-assignee" multiple [items]="assigneeOptions()" [value]="d.assigneeIds" (valueChange)="set('assigneeIds', $event)" />
-              </div>
-              <div>
-                <label class="label" for="tp-priority">Prioridad</label>
-                <app-priority-select inputId="tp-priority" [value]="d.priority" (valueChange)="set('priority', $event)" />
-              </div>
-              <div>
-                <label class="label" for="tp-module">Módulo</label>
-                <app-module-select inputId="tp-module" [items]="moduleOptions()" [value]="d.moduleId" (valueChange)="set('moduleId', $event)" />
-              </div>
-              <div class="xs:col-span-2">
-                <label class="label" for="tp-types">Tipos de soporte</label>
-                <app-support-type-select inputId="tp-types" multiple [items]="typeOptions()" [value]="d.supportTypeIds" (valueChange)="set('supportTypeIds', $event)" />
-              </div>
-              <div class="xs:col-span-2 rounded-control border border-line px-3 py-2.5">
-                <div class="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-2">
-                  <span class="flex items-center gap-1">
-                    <label class="flex cursor-pointer items-center gap-2 font-medium" title="Día en que se le prometió al cliente tener el caso resuelto">
-                      <input type="checkbox" role="switch" class="sr-only" aria-describedby="tp-promise-hint" [ngModel]="d.promiseOn" (ngModelChange)="set('promiseOn', $event)" />
-                      <span class="toggle" aria-hidden="true"></span>
-                      Promesa de entrega
-                    </label>
-                    <app-hint textId="tp-promise-hint" about="Promesa de entrega" text="Día en que se le prometió al cliente tener el caso resuelto" />
-                  </span>
-                  @if (d.promiseOn) {
+                <div>
+                  <div class="label flex items-center gap-1">
+                    <label for="tp-time" title="Hora en que el cliente reportó el problema. Opcional">Hora del caso</label>
+                    <app-hint textId="tp-time-hint" about="Hora del caso" text="Hora en que el cliente reportó el problema. Opcional" />
+                  </div>
+                  <!-- At the top: the field keeps the height of the one of the date beside it, the "×" of a phone (44 px) is higher. -->
+                  <div class="flex items-start gap-1.5">
                     <input
-                      class="input w-auto py-1.5 aria-[invalid=true]:border-danger"
-                      type="date"
-                      aria-label="Fecha prometida de entrega"
-                      [ngModel]="d.promisedDate"
-                      (ngModelChange)="set('promisedDate', $event)"
-                      [attr.aria-invalid]="problems().promisedDate ? 'true' : null"
-                      [attr.aria-describedby]="problems().promisedDate ? 'tp-promise-error' : null"
+                      #caseTime
+                      id="tp-time"
+                      class="input min-w-0 flex-1 aria-[invalid=true]:border-danger"
+                      type="time"
+                      [ngModel]="d.time"
+                      (ngModelChange)="set('time', $event)"
+                      (input)="watchTime(caseTime)"
+                      (keyup)="watchTime(caseTime)"
+                      [attr.aria-invalid]="problems().time ? 'true' : null"
+                      [attr.aria-describedby]="problems().time ? 'tp-time-error tp-time-hint' : 'tp-time-hint'"
                     />
-                    @if (problems().promisedDate; as problem) {
-                      <span class="text-xs text-muted" id="tp-promise-error">{{ problem }}</span>
-                    } @else if (t.promiseState && d.promisedDate === t.promisedDate) {
-                      <!-- Where the promise of the case stands. A date not saved yet is no promise of the case. -->
-                      <span class="text-xs font-medium" [class]="promiseClass[t.promiseState]">{{ promiseText(t.promisedDate) }}</span>
+                    @if (d.time || timeHalfTyped()) {
+                      <button type="button" class="btn btn-ghost btn-icon px-2" aria-label="Quitar la hora del caso" title="Quitar la hora" (click)="clearTime()">
+                        <app-icon name="close" />
+                      </button>
                     }
-                  } @else {
-                    <span class="text-xs text-muted">Sin fecha prometida al cliente</span>
+                  </div>
+                  @if (problems().time; as problem) {
+                    <p class="field-error" id="tp-time-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
                   }
                 </div>
-              </div>
-            </section>
+                <div class="xs:col-span-2">
+                  <div class="label flex items-center gap-1">
+                    <span id="tp-registered-label" title="Momento en que se registró el ticket, y quién lo registró. Los pone el sistema y no se editan">Fecha de registro</span>
+                    <app-hint textId="tp-registered-hint" about="Fecha de registro" text="Momento en que se registró el ticket, y quién lo registró. Los pone el sistema y no se editan" />
+                  </div>
+                  <!-- Whole, on more lines where it does not fit in one: cut, the name of who registered it was only in the title. -->
+                  <div class="input bg-elevated text-muted" aria-labelledby="tp-registered-label" aria-describedby="tp-registered-hint" [title]="t.createdByName ? 'Registrado por ' + t.createdByName : ''">
+                    {{ formatDateTime(t.createdAt) }}{{ t.createdByName ? ' · ' + t.createdByName : '' }}
+                  </div>
+                </div>
+                <div class="xs:col-span-2">
+                  <label class="label" for="tp-company">Empresa</label>
+                  <!--
+                    A case always has a company: the select cannot be emptied. "Crear empresa «X»" adds it
+                    to the catalog at once and chooses it in the draft: the case gets it with "Actualizar".
+                  -->
+                  <app-company-select
+                    inputId="tp-company"
+                    creatable
+                    [clearable]="false"
+                    [items]="companyOptions()"
+                    [value]="d.companyId"
+                    (valueChange)="set('companyId', $event)"
+                  />
+                </div>
+                <div class="xs:col-span-2">
+                  <label class="label" for="tp-description">Descripción</label>
+                  <textarea
+                    id="tp-description"
+                    class="input min-h-24 resize-y aria-[invalid=true]:border-danger"
+                    maxlength="5000"
+                    required
+                    [ngModel]="d.description"
+                    (ngModelChange)="set('description', $event)"
+                    [attr.aria-invalid]="problems().description ? 'true' : null"
+                    [attr.aria-describedby]="problems().description ? 'tp-description-error' : null"
+                  ></textarea>
+                  @if (problems().description; as problem) {
+                    <p class="field-error" id="tp-description-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
+                  }
+                </div>
+                <div>
+                  @if (statuses().length > 1) {
+                    <label class="label" for="tp-status">Estado</label>
+                    <app-status-select inputId="tp-status" [offered]="statuses()" [value]="d.status" (valueChange)="set('status', $event)" />
+                  } @else {
+                    <!-- A solved case, for who may not open it again: written as "Fecha de registro" is, with no list of one entry to open. -->
+                    <span class="label" id="tp-status-label">Estado</span>
+                    <div class="input bg-elevated text-muted" aria-labelledby="tp-status-label">{{ statusLabel[t.status] }}</div>
+                  }
+                </div>
+                <div>
+                  <label class="label" for="tp-assignee">Responsables</label>
+                  <app-assignee-select inputId="tp-assignee" multiple [items]="assigneeOptions()" [value]="d.assigneeIds" (valueChange)="set('assigneeIds', $event)" />
+                </div>
+                <div>
+                  <label class="label" for="tp-priority">Prioridad</label>
+                  <app-priority-select inputId="tp-priority" [value]="d.priority" (valueChange)="set('priority', $event)" />
+                </div>
+                <div>
+                  <label class="label" for="tp-module">Módulo</label>
+                  <app-module-select inputId="tp-module" [items]="moduleOptions()" [value]="d.moduleId" (valueChange)="set('moduleId', $event)" />
+                </div>
+                <div class="xs:col-span-2">
+                  <label class="label" for="tp-types">Tipos de soporte</label>
+                  <app-support-type-select inputId="tp-types" multiple [items]="typeOptions()" [value]="d.supportTypeIds" (valueChange)="set('supportTypeIds', $event)" />
+                </div>
+                <div class="xs:col-span-2 rounded-control border border-line px-3 py-2.5">
+                  <div class="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-2">
+                    <span class="flex items-center gap-1">
+                      <label class="flex cursor-pointer items-center gap-2 font-medium" title="Día en que se le prometió al cliente tener el caso resuelto">
+                        <input type="checkbox" role="switch" class="sr-only" aria-describedby="tp-promise-hint" [ngModel]="d.promiseOn" (ngModelChange)="set('promiseOn', $event)" />
+                        <span class="toggle" aria-hidden="true"></span>
+                        Promesa de entrega
+                      </label>
+                      <app-hint textId="tp-promise-hint" about="Promesa de entrega" text="Día en que se le prometió al cliente tener el caso resuelto" />
+                    </span>
+                    @if (d.promiseOn) {
+                      <input
+                        class="input w-auto py-1.5 aria-[invalid=true]:border-danger"
+                        type="date"
+                        aria-label="Fecha prometida de entrega"
+                        [ngModel]="d.promisedDate"
+                        (ngModelChange)="set('promisedDate', $event)"
+                        [attr.aria-invalid]="problems().promisedDate ? 'true' : null"
+                        [attr.aria-describedby]="problems().promisedDate ? 'tp-promise-error' : null"
+                      />
+                      @if (problems().promisedDate; as problem) {
+                        <span class="text-xs text-muted" id="tp-promise-error">{{ problem }}</span>
+                      } @else if (t.promiseState && d.promisedDate === t.promisedDate) {
+                        <!-- Where the promise of the case stands. A date not saved yet is no promise of the case. -->
+                        <span class="text-xs font-medium" [class]="promiseClass[t.promiseState]">{{ promiseText(t.promisedDate) }}</span>
+                      }
+                    } @else {
+                      <span class="text-xs text-muted">Sin fecha prometida al cliente</span>
+                    }
+                  </div>
+                </div>
+              </section>
+            } @else {
+              <section class="space-y-3" aria-label="Datos del caso">
+                <app-ticket-facts [ticket]="t" [statusApart]="rights.close()" />
+                @if (rights.close()) {
+                  <div>
+                    <label class="label" for="tp-status">Estado</label>
+                    <app-status-select inputId="tp-status" [offered]="statuses()" [value]="d.status" (valueChange)="set('status', $event)" />
+                  </div>
+                }
+              </section>
+            }
 
             <app-ticket-times
               [ticket]="t"
+              [canEdit]="rights.edit()"
               [estimated]="d.estimatedMinutes"
               (estimatedChange)="set('estimatedMinutes', $event)"
               [spent]="d.spentMinutes"
@@ -276,9 +301,11 @@ import { TicketTimes } from './ticket-times';
               (timer)="timer($event)"
             />
 
-            <app-ticket-notes [notes]="t.notes" [(text)]="noteText" (add)="addNote()" (remove)="removeNote($event)" />
+            <app-ticket-notes [notes]="t.notes" [canEdit]="rights.edit()" [(text)]="noteText" (add)="addNote()" (remove)="removeNote($event)" />
 
             <app-ticket-reply
+              [canEdit]="canReply()"
+              [canGenerate]="rights.edit() || rights.close()"
               [reply]="d.customerReply"
               (replyChange)="set('customerReply', $event)"
               [storedReply]="t.customerReply"
@@ -288,20 +315,22 @@ import { TicketTimes } from './ticket-times';
               (generate)="generateReply(true)"
             />
 
-            <app-ticket-attachments [ticketId]="t.id" [attachments]="t.attachments" />
+            <app-ticket-attachments [ticketId]="t.id" [attachments]="t.attachments" [canEdit]="rights.edit()" />
 
             <app-ticket-history [history]="t.history" />
 
-            <div class="flex flex-wrap gap-2">
-              <!-- No question asked: a case that was archived is brought back with the same button. -->
-              <button type="button" class="btn btn-soft" [appSoftDisabled]="archiving()" (click)="archive(!t.archivedAt, $event)">
-                <app-icon [name]="t.archivedAt ? 'archive-arrow-up-outline' : 'archive-arrow-down-outline'" />
-                {{ t.archivedAt ? 'Desarchivar' : 'Archivar' }}
-              </button>
-              <button type="button" class="btn btn-danger" (click)="remove()">
-                <app-icon name="trash-can-outline" /> Eliminar caso
-              </button>
-            </div>
+            @if (rights.archive()) {
+              <div class="flex flex-wrap gap-2">
+                <!-- No question asked: a case that was archived is brought back with the same button. -->
+                <button type="button" class="btn btn-soft" [appSoftDisabled]="archiving()" (click)="archive(!t.archivedAt, $event)">
+                  <app-icon [name]="t.archivedAt ? 'archive-arrow-up-outline' : 'archive-arrow-down-outline'" />
+                  {{ t.archivedAt ? 'Desarchivar' : 'Archivar' }}
+                </button>
+                <button type="button" class="btn btn-danger" (click)="remove()">
+                  <app-icon name="trash-can-outline" /> Eliminar caso
+                </button>
+              </div>
+            }
           </div>
 
           <!--
@@ -322,20 +351,22 @@ import { TicketTimes } from './ticket-times';
             come up above it (see Toasts): they would cover "Actualizar" right when a save that
             failed has to be sent again.
           -->
-          <footer class="flex flex-wrap items-center gap-2 border-t border-line px-4 py-3">
-            <button #saveButton type="button" class="btn btn-primary" [appSoftDisabled]="!canSave()" (click)="update()">
-              <app-icon [name]="saving() ? 'loading' : 'content-save-outline'" />
-              {{ saving() ? 'Guardando…' : 'Actualizar' }}
-            </button>
-            @if (unsaved()) {
-              <button type="button" class="btn btn-ghost" [appSoftDisabled]="saving()" (click)="discard()">Descartar cambios</button>
-            }
-            <p class="ml-auto text-xs text-muted" role="status">
+          @if (rights.edit() || rights.close()) {
+            <footer class="flex flex-wrap items-center gap-2 border-t border-line px-4 py-3">
+              <button #saveButton type="button" class="btn btn-primary" [appSoftDisabled]="!canSave()" (click)="update()">
+                <app-icon [name]="saving() ? 'loading' : 'content-save-outline'" />
+                {{ saving() ? 'Guardando…' : 'Actualizar' }}
+              </button>
               @if (unsaved()) {
-                <app-icon name="circle-medium" class="text-warning" /> Cambios sin guardar
+                <button type="button" class="btn btn-ghost" [appSoftDisabled]="saving()" (click)="discard()">Descartar cambios</button>
               }
-            </p>
-          </footer>
+              <p class="ml-auto text-xs text-muted" role="status">
+                @if (unsaved()) {
+                  <app-icon name="circle-medium" class="text-warning" /> Cambios sin guardar
+                }
+              </p>
+            </footer>
+          }
         }
       }
       <app-status class="block">
@@ -354,6 +385,8 @@ export class TicketPanel {
   private readonly destroyRef = inject(DestroyRef);
   private readonly injector = inject(Injector);
   protected readonly catalogs = inject(Catalogs);
+  /** What the person may do with the case. It can change while the case is open: their role was edited, or they were given another one. */
+  protected readonly rights = caseRights();
 
   /**
    * The case to show. Two-way: given another case with unsaved changes on screen, the person may
@@ -402,27 +435,46 @@ export class TicketPanel {
   /** What the fields hold besides the draft. */
   private readonly unreadable = computed<Unreadable>(() => ({ timeHalfTyped: this.timeHalfTyped(), notNumber: this.notNumber() }));
 
-  /** What "Actualizar" would send of the case: the fields the draft changes, and nothing else. */
+  /** The statuses the person may leave the case in. A single one: they may not change it. */
+  protected readonly statuses = computed(() => {
+    const stored = this.stored();
+    return stored ? this.rights.statusesFrom(stored.status) : [];
+  });
+  /** The draft resolves the case: who may only do that writes the reply for the client with it, and not before or after. */
+  private readonly resolving = computed(() => this.draft()?.status === 'RESOLVED' && this.stored()?.status !== 'RESOLVED');
+  protected readonly canReply = computed(() => this.rights.edit() || (this.rights.close() && this.resolving()));
+
+  /**
+   * What "Actualizar" would send of the case: the fields the draft changes, and nothing else. Only the ones
+   * the person has on screen: a reply typed while resolving the case is not sent once it is not being resolved.
+   */
   private readonly changes = computed<TicketInput>(() => {
     const draft = this.draft();
     const base = this.base();
-    return draft && base ? changesOf(draft, base) : {};
+    if (!draft || !base) return {};
+    const { status, customerReply, ...fields } = changesOf(draft, base);
+    return {
+      ...(this.rights.edit() ? fields : {}),
+      ...(status !== undefined && this.statuses().includes(status) ? { status } : {}),
+      ...(customerReply !== undefined && this.canReply() ? { customerReply } : {}),
+    };
   });
-  /** The fields of the form hold something the case does not have (see isDirty). */
+  /** The fields of the form hold something the case does not have (see isDirty). Who may not edit has none of the ones that can hold it half typed. */
   private readonly dirty = computed(() => {
     const draft = this.draft();
     const base = this.base();
+    if (!this.rights.edit()) return Object.keys(this.changes()).length > 0;
     return !!draft && !!base && isDirty(draft, base, this.unreadable());
   });
-  /** What keeps the draft from being saved as it stands. Each is said next to its field. */
+  /** What keeps the draft from being saved as it stands. Each is said next to its field: nothing, for who has no such field. */
   protected readonly problems = computed<Problems>(() => {
     const draft = this.draft();
-    return draft ? problemsOf(draft, this.unreadable(), this.today) : {};
+    return draft && this.rights.edit() ? problemsOf(draft, this.unreadable(), this.today) : {};
   });
 
   /** "Nueva observación": what is typed there is added with its button, or with "Actualizar". */
   protected readonly noteText = signal('');
-  private readonly noteTyped = computed(() => !!this.noteText().trim());
+  private readonly noteTyped = computed(() => this.rights.edit() && !!this.noteText().trim());
   /**
    * The form holds something that is not saved: in its fields, or an observation typed and not
    * added. Said at the foot of the form, and asked about on every way out.
@@ -469,6 +521,7 @@ export class TicketPanel {
   protected readonly today = todayIso();
   protected readonly promiseClass = PROMISE_CLASS;
   protected readonly promiseText = promiseText;
+  protected readonly statusLabel = STATUS_LABEL;
   protected readonly formatDateTime = formatDateTime;
 
   constructor() {
@@ -487,22 +540,20 @@ export class TicketPanel {
 
     // The case is followed wherever it changes: in this panel, on another screen of this tab
     // or elsewhere (see TicketEvents).
-    inject(TicketEvents)
-      .events.pipe(takeUntilDestroyed())
-      .subscribe((event) => {
-        const id = this.caseId();
-        if (event.kind === 'saved') {
-          if (event.ticket.id === id) {
-            this.saves++;
-            this.take(event.ticket, true);
-          }
-        } else if (event.kind === 'removed') {
-          // Nothing is asked about the draft: there is no case left to save it to.
-          if (event.id === id) this.closed.emit();
-        } else if (id !== null && (event.id === null || event.id === id)) {
-          void this.read(id);
+    caseEvents().subscribe((event) => {
+      const id = this.caseId();
+      if (event.kind === 'saved') {
+        if (event.ticket.id === id) {
+          this.saves++;
+          this.take(event.ticket, true);
         }
-      });
+      } else if (event.kind === 'removed') {
+        // Nothing is asked about the draft: there is no case left to save it to.
+        if (event.id === id) this.closed.emit();
+      } else if (id !== null && (event.id === null || event.id === id)) {
+        void this.read(id);
+      }
+    });
   }
 
   /**
@@ -676,7 +727,7 @@ export class TicketPanel {
     if (id === null || !sent || !this.canSave()) return;
     const input = this.changes();
     const fields = Object.keys(input).length > 0;
-    const note = this.noteText().trim();
+    const note = this.noteTyped() ? this.noteText().trim() : '';
     const visit = this.visits.now();
     this.saving.set(true);
     try {
@@ -882,6 +933,12 @@ export class TicketPanel {
     } catch (error) {
       this.toast.error(error);
     }
+  }
+
+  /** A file over the panel: taken over from the browser, which would open it in the place of the app. The pointer says whether it may be left here. */
+  protected onDragOver(event: DragEvent): void {
+    event.preventDefault();
+    if (event.dataTransfer && !this.rights.edit()) event.dataTransfer.dropEffect = 'none';
   }
 
   /** Files can be dropped anywhere on the panel; the attachments block uploads them. */

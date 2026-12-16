@@ -1,6 +1,7 @@
 import { A11yModule } from '@angular/cdk/a11y';
 import { ChangeDetectionStrategy, Component, computed, inject, output } from '@angular/core';
 import { Router } from '@angular/router';
+import { AlertItems, Alerts } from '../core/alerts';
 import type { Ticket } from '../core/api';
 import { Auth } from '../core/auth';
 import { Icon } from '../core/icon';
@@ -9,10 +10,13 @@ import { SpaceSession } from '../core/space';
 import { PROMISE_CLASS, formatDateTime, formatDay, formatHours, promiseText, timeAgo } from '../core/ui';
 import { ReminderCard } from './reminder-card';
 
-/** Drawer opened by the bell: delivery promises due, then forgotten cases, then cases past their SLA deadline. */
+/**
+ * Drawer opened by the bell: delivery promises due, then forgotten cases, then cases past their SLA deadline.
+ * Before them, for who administers the space, the alerts of its security, while there are any.
+ */
 @Component({
   selector: 'app-reminders-panel',
-  imports: [A11yModule, ReminderCard, Icon],
+  imports: [A11yModule, AlertItems, ReminderCard, Icon],
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: { '(document:keydown.escape)': 'closed.emit()' },
   template: `
@@ -34,6 +38,17 @@ import { ReminderCard } from './reminder-card';
       </header>
 
       <div class="overlay-body space-y-5 p-4">
+        @if (alerts.items().length) {
+          <section data-alerts>
+            <h3 class="section-title flex items-center gap-1.5">
+              <app-icon name="shield-alert-outline" class="text-base text-danger" />
+              Alertas de seguridad ({{ alerts.unread() }})
+            </h3>
+            <p class="mt-1 text-2xs text-muted">Las de los últimos 30 días. Lo que pasó está en Configuración &gt; Auditoría.</p>
+            <app-alert-list class="mt-2" [feed]="alerts" />
+          </section>
+        }
+
         <section>
           <h3 class="section-title flex items-center gap-1.5">
             <app-icon name="calendar-clock-outline" class="text-base text-danger" />
@@ -122,6 +137,7 @@ import { ReminderCard } from './reminder-card';
 })
 export class RemindersPanel {
   protected readonly reminders = inject(Reminders);
+  protected readonly alerts = inject(Alerts);
   private readonly router = inject(Router);
   private readonly auth = inject(Auth);
   private readonly space = inject(SpaceSession);

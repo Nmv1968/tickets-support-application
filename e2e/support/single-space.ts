@@ -15,6 +15,9 @@ async function expectNoSpace(page: Page): Promise<void> {
   await expect(selectorTitle(page)).toHaveCount(0);
 }
 
+/** The tabs of Configuración that an agent has too, as in the v1. */
+const CATALOG_TABS = ['Responsables', 'Empresas', 'Tipos de soporte', 'Módulos'];
+
 /** What has the focus, as a screen reader names it. */
 const focused = (page: Page): Promise<string> =>
   page.evaluate(() => {
@@ -22,8 +25,11 @@ const focused = (page: Page): Promise<string> =>
     return (element.getAttribute('aria-label') ?? element.innerText).replace(/\s+/g, ' ').trim();
   });
 
-/** From the login screen to the four screens, at the addresses of the v1 and with its words and its stops of the Tab key; a superadmin has one more, "Consola". */
-export async function expectSingleSpace(page: Page, user: { username: string; password: string; name: string; superadmin?: boolean }): Promise<void> {
+/**
+ * From the login screen to the four screens, at the addresses of the v1 and with its words and its stops
+ * of the Tab key. A superadmin has one more, "Consola", and an administrator two more tabs, "Roles" and "Auditoría".
+ */
+export async function expectSingleSpace(page: Page, user: { username: string; password: string; name: string; administrator: boolean; superadmin: boolean }): Promise<void> {
   const spacesNamed: string[] = [];
   page.on('request', (request) => {
     if ('x-space' in request.headers()) spacesNamed.push(request.url());
@@ -72,6 +78,19 @@ export async function expectSingleSpace(page: Page, user: { username: string; pa
     await expect(page).toHaveURL(path);
     await expect(page.getByRole('heading', { level: 1, name: screen === 'Casos' ? 'Casos de soporte' : screen })).toBeVisible();
     await expectNoSpace(page);
+    if (screen === 'Configuración') {
+      const tabs = user.administrator ? ['Usuarios', 'Roles', ...CATALOG_TABS, 'SLA', 'Recordatorios', 'IA', 'Logo', 'Auditoría', 'Mi cuenta'] : [...CATALOG_TABS, 'Mi cuenta'];
+      await expect(page.getByRole('tablist').getByRole('tab')).toHaveText(tabs);
+      // To take somebody out of the space is for where there is another one: here they are deactivated, as ever.
+      await expect(page.getByRole('button', { name: /^Quitar / })).toHaveCount(0);
+      // Nor does the word show in any of them: what each event of the audit says is of an only team too.
+      for (const tab of tabs) {
+        await page.getByRole('tab', { name: tab, exact: true }).click();
+        if (tab === 'Auditoría') await expect(page.locator('[data-audit]').first()).toBeVisible();
+        await expect(page.getByRole('tabpanel')).toBeVisible();
+        await expect(page.getByRole('tabpanel')).not.toContainText(/espacio/i);
+      }
+    }
   }
   // On a phone, the same header as always: the bell, the theme and the way out; and the console, for a superadmin.
   await page.setViewportSize({ width: 375, height: 812 });

@@ -298,6 +298,7 @@ export function settingsTabs(showcase: Showcase, user: TestUser): { name: string
   const panel = (page: Page) => page.getByRole('tabpanel');
   return [
     { name: 'Usuarios', admin: true, ready: (page) => panel(page).getByRole('row').filter({ hasText: user.username }) },
+    { name: 'Roles', admin: true, ready: (page) => panel(page).getByText('Agente', { exact: true }) },
     { name: 'Responsables', admin: false, ready: (page) => panel(page).getByRole('button', { name: `Activar ${showcase.inactiveAssignee.name}` }) },
     { name: 'Empresas', admin: false, ready: (page) => panel(page).getByRole('button', { name: `Activar ${showcase.companies.inactive.name}` }) },
     { name: 'Tipos de soporte', admin: false, ready: (page) => panel(page).getByRole('button', { name: `Activar ${showcase.inactiveSupportType.name}` }) },
@@ -306,6 +307,7 @@ export function settingsTabs(showcase: Showcase, user: TestUser): { name: string
     { name: 'Recordatorios', admin: true, ready: (page) => panel(page).getByRole('heading', { name: 'Casos olvidados' }) },
     { name: 'IA', admin: true, ready: (page) => panel(page).getByRole('heading', { name: 'Proveedor de IA' }) },
     { name: 'Logo', admin: true, ready: (page) => panel(page).getByRole('heading', { name: 'Logo de la empresa' }) },
+    { name: 'Auditoría', admin: true, ready: (page) => panel(page).getByRole('list', { name: 'Eventos de auditoría' }).locator('[data-audit]').first() },
     { name: 'Mi cuenta', admin: false, ready: (page) => panel(page).getByRole('heading', { name: 'Cambiar mi contraseña' }) },
   ];
 }

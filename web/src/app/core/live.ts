@@ -71,6 +71,8 @@ export class Live {
   readonly catalogs = signal(0);
   /** App settings (reminders) changed. */
   readonly settings = signal(0);
+  /** There is a new alert for who administers the space (see Alerts). The stream says no more of it, and only to them. */
+  readonly alerts = signal(0);
   readonly connected = signal(false);
 
   private abort: AbortController | undefined;
@@ -115,10 +117,12 @@ export class Live {
       this.connected.set(true);
       this.retryMs = RETRY_MIN_MS;
       if (this.everConnected) {
-        // The API ends the stream when the role of the person changes: it is read again.
-        this.space.refresh().catch(() => undefined);
-        // Changes made while the stream was down were missed: reload everything once.
-        this.reloadAll();
+        // The API ends the stream when the role of the person changes: it is read again. Then everything, once, for
+        // the changes missed while the stream was down: not before, or a screen would ask for what they may no longer see.
+        void this.space
+          .refresh()
+          .catch(() => undefined)
+          .then(() => this.reloadAll());
       }
       this.everConnected = true;
 
@@ -173,6 +177,7 @@ export class Live {
           void reader.cancel().catch(() => undefined);
           return 'again';
         }
+        if (event.type === 'alerts') this.alerts.update((version) => version + 1);
         if (event.type !== 'change' || !event.data) continue;
         let change: ChangeEvent;
         try {
@@ -204,5 +209,6 @@ export class Live {
     this.ticketEvents.outdated(null);
     this.catalogs.update((version) => version + 1);
     this.settings.update((version) => version + 1);
+    this.alerts.update((version) => version + 1);
   }
 }

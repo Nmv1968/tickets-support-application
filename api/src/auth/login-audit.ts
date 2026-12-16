@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import type { AttemptedName, AuditTarget, LoginFailureReason } from '../audit/actions';
+import type { AttemptedName, AuditEventOf, AuditTarget, LoginFailureReason } from '../audit/actions';
 import { ANONYMOUS_ACTOR, SYSTEM_ACTOR } from '../audit/actions';
 import type { AuditService } from '../audit/audit.service';
 import { detached } from '../spaces/space-context';
@@ -73,10 +73,11 @@ export class LoginAudit {
     const name = userId === null ? hidden : { username };
     const target: AuditTarget | undefined = userId === null ? undefined : { type: 'user', id: userId };
 
-    if (this.allows(userId === null ? 'unknownUsers' : 'knownUsers')) {
-      const copies = userId === null ? undefined : () => this.spacesOf(userId);
-      this.audit.recordDetached({ action: 'auth.login_failed', actor: ANONYMOUS_ACTOR, target, details: { ...name, reason } }, copies);
-    }
+    const copies = userId === null ? undefined : () => this.spacesOf(userId);
+    const event: AuditEventOf<'auth.login_failed'> = { action: 'auth.login_failed', actor: ANONYMOUS_ACTOR, target, details: { ...name, reason } };
+    if (this.allows(userId === null ? 'unknownUsers' : 'knownUsers')) this.audit.recordDetached(event, copies);
+    // The alerts count every one: in a flood, the ones without a row are most of them.
+    else this.audit.withoutRow(event, copies);
     this.reached({ locked, blocked }, name, target);
   }
 
@@ -97,9 +98,19 @@ export class LoginAudit {
     }
   }
 
-  /** A change of the own password with a wrong current one: whoever has the session open did it. The lock of the username keeps them few, so without a limit here. */
+  /**
+   * A change of the own password with a wrong current one: whoever has the session open did it. The lock of the
+   * username keeps them few, so without a limit here. For the alerts it is one more failed login of the user,
+   * as it is for that lock: somebody may be guessing the password.
+   */
   passwordChangeFailed(user: { id: number; username: string }, locked: number | null): void {
     this.audit.recordDetached({ action: 'auth.password_change_failed' });
+    const guessed: AuditEventOf<'auth.login_failed'> = {
+      action: 'auth.login_failed',
+      target: { type: 'user', id: user.id },
+      details: { username: user.username, reason: 'wrong_password' },
+    };
+    this.audit.withoutRow(guessed, () => this.spacesOf(user.id));
     if (locked !== null && this.allows('usernamesLocked')) {
       this.audit.recordDetached({ action: 'auth.username_locked', target: { type: 'user', id: user.id }, details: { username: user.username, failures: locked } });
     }

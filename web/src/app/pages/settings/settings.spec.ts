@@ -3,10 +3,12 @@ import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import type { Permission, SessionUser } from '../../core/api';
-import { Auth } from '../../core/auth';
+import { Auth, ROLE_PERMISSIONS } from '../../core/auth';
 import { answerCatalogs } from '../../testing/catalogs';
 import { httpTestBed } from '../../testing/http';
 import { buttonIn, toasts } from '../../testing/screen';
+import { sessionWith } from '../../testing/space';
+import { textOf } from '../../testing/text';
 import { sessionUser } from '../../testing/users';
 import { SettingsPage } from './settings';
 
@@ -30,7 +32,11 @@ describe('SettingsPage, the tabs of Configuración', () => {
     http = httpTestBed(provideRouter([]));
   });
 
-  afterEach(() => http.verify());
+  afterEach(() => {
+    // Usuarios, where the page opens for an administrator, reads the roles: users-tab.spec.ts has what it does with them.
+    http.match('/api/roles');
+    http.verify();
+  });
 
   const tabs = (): HTMLButtonElement[] => [...el.querySelectorAll<HTMLButtonElement>('[role=tab]')];
   const names = (): string[] => tabs().map((tab) => tab.textContent!.trim());
@@ -49,6 +55,7 @@ describe('SettingsPage, the tabs of Configuración', () => {
 
     expect(tabs().map((tab) => tab.textContent?.trim())).toEqual([
       'Usuarios',
+      'Roles',
       'Responsables',
       'Empresas',
       'Tipos de soporte',
@@ -57,11 +64,21 @@ describe('SettingsPage, the tabs of Configuración', () => {
       'Recordatorios',
       'IA',
       'Logo',
+      'Auditoría',
       'Mi cuenta',
     ]);
-    expect(tabs().map((tab) => tab.getAttribute('aria-selected'))).toEqual(['true', ...Array<string>(9).fill('false')]);
+    expect(tabs().map((tab) => tab.getAttribute('aria-selected'))).toEqual(['true', ...Array<string>(11).fill('false')]);
     expect(el.querySelector('app-users-tab')).not.toBeNull();
   });
+
+  it('"Roles" has what each role lets do', fakeAsync(() => {
+    open(admin);
+    openTab('Roles');
+    answerCatalogs(http);
+    tick();
+    fixture.detectChanges();
+    expect(el.querySelector('[role=tabpanel] app-roles-tab')).not.toBeNull();
+  }));
 
   it('"Empresas" is the catalog of client companies', fakeAsync(() => {
     open(admin);
@@ -83,6 +100,23 @@ describe('SettingsPage, the tabs of Configuración', () => {
     expect(el.querySelector<HTMLInputElement>('app-support-types-tab input[aria-label="Nombre del tipo Capacitación"]')!.value).toBe('Capacitación');
   }));
 
+  it('"Auditoría" is what was done in the space, and only an administrator of it has it', fakeAsync(() => {
+    open(admin);
+    openTab('Auditoría');
+    tick();
+    http.expectOne('/api/audit').flush({ items: [], next: null });
+    http.expectOne('/api/audit/actors').flush([]);
+    tick();
+    fixture.detectChanges();
+    expect(el.querySelector('[role=tabpanel] app-audit-tab')?.textContent).toContain('Todavía no hay ningún evento.');
+    fixture.destroy();
+
+    // A role of the team may have every permission: the audit is in none of them.
+    open(sessionWith(ROLE_PERMISSIONS.ADMIN));
+    expect(names()).toContain('Usuarios');
+    expect(names()).not.toContain('Auditoría');
+  }));
+
   // Every tab was a stop of the Tab key (ten of them before the content), the arrows did nothing,
   // and nothing said which part of the page each one showed.
   describe('as tabs to the keyboard', () => {
@@ -97,7 +131,7 @@ describe('SettingsPage, the tabs of Configuración', () => {
       open(admin);
 
       expect(el.querySelector('[role=tablist]')!.getAttribute('aria-label')).toBe('Secciones de configuración');
-      expect(tabs().map((tab) => tab.tabIndex)).toEqual([0, ...Array<number>(9).fill(-1)]);
+      expect(tabs().map((tab) => tab.tabIndex)).toEqual([0, ...Array<number>(11).fill(-1)]);
       const panel = el.querySelector<HTMLElement>('[role=tabpanel]')!;
       expect(panel.id).toBe(tabs()[0].getAttribute('aria-controls')!);
       expect(panel.getAttribute('aria-labelledby')).toBe(tabs()[0].id);
@@ -110,10 +144,10 @@ describe('SettingsPage, the tabs of Configuración', () => {
 
       press('End');
       expect(selected()).toBe('Mi cuenta');
-      expect(document.activeElement).toBe(tabs()[9]);
-      expect(tabs()[9].tabIndex).toBe(0);
+      expect(document.activeElement).toBe(tabs()[11]);
+      expect(tabs()[11].tabIndex).toBe(0);
       expect(tabs()[0].tabIndex).toBe(-1);
-      expect(el.querySelector('[role=tabpanel]')!.getAttribute('aria-labelledby')).toBe(tabs()[9].id);
+      expect(el.querySelector('[role=tabpanel]')!.getAttribute('aria-labelledby')).toBe(tabs()[11].id);
 
       // Round the row, both ways.
       press('ArrowRight');
@@ -124,7 +158,7 @@ describe('SettingsPage, the tabs of Configuración', () => {
       expect(selected()).toBe('Usuarios');
 
       press('ArrowRight');
-      expect(selected()).toBe('Responsables');
+      expect(selected()).toBe('Roles');
       expect(document.activeElement).toBe(tabs()[1]);
       answerCatalogs(http);
       tick();
@@ -239,17 +273,16 @@ describe('SettingsPage, the tabs of Configuración', () => {
 
   // Each tab is there for whoever the API lets do what is in it.
   describe('for a role of the space alone', () => {
-    const withOnly = (...permissions: Permission[]): SessionUser => sessionUser({ role: null, spaceRole: { id: 50, name: 'Supervisor', systemKey: null }, permissions });
-
     it('are the ones its permissions open, and their own account', () => {
       const opens: [Permission, string[]][] = [
-        ['usuarios.gestionar', ['Usuarios']],
+        ['usuarios.gestionar', ['Usuarios', 'Roles']],
+        ['catalogos.editar', ['Responsables', 'Empresas', 'Tipos de soporte', 'Módulos']],
         ['config.sla', ['SLA', 'Recordatorios']],
         ['config.ia', ['IA']],
         ['casos.ver', []],
       ];
       for (const [permission, own] of opens) {
-        open(withOnly(permission));
+        open(sessionWith([permission]));
         expect(names()).withContext(permission).toEqual([...own, 'Mi cuenta']);
         fixture.destroy();
         // SLA reads its policies as it opens, and IA its providers.
@@ -258,16 +291,33 @@ describe('SettingsPage, the tabs of Configuración', () => {
     });
 
     it('never have the logo, whatever the permissions: it is for the administrators of the space', () => {
-      open({ ...admin, role: null });
+      open(sessionWith(admin.permissions));
       expect(names()).not.toContain('Logo');
-      expect(names().length).toBe(9);
+      expect(names().length).toBe(10);
     });
+  });
+
+  // Somebody whose role lets them see neither the cases nor the dashboard lands here: without a word, the
+  // only thing on the screen was a form to change the password.
+  it('say why there is nothing else, to who has nothing else', () => {
+    const notice = (): string | undefined => [...el.querySelectorAll('p')].map((text) => textOf(text)).find((text) => text.includes('no da acceso'));
+    open(sessionWith([]));
+    expect(names()).toEqual(['Mi cuenta']);
+    expect(notice()).toBe('Tu rol, «Supervisor», no da acceso a los casos ni a otra parte de Soporte. Si lo necesitas para tu trabajo, pídeselo a un administrador.');
+    fixture.destroy();
+
+    for (const user of [sessionWith(['casos.ver']), sessionWith(['dashboard.ver']), sessionWith(['config.sla']), agent]) {
+      open(user);
+      expect(notice()).withContext(user.permissions.join()).toBeUndefined();
+      fixture.destroy();
+      http.match(() => true);
+    }
   });
 
   it('are all of them for a superadmin, a member of the space or not', () => {
     for (const user of [sessionUser({ superadmin: true, permissions: admin.permissions }), sessionUser({ ...admin, superadmin: true, viaSuperadmin: true, spaceRole: null })]) {
       open(user);
-      expect(names().length).withContext(String(user.viaSuperadmin)).toBe(10);
+      expect(names().length).withContext(String(user.viaSuperadmin)).toBe(12);
       fixture.destroy();
     }
   });

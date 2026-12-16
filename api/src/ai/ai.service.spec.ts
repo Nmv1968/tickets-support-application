@@ -1,6 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import { decryptSecret, encryptSecret } from '../common/crypto';
-import { EDIT_LOCK, fakeAudit, inRequests, sqlText } from '../common/testing';
+import { ADMIN_USER, AGENT_USER, EDIT_LOCK, fakeAudit, inRequests, sqlText, testUser } from '../common/testing';
 import { runTenantTransaction } from '../spaces/tenant-prisma';
 import type { ScopedTx, TenantPrisma, TenantTransactionOptions } from '../spaces/tenant-prisma';
 import type { TicketsService } from '../tickets/tickets.service';
@@ -789,12 +789,29 @@ describe('whether the AI is ready', () => {
 
 // Agents draft too, and Configuración > IA is a tab they do not have.
 describe('drafting when the AI is not ready', () => {
-  it('tells whoever asked that an administrator turns it on in Configuración > IA, and calls no provider', async () => {
-    const off = await failure(setup().service.analyze('No me imprime la factura', []));
-    expect(off.message).toBe('La IA no está configurada. Un administrador debe guardar una API key y activar un proveedor en Configuración > IA.');
+  const withRole = (systemKey: null): typeof AGENT_USER => testUser({ role: null, spaceRole: { id: 7, name: 'Mesa', systemKey }, permissions: ['casos.ver', 'casos.editar'] });
 
-    const noModel = await failure(setup(stored('openai', { apiKey: STORED_KEY, active: true })).service.analyze('No me imprime la factura', []));
-    expect(noModel.message).toBe('Falta elegir el modelo de la IA. Un administrador debe elegirlo en Configuración > IA.');
+  it.each([
+    ['an administrator', ADMIN_USER, 'Un administrador'],
+    ['an agent', AGENT_USER, 'Un administrador'],
+    // A superadmin who comes in without a membership has no role there.
+    ['a superadmin who is no member', testUser({ superadmin: true, spaceRole: null, viaSuperadmin: true }), 'Un administrador'],
+    // Their space may give the permission to another role too.
+    ['somebody with a role of the team', withRole(null), 'Alguien con permiso de configuración de IA'],
+  ])('tells %s who turns it on in Configuración > IA, and calls no provider', async (_case, user, who) => {
+    const unset = setup();
+    const unchosen = setup(stored('openai', { apiKey: STORED_KEY, active: true }));
+    for (const { prisma } of [unset, unchosen]) {
+      prisma.cases = [{ id: 7, spaceId: 1, number: 7, company: { name: 'ACME' }, date: new Date('2026-11-09T00:00:00.000Z'), status: 'RESOLVED', description: 'No imprime', module: null, notes: [] }];
+    }
+
+    for (const work of [(service: AiService) => service.analyze('No me imprime la factura', [], user), (service: AiService) => service.reply(7, user)]) {
+      const off = await failure(work(unset.service));
+      expect(off.message).toBe(`La IA no está configurada. ${who} debe guardar una API key y activar un proveedor en Configuración > IA.`);
+
+      const noModel = await failure(work(unchosen.service));
+      expect(noModel.message).toBe(`Falta elegir el modelo de la IA. ${who} debe elegirlo en Configuración > IA.`);
+    }
     expect(sent).toEqual([]);
   });
 });
@@ -807,7 +824,7 @@ describe('drafting with the active provider', () => {
     prisma.modules = [{ id: 3, name: 'Facturación', parent: { name: 'Ventas' } }];
     answer = () => chatAnswer('{"description": "No imprime la factura", "module": "Ventas > Facturación"}');
 
-    const draft = await service.analyze('No me imprime la factura', []);
+    const draft = await service.analyze('No me imprime la factura', [], AGENT_USER);
 
     expect(draft).toMatchObject({ description: 'No imprime la factura', moduleId: 3, provider: 'compatible', model: 'modelo-a' });
     expect(sent).toHaveLength(1);
@@ -838,7 +855,7 @@ describe('drafting with the active provider', () => {
       prisma.cases = [resolvedCase];
       answer = () => chatAnswer('Buen día. El caso quedó resuelto.');
 
-      await service.reply(7);
+      await service.reply(7, AGENT_USER);
 
       const text = userText(sent[0]);
       expect(text).toContain('Fecha en que el cliente lo reportó: 09/11/2026');
@@ -852,7 +869,7 @@ describe('drafting with the active provider', () => {
       prisma.cases = [{ ...resolvedCase, number: 12 }];
       answer = () => chatAnswer('Buen día. El caso quedó resuelto.');
 
-      await service.reply(7);
+      await service.reply(7, AGENT_USER);
 
       expect(userText(sent[0])).toContain('Código: SOP-00012\n');
     });
@@ -863,7 +880,7 @@ describe('drafting with the active provider', () => {
       prisma.cases = [{ ...resolvedCase, company: { name: 'Corporación Ñandú' } }];
       answer = () => chatAnswer('Buen día. El caso quedó resuelto.');
 
-      await service.reply(7);
+      await service.reply(7, AGENT_USER);
 
       expect(userText(sent[0])).toContain('Empresa: Corporación Ñandú\n');
     });
@@ -873,7 +890,7 @@ describe('drafting with the active provider', () => {
       prisma.cases = [resolvedCase];
       answer = () => chatAnswer('"Buen día.\nEl caso SOP-00007 quedó resuelto."\n');
 
-      await service.reply(7);
+      await service.reply(7, AGENT_USER);
 
       expect(savedReplies).toEqual([{ id: 7, reply: 'Buen día.\nEl caso SOP-00007 quedó resuelto.' }]);
     });
@@ -883,7 +900,7 @@ describe('drafting with the active provider', () => {
       prisma.cases = [resolvedCase];
       answer = () => chatAnswer('""');
 
-      expect((await failure(service.reply(7))).message).toBe('El modelo no devolvió ningún mensaje. Intenta de nuevo.');
+      expect((await failure(service.reply(7, AGENT_USER))).message).toBe('El modelo no devolvió ningún mensaje. Intenta de nuevo.');
       expect(savedReplies).toEqual([]);
     });
 
@@ -895,7 +912,7 @@ describe('drafting with the active provider', () => {
       const { prisma, savedReplies, service } = setup(active);
       prisma.cases = [{ ...resolvedCase, id: 8, number: 8, spaceId: 2 }];
 
-      const error = await service.reply(id).catch((caught: unknown) => caught);
+      const error = await service.reply(id, AGENT_USER).catch((caught: unknown) => caught);
 
       // A 404 like the rest of the API, not the 422 of a problem with the provider.
       expect(error).toBeInstanceOf(NotFoundException);

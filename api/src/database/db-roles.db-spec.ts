@@ -314,18 +314,19 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
       expect(await sessionOf(appUrl)).toMatchObject({ statementTimeout: '30s', idleTimeout: '1min' });
     });
 
-    it('may read and write every table but _prisma_migrations and AuditLog, use the sequences, call its functions, and nothing else', async () => {
+    it('may read and write every table but _prisma_migrations, AuditLog and Alert, use the sequences, call its functions, and nothing else', async () => {
       const grants = await grantsOf(db!.url, APP);
-      const { _prisma_migrations: migrations, AuditLog: audit, ...tables } = grants.tables;
+      const { _prisma_migrations: migrations, AuditLog: audit, Alert: alerts, ...tables } = grants.tables;
 
       expect(Object.keys(tables).length).toBeGreaterThanOrEqual(15);
       expect(Object.entries(tables).filter(([, granted]) => granted.join() !== 'SELECT,INSERT,UPDATE,DELETE')).toEqual([]);
       expect(migrations).toEqual([]);
-      // The audit is read and added to, never changed (docs/multi-tenant.md, 1E).
+      // The audit and the alerts are read and added to, never changed (docs/multi-tenant.md, 1E and 10.9).
       expect(audit).toEqual(['SELECT', 'INSERT']);
+      expect(alerts).toEqual(['SELECT', 'INSERT']);
       // Not the functions of the triggers, and none for every role of the server.
       expect(grants.functions.filter((name) => !/^(app_|audit_insert_global$)/.test(name))).toEqual([]);
-      expect(grants.functions).toContain('audit_insert_global');
+      expect(grants.functions).toEqual(expect.arrayContaining(['audit_insert_global', 'app_alert_insert', 'app_alert_purge']));
       expect(grants.publicFunctions).toEqual([]);
       expect(Object.keys(grants.sequences).length).toBeGreaterThan(0);
       expect(Object.entries(grants.sequences).filter(([, granted]) => granted.join() !== 'USAGE,SELECT')).toEqual([]);
@@ -333,7 +334,7 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
       expect(grants.database).toEqual({ create: false });
       expect(started).toContain(
         `Permisos aplicados en el esquema «public»: SELECT, INSERT, UPDATE y DELETE en ${Object.keys(tables).length} tablas, SELECT e INSERT en AuditLog ` +
-          `(la auditoría), USAGE en ${Object.keys(grants.sequences).length} secuencias y EXECUTE en ` +
+          `(la auditoría) y en Alert (las alertas), USAGE en ${Object.keys(grants.sequences).length} secuencias y EXECUTE en ` +
           `${grants.functions.length} ${grants.functions.length === 1 ? 'función' : 'funciones'}; sin TRUNCATE, REFERENCES ni TRIGGER, y sin acceso a _prisma_migrations.`,
       );
     });
@@ -416,6 +417,7 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
       const widened = await grantsOf(db!.url, APP);
       expect(widened.tables.Ticket).toEqual(expect.arrayContaining(['TRUNCATE', 'REFERENCES', 'TRIGGER']));
       expect(widened.tables.AuditLog).toEqual(expect.arrayContaining(['UPDATE', 'DELETE', 'TRUNCATE']));
+      expect(widened.tables.Alert).toEqual(expect.arrayContaining(['UPDATE', 'DELETE', 'TRUNCATE']));
       expect(widened.publicFunctions).toEqual(expect.arrayContaining(['audit_insert_global', 'audit_log_immutable']));
       expect(widened.tables._prisma_migrations).toContain('SELECT');
       expect(widened.schema.create).toBe(true);
@@ -973,10 +975,11 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
         expect(logs.filter((line) => line.startsWith('AVISO'))).toEqual([]);
         expect(await sessionOf(url)).toEqual({ user: OWNED_APP, superuser: false, bypassRls: false, statementTimeout: '30s', idleTimeout: '1min' });
         const { tables, functions, publicFunctions } = await grantsOf(owned!.url, OWNED_APP);
-        expect({ migrations: tables._prisma_migrations, tickets: tables.Ticket, audit: tables.AuditLog }).toEqual({
+        expect({ migrations: tables._prisma_migrations, tickets: tables.Ticket, audit: tables.AuditLog, alerts: tables.Alert }).toEqual({
           migrations: [],
           tickets: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
           audit: ['SELECT', 'INSERT'],
+          alerts: ['SELECT', 'INSERT'],
         });
         expect(functions).toContain('audit_insert_global');
         expect(publicFunctions).toEqual([]);

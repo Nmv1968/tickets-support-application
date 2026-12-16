@@ -3,8 +3,9 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { DestroyRef, Injectable, InjectionToken, computed, inject, signal } from '@angular/core';
 import { Router } from '@angular/router';
 import { Api } from './api';
-import type { SessionUser, SpaceSummary } from './api';
+import type { Permission, SessionUser, SpaceSummary } from './api';
 import { Auth, RELOAD_TAB, needsSpace } from './auth';
+import { SCREENS } from './screens';
 import { Toast } from './toast';
 
 /**
@@ -80,6 +81,10 @@ export class SpaceSession {
   private readonly memberships = signal<readonly SpaceSummary[]>([]);
   /** "Cambiar de espacio" has somewhere to go. */
   readonly canSwitch = computed(() => this.asSuperadmin() || (this.slug() !== null && this.memberships().length > 1));
+  /** The screens the person may see in the space. Never none: Configuración has their own account. */
+  readonly screens = computed(() => SCREENS.filter(({ needs }) => needs === null || this.can(needs)));
+  /** Where the space opens for them: the first of those, at its address in it. */
+  readonly home = computed(() => this.link(this.screens()[0].path));
 
   /** The space whose screens this document has shown. */
   private shown: number | null = null;
@@ -99,6 +104,14 @@ export class SpaceSession {
     };
     window.addEventListener('pageshow', onPageShow);
     inject(DestroyRef).onDestroy(() => window.removeEventListener('pageshow', onPageShow));
+  }
+
+  /**
+   * Whether the person may do what `permission` names in the space of this tab. What they may not is not on
+   * their screens. The API answers 403 anyway: this only spares them the buttons.
+   */
+  can(permission: Permission): boolean {
+    return this.auth.can(permission);
   }
 
   /** Leaves this document for a new one at `url`. */
@@ -157,7 +170,7 @@ export class SpaceSession {
   async enter(slug: string, returnUrl: string | null = null): Promise<void> {
     const user = await this.api.enterSpace(slug);
     this.auth.keep(user);
-    this.open(this.link(returnUrl && fits(returnUrl, slug) ? withoutSpace(returnUrl) : '/casos'));
+    this.open(returnUrl && fits(returnUrl, slug) ? this.link(withoutSpace(returnUrl)) : this.home());
   }
 
   /**
@@ -182,7 +195,7 @@ export class SpaceSession {
     this.auth.keep(user);
     if (user.mustChangePassword) return this.auth.mustChange();
     // Their only space is another one now: what is on the screen is of the one before.
-    if (user.space && this.shown !== null && this.shown !== user.space.id) return this.open(this.link('/casos'));
+    if (user.space && this.shown !== null && this.shown !== user.space.id) return this.open(this.home());
     this.shown = user.space?.id ?? null;
     if (this.slug() && !user.superadmin) {
       // Only for the way to another space: without an answer there is none to offer yet.

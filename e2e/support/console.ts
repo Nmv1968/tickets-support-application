@@ -6,14 +6,15 @@ import type { TestSpace } from './fixtures';
 import { trackApi } from './screens';
 import { chooseOption } from './ui';
 
-// The console of the superadmins (docs/multi-tenant.md, phase 3): its three screens, at /consola.
+// The console of the superadmins (docs/multi-tenant.md, phases 3 and 5): its four screens, at /consola.
 
-export type ConsoleScreen = 'Espacios' | 'Usuarios' | 'Asistentes';
+export type ConsoleScreen = 'Espacios' | 'Usuarios' | 'Asistentes' | 'Auditoría';
 
 const SCREENS: Readonly<Record<ConsoleScreen, { path: string; title: string; list: string }>> = {
   Espacios: { path: '/consola/espacios', title: 'Espacios', list: 'Espacios' },
   Usuarios: { path: '/consola/usuarios', title: 'Usuarios', list: 'Usuarios' },
   Asistentes: { path: '/consola/asistentes', title: 'Asistentes MCP', list: 'Asistentes por espacio' },
+  Auditoría: { path: '/consola/auditoria', title: 'Auditoría', list: 'Eventos de auditoría' },
 };
 
 /** The way to one of the screens, in the menu of the console or in the bar a phone has in its place. */
@@ -179,6 +180,14 @@ export async function walkConsole(page: Page, showcase: ConsoleShowcase, look: (
   // With the keyboard: at 400 % the notice of the new password is over the button.
   await question.getByRole('button', { name: 'Cerrar', exact: true }).press('Enter');
   await expect(dialog).toHaveCount(0);
+
+  await openConsole(page, 'Auditoría');
+  // Of the showcase, with its longest names and one of its rows open. The alerts are of the whole installation, over the list.
+  await chooseOption(page.getByRole('combobox', { name: 'Espacio', exact: true }), long.name);
+  await expect(page.locator('[data-audit] [data-space]').first()).toHaveText(long.name);
+  await expect(page.locator('[data-audit] [data-space]').filter({ hasNotText: long.name })).toHaveCount(0);
+  await page.locator('[data-audit] summary').first().click();
+  await look('la auditoría de la consola');
 }
 
 /** On "Cambia tu contraseña", as who entered with the password the console gave them: with its button pressed and nothing written. */

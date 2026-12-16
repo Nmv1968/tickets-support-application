@@ -1,15 +1,19 @@
+import type { Locator, Page } from '@playwright/test';
 import { FIRST_SPACE } from '../support/accounts';
 import { Api, login, loginStatus } from '../support/api';
+import { openConsole } from '../support/console';
 import { auditRows } from '../support/database-rules';
 import type { AuditRow } from '../support/database-rules';
 import { expect, test } from '../support/fixtures';
+import { openSettingsTab, trackApi } from '../support/screens';
 import { sqlInt, sqlText } from '../support/stack';
+import { chooseOption } from '../support/ui';
 
-// What the audit keeps of the work of the team (docs/multi-tenant.md 5 and phase 1E). No screen shows it
-// yet, so it is read in the database. What each row says is for the tests of the API: here, that the
-// rows are there, through nginx and the role the API connects as, with who, where and when from. The
-// hours of the SLA, the reminders, the logo and the AI are of every test of this stack, so nothing
-// here changes them.
+// What the audit keeps of the work of the team (docs/multi-tenant.md 5 and phase 1E), read in the
+// database, and who sees it in which screen (phase 5). What each row says is for the tests of the API,
+// and each sentence for the ones of the web: here, that the rows are there, through nginx and the role
+// the API connects as, with who, where and when from. The hours of the SLA, the reminders, the logo and
+// the AI are of every test of this stack, so nothing here changes them. The alerts are in alerts.spec.ts.
 
 /** The rows of what this user did, once there are `count`: those of what is not a change come after the answer. */
 async function rowsOf(username: string, count: number): Promise<AuditRow[]> {
@@ -40,7 +44,7 @@ test('cada acción de un administrador deja su fila: quién, en qué espacio, so
     expected.push({ action: 'users.created', target: user, details: { username, name: person.name, role: agent } });
     await ok('PATCH', `/api/users/${person.id}`, { name: `Persona Dos ${uid}`, password: `otra-${uid}` });
     expected.push({ action: 'users.updated', target: user, details: { username, before: { name: person.name }, after: { name: `Persona Dos ${uid}` }, passwordReset: true } });
-    await ok('PATCH', `/api/users/${person.id}`, { role: 'ADMIN' });
+    await ok('PATCH', `/api/users/${person.id}`, { roleId: await asAdmin.roleId('ADMIN') });
     expected.push({ action: 'memberships.role_changed', target: user, details: { username, before: agent, after: administrator } });
     await ok('PATCH', `/api/users/${person.id}`, { active: false });
     expected.push({ action: 'memberships.deactivated', target: user, details: { username } });
@@ -120,7 +124,7 @@ test('lo que el API rechaza no deja ninguna fila, salvo el nombre de usuario que
     expect((await asAdmin.attempt('POST', '/api/companies', { name: company.name })).status).toBe(409);
     expect((await asAdmin.attempt('DELETE', `/api/companies/${company.id}`)).status, `la empresa del caso ${ticket.code}`).toBe(409);
     expect((await asAdmin.attempt('POST', '/api/users', { username: admin.username, name: 'Otro Nombre', password: 'otra-clave-123' })).status).toBe(409);
-    expect((await asAdmin.attempt('PATCH', `/api/users/${admin.id}`, { role: 'AGENT' })).status).toBe(400);
+    expect((await asAdmin.attempt('PATCH', `/api/users/${admin.id}`, { roleId: await asAdmin.roleId('AGENT') })).status).toBe(400);
   } finally {
     await asAdmin.dispose();
   }
@@ -148,4 +152,153 @@ test('un ingreso fallido deja el nombre de quien existe, y de quien no, solo una
   const unknown = await auditRows(`"action" = 'auth.login_failed' AND "details" ->> 'reason' = 'unknown_user' AND ("details" ->> 'usernameLength')::int = ${sqlInt(typed.length)}`);
   expect(unknown.map((row) => row.details)).toContainEqual({ usernameHash: expect.stringMatching(/^[0-9a-f]+$/), usernameLength: typed.length, reason: 'unknown_user' });
   expect(await auditRows(`position(${sqlText(typed)} in "AuditLog"::text) > 0`)).toEqual([]);
+});
+
+/** What the list of events says, a line for each, the newest first. */
+const sentences = (page: Page): Locator => page.locator('[data-audit] summary > span > span:first-child');
+
+/** Configuración > Auditoría, with its list read. */
+async function openAudit(page: Page): Promise<void> {
+  await trackApi(page);
+  await page.goto('/configuracion');
+  await openSettingsTab(page, { name: 'Auditoría', ready: () => page.getByRole('list', { name: 'Eventos de auditoría' }) });
+}
+
+test('un administrador lee en Configuración lo que pasó en su espacio, y un superadmin lo de todos en la consola', async ({ uid, newSpace, newUser, newSuperadmin, pageAs }) => {
+  const [space, other] = [await newSpace(), await newSpace()];
+  const [admin, root] = [await newUser('ADMIN'), await newSuperadmin()];
+  await space.api.addMember(space, admin, 'ADMIN');
+  await space.api.createCompany(`Ferretería Demo ${uid}`);
+  await other.api.createCompany(`Librería Demo ${uid}`);
+
+  await test.step('en Configuración, lo suyo, con sus filtros y sus detalles', async () => {
+    const page = await pageAs(admin, { space: space.slug });
+    // Their login and their entry to the space, which are written after the answers.
+    await rowsOf(admin.username, 2);
+    await openAudit(page);
+    const created = page.locator('[data-audit="catalog.company.created"]');
+    await expect(created).toHaveCount(1);
+    await expect(sentences(page).filter({ hasText: `Creó la empresa «Ferretería Demo ${uid}»` })).toBeVisible();
+    await expect(page.getByRole('tabpanel')).not.toContainText(`Librería Demo ${uid}`);
+    await created.locator('summary').click();
+    await expect(created).toContainText(/Dirección IP\s*[0-9a-f.:]+/);
+    await expect(created).toContainText('catalog.company.created, n.º');
+
+    const actions = page.getByRole('combobox', { name: 'Qué hizo' });
+    await chooseOption(actions, 'Empresa creada');
+    await expect(sentences(page)).toHaveText([`Creó la empresa «Ferretería Demo ${uid}»`]);
+    await page.getByRole('button', { name: 'Limpiar filtros' }).click();
+    await chooseOption(page.getByRole('combobox', { name: 'Quién' }), admin.username);
+    await expect(sentences(page)).toHaveText(['Entró a trabajar']);
+    // The day after today, in the time zone of the browser: nothing yet.
+    await page.getByRole('button', { name: 'Limpiar filtros' }).click();
+    const tomorrow = await page.evaluate(() => {
+      const day = new Date();
+      day.setDate(day.getDate() + 1);
+      return [day.getFullYear(), day.getMonth() + 1, day.getDate()].map((part) => String(part).padStart(2, '0')).join('-');
+    });
+    await page.getByLabel('Desde', { exact: true }).fill(tomorrow);
+    await expect(page.getByText('Ningún evento coincide con los filtros.')).toBeVisible();
+  });
+
+  await test.step('en la consola, lo de todos, con lo que ocupa', async () => {
+    const page = await pageAs(root, { space: FIRST_SPACE.slug });
+    await openConsole(page, 'Auditoría');
+    await expect(page.getByText(/^La tabla de auditoría ocupa [\d.]+ (KB|MB) en la base de datos\.$/)).toBeVisible();
+    const spaces = page.getByRole('combobox', { name: 'Espacio', exact: true });
+    for (const [item, company] of [[space, `Ferretería Demo ${uid}`], [other, `Librería Demo ${uid}`]] as const) {
+      await chooseOption(spaces, item.name, item.name);
+      await expect(sentences(page).filter({ hasText: `Creó la empresa «${company}»` })).toBeVisible();
+      await expect(page.locator('[data-audit] [data-space]').filter({ hasNotText: item.name })).toHaveCount(0);
+    }
+    // What is of no space: who made each one.
+    await chooseOption(spaces, 'Toda la instalación (sin espacio)');
+    await expect(page.locator('[data-audit] [data-space]').filter({ hasNotText: 'Toda la instalación' })).toHaveCount(0);
+    await chooseOption(page.getByRole('combobox', { name: 'Qué hizo' }), 'Espacio creado');
+    await expect(sentences(page).filter({ hasText: `Creó el espacio «${space.name}»` })).toBeVisible();
+  });
+});
+
+// In a space of the test: the first one has only the two roles of every space.
+test('lo que pasa con los roles del espacio y con quien sale de él deja su fila, que se lee con sus palabras', async ({ uid, newSpace, newUser, pageAs }) => {
+  const space = await newSpace();
+  const [admin, person] = [await newUser('ADMIN', space), await newUser('AGENT', space)];
+  const asAdmin = await Api.loggedIn(admin);
+  let role: { id: number };
+  try {
+    role = await asAdmin.createRole('Supervisión', ['casos.ver', 'casos.cerrar']);
+    await asAdmin.send('PATCH', `/api/roles/${role.id}`, { name: 'Consulta', permissions: ['casos.ver', 'dashboard.ver', 'exportar'] });
+    // As it already is: nothing changed, so there is nothing to keep.
+    await asAdmin.send('PATCH', `/api/roles/${role.id}`, { name: 'Consulta' });
+    await asAdmin.send('PATCH', `/api/users/${person.id}`, { roleId: role.id });
+    await asAdmin.send('DELETE', `/api/users/${person.id}/membership`);
+    await asAdmin.send('DELETE', `/api/roles/${role.id}`);
+  } finally {
+    await asAdmin.dispose();
+  }
+
+  const [target, user] = [
+    { targetType: 'role', targetId: String(role.id) },
+    { targetType: 'user', targetId: String(person.id) },
+  ];
+  const given = { id: role.id, name: 'Consulta' };
+  const rows = (await rowsOf(admin.username, 7)).filter(({ action }) => !action.startsWith('auth.'));
+  for (const row of rows) expect(row).toMatchObject({ spaceId: space.id, spaceSlug: space.slug, actorUserId: admin.id, asSuperadmin: false });
+  expect(rows.map(({ action, targetType, targetId, details }) => ({ action, targetType, targetId, details }))).toEqual([
+    { action: 'roles.created', ...target, details: { name: 'Supervisión', permissions: ['casos.ver', 'casos.cerrar'] } },
+    {
+      action: 'roles.updated',
+      ...target,
+      details: { name: 'Supervisión', before: { name: 'Supervisión' }, after: { name: 'Consulta' }, granted: ['exportar', 'dashboard.ver'], revoked: ['casos.cerrar'] },
+    },
+    { action: 'memberships.role_changed', ...user, details: { username: person.username, before: { id: expect.any(Number), name: 'Agente' }, after: given } },
+    { action: 'memberships.removed', ...user, details: { username: person.username, role: given } },
+    { action: 'roles.deleted', ...target, details: { name: 'Consulta', permissions: ['casos.ver', 'exportar', 'dashboard.ver'] } },
+  ]);
+
+  const page = await pageAs(admin);
+  await openAudit(page);
+  await chooseOption(page.getByRole('combobox', { name: 'Quién' }), admin.username);
+  await chooseOption(page.getByRole('combobox', { name: 'Qué hizo' }), 'Roles: todo');
+  await expect(sentences(page)).toHaveText([
+    'Eliminó el rol «Consulta»',
+    'Cambió el nombre del rol de «Supervisión» a «Consulta», y le dio 2 permisos y le quitó 1 permiso',
+    'Creó el rol «Supervisión»',
+  ]);
+  const edited = page.locator('[data-audit="roles.updated"]');
+  await edited.locator('summary').click();
+  await expect(edited).toContainText(/Permisos que le dio\s*Exportar · Ver el dashboard/);
+  await expect(edited).toContainText(/Permisos que le quitó\s*Resolver y reabrir casos/);
+  await chooseOption(page.getByRole('combobox', { name: 'Qué hizo' }), 'Usuario quitado');
+  await expect(sentences(page)).toHaveText([`Quitó a «${person.username}», que tenía el rol «Consulta»`]);
+});
+
+test('un agente no llega a la auditoría ni a las alertas, y nadie puede cambiar ni borrar una fila', async ({ api, newUser, newSuperadmin, pageAs }) => {
+  const [agent, admin, root] = [await newUser(), await newUser('ADMIN'), await newSuperadmin()];
+  const own = ['/api/audit', '/api/audit/actors', '/api/alerts'];
+  const all = ['/api/admin/audit', '/api/admin/audit/actors', '/api/admin/alerts'];
+  for (const [user, allowed, refused] of [[agent, [], [...own, ...all]], [admin, own, all], [root, [...own, ...all], []]] as const) {
+    const session = await Api.loggedIn(user, FIRST_SPACE.slug);
+    try {
+      for (const path of allowed) expect((await session.attempt('GET', path)).status, `GET ${path} de ${user.username}`).toBe(200);
+      for (const path of refused) expect((await session.attempt('GET', path)).status, `GET ${path} de ${user.username}`).toBe(403);
+    } finally {
+      await session.dispose();
+    }
+  }
+
+  const page = await pageAs(agent);
+  await page.goto('/configuracion');
+  await expect(page.getByRole('tab', { name: 'Mi cuenta', exact: true })).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Auditoría', exact: true })).toHaveCount(0);
+
+  // There is no route to change one, for whoever asks: a superadmin who administers the space.
+  const { items } = await api.get<{ items: { id: string }[] }>('/api/audit?limit=1');
+  const row = items[0].id;
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'] as const) {
+    for (const path of ['/api/audit', `/api/audit/${row}`, '/api/admin/audit', `/api/admin/audit/${row}`]) {
+      expect((await api.attempt(method, path, {})).status, `${method} ${path}`).toBe(404);
+    }
+  }
+  expect(await auditRows(`id = ${sqlInt(Number(row))}`)).toHaveLength(1);
 });

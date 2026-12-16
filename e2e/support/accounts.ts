@@ -1,12 +1,11 @@
 import { expect } from '@playwright/test';
 import type { APIRequestContext } from '@playwright/test';
-import type { Role, User } from './api';
+import type { Role } from './api';
 import { queryJson, sqlInt } from './stack';
 
 /**
  * The spaces, roles and memberships of an installation (docs/multi-tenant.md, phase 1D), as the API
- * answers them and as the database holds them. `support/api.ts` keeps the shapes of the v1, which the
- * API still answers inside these.
+ * answers them and as the database holds them.
  */
 
 /** The 11 permissions, which are those of an administrator and of a superadmin, in the order of the plan (docs/multi-tenant.md 1). */
@@ -60,14 +59,6 @@ export interface SessionUser {
   spaceRole: UserRole | null;
   permissions: string[];
   viaSuperadmin: boolean;
-}
-
-/** A user of the space, as whoever manages the users reads it (GET /users). */
-export interface SpaceUser extends User {
-  canLogin: boolean;
-  superadmin: boolean;
-  assistant: boolean;
-  spaceRole: UserRole;
 }
 
 /** What a session of a member says in the first space, all but the ids: `role`, the one of the v1, names its role there. */

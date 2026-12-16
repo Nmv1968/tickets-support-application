@@ -4,7 +4,7 @@ import type { BrowserContextOptions, Page } from '@playwright/test';
 import { watchLiveRegions } from './a11y';
 import { FIRST_SPACE } from './accounts';
 import { Api } from './api';
-import type { Space, TestUser } from './api';
+import type { RoleChoice, Space, TestUser } from './api';
 import { BASE_URL, TIME_ZONE } from './env';
 import { adminToken, loggedIn } from './session';
 
@@ -18,8 +18,12 @@ interface Fixtures {
   api: Api;
   /** Unique to this test: it goes into every name the test creates, so no two tests share data. */
   uid: string;
-  /** A user of its own for the test, for what is kept per user (columns, the filter panel), in the first space. An agent unless asked for an administrator. */
-  newUser: (role?: TestUser['role']) => Promise<TestUser>;
+  /**
+   * A user of its own for the test, for what is kept per user (columns, the filter panel): an agent
+   * unless asked for another role. In the first space, or only in `space`, where the role may be one of
+   * the team (`space.api.createRole`).
+   */
+  newUser: (role?: RoleChoice, space?: TestSpace) => Promise<TestUser>;
   /**
    * A superadmin of its own for the test, who is also an administrator of the first space as the one of
    * the .env is. For the console: the passwords a superadmin gives are limited by the minute, and the
@@ -62,10 +66,10 @@ export const test = base.extend<Fixtures>({
 
   newUser: async ({ api, uid }, use) => {
     let count = 0;
-    await use(async (role) => {
+    await use(async (role, space) => {
       count++;
       const username = `e2e.${uid}.${count}`;
-      return api.createUser({ username, name: `Usuario Demo ${count} ${uid}`, password: randomBytes(12).toString('hex'), role });
+      return (space?.api ?? api).createUser({ username, name: `Usuario Demo ${count} ${uid}`, password: randomBytes(12).toString('hex') }, role);
     });
   },
 

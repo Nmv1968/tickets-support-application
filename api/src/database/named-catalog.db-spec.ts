@@ -4,7 +4,7 @@ import type { Prisma } from '@prisma/client';
 import { AssigneesService } from '../assignees/assignees.service';
 import { AuditService } from '../audit/audit.service';
 import { ModulesService } from '../catalog/modules.service';
-import { inSpace } from '../common/testing';
+import { ADMIN_USER, inSpace } from '../common/testing';
 import { CompaniesService } from '../companies/companies.service';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
@@ -165,7 +165,7 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
         });
         return created.id;
       });
-      expect((await inSpace1(() => service.list())).find((entry) => entry.id === renamed)).toMatchObject({ name: 'Gamma Este', tickets: 1 });
+      expect((await inSpace1(() => service.list(ADMIN_USER))).find((entry) => entry.id === renamed)).toMatchObject({ name: 'Gamma Este', tickets: 1 });
     }, SLOW_MS);
 
     /** The search key of the case of the entry renamed, as the search box of the list reads it. */
@@ -183,7 +183,7 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
     // refusal rolls back: the case keeps the key of the old name.
     it('answers a rename to the name of an active entry with "taken", and the entry keeps its name', async () => {
       expect(await conflictOf(inSpace1(() => service.update(renamed, { name: 'Alfa Norte' })))).toBe(taken);
-      expect((await inSpace1(() => service.list())).find((entry) => entry.id === renamed)?.name).toBe('Gamma Este');
+      expect((await inSpace1(() => service.list(ADMIN_USER))).find((entry) => entry.id === renamed)?.name).toBe('Gamma Este');
       expect(await searchTextOfCase()).toBe('caso de prueba');
     });
 
@@ -233,14 +233,14 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
 
     it('is changed together with its row of the audit, or not at all', async () => {
       const broken = make(prisma, brokenAudit);
-      const before = [await inSpace1(() => service.list()), await searchTextOfCase()];
-      const unused = (await inSpace1(() => service.list())).find((entry) => entry.tickets === 0)!;
+      const before = [await inSpace1(() => service.list(ADMIN_USER)), await searchTextOfCase()];
+      const unused = (await inSpace1(() => service.list(ADMIN_USER))).find((entry) => entry.tickets === 0)!;
 
       for (const change of [() => broken.create(input('Epsilon')), () => broken.update(renamed, { name: 'Epsilon' }), () => broken.remove(unused.id)]) {
         await expect(inSpace1<unknown>(change)).rejects.toThrow('sin auditoría');
       }
 
-      expect([await inSpace1(() => service.list()), await searchTextOfCase()]).toEqual(before);
+      expect([await inSpace1(() => service.list(ADMIN_USER)), await searchTextOfCase()]).toEqual(before);
       const [{ details }] = (await auditOf(() => inSpace1(() => service.update(renamed, { name: 'Epsilon' })))) as { details: unknown }[];
       expect(details).toEqual({ before: { name: expect.any(String) as string }, after: { name: 'Epsilon' }, ...(searched ? { reindexedCases: 1 } : {}) });
     });

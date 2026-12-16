@@ -5,6 +5,7 @@ import { JwtModule, JwtService } from '@nestjs/jwt';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AdminModule } from './admin/admin.module';
 import { AiModule } from './ai/ai.module';
+import { AlertsModule } from './alerts/alerts.module';
 import { AuditModule } from './audit/audit.module';
 import { AuthModule } from './auth/auth.module';
 import { BrandingModule } from './branding/branding.module';
@@ -44,6 +45,8 @@ import { UsersModule } from './users/users.module';
     PrismaModule,
     // After the database, which closes after it: the audit waits a moment for its last rows as the API stops.
     AuditModule,
+    // Looks at what goes to the audit, and tells who should know.
+    AlertsModule,
     // What a space is given to be worked in, for the seed and for the console.
     SpacesModule,
     AuthModule,

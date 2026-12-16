@@ -62,5 +62,5 @@ export const SPACES: Readonly<Record<string, { id: number; slug: string; name: s
 /** For specs: a user of the list of users, as whoever manages them reads it. Ana too, with a password and active. */
 export function listedUser(overrides: Partial<User> = {}): User {
   const role = overrides.role ?? 'AGENT';
-  return { id: 1, username: 'ana', name: 'Ana', superadmin: false, assistant: false, role, spaceRole: userRole(role), active: true, canLogin: true, ...overrides };
+  return { id: 1, username: 'ana', name: 'Ana', superadmin: false, assistant: false, role, spaceRole: userRole(role), active: true, accountActive: true, accountEditable: true, canLogin: true, ...overrides };
 }

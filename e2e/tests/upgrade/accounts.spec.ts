@@ -1,6 +1,6 @@
 import { getJson, oneTeam, sessionOf, storedAccounts, SYSTEM_ROLES } from '../../support/accounts';
-import type { SpaceUser } from '../../support/accounts';
 import { login, loginStatus } from '../../support/api';
+import type { User } from '../../support/api';
 import { expect, test } from '../../support/fixtures';
 import { apiLog } from '../../support/stack';
 import { accountsAfterStart, fixtureAdmin, snapshotFixture, upgradeSnapshot } from '../../support/upgrade';
@@ -66,7 +66,7 @@ test.describe('las cuentas de una instalación v1 actualizada', () => {
     test.skip(!admin, 'Sin E2E_ADMIN_USERNAME y E2E_ADMIN_PASSWORD de un administrador de la copia.');
     if (!admin) return;
     const { users, superadmins } = accountsAfterStart(state().snapshot.invariants.users);
-    const listed = await getJson<SpaceUser[]>(request, (await login(admin.username, admin.password)).token, '/api/users');
+    const listed = await getJson<User[]>(request, (await login(admin.username, admin.password)).token, '/api/users');
     expect(
       listed
         .map(({ username, name, role, active, canLogin, superadmin, spaceRole }) => ({ username, name, role, active, hasPassword: canLogin, superadmin, spaceRole: spaceRole.name }))

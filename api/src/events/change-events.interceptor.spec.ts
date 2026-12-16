@@ -61,6 +61,10 @@ describe('ChangeEventsInterceptor', () => {
       ['DELETE', '/api/companies/4'],
       ['POST', '/api/support-types'],
       ['DELETE', '/api/support-types/4'],
+      ['POST', '/api/roles'],
+      ['PATCH', '/api/roles/7'],
+      ['DELETE', '/api/roles/7'],
+      ['DELETE', '/api/users/5/membership'],
       ['PUT', '/api/sla'],
       ['PUT', '/api/ai/config/openai'],
     ])('%s %s announces a change in the catalogs', (method, path) => {

@@ -14,7 +14,8 @@ import {
 } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
-import { AnyPermission, Member, Permission } from '../common/auth';
+import { AnyPermission, CurrentUser, Member, Permission } from '../common/auth';
+import type { AuthUser } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
 import { RetryAfterFilter, TooManyAttemptsException } from '../common/retry-after';
 import { Slots } from '../common/slots';
@@ -135,8 +136,8 @@ export class AiController {
   @AnyPermission('casos.editar', 'casos.cerrar')
   @Post('reply/:ticketId')
   @HttpCode(HttpStatus.OK)
-  async reply(@Param('ticketId', IdPipe) ticketId: number): Promise<TicketDetailDto> {
-    await this.run(() => this.ai.reply(ticketId));
+  async reply(@Param('ticketId', IdPipe) ticketId: number, @CurrentUser() user: AuthUser): Promise<TicketDetailDto> {
+    await this.run(() => this.ai.reply(ticketId, user));
     return this.tickets.get(ticketId);
   }
 
@@ -144,7 +145,7 @@ export class AiController {
   @Post('analyze')
   @HttpCode(HttpStatus.OK)
   @Uploads(ANALYZE_LIMITS, FilesInterceptor('images', MAX_IMAGES, { limits: ANALYZE_LIMITS }))
-  analyze(@UploadedFiles() files: Express.Multer.File[] | undefined, @Body('text') text?: unknown): Promise<TicketDraft> {
+  analyze(@UploadedFiles() files: Express.Multer.File[] | undefined, @CurrentUser() user: AuthUser, @Body('text') text?: unknown): Promise<TicketDraft> {
     const images = files ?? [];
     // Nothing checks a single value of the body before it gets here: a form field sent twice
     // arrives as an array, and a JSON body can carry a number or an object.
@@ -158,6 +159,7 @@ export class AiController {
       this.ai.analyze(
         cleanText,
         images.map((file) => ({ mime: file.mimetype, base64: file.buffer.toString('base64') })),
+        user,
       ),
     );
   }

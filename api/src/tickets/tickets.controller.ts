@@ -59,6 +59,7 @@ export class TicketsController {
     return this.tickets.create(dto, user);
   }
 
+  /** Which of the three each field asks for is decided against the case (`requiredTicketPermissions`). */
   @AnyPermission('casos.editar', 'casos.cerrar', 'casos.archivar')
   @Patch(':id')
   update(

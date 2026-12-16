@@ -8,7 +8,8 @@ import { MB } from '../common/uploads';
 import { AiError } from './types';
 import type { AiRequestInit, Send } from './types';
 
-// The one way out of the API to an address a user typed: the server of a "compatible" provider of AI.
+// The one way out of the API to an address somebody wrote: the server of a "compatible" provider of AI,
+// which a user types, and the webhook of the alerts, from the .env (docs/multi-tenant.md 10.9).
 // Whoever configures the AI of a space is not who runs the server, and must not reach through the API
 // what only the server reaches: itself, the database, the other containers, the network of the office,
 // the metadata of a cloud machine (docs/multi-tenant.md, Q12).
@@ -16,11 +17,24 @@ import type { AiRequestInit, Send } from './types';
 /** An address the API does not call. Its message is for the user, who typed the address: the controller answers it with a 400. */
 export class RefusedAddressError extends AiError {}
 
-const refused = (host: string): RefusedAddressError =>
-  new RefusedAddressError(
+/** What a caller of `guardedFetch` lets through besides the internet, and how it says no. */
+export interface AddressRules {
+  /** The variable of the .env with the hosts of the internal network it may call (`allowedHosts`). */
+  variable: 'AI_ALLOWED_HOSTS' | 'ALERT_WEBHOOK_ALLOWED_HOSTS';
+  /** Why `host`, of the internal network, is refused. */
+  internal: (host: string) => string;
+  /** Why an answer that redirects is refused. */
+  redirects: string;
+}
+
+/** The servers of AI: what the API says is for the user who typed the address. */
+const AI_SERVERS: AddressRules = {
+  variable: 'AI_ALLOWED_HOSTS',
+  internal: (host) =>
     `La dirección "${host}" es de la red interna del servidor y no se puede usar como proveedor de IA. ` +
-      'Si ahí está el servidor de IA del equipo, quien administra la instalación debe agregarla a AI_ALLOWED_HOSTS en el archivo .env.',
-  );
+    'Si ahí está el servidor de IA del equipo, quien administra la instalación debe agregarla a AI_ALLOWED_HOSTS en el archivo .env.',
+  redirects: 'El servidor de esa URL responde con una redirección a otra dirección, que no se sigue. Escribe la URL final del proveedor.',
+};
 
 const INTERNAL = new BlockList();
 for (const [network, prefix] of [
@@ -53,7 +67,7 @@ export function isInternalAddress(address: string): boolean {
   return !isIPv6(address) || !PUBLIC_IPV6.check(address, 'ipv6') || INTERNAL.check(address, 'ipv6');
 }
 
-/** A host of AI_ALLOWED_HOSTS, at one port or, without it, at any. */
+/** A host of the variable of some `AddressRules`, at one port or, without it, at any. */
 export interface AllowedHost {
   host: string;
   port: string | null;
@@ -63,14 +77,14 @@ export interface AllowedHost {
 const hostOf = (url: URL): string => url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
 
 /**
- * AI_ALLOWED_HOSTS: the hosts of the internal network the API may call, separated by commas, each a
- * name or an IP address, with its port or for all of them. `invalid` is what is not one, as a whole
- * URL: it lets nothing through.
+ * The hosts of the internal network the API may call, of AI_ALLOWED_HOSTS unless `variable` is given:
+ * separated by commas, each a name or an IP address, with its port or for all of them. `invalid` is what
+ * is not one, as a whole URL: it lets nothing through.
  */
-export function allowedHosts(env: NodeJS.ProcessEnv): { hosts: AllowedHost[]; invalid: string[] } {
+export function allowedHosts(env: NodeJS.ProcessEnv, variable: AddressRules['variable'] = 'AI_ALLOWED_HOSTS'): { hosts: AllowedHost[]; invalid: string[] } {
   const hosts: AllowedHost[] = [];
   const invalid: string[] = [];
-  for (const entry of (env.AI_ALLOWED_HOSTS ?? '').split(/[\s,]+/).filter(Boolean)) {
+  for (const entry of (env[variable] ?? '').split(/[\s,]+/).filter(Boolean)) {
     const url = `http://${isIPv6(entry) ? `[${entry}]` : entry}`;
     // Nothing of a URL besides its host and its port.
     if (/[/?#@\\]/.test(entry) || !URL.canParse(url)) invalid.push(entry);
@@ -85,19 +99,28 @@ export type Resolve = (host: string) => Promise<string[]>;
 
 const systemResolve: Resolve = async (host) => (await lookup(host, { all: true })).map(({ address }) => address);
 
-/**
- * The addresses the request may connect to, or throws. A name without a dot is never of the internet
- * (`localhost`, the services of Docker Compose): refused without asking for its address. Any other one
- * is refused when one of its addresses is internal.
- */
-async function reachable(url: URL, resolve: Resolve): Promise<string[]> {
-  const host = hostOf(url);
+/** Whether `variable` lets the API call `url`, whatever its address is. */
+function isAllowed(url: URL, variable: AddressRules['variable'], env: NodeJS.ProcessEnv): boolean {
   const port = url.port || (url.protocol === 'https:' ? '443' : '80');
-  const allowed = allowedHosts(process.env).hosts.some((entry) => entry.host === host && (entry.port === null || entry.port === port));
-  const isAddress = isIP(host) !== 0;
-  if (!allowed && !isAddress && !host.includes('.')) throw refused(host);
-  const addresses = isAddress ? [host] : await resolve(host);
-  if (!allowed && addresses.some(isInternalAddress)) throw refused(host);
+  return allowedHosts(env, variable).hosts.some((entry) => entry.host === hostOf(url) && (entry.port === null || entry.port === port));
+}
+
+/**
+ * Whether `url` is refused by what it says, before anybody asks for its address: an internal one, or a
+ * name without a dot, which is never of the internet (`localhost`, the services of Docker Compose).
+ */
+export function isInternalUrl(url: URL, variable: AddressRules['variable'], env: NodeJS.ProcessEnv = process.env): boolean {
+  const host = hostOf(url);
+  return !isAllowed(url, variable, env) && (isIP(host) === 0 ? !host.includes('.') : isInternalAddress(host));
+}
+
+/** The addresses the request may connect to, or throws: `isInternalUrl`, or a name with an address that is internal. */
+async function reachable(url: URL, resolve: Resolve, { variable, internal }: AddressRules): Promise<string[]> {
+  const host = hostOf(url);
+  if (isInternalUrl(url, variable)) throw new RefusedAddressError(internal(host));
+  if (isIP(host) !== 0) return [host];
+  const addresses = await resolve(host);
+  if (addresses.some(isInternalAddress) && !isAllowed(url, variable, process.env)) throw new RefusedAddressError(internal(host));
   return addresses;
 }
 
@@ -173,16 +196,16 @@ async function textOf(answer: IncomingMessage): Promise<string> {
 }
 
 /**
- * `fetch` for an address a user typed (see above), as `httpJson` uses it. Calls only the internet and
- * the hosts of AI_ALLOWED_HOSTS, and throws `RefusedAddressError` for any other. It does not follow a
- * redirect, which could lead anywhere: it is refused too, and what came with it is not read. Nor does it
- * read an answer of more than `MAX_ANSWER_BYTES`.
+ * `fetch` for an address somebody wrote (see above), as `httpJson` uses it. Calls only the internet and
+ * the hosts that `rules` lets through (`AI_SERVERS` unless given), and throws `RefusedAddressError` for
+ * any other. It does not follow a redirect, which could lead anywhere: it is refused too, and what came
+ * with it is not read. Nor does it read an answer of more than `MAX_ANSWER_BYTES`.
  */
-export function guardedFetch(resolve: Resolve = systemResolve): Send {
+export function guardedFetch(resolve: Resolve = systemResolve, rules: AddressRules = AI_SERVERS): Send {
   return async (address, init) => {
     if (!URL.canParse(address)) throw new AiError('La URL del servidor no es válida.');
     const url = new URL(address);
-    const addresses = await reachable(url, resolve);
+    const addresses = await reachable(url, resolve, rules);
     /** The error of a request that ran out of time, as `fetch` gives it. */
     const failed = (error: unknown): never => {
       throw init.signal.aborted ? init.signal.reason : error;
@@ -191,7 +214,7 @@ export function guardedFetch(resolve: Resolve = systemResolve): Send {
     const status = answer.statusCode ?? 0;
     if (status >= 300 && status < 400) {
       answer.destroy();
-      throw new RefusedAddressError('El servidor de esa URL responde con una redirección a otra dirección, que no se sigue. Escribe la URL final del proveedor.');
+      throw new RefusedAddressError(rules.redirects);
     }
     return { status, text: () => textOf(answer).catch(failed) };
   };

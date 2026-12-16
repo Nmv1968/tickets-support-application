@@ -14,8 +14,8 @@ import { toast } from '../../support/ui';
 
 /** The two users of a new installation: the superadmin, who is a member of the space, and an agent. */
 const PEOPLE = [
-  { who: 'el superadmin', username: ADMIN_USERNAME.trim().toLowerCase(), password: ADMIN_PASSWORD, name: STACK_ENV.ADMIN_NAME ?? 'Administrador', superadmin: true },
-  { who: 'un agente', username: (STACK_ENV.MCP_USERNAME || 'claude').trim().toLowerCase(), password: STACK_ENV.MCP_PASSWORD ?? '', name: STACK_ENV.MCP_NAME || 'Claude', superadmin: false },
+  { who: 'el superadmin', username: ADMIN_USERNAME.trim().toLowerCase(), password: ADMIN_PASSWORD, name: STACK_ENV.ADMIN_NAME ?? 'Administrador', administrator: true, superadmin: true },
+  { who: 'un agente', username: (STACK_ENV.MCP_USERNAME || 'claude').trim().toLowerCase(), password: STACK_ENV.MCP_PASSWORD ?? '', name: STACK_ENV.MCP_NAME || 'Claude', administrator: false, superadmin: false },
 ];
 const [SUPERADMIN, ASSISTANT] = PEOPLE;
 

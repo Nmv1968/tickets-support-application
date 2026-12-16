@@ -441,6 +441,21 @@ describe('Live, when the API refuses the stream', () => {
       expect(live.connected()).toBeTrue();
     });
 
+    // The screens go by what the person may do: read before that is known, a list they lost is refused with an error.
+    it('reads who the person is now before what it missed, and reads that too when it could not', async () => {
+      await startOpen(opened());
+      let read!: () => void;
+      space.refresh.and.returnValue(new Promise<void>((_, reject) => (read = () => reject(new Error('503')))));
+      write.enqueue(new TextEncoder().encode(ping(1) + SESSION));
+      await nextTask();
+      expect(space.refresh).toHaveBeenCalledTimes(1);
+      expect([live.catalogs(), live.settings()]).toEqual([0, 0]);
+
+      read();
+      await nextTask();
+      expect([live.catalogs(), live.settings()]).toEqual([1, 1]);
+    });
+
     // Another role, or other permissions: the API says so and ends the stream, and lets the person in again.
     it('opens it again at once when what the person may do in the space changed, and reads it', async () => {
       const fetchSpy = await startOpen(opened());

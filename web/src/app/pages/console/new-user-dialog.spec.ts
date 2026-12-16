@@ -1,9 +1,11 @@
 import type { HttpTestingController } from '@angular/common/http/testing';
 import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import type { ComponentFixture } from '@angular/core/testing';
+import type { UserRole } from '../../core/api';
 import { adminSpace, adminUser } from '../../testing/admin';
 import { httpTestBed } from '../../testing/http';
 import { isDisabled, screenOf, toasts } from '../../testing/screen';
+import { TEAM_ROLE } from '../../testing/space';
 import { CONFLICT } from '../../testing/spaces';
 import { textOf } from '../../testing/text';
 import { SPACE_ROLES } from '../../testing/users';
@@ -48,6 +50,11 @@ describe('NewUserDialog', () => {
     return field.getAttribute('aria-invalid') === 'true' ? textOf(el.querySelector(`#${field.getAttribute('aria-describedby')}`)) : null;
   };
   const sent = () => http.expectOne({ method: 'POST', url: '/api/admin/users' });
+  function rolesRead(spaceId: number, roles: UserRole[] = SPACE_ROLES): void {
+    http.expectOne(`/api/admin/spaces/${spaceId}/roles`).flush(roles);
+    tick();
+    render();
+  }
   function fill(): void {
     type(find('#new-name'), ' Luis Mora ');
     type(find('#new-username'), ' luis ');
@@ -61,27 +68,51 @@ describe('NewUserDialog', () => {
     expect(find<HTMLInputElement>('#new-password').autocomplete).toBe('new-password');
   }));
 
-  it('makes the user in a space, with the id its role has there', fakeAsync(() => {
+  it('makes the user in a space, with one of the roles it has', fakeAsync(() => {
     open();
     fill();
     // Nobody is put in a space that is going.
     expect(offers('new-space')).toEqual(['Equipo Norte', 'Equipo Sur']);
+    pick('new-space', 'Equipo Norte');
+    rolesRead(11);
+    expect(offers('new-role')).toEqual(['Administrador', 'Agente']);
     pick('new-space', 'Equipo Sur');
+    rolesRead(12, [...SPACE_ROLES, TEAM_ROLE]);
     expect(chosen('new-role')).toEqual(['Agente']);
-    pick('new-role', 'Administrador');
+    pick('new-role', 'Supervisor');
 
     const create = button('Crear usuario');
     click(create);
     expect(isDisabled(create)).toBeTrue();
-    http.expectOne('/api/admin/spaces/12/roles').flush(SPACE_ROLES);
-    tick();
     const request = sent();
-    expect(request.request.body).toEqual({ name: 'Luis Mora', username: 'luis', password: 'clave-temporal', superadmin: false, membership: { spaceId: 12, roleId: 41 } });
+    expect(request.request.body).toEqual({ name: 'Luis Mora', username: 'luis', password: 'clave-temporal', superadmin: false, membership: { spaceId: 12, roleId: 43 } });
     request.flush(adminUser());
     render();
 
     expect(created).toHaveBeenCalledTimes(1);
     expect(toasts()).toEqual(['Usuario creado']);
+    tick(60_000);
+  }));
+
+  it('makes an agent when it is sent before the roles of the space are read, and says why not when they cannot be', fakeAsync(() => {
+    open();
+    fill();
+    pick('new-space', 'Equipo Sur');
+    http.expectOne('/api/admin/spaces/12/roles').flush({ message: 'No se puede' }, CONFLICT);
+    tick();
+    render();
+    expect(toasts()).toEqual(['No se puede']);
+
+    click(button('Crear usuario'));
+    http.expectOne('/api/admin/spaces/12/roles').flush([]);
+    tick();
+    render();
+    expect(textOf(find('.alert-error'))).toBe('No se encontró el rol Agente en ese espacio. Recarga la página.');
+
+    pick('new-space', 'Equipo Norte');
+    click(button('Crear usuario'));
+    rolesRead(11);
+    expect(sent().request.body).toEqual({ name: 'Luis Mora', username: 'luis', password: 'clave-temporal', superadmin: false, membership: { spaceId: 11, roleId: 42 } });
     tick(60_000);
   }));
 

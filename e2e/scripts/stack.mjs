@@ -53,8 +53,9 @@ const DEFAULT_PORT = 4321;
 const REAL_PROJECT = 'support-tickets';
 const REAL_PORT = 4300;
 /**
- * What `up` starts. Never `backup`: the override of the tests (docker-compose.e2e.yml) points its
- * folder at e2e/.backup-check-<project>, and only `backup-check` runs it, once.
+ * What `up` starts. The api brings one more along, `webhook`, which only docker-compose.e2e.yml has: the
+ * server the alerts are sent to. Never `backup`: that file points its folder at
+ * e2e/.backup-check-<project>, and only `backup-check` runs it, once.
  */
 const SERVICES = ['db', 'api', 'web'];
 /** The services of docker-compose.yml that Compose builds: their images are named `<project>-<service>`. */

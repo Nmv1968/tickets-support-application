@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, DestroyRef, inject, input, output, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, computed, inject, input, output, signal } from '@angular/core';
 import type { Signal } from '@angular/core';
 import { Catalogs } from '../../core/catalogs';
 import { Confirm } from '../../core/confirm';
@@ -89,7 +89,10 @@ let rows = 0;
   host: { class: 'ml-auto flex items-center gap-2' },
   template: `
     @let e = entry();
-    <span class="text-xs text-muted">{{ e.tickets }} {{ e.tickets === 1 ? 'caso' : 'casos' }}</span>
+    <!-- Not there in the catalogs of a session that could not know it, until they are read again on arrival. -->
+    @if (e.tickets !== undefined) {
+      <span class="text-xs text-muted">{{ e.tickets }} {{ e.tickets === 1 ? 'caso' : 'casos' }}</span>
+    }
     @if (!e.active) {
       <span class="badge bg-elevated text-muted">{{ inactiveLabel() }}</span>
     }
@@ -99,10 +102,10 @@ let rows = 0;
     <button
       type="button"
       class="btn btn-ghost btn-icon px-2 py-1 text-danger aria-disabled:text-muted"
-      [appSoftDisabled]="busy() || e.tickets > 0"
-      [title]="e.tickets > 0 ? inUse() : 'Eliminar'"
+      [appSoftDisabled]="busy() || used()"
+      [title]="used() ? inUse() : 'Eliminar'"
       [attr.aria-label]="removeLabel()"
-      [attr.aria-describedby]="e.tickets > 0 ? inUseId : null"
+      [attr.aria-describedby]="used() ? inUseId : null"
       (click)="removed.emit()"
       (refused)="sayInUse()"
     >
@@ -112,7 +115,7 @@ let rows = 0;
   `,
 })
 export class CatalogEntryActions {
-  readonly entry = input.required<{ active: boolean; tickets: number }>();
+  readonly entry = input.required<{ active: boolean; tickets?: number }>();
   /** The name of the entry, which names its buttons. */
   readonly name = input.required<string>();
   readonly busy = input(false);
@@ -125,11 +128,12 @@ export class CatalogEntryActions {
   readonly toggled = output<void>();
   readonly removed = output<void>();
 
+  protected readonly used = computed(() => !!this.entry().tickets);
   protected readonly inUseId = `catalog-in-use-${++rows}`;
   private readonly toast = inject(Toast);
 
   /** The trash of an entry with cases was pressed: why it cannot be deleted, and what to do instead. Not while a write is on its way. */
   protected sayInUse(): void {
-    if (this.entry().tickets > 0 && !this.busy()) this.toast.error(this.inUse());
+    if (this.used() && !this.busy()) this.toast.error(this.inUse());
   }
 }

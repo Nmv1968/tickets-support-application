@@ -4,8 +4,9 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { nextTask, toasts } from '../testing/screen';
+import { sessionWith } from '../testing/space';
 import { GONE, NOT_FOUND, listedSpace } from '../testing/spaces';
-import { memberOf, sessionUser, withoutSpace as choosing } from '../testing/users';
+import { SPACES, memberOf, sessionUser, withoutSpace as choosing } from '../testing/users';
 import type { SessionUser } from './api';
 import { Auth, RELOAD_TAB } from './auth';
 import { authInterceptor } from './auth-interceptor';
@@ -159,7 +160,38 @@ describe('SpaceSession', () => {
     });
   });
 
+  // Each screen asks for the permission of what it shows; Configuración has the account of everybody.
+  it('has the screens the role of the person opens, and starts on the first one', () => {
+    const everything = ['/casos', '/tablero', '/dashboard', '/configuracion'];
+    for (const [user, screens] of [
+      [sessionUser(), everything],
+      [sessionUser({ role: 'ADMIN' }), everything],
+      [sessionWith([], { superadmin: true, permissions: sessionUser({ role: 'ADMIN' }).permissions }), everything],
+      [sessionWith(['casos.ver']), ['/casos', '/tablero', '/configuracion']],
+      [sessionWith(['dashboard.ver', 'exportar']), ['/dashboard', '/configuracion']],
+      [sessionWith([]), ['/configuracion']],
+    ] as const) {
+      open(user);
+      expect(space.screens().map(({ path }) => path)).withContext(user.permissions.join()).toEqual([...screens]);
+      expect(space.home()).toBe(screens[0]);
+      TestBed.resetTestingModule();
+    }
+    open(sessionWith(['dashboard.ver'], { space: SPACES['norte'], multiSpace: true }));
+    expect(space.home()).toBe('/o/norte/dashboard');
+    expect([space.can('dashboard.ver'), space.can('casos.ver')]).toEqual([true, false]);
+    auth.user.set(sessionUser());
+    expect([space.home(), space.can('casos.ver')]).toEqual(['/casos', true]);
+  });
+
   describe('going into one', () => {
+    it('opens it on the first screen the person has there', async () => {
+      open(choosing());
+      const entering = space.enter('sur');
+      http.expectOne('/api/auth/space').flush(sessionWith(['dashboard.ver'], { space: SPACES['sur'], multiSpace: true }));
+      await entering;
+      expect(opened).toHaveBeenCalledOnceWith('/o/sur/dashboard');
+    });
+
     it('opens it as a document of its own, as the server says the person is there', async () => {
       open(choosing());
       const entering = space.enter('sur');

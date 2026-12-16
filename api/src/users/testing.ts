@@ -1,4 +1,5 @@
-import type { SystemRole } from '@prisma/client';
+import type { Permission, SystemRole } from '@prisma/client';
+import { searchKey } from '../common/labels';
 import { EDIT_LOCK, HOLD_EDITS, TEST_SPACE, fakeTenantPrisma, missingRow, sqlText, systemRole, uniqueViolation } from '../common/testing';
 import { EventsService } from '../events/events.service';
 import { spaceContext } from '../spaces/space-context';
@@ -7,8 +8,19 @@ import { WORKING_SUPERADMIN, workingSpaceAdmin } from './admins';
 // What the tests of the users and of the seed share: their accounts and their memberships in memory.
 // Only tests load this file: the build leaves it out (tsconfig.build.json).
 
+/** A role of the space of the test. */
+export interface StoredRole {
+  id: number;
+  name: string;
+  systemKey: SystemRole | null;
+  permissions: Permission[];
+}
+
 /** A role the team made, the id 7 of the space of the test. */
-export const CUSTOM_ROLE = { id: 7, name: 'Consulta', systemKey: null, permissions: ['CASOS_VER' as const] };
+export const CUSTOM_ROLE: StoredRole = { id: 7, name: 'Consulta', systemKey: null, permissions: ['CASOS_VER'] };
+
+/** Another one, the id 8, who manages the users without being an administrator. */
+export const MANAGER_ROLE: StoredRole = { id: 8, name: 'Coordinación', systemKey: null, permissions: ['CASOS_VER', 'USUARIOS_GESTIONAR'] };
 
 /** A user as a test gives it. What it leaves out: active, without a password nor one to change, an agent of the space of the test and of no other. */
 export interface AccountRow {
@@ -21,8 +33,8 @@ export interface AccountRow {
   isAssistant?: boolean;
   mustChangePassword?: boolean;
   tokenVersion?: number;
-  /** Their system role in the space of the test, 'CUSTOM' for `CUSTOM_ROLE`, null for who has no membership of it. */
-  role?: SystemRole | 'CUSTOM' | null;
+  /** Their system role in the space of the test, 'CUSTOM' for `CUSTOM_ROLE`, the id of any other, null for who has no membership of it. */
+  role?: SystemRole | 'CUSTOM' | number | null;
   /** The state of that membership. */
   member?: { active?: boolean; removedAt?: Date | null };
   /** How many other spaces they have a membership in. */
@@ -73,9 +85,12 @@ function written<Row extends object>(row: Row, data: Data): Row {
  * are only seen by the function that counts them, who is a superadmin or the assistant changes only with
  * `{ console: true }`, and a `tenantTransaction` that throws undoes what it wrote. `calls` says what was asked, in order: the lock, each write with its user and whether it ran
  * in a transaction, the counts of administrators.
+ *
+ * The roles of the space are the two system ones, `CUSTOM_ROLE`, `MANAGER_ROLE` and `moreRoles`, with the calls
+ * `RolesService` makes on them: a name is taken once, as in the database.
  */
-export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
-  const roles = [systemRole('ADMIN'), systemRole('AGENT'), CUSTOM_ROLE];
+export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE, moreRoles: StoredRole[] = []) {
+  let roles: StoredRole[] = [systemRole('ADMIN'), systemRole('AGENT'), CUSTOM_ROLE, MANAGER_ROLE, ...moreRoles];
   let lastId = 0;
   let users: StoredAccount[] = [];
   let members: StoredMember[] = [];
@@ -85,7 +100,8 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
     lastId = Math.max(lastId, id);
     users.push({ name: user.username, ...NEW_USER, ...user, id });
     others.set(id, otherSpaces);
-    if (role) members.push({ userId: id, spaceId, roleId: role === 'CUSTOM' ? CUSTOM_ROLE.id : systemRole(role).id, active: true, removedAt: null, ...member });
+    const roleId = role === 'CUSTOM' ? CUSTOM_ROLE.id : typeof role === 'number' ? role : role && systemRole(role).id;
+    if (roleId) members.push({ userId: id, spaceId, roleId, active: true, removedAt: null, ...member });
   }
 
   const calls: string[] = [];
@@ -101,6 +117,9 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
       const { role, user } = full(member);
       return role.systemKey === 'ADMIN' && member.active && !member.removedAt && user.active && !!user.passwordHash;
     });
+  const refuseRoleName = (data: Data, id?: number): void => {
+    if (data.nameKey !== undefined && roles.some((role) => role.id !== id && searchKey(role.name) === data.nameKey)) throw uniqueViolation('SpaceRole');
+  };
   type MemberKey = { userId_spaceId: { userId: number; spaceId: number }; removedAt?: null; active?: true };
   const addMember = (data: Data): void => {
     const row = { active: true, removedAt: null, ...data } as StoredMember;
@@ -116,6 +135,8 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
   const query = <T>(work: () => T): Promise<T> => Promise.resolve().then(work);
 
   const db = fakeTenantPrisma({
+    // Only how many there are, for the text of a 403 (`noPermission`).
+    space: { count: jest.fn().mockResolvedValue(1) },
     user: {
       count: jest.fn((args?: { where: unknown }) =>
         query(() => {
@@ -196,8 +217,13 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
           return full(member);
         }),
       ),
-      count: jest.fn(({ where }: { where: unknown }) =>
+      // Who has a role, for the deletion of it, or the administrators.
+      count: jest.fn(({ where }: { where: { roleId?: number } }) =>
         query(() => {
+          if (where.roleId !== undefined) {
+            expect(where).toEqual({ spaceId, roleId: where.roleId, removedAt: null });
+            return members.filter(({ roleId, removedAt }) => roleId === where.roleId && !removedAt).length;
+          }
           expect(where).toEqual(workingSpaceAdmin(spaceId));
           say('count administrators');
           return administrators().length;
@@ -217,6 +243,11 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
           members = members.map((candidate) => (candidate === member ? written(candidate, data) : candidate));
         }),
       ),
+      updateMany: jest.fn(({ where, data }: { where: { spaceId: number; roleId: number }; data: Data }) =>
+        query(() => {
+          members = members.map((member) => (member.spaceId === where.spaceId && member.roleId === where.roleId ? written(member, data) : member));
+        }),
+      ),
       upsert: jest.fn(({ where, create, update }: { where: MemberKey; create: Data; update: Data }) =>
         query(() => {
           const member = memberAt(where.userId_spaceId);
@@ -227,6 +258,37 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
       ),
     },
     spaceRole: {
+      // The order is the one of the database: here, the one they were made in.
+      findMany: jest.fn<Promise<StoredRole[]>, [unknown]>(() => query(() => [...roles])),
+      count: jest.fn(({ where }: { where: { spaceId: number } }) => query(() => (where.spaceId === spaceId ? roles.length : 0))),
+      create: jest.fn(({ data }: { data: Data & { name: string } }) =>
+        query(() => {
+          say(`create role ${data.name}`);
+          refuseRoleName(data);
+          const role = { id: 1 + Math.max(...roles.map(({ id }) => id)), name: data.name, systemKey: null, permissions: data.permissions as Permission[] };
+          roles.push(role);
+          return role;
+        }),
+      ),
+      update: jest.fn(({ where, data }: { where: { id: number }; data: Data }) =>
+        query(() => {
+          const role = roles.find(({ id }) => id === where.id);
+          if (!role) throw missingRow('SpaceRole');
+          say(`update role ${role.name}`);
+          refuseRoleName(data, role.id);
+          const next = written(role, data);
+          roles = roles.map((candidate) => (candidate === role ? next : candidate));
+          return next;
+        }),
+      ),
+      delete: jest.fn(({ where }: { where: { id: number } }) =>
+        query(() => {
+          // The foreign key: a membership points at its role, also the one of who was taken out.
+          if (members.some(({ roleId }) => roleId === where.id)) throw new Error(`Somebody still has the role ${where.id}`);
+          say(`delete role ${roles.find(({ id }) => id === where.id)?.name}`);
+          roles = roles.filter(({ id }) => id !== where.id);
+        }),
+      ),
       findUnique: jest.fn(({ where }: { where: { id: number } }) => query(() => roles.find((role) => role.id === where.id) ?? null)),
       findUniqueOrThrow: jest.fn(({ where }: { where: { spaceId_systemKey: { spaceId: number; systemKey: SystemRole } } }) =>
         query(() => {
@@ -247,19 +309,22 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
       query(() => {
         const text = sqlText(sql);
         if (text.startsWith('SELECT nextval(')) return [{ id: ++lastId }];
-        expect(text).toBe('SELECT app_user_other_spaces(?::int, ?::int) AS count');
         expect(values[1]).toBe(spaceId);
+        if (text === 'SELECT u.id FROM unnest(?::int[]) AS u(id) WHERE app_user_other_spaces(u.id, ?::int) = 0') {
+          return (values[0] as number[]).filter((id) => !others.get(id)).map((id) => ({ id }));
+        }
+        expect(text).toBe('SELECT app_user_other_spaces(?::int, ?::int) AS count');
         return [{ count: others.get(values[0] as number) ?? 0 }];
       }),
     ),
   });
   const transaction = db.tenantTransaction.getMockImplementation()!;
   db.tenantTransaction.mockImplementation(async (work, options) => {
-    const before = { users: [...users], members: [...members] };
+    const before = { users: [...users], members: [...members], roles: [...roles] };
     try {
       return await transaction(work, options);
     } catch (error) {
-      ({ users, members } = before);
+      ({ users, members, roles } = before);
       throw error;
     }
   });
@@ -281,7 +346,9 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
       const member = members.find(({ userId }) => userOf(userId).username === username);
       return member && { role: full(member).role.name, active: member.active, removedAt: member.removedAt };
     },
-    /** Every user and membership, to check that nothing changed. */
-    stored: () => ({ users: users.map((user) => ({ ...user })), members: members.map((member) => ({ ...member })) }),
+    /** The role `name` as stored now, undefined for one that is not there. */
+    role: (name: string): StoredRole | undefined => roles.find((role) => role.name === name),
+    /** Every user, membership and role, to check that nothing changed. */
+    stored: () => ({ users: users.map((user) => ({ ...user })), members: members.map((member) => ({ ...member })), roles: roles.map((role) => ({ ...role })) }),
   };
 }

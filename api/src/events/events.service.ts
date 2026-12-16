@@ -29,6 +29,11 @@ export interface MembershipEvent {
   spaceId: number;
 }
 
+/** An alert was stored (docs/multi-tenant.md 10.9): of a space, or of none. Nothing of it is here. */
+export interface AlertNotice {
+  spaceId: number | null;
+}
+
 /** A role of a space whose permissions, or whose name, changed. */
 export interface RoleEvent {
   roleId: number;
@@ -37,9 +42,9 @@ export interface RoleEvent {
 
 /**
  * In-memory fan-out to the open streams of events (`EventsController`): the changes, for the browsers
- * of their space; what makes a stream end or open again, for the streams it is about (the end of the
- * sessions of a user, a change of what they may do in a space, the end of a space); and the end of the
- * API, for all of them. One API instance, no broker.
+ * of their space; the alerts, for who may read them; what makes a stream end or open again, for the
+ * streams it is about (the end of the sessions of a user, a change of what they may do in a space, the end
+ * of a space); and the end of the API, for all of them. One API instance, no broker.
  *
  * Whoever writes what one of these methods is about calls it once the write is committed, never inside
  * its transaction: a stream that hears of it reads the database again.
@@ -65,6 +70,9 @@ export class EventsService implements BeforeApplicationShutdown {
   private readonly closed = new Subject<number>();
   /** The ids of the spaces that have just closed. */
   readonly spaceClosed$ = this.closed.asObservable();
+
+  private readonly alerts = new Subject<AlertNotice>();
+  readonly alerts$ = this.alerts.asObservable();
 
   private readonly stopping = new BehaviorSubject(false);
   /**
@@ -114,5 +122,10 @@ export class EventsService implements BeforeApplicationShutdown {
   /** A space is closed for its members: it was suspended or deleted. */
   spaceClosed(spaceId: number): void {
     this.closed.next(spaceId);
+  }
+
+  /** There is an alert more. The one caller is `AlertService`. */
+  alertAdded(spaceId: number | null): void {
+    this.alerts.next({ spaceId });
   }
 }

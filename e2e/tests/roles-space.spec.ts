@@ -1,14 +1,16 @@
 import { ADMIN_PERMISSIONS, AGENT_PERMISSIONS, FIRST_SPACE, getJson, markUser, sessionOf, SYSTEM_ROLES } from '../support/accounts';
-import type { SpaceRole, SpaceUser, UserRole } from '../support/accounts';
+import type { SpaceRole, UserRole } from '../support/accounts';
 import { Api, login, loginStatus } from '../support/api';
 import type { User } from '../support/api';
 import { ADMIN_USERNAME, STACK_ENV } from '../support/env';
 import { expect, test } from '../support/fixtures';
 import { adminToken } from '../support/session';
-import { toast } from '../support/ui';
+import { selectBox, toast } from '../support/ui';
 
 // The roles of the space and the accounts an administrator of it does not change (docs/multi-tenant.md,
-// phase 1D and Q5). What an administrator and an agent see and may do, as in the v1, is in roles.spec.ts.
+// phase 1D and Q5). What an administrator and an agent see and may do, as in the v1, and the roles of the
+// team are in roles-permissions.spec.ts: those are made in a space of their own, and here the first one
+// has only the two of every space.
 
 /** What an administrator of the space reads when the account is for a superadmin to change. */
 const SUPERADMIN_ONLY = { status: 403, message: 'Solo un superadministrador puede cambiar esta cuenta.' };
@@ -40,7 +42,7 @@ test('un administrador del espacio no puede tomar la cuenta de un superadministr
 
   const asSecond = await Api.loggedIn(second);
   try {
-    for (const change of [{ name: 'Otro Nombre' }, { password: 'otra-clave-123' }, { active: false }, { role: 'AGENT' }, { roleId: roleId(roles, 'AGENT') }]) {
+    for (const change of [{ name: 'Otro Nombre' }, { password: 'otra-clave-123' }, { active: false }, { roleId: roleId(roles, 'AGENT') }]) {
       expect(await asSecond.attempt('PATCH', `/api/users/${superadmin.id}`, change), JSON.stringify(change)).toEqual(SUPERADMIN_ONLY);
     }
     // Nor the admin of the .env, which is the superadmin of every installation.
@@ -83,10 +85,12 @@ test('en Usuarios, la fila del superadministrador no se puede cambiar y las dem�
   await expect(row.getByText('Puede ingresar', { exact: true })).toBeVisible();
   await expect(row.getByRole('button')).toHaveCount(0);
   await expect(row.getByRole('textbox')).toHaveCount(0);
+  await expect(row.getByRole('combobox')).toHaveCount(0);
 
   // The rest of the team is still theirs to manage.
   const other = page.getByRole('row').filter({ hasText: agent.username });
-  await expect(other.getByRole('button')).toHaveText(['Contraseña', 'Hacer administrador', 'Desactivar']);
+  await expect(other.getByRole('button')).toHaveText(['Contraseña', 'Desactivar', 'Quitar del espacio']);
+  await expect(selectBox(other.getByRole('combobox', { name: `Rol de ${agent.name}`, exact: true }))).toBeVisible();
   const name = other.getByRole('textbox', { name: `Nombre de ${agent.username}`, exact: true });
   await name.fill(`${agent.name} bis`);
   await name.press('Enter');
@@ -107,10 +111,9 @@ test('un administrador que no es superadministrador sigue manejando a los demás
   const next = `${agent.password}-otra`;
 
   try {
-    // By the id of a role, as the web sends it, and by the name the v1 gave it, as any client of before.
     expect((await asSecond.attempt('PATCH', path, { roleId: roleId(roles, 'ADMIN') })).status).toBe(200);
     expect((await listed(asSecond, agent.id))?.role).toBe('ADMIN');
-    expect((await asSecond.attempt('PATCH', path, { role: 'AGENT' })).status).toBe(200);
+    expect((await asSecond.attempt('PATCH', path, { roleId: roleId(roles, 'AGENT') })).status).toBe(200);
     expect((await listed(asSecond, agent.id))?.role).toBe('AGENT');
 
     expect((await asSecond.attempt('PATCH', path, { password: next })).status).toBe(200);
@@ -134,7 +137,7 @@ test('al asistente del MCP no se le puede dar otro rol, y en Usuarios no se ofre
   // One made here: the stack of these tests has no assistant of the .env.
   const assistant = await newUser();
   await markUser(assistant.id, 'isAssistant');
-  expect(await api.attempt('PATCH', `/api/users/${assistant.id}`, { role: 'ADMIN' })).toEqual({
+  expect(await api.attempt('PATCH', `/api/users/${assistant.id}`, { roleId: await api.roleId('ADMIN') })).toEqual({
     status: 409,
     message: 'El usuario del asistente siempre tiene el rol Agente.',
   });
@@ -142,7 +145,8 @@ test('al asistente del MCP no se le puede dar otro rol, y en Usuarios no se ofre
 
   await page.goto('/configuracion');
   const row = page.getByRole('row').filter({ has: page.getByText(assistant.username, { exact: true }) });
-  await expect(row.getByRole('button')).toHaveText(['Contraseña', 'Desactivar']);
+  await expect(row.getByRole('button')).toHaveText(['Contraseña', 'Desactivar', 'Quitar del espacio']);
+  await expect(row.getByRole('combobox')).toHaveCount(0);
 });
 
 test('nadie crea desde Usuarios los nombres de usuario del .env, que son del arranque', async ({ api }) => {
@@ -162,7 +166,7 @@ test('un agente recibe solo el nombre de los usuarios, y los roles del espacio c
   expect(user).toEqual(sessionOf({ ...agent, role: 'AGENT' }));
 
   // Who registered a case is a name for them: neither the username nor the role, the state or the password.
-  const users = await getJson<Partial<SpaceUser>[]>(request, token, '/api/users');
+  const users = await getJson<Partial<User>[]>(request, token, '/api/users');
   expect(users).toContainEqual({ id: agent.id, name: agent.name });
   for (const row of users) expect(Object.keys(row).sort()).toEqual(['id', 'name']);
 

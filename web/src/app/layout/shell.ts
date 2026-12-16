@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, effect, inject, signal, untracked, viewChild } from '@angular/core';
 import { Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
+import { Alerts } from '../core/alerts';
 import { AppLogo } from '../core/app-logo';
 import { Auth } from '../core/auth';
 import { Branding } from '../core/branding';
@@ -7,22 +8,14 @@ import { Catalogs } from '../core/catalogs';
 import { ConfirmDialog } from '../core/confirm';
 import { Hint } from '../core/hint';
 import { Icon } from '../core/icon';
-import type { IconName } from '../core/icons';
 import { SkipLink } from '../core/skip-link';
 import { Live } from '../core/live';
 import { Reminders } from '../core/reminders';
+import { SCREENS } from '../core/screens';
 import { RemindersPanel } from './reminders-panel';
 import { CONSOLE_URL, SPACES_URL, SpaceSession } from '../core/space';
 import { Theme } from '../core/theme';
 import { Toast } from '../core/toast';
-
-/** The screens of a space, by their address in an installation with a single one. */
-const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
-  { path: '/casos', label: 'Casos', icon: 'format-list-bulleted' },
-  { path: '/tablero', label: 'Tablero', icon: 'view-column-outline' },
-  { path: '/dashboard', label: 'Dashboard', icon: 'chart-box-outline' },
-  { path: '/configuracion', label: 'Configuración', icon: 'cog-outline' },
-];
 
 @Component({
   selector: 'app-shell',
@@ -53,13 +46,16 @@ const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
               {{ link.label }}
             </a>
           }
-          <button type="button" class="nav-link w-full" (click)="remindersOpen.set(true)" [attr.aria-label]="'Avisos: ' + reminders.count() + ' casos'">
-            <app-icon [name]="reminders.count() ? 'bell-ring-outline' : 'bell-outline'" class="text-lg leading-none" />
-            Avisos
-            @if (reminders.count()) {
-              <span class="badge ml-auto bg-danger-fill text-white">{{ reminders.count() }}</span>
-            }
-          </button>
+          <!-- The bell is of cases: there is none for who may not see them. -->
+          @if (withReminders()) {
+            <button type="button" class="nav-link w-full" (click)="remindersOpen.set(true)" [attr.aria-label]="bell().label">
+              <app-icon [name]="bell().count ? 'bell-ring-outline' : 'bell-outline'" class="text-lg leading-none" />
+              Avisos
+              @if (bell().count) {
+                <span class="badge ml-auto bg-danger-fill text-white">{{ bell().count }}</span>
+              }
+            </button>
+          }
         </nav>
 
         <div class="border-t border-line p-2">
@@ -114,12 +110,14 @@ const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
               <app-icon name="shield-account-outline" class="text-lg" />
             </a>
           }
-          <button type="button" class="btn btn-ghost btn-icon relative px-2" (click)="remindersOpen.set(true)" [attr.aria-label]="'Avisos: ' + reminders.count() + ' casos'">
-            <app-icon [name]="reminders.count() ? 'bell-ring-outline' : 'bell-outline'" class="text-lg" />
-            @if (reminders.count()) {
-              <span class="absolute -top-0.5 -right-0.5 min-w-4 rounded-full bg-danger-fill px-1 text-center text-[10px] leading-4 font-semibold text-white">{{ reminders.count() }}</span>
-            }
-          </button>
+          @if (withReminders()) {
+            <button type="button" class="btn btn-ghost btn-icon relative px-2" (click)="remindersOpen.set(true)" [attr.aria-label]="bell().label">
+              <app-icon [name]="bell().count ? 'bell-ring-outline' : 'bell-outline'" class="text-lg" />
+              @if (bell().count) {
+                <span class="absolute -top-0.5 -right-0.5 min-w-4 rounded-full bg-danger-fill px-1 text-center text-[10px] leading-4 font-semibold text-white">{{ bell().count }}</span>
+              }
+            </button>
+          }
           <!-- Named by what it does, as the one of the menu: "Cambiar tema" did not say which one is on. -->
           <button type="button" class="btn btn-ghost btn-icon px-2" (click)="theme.toggle()" [attr.aria-label]="theme.dark() ? 'Tema claro' : 'Tema oscuro'">
             <app-icon [name]="theme.dark() ? 'white-balance-sunny' : 'weather-night'" class="text-lg" />
@@ -225,7 +223,7 @@ const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
       </div>
     </div>
 
-    @if (remindersOpen()) {
+    @if (remindersOpen() && withReminders()) {
       <app-reminders-panel (closed)="remindersOpen.set(false)" />
     }
     <!-- After everything else: the question it asks goes over the panel or the dialog that asked. -->
@@ -237,6 +235,7 @@ export class Shell {
   protected readonly space = inject(SpaceSession);
   protected readonly theme = inject(Theme);
   protected readonly reminders = inject(Reminders);
+  private readonly alerts = inject(Alerts);
   protected readonly live = inject(Live);
   protected readonly remindersOpen = signal(false);
   protected readonly liveHint = computed(() =>
@@ -250,8 +249,20 @@ export class Shell {
   /** The four screens, behind the button of the header on a short screen. */
   protected readonly menuOpen = signal(false);
 
-  /** The screens, at their addresses in the space of this tab. */
-  protected readonly links = computed(() => SCREENS.map((screen) => ({ ...screen, path: this.space.link(screen.path) })));
+  /** The screens the person may see, at their addresses in the space of this tab. */
+  protected readonly links = computed(() => this.space.screens().map((screen) => ({ ...screen, path: this.space.link(screen.path) })));
+  /**
+   * The cases to attend to and, for who administers the space, the alerts they have not read. Its name
+   * starts as what is on screen, "Avisos" and the number of both: who speaks to the computer says what they see.
+   */
+  protected readonly bell = computed(() => {
+    const cases = this.reminders.count();
+    const alerts = this.alerts.unread();
+    if (!alerts) return { count: cases, label: `Avisos: ${cases} casos` };
+    const news = alerts === 1 ? '1 alerta nueva' : `${alerts} alertas nuevas`;
+    return { count: cases + alerts, label: `Avisos: ${cases ? `${cases + alerts} (${cases} casos y ${news})` : news}` };
+  });
+  protected readonly withReminders = computed(() => this.space.can('casos.ver'));
   protected readonly spacesUrl = SPACES_URL;
   protected readonly consoleUrl = CONSOLE_URL;
 
@@ -259,9 +270,11 @@ export class Shell {
     void this.readUser();
     this.catalogs.ensure().catch((error: unknown) => this.toast.error(error));
     this.reminders.start();
+    this.alerts.start();
     this.live.start();
     inject(DestroyRef).onDestroy(() => {
       this.reminders.stop();
+      this.alerts.stop();
       this.live.stop();
     });
 
@@ -277,6 +290,25 @@ export class Shell {
     });
     effect(() => {
       if (this.live.catalogs()) untracked(() => this.catalogs.reload().catch(() => undefined));
+    });
+    // What the person may do here changed while they are on a screen (see Live), and it is no longer one of
+    // theirs: to the first of the ones they have. The guards only see to the way into one.
+    effect(() => {
+      const screens = this.space.screens();
+      untracked(() => {
+        if (!this.auth.user() || this.space.needed()) return;
+        const here = this.router.url.replace(/^\/o\/[^/?#]+/, '').split(/[?#]/)[0];
+        if (!SCREENS.some(({ path }) => path === here) || screens.some(({ path }) => path === here)) return;
+        this.toast.error('Tu rol cambió: ya no puedes ver esa pantalla.');
+        void this.router.navigateByUrl(this.space.home());
+      });
+    });
+    // With the cases comes their bell, and without them it goes. As the shell opens, `start` asks for it.
+    let before = this.withReminders();
+    effect(() => {
+      const now = this.withReminders();
+      if (now !== before) untracked(() => void this.reminders.refresh());
+      before = now;
     });
   }
 

@@ -1,5 +1,6 @@
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post } from '@nestjs/common';
-import { Member, Permission } from '../common/auth';
+import { CurrentUser, Member, Permission } from '../common/auth';
+import type { AuthUser } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
 import { SupportTypeInput, SupportTypesService } from './support-types.service';
 import type { SupportTypeDto } from './support-types.service';
@@ -12,8 +13,8 @@ export class SupportTypesController {
   /** Every type, active first. The screens that label a case offer the active ones. */
   @Member()
   @Get()
-  list(): Promise<SupportTypeDto[]> {
-    return this.supportTypes.list();
+  list(@CurrentUser() me: AuthUser): Promise<SupportTypeDto[]> {
+    return this.supportTypes.list(me);
   }
 
   @Permission('catalogos.editar')

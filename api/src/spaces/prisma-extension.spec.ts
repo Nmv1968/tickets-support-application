@@ -140,11 +140,11 @@ describe('the models of the spaces', () => {
     expect([...named].sort()).toEqual(models.map((model) => model.name).sort());
   });
 
-  // AuditLog is the exception: its rows of the whole installation have no space.
+  // AuditLog and Alert are the exception: their rows of the whole installation have no space.
   it('of a space have a spaceId that cannot be empty, and the global ones have none', () => {
     for (const model of models) {
       const spaceId = model.fields.find((field) => field.name === 'spaceId');
-      if (model.name === 'AuditLog') expect({ model: model.name, required: spaceId?.isRequired }).toEqual({ model: 'AuditLog', required: false });
+      if (['AuditLog', 'Alert'].includes(model.name)) expect({ model: model.name, required: spaceId?.isRequired }).toEqual({ model: model.name, required: false });
       else if (TENANT_MODELS.has(model.name as Prisma.ModelName))
         expect({ model: model.name, required: spaceId?.isRequired }).toEqual({ model: model.name, required: true });
       else expect({ model: model.name, spaceId }).toEqual({ model: model.name, spaceId: undefined });
@@ -324,7 +324,7 @@ describe('scopedArgs, the filter of the space', () => {
 
   // docs/multi-tenant.md, 1E. The rows of no space are not in any: a read in one never finds them.
   it('reads and adds to the audit of a space, and never changes nor deletes a row of it, whatever the context', () => {
-    expect([...APPEND_ONLY_MODELS]).toEqual(['AuditLog']);
+    expect([...APPEND_ONLY_MODELS]).toEqual(['AuditLog', 'Alert']);
     expect(scopedArgs('AuditLog', 'findMany', { orderBy: { id: 'desc' } }, store)).toEqual({ orderBy: { id: 'desc' }, where: { spaceId: 4 } });
     expect(scopedArgs('AuditLog', 'createMany', { data: [{ action: 'x', actorUsername: 'ana' }] }, store)).toEqual({
       data: [{ action: 'x', actorUsername: 'ana', spaceId: 4 }],
@@ -764,6 +764,33 @@ describe('TenantPrisma, outside a transaction', () => {
     expect(reached).toHaveLength(1);
     expect(reached[0]).toMatchObject({ operation: '$queryRaw' });
     expect((reached[0].args as Prisma.Sql).values).toEqual([1]);
+  });
+
+  // What Prisma throws when the role of a membership it has just read is deleted before it reads the role
+  // (database/space-roles.db-spec.ts).
+  it('does once more a read that something deleted broke in the middle, and nothing else', async () => {
+    const gone = (message = 'Inconsistent query result: Field role is required to return data, got `null` instead.') =>
+      new Prisma.PrismaClientUnknownRequestError(message, { clientVersion: '6' });
+    const { client, $transaction, batches } = tenantClient();
+
+    $transaction.mockRejectedValueOnce(gone());
+    await expect(inSpace(4, () => client.company.findMany())).resolves.toEqual([]);
+    expect($transaction).toHaveBeenCalledTimes(2);
+    expect(batches).toEqual([2]);
+
+    const twice = gone();
+    $transaction.mockClear().mockRejectedValueOnce(gone()).mockRejectedValueOnce(twice);
+    await expect(inSpace(4, () => client.company.findMany())).rejects.toBe(twice);
+    expect($transaction).toHaveBeenCalledTimes(2);
+
+    for (const work of [() => client.company.deleteMany(), () => client.$queryRaw`SELECT 1`]) {
+      $transaction.mockClear().mockRejectedValueOnce(gone());
+      await expect(inSpace(4, work)).rejects.toThrow('Inconsistent query result');
+      expect($transaction).toHaveBeenCalledTimes(1);
+    }
+    $transaction.mockClear().mockRejectedValueOnce(gone('Server has closed the connection.'));
+    await expect(inSpace(4, () => client.company.findMany())).rejects.toThrow('closed the connection');
+    expect($transaction).toHaveBeenCalledTimes(1);
   });
 
   it('has no $transaction, in either form', async () => {

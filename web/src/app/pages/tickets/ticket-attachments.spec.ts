@@ -14,12 +14,14 @@ const picture = new File(['png'], 'captura.png', { type: 'image/png' });
 // focus anywhere in the case panel. The fields of the panel are stood in for by one on the page.
 describe('TicketAttachments, a paste', () => {
   let http: HttpTestingController;
+  let fixture: ComponentFixture<TicketAttachments>;
   let field: HTMLTextAreaElement;
 
   beforeEach(() => {
     http = httpTestBed();
 
-    const fixture = TestBed.createComponent(TicketAttachments);
+    fixture = TestBed.createComponent(TicketAttachments);
+    fixture.componentRef.setInput('canEdit', true);
     fixture.componentRef.setInput('ticketId', 7);
     fixture.componentRef.setInput('attachments', []);
     fixture.detectChanges();
@@ -39,6 +41,18 @@ describe('TicketAttachments, a paste', () => {
     expect(paste(document.body, [picture]).defaultPrevented).toBeTrue();
     expect(paste(field, [picture]).defaultPrevented).toBeTrue();
     expect(uploads()).toEqual([['captura.png'], ['captura.png']]);
+  });
+
+  it('of a screenshot is not taken from who may not edit the case, who has the files and nothing to change them with', () => {
+    fixture.componentRef.setInput('canEdit', false);
+    fixture.componentRef.setInput('attachments', [{ id: 5, filename: 'informe.pdf', mime: 'application/pdf', size: 4096, createdAt: '2026-11-06T09:00:00.000Z' }]);
+    fixture.detectChanges();
+    expect(paste(document.body, [picture]).defaultPrevented).toBeFalse();
+    expect(uploads()).toEqual([]);
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.textContent).toContain('informe.pdf');
+    expect(el.querySelector('input[type=file], button[aria-label^="Eliminar"]')).toBeNull();
+    expect(el.textContent).not.toContain('Arrastra archivos aquí');
   });
 
   // A cell copied from Excel carries its text and a picture of the cell. Taken as a screenshot,
@@ -63,6 +77,7 @@ describe('TicketAttachments, the name of a file', () => {
     httpTestBed();
     resizeScreen(375, 812);
     const fixture = TestBed.createComponent(TicketAttachments);
+    fixture.componentRef.setInput('canEdit', true);
     fixture.componentRef.setInput('ticketId', 7);
     fixture.componentRef.setInput('attachments', [long]);
     fixture.detectChanges();
@@ -94,6 +109,7 @@ describe('TicketAttachments, a file deleted', () => {
     confirm = TestBed.inject(Confirm);
 
     fixture = TestBed.createComponent(TicketAttachments);
+    fixture.componentRef.setInput('canEdit', true);
     fixture.componentRef.setInput('ticketId', 7);
     fixture.componentRef.setInput('attachments', [manual]);
     fixture.detectChanges();
@@ -187,6 +203,7 @@ describe('TicketAttachments, an image enlarged', () => {
 
   function open(): HTMLButtonElement {
     fixture = TestBed.createComponent(TicketAttachments);
+    fixture.componentRef.setInput('canEdit', true);
     el = fixture.nativeElement as HTMLElement;
     fixture.componentRef.setInput('ticketId', 7);
     fixture.componentRef.setInput('attachments', [shot]);

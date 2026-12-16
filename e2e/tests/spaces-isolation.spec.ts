@@ -1,8 +1,9 @@
 import ExcelJS from 'exceljs';
 import type { Page } from '@playwright/test';
 import { FIRST_SPACE } from '../support/accounts';
+import type { SpaceRole } from '../support/accounts';
 import { Api, login } from '../support/api';
-import type { Assignee, Company, SupportType, TestUser, Ticket } from '../support/api';
+import type { Assignee, Company, RoleChoice, SupportType, TestUser, Ticket } from '../support/api';
 import { expect, test } from '../support/fixtures';
 import type { TestSpace } from '../support/fixtures';
 import { openLive } from '../support/live';
@@ -24,6 +25,7 @@ interface Team {
   company: Company;
   assignee: Assignee;
   supportType: SupportType;
+  role: SpaceRole;
   moduleId: number;
   ticket: Ticket;
   noteId: number;
@@ -32,11 +34,12 @@ interface Team {
 
 async function makeTeam(space: TestSpace, word: string): Promise<Team> {
   const { api } = space;
-  const [company, assignee, supportType, module] = [
+  const [company, assignee, supportType, module, role] = [
     await api.createCompany(`Empresa ${word}`),
     await api.createAssignee(`Responsable ${word}`),
     await api.createSupportType(`Tipo ${word}`, '#0c7beb'),
     await api.createModule(`Módulo ${word}`),
+    await api.createRole(`Rol ${word}`, ['casos.ver', 'catalogos.editar']),
   ];
   const ticket = await api.createTicket({
     companyId: company.id,
@@ -51,22 +54,17 @@ async function makeTeam(space: TestSpace, word: string): Promise<Team> {
   await api.addNote(ticket.id, `Nota ${word}`);
   await api.attach(ticket.id, [{ name: `${word}.txt`, mimeType: 'text/plain', buffer: Buffer.from(`Archivo ${word}`) }]);
   const detail = await api.get<{ notes: { id: number }[]; attachments: { id: number }[] }>(`/api/tickets/${ticket.id}`);
-  return { space, word, company, assignee, supportType, moduleId: module.id, ticket, noteId: detail.notes[0].id, attachmentId: detail.attachments[0].id };
+  return { space, word, company, assignee, supportType, role, moduleId: module.id, ticket, noteId: detail.notes[0].id, attachmentId: detail.attachments[0].id };
 }
 
 /** Two teams with one of each thing, and an administrator in each one who is in no other. */
 async function twoTeams(
   uid: string,
-  api: Api,
   newSpace: () => Promise<TestSpace>,
-  newUser: (role?: TestUser['role']) => Promise<TestUser>,
+  newUser: (role?: RoleChoice, space?: TestSpace) => Promise<TestUser>,
 ): Promise<{ teams: [Team, Team]; admins: [TestUser, TestUser] }> {
   const teams = [await makeTeam(await newSpace(), `norte-${uid}`), await makeTeam(await newSpace(), `sur-${uid}`)] as [Team, Team];
-  const admins = [await newUser(), await newUser()] as [TestUser, TestUser];
-  for (const [index, admin] of admins.entries()) {
-    await api.addMember(teams[index].space, admin, 'ADMIN');
-    await api.removeMember(FIRST_SPACE, admin);
-  }
+  const admins = [await newUser('ADMIN', teams[0].space), await newUser('ADMIN', teams[1].space)] as [TestUser, TestUser];
   return { teams, admins };
 }
 
@@ -89,9 +87,9 @@ async function sheetText(file: Buffer): Promise<string> {
   return texts.join('\n');
 }
 
-test('lo que lee un equipo es solo suyo: casos, búsqueda, tablero, dashboard, avisos, catálogos, usuarios y hojas de cálculo', async ({ api, uid, newSpace, newUser }) => {
+test('lo que lee un equipo es solo suyo: casos, búsqueda, tablero, dashboard, avisos, catálogos, usuarios, roles, auditoría, alertas y hojas de cálculo', async ({ uid, newSpace, newUser }) => {
   test.slow();
-  const { teams, admins } = await twoTeams(uid, api, newSpace, newUser);
+  const { teams, admins } = await twoTeams(uid, newSpace, newUser);
 
   for (const [index, own] of teams.entries()) {
     const other = teams[1 - index];
@@ -112,6 +110,8 @@ test('lo que lee un equipo es solo suyo: casos, búsqueda, tablero, dashboard, a
             '/api/assignees?all=1',
             '/api/support-types?all=1',
             '/api/modules?all=1',
+            '/api/roles',
+            '/api/audit',
             // Both have a case with this code.
             '/api/tickets/by-code/SOP-00001',
           ];
@@ -126,6 +126,9 @@ test('lo que lee un equipo es solo suyo: casos, búsqueda, tablero, dashboard, a
 
           // Only who is in the space: neither the other administrator nor the superadmin, who comes in without being a member.
           expect((await reader.users()).map((user) => user.username)).toEqual([admins[index].username]);
+          // That the superadmin did come in is an alert in both, each with its own.
+          const { items: alerts } = await reader.get<{ items: { space: { slug: string } }[] }>('/api/alerts');
+          expect(alerts.map((alert) => alert.space.slug)).toEqual([own.space.slug]);
 
           // The exports, and the template of the import, with the lists to choose from.
           for (const path of ['/api/export/xlsx?archived=all', `/api/dashboard/export/xlsx?from=${DAY}&to=${DAY}`, '/api/import/template']) {
@@ -184,11 +187,11 @@ test('el SLA, los avisos, la IA, el logo y las preferencias de un equipo no camb
   }
 });
 
-test('los ids de otro equipo no existen para nadie que esté en este, y nada de aquel cambia', async ({ api, uid, newSpace, newUser }) => {
-  const { teams, admins } = await twoTeams(uid, api, newSpace, newUser);
+test('los ids de otro equipo no existen para nadie que esté en este, y nada de aquel cambia', async ({ uid, newSpace, newUser }) => {
+  const { teams, admins } = await twoTeams(uid, newSpace, newUser);
   const [north, south] = teams;
   const whole = (): Promise<unknown> =>
-    Promise.all([`/api/tickets/${north.ticket.id}`, '/api/companies?all=1', '/api/assignees?all=1', '/api/support-types?all=1', '/api/modules?all=1', '/api/users'].map((path) => north.space.api.get(path)));
+    Promise.all([`/api/tickets/${north.ticket.id}`, '/api/companies?all=1', '/api/assignees?all=1', '/api/support-types?all=1', '/api/modules?all=1', '/api/users', '/api/roles'].map((path) => north.space.api.get(path)));
   const before = await whole();
 
   const asAdmin = await Api.loggedIn(admins[1]);
@@ -214,6 +217,9 @@ test('los ids de otro equipo no existen para nadie que esté en este, y nada de 
         ['DELETE', `/api/support-types/${north.supportType.id}`],
         ['PATCH', `/api/modules/${north.moduleId}`, { name: 'Otro nombre' }],
         ['PATCH', `/api/users/${admins[0].id}`, { name: 'Otro Nombre' }],
+        ['DELETE', `/api/users/${admins[0].id}/membership`],
+        ['PATCH', `/api/roles/${north.role.id}`, { name: 'Otro nombre' }],
+        ['DELETE', `/api/roles/${north.role.id}`],
       ];
       for (const [method, path, data] of attempts) expect((await reader.attempt(method, path, data)).status, `${who}: ${method} ${path}`).toBe(404);
       await expect(reader.attach(north.ticket.id, [PNG]), `${who}: un adjunto`).rejects.toThrow('404');
@@ -224,6 +230,8 @@ test('los ids de otro equipo no existen para nadie que esté en este, y nada de 
         expect((await reader.attempt('POST', '/api/tickets', { ...own, ...extra })).status, `${who}: un caso con ${JSON.stringify(extra)}`).toBe(400);
         expect((await reader.attempt('PATCH', `/api/tickets/${south.ticket.id}`, extra)).status, `${who}: su caso con ${JSON.stringify(extra)}`).toBe(400);
       }
+      // Nor a user of this team its role.
+      expect(await reader.attempt('POST', '/api/users', { username: `con.rol.${uid}`, name: 'Otro Nombre', password: `clave-${uid}`, roleId: north.role.id }), who).toEqual({ status: 400, message: 'El rol no existe' });
     }
   } finally {
     await asAdmin.dispose();
@@ -270,8 +278,8 @@ test('a un espacio ajeno se le responde como a uno que no existe, y solo X-Space
   expect(await ask('/api/tickets', { 'X-Space': space.slug })).toEqual(refused);
 });
 
-test('el flujo en vivo de un equipo no recibe nada del otro', async ({ api, uid, newSpace, newUser }) => {
-  const { teams, admins } = await twoTeams(uid, api, newSpace, newUser);
+test('el flujo en vivo de un equipo no recibe nada del otro', async ({ uid, newSpace, newUser }) => {
+  const { teams, admins } = await twoTeams(uid, newSpace, newUser);
   const [north, south] = teams;
   const tokens = await Promise.all(admins.map(async (admin) => (await login(admin.username, admin.password)).token));
   // Their only space, and the one a superadmin names.

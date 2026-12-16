@@ -4,9 +4,9 @@ import { E2E_DIR, PROJECT } from './env';
 
 /**
  * The stack of E2E_PROJECT seen from inside, for what the screens and the API do not show: the
- * database, through `node scripts/stack.mjs psql` as support/upgrade.ts reads it, and the api and web
- * containers, through `docker exec`. Only for a stack of scripts/stack.mjs: E2E_BASE_URL alone does
- * not say which stack that is.
+ * database, through `node scripts/stack.mjs psql` as support/upgrade.ts reads it, and its containers,
+ * through `docker exec` and `docker logs`. Only for a stack of scripts/stack.mjs: E2E_BASE_URL alone
+ * does not say which stack that is.
  */
 
 interface Finished {
@@ -77,10 +77,12 @@ export async function refusal(sql: string[]): Promise<{ code: string; message: s
   return { code: error[1], message: error[2].trim() };
 }
 
-const containers: Partial<Record<'api' | 'web', Promise<string>>> = {};
+type Service = 'api' | 'web' | 'webhook';
+
+const containers: Partial<Record<Service, Promise<string>>> = {};
 
 /** The running container of a service of the stack, by the labels Docker Compose gives it. */
-function containerOf(service: 'api' | 'web'): Promise<string> {
+function containerOf(service: Service): Promise<string> {
   const labels = [`project=${PROJECT}`, `service=${service}`].flatMap((label) => ['--filter', `label=com.docker.compose.${label}`]);
   return (containers[service] ??= run('docker', ['ps', ...labels, '--format', '{{.Names}}']).then((result) => {
     const names = result.stdout.split(/\r?\n/).filter(Boolean);
@@ -149,13 +151,53 @@ async function nodeInApi(script: string, secrets: Record<string, string> = {}): 
   return result.stdout;
 }
 
-/** The lines the api container has written since it was made, its first start among them. */
-export async function apiLog(): Promise<string[]> {
-  const container = await containerOf('api');
+/** The lines the container of a service has written since it was made. */
+async function logOf(service: Service): Promise<string[]> {
+  const container = await containerOf(service);
   const result = await run('docker', ['logs', container]);
   if (result.status !== 0) throw new Error(`docker logs ${container} falló:\n${result.stderr.trim()}`);
   // What Nest writes goes to one or the other by its level.
   return [result.stdout, result.stderr].flatMap((output) => output.split(/\r?\n/)).filter(Boolean);
+}
+
+/** The lines the api container has written since it was made, its first start among them. */
+export const apiLog = (): Promise<string[]> => logOf('api');
+
+/** A request the server of ALERT_WEBHOOK_URL got: the service `webhook` of docker-compose.e2e.yml. */
+export interface WebhookRequest {
+  method: string;
+  url: string;
+  /** Its Content-Type. */
+  type: string;
+  body: string;
+}
+
+/** Every alert the API of the stack has sent to its webhook, of this test and of the rest. */
+export async function webhookRequests(): Promise<WebhookRequest[]> {
+  return (await logOf('webhook')).map((line) => JSON.parse(line) as WebhookRequest);
+}
+
+/**
+ * Logins one after another, as if they came from `address`, and the status of each. Straight to the API,
+ * from its own container, with the X-Forwarded-For that only nginx writes for anybody outside: every
+ * request of this machine reaches the stack from a single address, the one the other tests log in from.
+ */
+export async function loginsFrom(address: string, logins: { username: string; password: string }[]): Promise<number[]> {
+  const script = `
+(async () => {
+  const statuses = [];
+  for (const login of ${JSON.stringify(logins)}) {
+    const answer = await fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ${JSON.stringify(address)} },
+      body: JSON.stringify(login),
+    });
+    statuses.push(answer.status);
+  }
+  process.stdout.write(JSON.stringify(statuses));
+})();
+`;
+  return JSON.parse(await nodeInApi(script)) as number[];
 }
 
 /** How a slow upload is sent: `bytes` at a time, one piece every `everyMs` milliseconds. */

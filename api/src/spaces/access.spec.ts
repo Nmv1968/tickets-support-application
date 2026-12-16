@@ -76,8 +76,8 @@ describe('where a user works', () => {
     });
   });
 
-  it('is read from the memberships in the order of their spaces, without the deleted ones', () => {
-    expect([SESSION_USER.memberships.orderBy, SESSION_USER.memberships.where]).toEqual([{ spaceId: 'asc' }, { space: { deletedAt: null } }]);
+  it('is read from the memberships in the order of their spaces, without the deleted ones nor the ones they were taken out of', () => {
+    expect([SESSION_USER.memberships.orderBy, SESSION_USER.memberships.where]).toEqual([{ spaceId: 'asc' }, { removedAt: null, space: { deletedAt: null } }]);
   });
 });
 

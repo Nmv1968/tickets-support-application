@@ -20,11 +20,15 @@ const CALLERS: Record<Use, Record<string, string>> = {
     'admin/admin-spaces.service.ts': 'the list of the console counts the members and the cases of each space',
     'admin/admin-users.service.ts': 'the list of the console has every user, with the spaces they are in, and the audit of a new password goes to each of them',
     'admin/admin-assistants.service.ts': 'the list of the console has the assistant of each space',
+    'audit/audit-reader.ts': 'the console shows the audit of every space and of none',
+    'alerts/alert.service.ts': 'an alert just stored is read again, of whatever space it is, to tell of it',
+    'alerts/alert-reader.ts': 'the console shows the alerts of every space and of none',
   },
   asConsole: {
     'seed.service.ts': 'the start looks at the spaces, and at whether there are users',
     'spaces/boot-checks.ts': 'the start looks at the spaces, and at the role the API connects as, before anything else',
     'admin/admin-users.service.ts': 'the console changes the account of a user, which is of no space, and who is a superadmin',
+    'audit/audit-reader.ts': 'the size of the table of the audit, which is of no space',
   },
   forUser: {
     'auth/auth.service.ts': 'the spaces of who logs in, to tell the audit of each',
@@ -34,6 +38,7 @@ const CALLERS: Record<Use, Record<string, string>> = {
     'audit/audit.service.ts': 'the rows of what is not a change, written after the answer',
     'auth/login-audit.ts': 'the summary of a minute of failed logins, written by a timer',
     'admin/space-purge.service.ts': 'what a deleted space had goes after the answer, with nothing of the request that deleted it',
+    'alerts/alert.service.ts': 'the browsers and the webhook are told of an alert once its transaction is over',
   },
   inOtherSpace: {
     'audit/audit.service.ts': 'the copies, in the spaces of a user, of what the console does to their account',

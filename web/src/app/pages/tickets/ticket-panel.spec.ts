@@ -1,7 +1,7 @@
 import type { HttpTestingController, TestRequest } from '@angular/common/http/testing';
 import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
-import type { Company, TicketDetail } from '../../core/api';
+import type { Company, Permission, TicketDetail } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { Catalogs } from '../../core/catalogs';
 import { STATUS_DELAY_MS } from '../../core/status';
@@ -12,6 +12,7 @@ import { ASSIGNEES, COMPANIES, FAILURE, MODULES, SUPPORT_TYPES, TRAINING, WARRAN
 import { httpTestBed } from '../../testing/http';
 import { clearSelect, closeSelect, openSelect, optionTexts, removeChosen, typeInSelect } from '../../testing/ng-select';
 import { isDisabled, said, screenOf, toasts } from '../../testing/screen';
+import { provideActiveSpace, sessionWith } from '../../testing/space';
 import { textOf } from '../../testing/text';
 import { sessionUser } from '../../testing/users';
 import { resizeScreen } from '../../testing/viewport';
@@ -40,7 +41,7 @@ describe('TicketPanel', () => {
   let closed: number;
 
   beforeEach(() => {
-    http = httpTestBed();
+    http = httpTestBed(provideActiveSpace());
     events = TestBed.inject(TicketEvents);
     confirm = TestBed.inject(Confirm);
     catalogs = TestBed.inject(Catalogs);
@@ -3123,6 +3124,188 @@ describe('TicketPanel', () => {
       expect(badge('Olvidado').title).toBe('');
       expect(textOf(find(`#${badge('Olvidado').getAttribute('aria-describedby')}`))).toMatch(/^Olvidado: último movimiento el .+\. Agrega una observación o actualiza el caso para quitar el aviso\.$/);
       expect(textOf(find(`#${badge('Archivado').getAttribute('aria-describedby')}`))).toMatch(/^Archivado el .+\. No aparece en las listas salvo que se filtre por archivados\.$/);
+    }));
+  });
+
+  // Each part of the panel goes as far as the role of the person does. The API refuses the rest whatever the
+  // screen shows: here is that the screen does not offer it.
+  describe('for who may not do everything with a case', () => {
+    const as = (...permissions: Permission[]): void => TestBed.inject(Auth).user.set(sessionWith(['casos.ver', ...permissions]));
+    const buttons = (): string[] => Array.from(el.querySelectorAll<HTMLElement>('button')).map((item) => item.getAttribute('aria-label') ?? textOf(item));
+    /** The controls that hold something: what of the case can be changed here. */
+    const fields = (): string[] => Array.from(el.querySelectorAll<HTMLElement>('input, textarea')).map((item) => item.id || (item.getAttribute('aria-label') ?? ''));
+    /** What the list of facts of the case says of each, as `name: value`. */
+    const facts = (): string[] => Array.from(el.querySelectorAll('app-ticket-facts dl > div')).map((fact) => `${textOf(fact.querySelector('dt')!)}: ${textOf(fact.querySelector('dd')!)}`);
+
+    const stored = (): TicketDetail =>
+      ticket({
+        time: '14:35',
+        assignees: [ANA],
+        priority: 'HIGH',
+        moduleId: 3,
+        moduleName: 'Ventas / Facturas',
+        supportTypes: [TRAINING],
+        promisedDate: '2026-11-20',
+        promiseState: 'later',
+        estimatedMinutes: 90,
+        spentMinutes: 15,
+        customerReply: 'Ya quedó listo.',
+        notes: [NOTE],
+        stale: true,
+      });
+
+    it('who only sees the cases reads this one whole, with nothing to press but to close it and to copy the reply', fakeAsync(() => {
+      as();
+      open(stored());
+
+      expect(facts().map((fact) => fact.split(':')[0])).toEqual([
+        'Fecha del caso',
+        'Fecha de registro',
+        'Empresa',
+        'Descripción',
+        'Estado',
+        'Responsables',
+        'Prioridad',
+        'Módulo',
+        'Tipos de soporte',
+        'Promesa de entrega',
+      ]);
+      expect(facts()).toEqual(
+        jasmine.arrayContaining(['Empresa: Acme', 'Descripción: No imprime', 'Estado: Pendiente', 'Responsables: Ana', 'Prioridad: Alta', 'Módulo: Ventas / Facturas', 'Tipos de soporte: Capacitación']),
+      );
+      expect(fields()).toEqual([]);
+      expect(buttons()).toEqual(['Cerrar', 'Copiar']);
+      expect(el.querySelector('footer')).toBeNull();
+      const text = textOf(el);
+      for (const part of ['Ya quedó listo.', NOTE.text, '1 h 30 min', '15 min']) expect(text).toContain(part);
+      // It says nothing of what the person may not do, nor asks them to do it.
+      expect(text).not.toMatch(/permiso|Agrega una observación|Actualizar/);
+
+      pressEscape();
+      tick();
+      expect(closed).toBe(1);
+    }));
+
+    it('who only sees them has the empty fields of a case written as such', fakeAsync(() => {
+      as();
+      open();
+      expect(facts()).toEqual(
+        jasmine.arrayContaining(['Responsables: Sin asignar', 'Prioridad: Sin prioridad', 'Módulo: Sin módulo', 'Tipos de soporte: Sin tipo de soporte', 'Promesa de entrega: Sin fecha prometida al cliente']),
+      );
+      expect(buttons()).toEqual(['Cerrar']);
+    }));
+
+    // The case goes on changing in other hands, and this screen follows it.
+    it('who only sees them has the case as it is, with no notice of a version left behind', fakeAsync(() => {
+      as();
+      open();
+      events.outdated(7);
+      read().flush(ticket({ description: 'Escrito por otra persona', status: 'RESOLVED' }));
+      settle();
+
+      expect(facts()).toContain('Descripción: Escrito por otra persona');
+      expect(facts()).toContain('Estado: Resuelto');
+      expect(notice()).toBeNull();
+    }));
+
+    it('who edits and may not close has every field, with the statuses of an open case', fakeAsync(() => {
+      as('casos.editar');
+      open();
+      expect(offers('tp-status')).toEqual(['Sin resolver', 'Pendiente']);
+      expect(buttons()).not.toContain('Archivar');
+      expect(buttons()).not.toContain('Eliminar caso');
+
+      type(description(), 'No imprime desde el lunes');
+      const sent = update();
+      expect(sent.request.body).toEqual({ description: 'No imprime desde el lunes' });
+      sent.flush(ticket({ description: 'No imprime desde el lunes' }));
+      settle();
+      tick(3000);
+    }));
+
+    it('who edits and may not close reads the status of a solved case, and edits the rest', fakeAsync(() => {
+      as('casos.editar');
+      open(ticket({ status: 'RESOLVED' }));
+      expect(el.querySelector('app-status-select')).toBeNull();
+      expect(textOf(find('[aria-labelledby=tp-status-label]'))).toBe('Resuelto');
+      expect(isDisabled(description())).toBeFalse();
+    }));
+
+    it('who only closes has the status, and the reply for the client with the case they solve', fakeAsync(() => {
+      as('casos.cerrar');
+      open(ticket({ customerReply: 'En revisión.' }));
+      expect(fields()).toEqual(['tp-status']);
+      expect(offers('tp-status')).toEqual(['Pendiente', 'Resuelto']);
+      expect(facts().some((fact) => fact.startsWith('Estado'))).toBeFalse();
+
+      pick('tp-status', 'Resuelto');
+      type(replyBox(), 'Ya quedó listo.');
+      const sent = update();
+      expect(sent.request.body).toEqual({ status: 'RESOLVED', customerReply: 'Ya quedó listo.' });
+      sent.flush(ticket({ status: 'RESOLVED', customerReply: 'Ya quedó listo.' }));
+      settle();
+      expect(fields()).toEqual(['tp-status']);
+      expect(textOf(el)).toContain('Ya quedó listo.');
+      tick(3000);
+    }));
+
+    // Its box goes with the status they chose, and the API takes the reply only with that status.
+    it('who only closes sends no reply once they do not solve the case after all', fakeAsync(() => {
+      as('casos.cerrar');
+      open();
+      pick('tp-status', 'Resuelto');
+      type(replyBox(), 'Ya quedó listo.');
+      pick('tp-status', 'Pendiente');
+
+      expect(unsaved()).toBeFalse();
+      expect(isDisabled(save())).toBeTrue();
+      pressEscape();
+      tick();
+      expect(confirm.current()).toBeNull();
+      expect(closed).toBe(1);
+    }));
+
+    it('who only archives has "Archivar" and "Eliminar caso" beside what they read', fakeAsync(() => {
+      as('casos.archivar');
+      open();
+      expect(fields()).toEqual([]);
+      expect(buttons()).toEqual(['Cerrar', 'Archivar', 'Eliminar caso']);
+      click(button('Archivar'));
+      const sent = patch();
+      expect(sent.request.body).toEqual({ archived: true });
+      sent.flush(ticket({ archivedAt: '2026-11-06T10:00:00.000Z' }));
+      settle();
+      expect(buttons()).toContain('Desarchivar');
+      tick(3000);
+    }));
+
+    // Their role was changed by somebody else: the session arrives with the case open.
+    it('lets go of the form, with what was not saved in it, when the role of the person changes', fakeAsync(() => {
+      open();
+      type(description(), 'A medias');
+      type(noteBox(), 'Sin agregar');
+      expect(unsaved()).toBeTrue();
+      as();
+      render();
+
+      expect(fields()).toEqual([]);
+      expect(facts()).toContain('Descripción: No imprime');
+      pressEscape();
+      tick();
+      expect(confirm.current()).toBeNull();
+      expect(closed).toBe(1);
+    }));
+
+    it('sends no file dropped on a case that may not be edited, and keeps the browser from opening it', fakeAsync(() => {
+      as();
+      open();
+      const data = new DataTransfer();
+      data.items.add(new File(['x'], 'captura.png', { type: 'image/png' }));
+      const drop = new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true });
+      find('[role=dialog]').dispatchEvent(drop);
+      render();
+      expect(drop.defaultPrevented).toBeTrue();
+      http.expectNone((request) => request.method === 'POST');
     }));
   });
 });

@@ -2,18 +2,18 @@ import { CdkDrag, CdkDropList, CdkDropListGroup } from '@angular/cdk/drag-drop';
 import type { CdkDragDrop } from '@angular/cdk/drag-drop';
 import { CdkScrollable } from '@angular/cdk/scrolling';
 import { ChangeDetectionStrategy, Component, ElementRef, Injector, computed, inject, signal, viewChild } from '@angular/core';
-import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { Say } from '../core/announcer';
 import { Api } from '../core/api';
 import type { Ticket, TicketStatus } from '../core/api';
+import { caseEvents } from '../core/case-events';
+import { caseRights } from '../core/case-rights';
 import { AssigneeSelect } from '../core/case-selects';
 import { Catalogs } from '../core/catalogs';
 import { focusAfterRender } from '../core/focus';
 import { Icon } from '../core/icon';
 import { liveResource } from '../core/loading';
 import { Status } from '../core/status';
-import { TicketEvents } from '../core/ticket-events';
 import type { TicketEvent } from '../core/ticket-events';
 import { StatusBadge } from '../core/status-badge';
 import { TicketFlags, TicketFlagsLegend } from '../core/ticket-flags';
@@ -28,7 +28,8 @@ const OPEN_LIMIT = 500;
 
 /**
  * Kanban: one column per status. Dragging a card changes the status of the case, at once: it is
- * the one change made outside the form of the case. Archived cases are never on the board.
+ * the one change made outside the form of the case. A card goes only to the columns the person may
+ * take it to, and one they may take nowhere is not dragged. Archived cases are never on the board.
  */
 @Component({
   selector: 'app-board',
@@ -61,7 +62,7 @@ const OPEN_LIMIT = 500;
         what the cards point at, the legend of the flags of a card (see TicketFlagsLegend), which has no room for their words.
       -->
       <div class="-mt-1 flex flex-wrap items-center gap-x-1 text-xs text-muted">
-        <p id="board-hint">Arrastra una tarjeta a otra columna, o ábrela con Enter y cambia su Estado.</p>
+        <p id="board-hint">{{ hint() }}</p>
         <app-ticket-flags-legend textId="board-flags-legend" />
       </div>
 
@@ -95,17 +96,21 @@ const OPEN_LIMIT = 500;
               cdkDropList
               cdkDropListSortingDisabled
               [cdkDropListData]="column.status"
+              [cdkDropListEnterPredicate]="takes"
               (cdkDropListDropped)="drop($event)"
             >
               @for (t of column.tickets; track t.id) {
                 @let card = 'board-card-' + t.id;
+                @let fixed = rights.statusesFrom(t.status).length < 2;
                 <!--
                   A button to the keyboard and to who hears the page: Enter and Space open the case. Space would otherwise scroll the column.
                   Named by its code and its company; the rest of the card, and how to move it without dragging, is its description.
                 -->
                 <div
-                  class="card cursor-grab p-2.5 active:cursor-grabbing"
+                  class="card p-2.5"
+                  [class]="fixed ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'"
                   cdkDrag
+                  [cdkDragDisabled]="fixed"
                   [cdkDragData]="t"
                   [cdkDragStartDelay]="{ touch: 200, mouse: 0 }"
                   role="button"
@@ -160,6 +165,17 @@ export class BoardPage {
   private readonly api = inject(Api);
   private readonly toast = inject(Toast);
   protected readonly catalogs = inject(Catalogs);
+  protected readonly rights = caseRights();
+  /** How the status of a case is changed from here, as far as the person may. */
+  protected readonly hint = computed(() => {
+    const [edit, close] = [this.rights.edit(), this.rights.close()];
+    if (edit && close) return 'Arrastra una tarjeta a otra columna, o ábrela con Enter y cambia su Estado.';
+    if (edit) return `Arrastra una tarjeta entre ${STATUS_LABEL.UNRESOLVED} y ${STATUS_LABEL.PENDING}, o ábrela con Enter y cambia su Estado.`;
+    if (close) return `Arrastra una tarjeta a ${STATUS_LABEL.RESOLVED}, o sácala de ahí para volver a abrir el caso. También puedes abrirla con Enter y cambiar su Estado.`;
+    return 'Abre una tarjeta para ver todo el caso.';
+  });
+  /** Whether a column takes the card dragged over it. */
+  protected readonly takes = (card: CdkDrag<Ticket>, column: CdkDropList<TicketStatus>): boolean => this.rights.statusesFrom(card.data.status).includes(column.data);
 
   protected readonly statusLabel = STATUS_LABEL;
   protected readonly formatCaseDate = formatCaseDate;
@@ -207,9 +223,7 @@ export class BoardPage {
 
   constructor() {
     // Changes to cases, made on this screen, in the case panel or elsewhere (see TicketEvents).
-    inject(TicketEvents)
-      .events.pipe(takeUntilDestroyed())
-      .subscribe((event) => this.onTicketEvent(event));
+    caseEvents().subscribe((event) => this.onTicketEvent(event));
   }
 
   private onTicketEvent(event: TicketEvent): void {
@@ -233,7 +247,8 @@ export class BoardPage {
   protected async drop(event: CdkDragDrop<TicketStatus, TicketStatus, Ticket>): Promise<void> {
     const ticket = event.item.data;
     const status = event.container.data;
-    if (ticket.status === status) return;
+    // The last one: their role may have changed while they dragged it.
+    if (ticket.status === status || !this.rights.statusesFrom(ticket.status).includes(status)) return;
 
     // Move the card right away; undo if the server rejects the change.
     this.replace({ ...ticket, status });

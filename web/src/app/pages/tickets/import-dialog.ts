@@ -10,6 +10,7 @@ import { Icon } from '../../core/icon';
 import { latest } from '../../core/loading';
 import { SELECT } from '../../core/select';
 import { SoftDisabled } from '../../core/soft-disabled';
+import { SpaceSession } from '../../core/space';
 import { Toast } from '../../core/toast';
 import { PRIORITY_LABEL, STATUS_LABEL, downloadBlob, errorMessage, formatCaseDate } from '../../core/ui';
 
@@ -221,7 +222,8 @@ function byCatalog(lists: Partial<ImportUnknown>): CatalogValues[] {
                     @if (p.rejected > p.rejectedSample.length) {
                       Se muestran las primeras {{ p.rejectedSample.length }}.
                     }
-                    Estas filas no se importan; las demás sí. Corrige la hoja, o registra lo que falta en Configuración, y elige el archivo otra vez.
+                    Estas filas no se importan; las demás sí. Corrige la hoja, o {{ mayAdd() ? 'registra lo que falta en Configuración' : 'pide a un administrador que registre lo que falta' }},
+                    y elige el archivo otra vez.
                   </p>
                 </section>
               }
@@ -329,9 +331,13 @@ function byCatalog(lists: Partial<ImportUnknown>): CatalogValues[] {
 export class ImportDialog {
   private readonly api = inject(Api);
   private readonly toast = inject(Toast);
+  private readonly space = inject(SpaceSession);
 
   readonly closed = output<void>();
   readonly imported = output<void>();
+
+  /** The person may add to the catalogs what the sheet names and they do not have. */
+  protected readonly mayAdd = computed(() => this.space.can('catalogos.editar'));
 
   protected readonly columnLabel = COLUMN_LABEL;
   protected readonly columnKeys = Object.keys(COLUMN_LABEL) as (keyof ImportResult['columns'])[];
@@ -381,11 +387,11 @@ export class ImportDialog {
   });
   /**
    * The sheet names a company, a responsible or a support type that does not exist: the import
-   * can add them. Also while the box is checked, so that it can always be unchecked.
+   * can add them, for who may. Also while the box is checked, so that it can always be unchecked.
    */
   protected readonly canCreate = computed(() => {
     const unknown = this.preview()?.unknown;
-    return this.createMissing() || (!!unknown && unknown.companies.length + unknown.assignees.length + unknown.supportTypes.length > 0);
+    return this.createMissing() || (this.mayAdd() && !!unknown && unknown.companies.length + unknown.assignees.length + unknown.supportTypes.length > 0);
   });
   protected readonly showValues = computed(() => this.canCreate() || this.missing().length > 0);
 

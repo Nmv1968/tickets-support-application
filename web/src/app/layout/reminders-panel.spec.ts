@@ -1,13 +1,14 @@
 import { provideHttpClient } from '@angular/common/http';
-import { provideHttpClientTesting } from '@angular/common/http/testing';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
+import { Alerts } from '../core/alerts';
 import type { SessionUser, Ticket } from '../core/api';
 import { Auth } from '../core/auth';
 import { Reminders } from '../core/reminders';
 import { ticket } from '../testing/fixtures';
-import { buttonIn } from '../testing/screen';
+import { buttonIn, nextTask } from '../testing/screen';
 import { textOf } from '../testing/text';
 import { memberOf, sessionUser } from '../testing/users';
 import { resizeScreen } from '../testing/viewport';
@@ -50,6 +51,30 @@ describe('RemindersPanel', () => {
   it('says nothing of turning them on while they are on', () => {
     staleHours.set(48);
     for (const role of ['ADMIN', 'AGENT'] as const) expect(openAs(sessionUser({ role }))).withContext(role).not.toContain('apagados');
+  });
+});
+
+describe('RemindersPanel, the alerts of the space', () => {
+  it('are a section of their own, only while there are any', async () => {
+    const none = signal<Ticket[]>([]);
+    const reminders: Partial<Reminders> = { staleHours: signal(48), promiseSoonDays: signal(0), promises: none, stale: none, overdue: none };
+    TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Reminders, useValue: reminders }] });
+    TestBed.inject(Auth).user.set(sessionUser({ role: 'ADMIN' }));
+    const fixture = TestBed.createComponent(RemindersPanel);
+    const el = fixture.nativeElement as HTMLElement;
+    fixture.detectChanges();
+    const titles = (): string[] => Array.from(el.querySelectorAll('h3'), textOf);
+    expect(titles()).toEqual(['Promesas de entrega (0)', 'Casos olvidados (0)']);
+
+    void TestBed.inject(Alerts).refresh();
+    const text = '10 ingresos fallidos en 15 minutos con el usuario «luis».';
+    const list = { items: [{ id: 3, createdAt: '2026-12-16T15:00:00.000Z', kind: 'login.user_failures', text, space: null, unread: true }], unread: 1 };
+    TestBed.inject(HttpTestingController).expectOne('/api/alerts').flush(list);
+    await nextTask();
+    fixture.detectChanges();
+    expect(titles()).toEqual(['Alertas de seguridad (1)', 'Promesas de entrega (0)', 'Casos olvidados (0)']);
+    expect(textOf(el.querySelector('[data-alert]'))).toContain(text);
+    expect(buttonIn(el, 'Marcar como leídas')).toBeTruthy();
   });
 });
 

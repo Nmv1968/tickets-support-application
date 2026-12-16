@@ -4,6 +4,7 @@ import { ChangeDetectionStrategy, Component } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
+import { sessionWith } from '../testing/space';
 import { sessionUser, withoutSpace } from '../testing/users';
 import { Auth } from './auth';
 import { UnsavedChanges, unsavedChangesGuard } from './unsaved-changes';
@@ -111,6 +112,15 @@ describe('UnsavedChanges, on leaving a screen', () => {
     TestBed.inject(Auth).user.set(sessionUser({ mustChangePassword: true }));
 
     expect(await router.navigateByUrl('/cambiar-contrasena')).toBeTrue();
+    expect(asked).toBe(0);
+  });
+
+  it('holds nobody back whose role no longer lets them see the cases', async () => {
+    formOnScreen();
+    answer = false;
+    TestBed.inject(Auth).user.set(sessionWith(['dashboard.ver']));
+
+    expect(await router.navigateByUrl('/tablero')).toBeTrue();
     expect(asked).toBe(0);
   });
 

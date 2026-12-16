@@ -43,6 +43,8 @@ describe('TicketReply', () => {
 
   function create(state: Partial<State> = {}): void {
     fixture = TestBed.createComponent(TicketReply);
+    fixture.componentRef.setInput('canEdit', true);
+    fixture.componentRef.setInput('canGenerate', true);
     el = fixture.nativeElement as HTMLElement;
     const given: State = { reply: '', storedReply: null, replying: false, aiReady: true, unsaved: false, ...state };
     for (const [name, value] of Object.entries(given)) fixture.componentRef.setInput(name, value);
@@ -66,6 +68,23 @@ describe('TicketReply', () => {
 
     type(box(), 'Ya puede imprimir desde el lunes.');
     expect(told).toEqual(['reply Ya puede imprimir desde el lunes.']);
+  }));
+
+  // Who may only solve cases has the AI write the reply, and writes it only while they solve one.
+  it('is a text to read and to copy for who may not write it', fakeAsync(() => {
+    create({ reply: 'Ya puede imprimir.' });
+    fixture.componentRef.setInput('canEdit', false);
+    render();
+    expect(el.querySelector('textarea')).toBeNull();
+    expect(textOf(el)).toContain('Ya puede imprimir.');
+    expect(Array.from(el.querySelectorAll('button'), textOf)).toEqual(['Generar con IA', 'Copiar']);
+
+    fixture.componentRef.setInput('canGenerate', false);
+    render();
+    expect(Array.from(el.querySelectorAll('button'), textOf)).toEqual(['Copiar']);
+    give('reply', '');
+    expect(el.querySelectorAll('button').length).toBe(0);
+    expect(textOf(el)).toContain('Sin respuesta.');
   }));
 
   describe('the button of the AI', () => {

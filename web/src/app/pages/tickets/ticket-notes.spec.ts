@@ -25,6 +25,7 @@ describe('TicketNotes', () => {
 
   function create(notes: TicketNote[] = [], text = ''): void {
     fixture = TestBed.createComponent(TicketNotes);
+    fixture.componentRef.setInput('canEdit', true);
     el = fixture.nativeElement as HTMLElement;
     fixture.componentRef.setInput('notes', notes);
     fixture.componentRef.setInput('text', text);
@@ -130,6 +131,14 @@ describe('TicketNotes', () => {
       expect(document.activeElement).toBe(box());
     }));
   });
+
+  it('only lists them for who may not edit the case', fakeAsync(() => {
+    create([CALLED]);
+    fixture.componentRef.setInput('canEdit', false);
+    render();
+    expect(lines().length).toBe(1);
+    expect(el.querySelectorAll('button, textarea').length).toBe(0);
+  }));
 
   it('keeps the focus on "Agregar" once the observation is added and the box is empty again', fakeAsync(() => {
     create([], 'Se llamó');

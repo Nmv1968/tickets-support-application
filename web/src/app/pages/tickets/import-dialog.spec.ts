@@ -3,10 +3,12 @@ import { TestBed } from '@angular/core/testing';
 import type { ComponentFixture } from '@angular/core/testing';
 import { Announcer } from '../../core/announcer';
 import type { ImportResult, ImportRow } from '../../core/api';
+import { Auth } from '../../core/auth';
 import { Toast } from '../../core/toast';
 import { httpTestBed } from '../../testing/http';
 import { chooseOption, ngSelect, openSelect, selectedTexts } from '../../testing/ng-select';
 import { isDisabled, nextTask, said, toasts } from '../../testing/screen';
+import { provideActiveSpace, sessionWith } from '../../testing/space';
 import { textOf } from '../../testing/text';
 import { resizeScreen } from '../../testing/viewport';
 import { ImportDialog } from './import-dialog';
@@ -24,7 +26,7 @@ describe('ImportDialog, the template to fill in', () => {
   };
 
   beforeEach(() => {
-    http = httpTestBed();
+    http = httpTestBed(provideActiveSpace());
     // A click on a link with `download` saves a file: here it is only recorded.
     saved = [];
     spyOn(HTMLAnchorElement.prototype, 'click').and.callFake(function (this: HTMLAnchorElement) {
@@ -158,7 +160,7 @@ describe('ImportDialog, the preview of a sheet', () => {
   let imported: number;
 
   beforeEach(() => {
-    http = httpTestBed();
+    http = httpTestBed(provideActiveSpace());
     fixture = TestBed.createComponent(ImportDialog);
     el = fixture.nativeElement as HTMLElement;
     imported = 0;
@@ -440,6 +442,13 @@ describe('ImportDialog, the preview of a sheet', () => {
 
         expect(createBox()!.checked).toBeFalse();
         expect(createBox()!.closest('label')?.textContent).toContain('Crear las empresas, responsables y tipos de soporte que no existen');
+      });
+
+      it('but not to who may not add to the catalogs: an administrator does', async () => {
+        TestBed.inject(Auth).user.set(sessionWith(['casos.ver', 'casos.editar', 'importar']));
+        await preview(WITH_UNKNOWN);
+        expect(createBox()).toBeNull();
+        expect(section('Filas rechazadas')).toContain('Corrige la hoja, o pide a un administrador que registre lo que falta, y elige el archivo otra vez.');
       });
 
       // A module, a priority or a status is never created from a sheet: the box would promise what it cannot do.

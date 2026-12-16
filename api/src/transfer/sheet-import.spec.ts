@@ -1,8 +1,9 @@
-import { BadRequestException, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import ExcelJS from 'exceljs';
 import { searchKey } from '../common/labels';
-import { ADMIN_USER, TEST_SPACE, day, fakeAudit, fakeTenantPrisma } from '../common/testing';
+import type { PermissionKey } from '../common/permissions';
+import { ADMIN_USER, TEST_SPACE, day, fakeAudit, fakeTenantPrisma, testUser } from '../common/testing';
 import { readTransaction, runTenantTransaction } from '../spaces/tenant-prisma';
 import type { ScopedTx, TenantTransactionOptions, TransactionOpener } from '../spaces/tenant-prisma';
 import { IMPORT_READS, IMPORT_STATEMENT_TIMEOUT, IMPORT_TRANSACTION } from './sheet-import';
@@ -73,7 +74,7 @@ describe('spreadsheet import', () => {
       $queryRaw: jest.fn(numberingSql({ id: 100, counter })),
       /** The statement_timeout of the transaction of the import, and the lock of the numbering. */
       $executeRaw: jest.fn().mockResolvedValue(1),
-      space: { findUnique: jest.fn().mockResolvedValue({ lastTicketNumber: counter }) },
+      space: { findUnique: jest.fn().mockResolvedValue({ lastTicketNumber: counter }), count: jest.fn().mockResolvedValue(1) },
       ticket: { findMany: jest.fn().mockResolvedValue(cases), createMany: jest.fn().mockResolvedValue({ count: 0 }) },
       ticketAssignee: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
       ticketSupportType: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
@@ -498,6 +499,60 @@ describe('spreadsheet import', () => {
   });
 
   // Those words cannot be the name of a responsible: on a case they already mean that it has none.
+  // docs/multi-tenant.md 4: a sheet writes nothing that whoever sends it could not write by hand.
+  describe('by somebody with a role of the team', () => {
+    /** Who may import and register cases, and `more`. */
+    const importer = (...more: PermissionKey[]) => testUser({ role: null, spaceRole: { id: 7, name: 'Mesa', systemKey: null }, permissions: ['casos.ver', 'casos.editar', 'importar', ...more] });
+    const sheet = csv(
+      HEADERS,
+      '7/27/2023,ACME,Uno,Pendiente,Ana,',
+      '7/27/2023,ACME,Dos,Resuelto,Ana,',
+      '7/27/2023,ACME,Tres,Sin resolver,José Pérez,',
+      '7/27/2023,ACME,Cuatro,Resuelto,José Pérez,',
+    );
+    const CLOSED = 'El caso viene Resuelto y no tienes permiso para cerrar casos';
+
+    it('rejects the cases that come closed without the permission to close them, in the preview too', async () => {
+      for (const dryRun of [true, false]) {
+        const db = database();
+
+        const result = await serviceOn(db).import(sheet, { ...plain, dryRun }, importer());
+
+        expect(result).toMatchObject({ totalRows: 4, toCreate: 1, rejected: 3 });
+        expect(result.rejectedSample).toEqual([
+          { row: 3, reasons: [CLOSED] },
+          { row: 4, reasons: ['El responsable «José Pérez» no existe'] },
+          { row: 5, reasons: ['El responsable «José Pérez» no existe', CLOSED] },
+        ]);
+        expect(stored(db, 'description')).toEqual(dryRun ? [] : [['Uno']]);
+      }
+    });
+
+    it('takes them with that permission, and does not look at one that is already stored', async () => {
+      const db = database();
+      await serviceOn(db).import(sheet, plain, importer('casos.cerrar'));
+      expect(stored(db, 'description')).toEqual([['Uno'], ['Dos']]);
+
+      const again = database([{ date: day('2023-07-27'), companyId: 2, description: 'Dos' }]);
+      expect(await serviceOn(again).import(csv(HEADERS, '7/27/2023,ACME,Dos,Resuelto,Ana,'), plain, importer())).toMatchObject({ duplicates: 1, rejected: 0 });
+    });
+
+    it('adds to the catalogs only with the permission to edit them: 403 before anything is read, and a preview that says what it would add', async () => {
+      const db = database();
+      await expect(serviceOn(db).import(sheet, adding, importer('casos.cerrar'))).rejects.toEqual(new ForbiddenException('No tienes permiso para hacer esto.'));
+      expect(db.company.findMany).not.toHaveBeenCalled();
+      expect(db.ticket.createMany).not.toHaveBeenCalled();
+
+      const preview = await serviceOn(db).import(sheet, { ...adding, dryRun: true }, importer('casos.cerrar'));
+      expect(preview).toMatchObject({ toCreate: 4, unknown: { assignees: ['José Pérez'] } });
+      nothingAdded(db);
+
+      await serviceOn(db).import(sheet, adding, importer('casos.cerrar', 'catalogos.editar'));
+      expect(db.assignee.createManyAndReturn).toHaveBeenCalledTimes(1);
+      expect(stored(db, 'description')).toHaveLength(4);
+    });
+  });
+
   it('reads "Sin asignar" and "Ninguno" as a case nobody is responsible for, not as a person to look for or to add', async () => {
     const db = database();
     const sheet = csv(HEADERS, '7/27/2023,ACME,Uno,,Sin asignar,', '7/27/2023,ACME,Dos,,NINGUNO,', '7/27/2023,ACME,Tres,,,');

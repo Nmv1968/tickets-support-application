@@ -3,13 +3,16 @@ import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { SAID_MS } from '../../core/announcer';
-import type { User } from '../../core/api';
+import type { SpaceRole, User } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { Catalogs } from '../../core/catalogs';
+import { Confirm } from '../../core/confirm';
+import { Live } from '../../core/live';
 import { answerCatalogs } from '../../testing/catalogs';
 import { httpTestBed } from '../../testing/http';
-import { chooseOption, ngSelect, optionTexts, openSelect, selectedTexts } from '../../testing/ng-select';
+import { chooseOption, closeSelect, ngSelect, optionTexts, selectedTexts } from '../../testing/ng-select';
 import { buttonIn, heardOnFocus, isDisabled, said, toasts } from '../../testing/screen';
+import { TEAM_ROLE, sessionWith } from '../../testing/space';
 import { textOf } from '../../testing/text';
 import { SPACE_ROLES, listedUser, sessionUser, userRole } from '../../testing/users';
 import { UsersTab } from './users-tab';
@@ -37,10 +40,12 @@ describe('UsersTab, the users in Configuración', () => {
 
   afterEach(() => http.verify());
 
-  function open(): void {
+  /** The tab, with the roles of the space read: null while they are on their way. */
+  function open(roles: SpaceRole[] | null = SPACE_ROLES): void {
     fixture = TestBed.createComponent(UsersTab);
     el = fixture.nativeElement as HTMLElement;
     render();
+    if (roles) rolesRead(roles);
   }
 
   function render(): void {
@@ -56,14 +61,31 @@ describe('UsersTab, the users in Configuración', () => {
     render();
   }
 
-  /** Answers the read of the roles of the space, which the first write that needs the id of one starts with. */
-  function rolesRead(): void {
-    http.expectOne({ method: 'GET', url: '/api/roles' }).flush(SPACE_ROLES);
+  function rolesRead(roles: SpaceRole[]): void {
+    http.expectOne({ method: 'GET', url: '/api/roles' }).flush(roles);
+    tick();
+    render();
+    // A select takes its first value a moment after it is drawn.
+    tick();
     render();
   }
 
   const rows = (): HTMLElement[] => [...el.querySelectorAll<HTMLElement>('tbody tr')];
-  const cells = (row: HTMLElement): string[] => [...row.querySelectorAll('td')].map((cell) => textOf(cell));
+  /** What each cell says: the role, chosen in a select or only written. */
+  const cells = (row: HTMLElement): string[] => [...row.querySelectorAll('td')].map((cell) => (cell.querySelector('ng-select') ? selectedTexts(cell.querySelector<HTMLElement>('ng-select')!).join() : textOf(cell)));
+  const actions = (row: HTMLElement): string[] => [...row.querySelectorAll('button')].map((button) => textOf(button));
+  const roleSelect = (user: User): HTMLElement => ngSelect(el, `Rol de ${user.name}`);
+  /** The roles a select offers, its list closed again. */
+  function offers(select: HTMLElement): string[] {
+    const texts = optionTexts(select);
+    closeSelect(select);
+    render();
+    return texts;
+  }
+  function choose(user: User, role: string): void {
+    chooseOption(roleSelect(user), role);
+    render();
+  }
 
   function fill(id: string, value: string): void {
     const input = el.querySelector<HTMLInputElement>(`#${id}`)!;
@@ -83,10 +105,10 @@ describe('UsersTab, the users in Configuración', () => {
       ['asistente', 'Agente', 'Sin contraseña'],
       ['zoe', 'Agente', 'Inactivo'],
     ]);
-    // Nothing to choose a responsible with in the rows.
-    expect(el.querySelector('tbody select, tbody ng-select')).toBeNull();
+    // All there is to choose in a row is the role: no responsible.
+    expect([...el.querySelectorAll('tbody ng-select input')].map((input) => input.getAttribute('aria-label'))).toEqual(['Rol de Asistente', 'Rol de Zoe']);
     expect(el.textContent).not.toContain('Míos');
-    expect(el.textContent).toContain('Un administrador, además, maneja los usuarios, el SLA, los recordatorios, la IA y el logo.');
+    expect(textOf(el)).toContain('Un administrador, además, maneja los usuarios y sus roles, el SLA, los recordatorios, la IA y el logo.');
     expect(el.textContent).toContain('Quienes atienden los casos se administran aparte, en la pestaña Responsables.');
   }));
 
@@ -104,18 +126,18 @@ describe('UsersTab, the users in Configuración', () => {
   it('lets an administrator change the password, the role and the state of the others, not their own', fakeAsync(() => {
     open();
 
-    const actions = rows().map((row) => [...row.querySelectorAll('button')].map((button) => button.textContent?.trim()));
-    expect(actions).toEqual([[], ['Contraseña', 'Hacer administrador', 'Desactivar'], ['Contraseña', 'Hacer administrador', 'Activar']]);
+    expect(rows().map(actions)).toEqual([[], ['Contraseña', 'Desactivar'], ['Contraseña', 'Activar']]);
+    expect(rows().map((row) => !!row.querySelector('ng-select'))).toEqual([false, true, true]);
     expect(cells(rows()[0])[3]).toBe('Tu contraseña, en Mi cuenta');
   }));
 
-  // "Desactivar", "Contraseña" and the role were said the same on every row; an inactive row was
+  // "Desactivar" and "Contraseña" were said the same on every row; an inactive row was
   // drawn at 60 %, under the contrast its text needs.
   it('names the buttons of a row with its user, and draws an inactive one as readable as the others', fakeAsync(() => {
     open();
     const names = [...rows()[2].querySelectorAll('button')].map((button) => button.getAttribute('aria-label'));
 
-    expect(names).toEqual(['Contraseña de Zoe', 'Hacer administrador a Zoe', 'Activar a Zoe']);
+    expect(names).toEqual(['Contraseña de Zoe', 'Activar a Zoe']);
     expect(getComputedStyle(rows()[2]).opacity).toBe('1');
     expect(rows()[2].querySelector('input')!.classList).toContain('text-muted');
     expect(rows()[1].querySelector('input')!.classList).not.toContain('text-muted');
@@ -140,7 +162,6 @@ describe('UsersTab, the users in Configuración', () => {
   // The API answers 403 to an administrator who changes a superadmin: the row does not offer it.
   describe('the row of a superadmin', () => {
     const root = listedUser({ id: 8, username: 'operador', name: 'Operador', role: 'ADMIN', superadmin: true });
-    const actions = (row: HTMLElement): string[] => [...row.querySelectorAll('button')].map((button) => button.textContent!.trim());
 
     it('is only read by an administrator who is not one: the name as a text, their role in the space, and nothing to press', fakeAsync(() => {
       TestBed.inject(Catalogs).users.set([ana, root, zoe]);
@@ -152,7 +173,7 @@ describe('UsersTab, the users in Configuración', () => {
       // The others are as they were, theirs included.
       expect(rows()[0].querySelector<HTMLInputElement>('td input')!.value).toBe('Ana Torres');
       expect(rows()[2].querySelector<HTMLInputElement>('td input')!.value).toBe('Zoe');
-      expect(actions(rows()[2])).toEqual(['Contraseña', 'Hacer administrador', 'Activar']);
+      expect(actions(rows()[2])).toEqual(['Contraseña', 'Activar']);
     }));
 
     it('is changed by another superadmin as any other', fakeAsync(() => {
@@ -161,7 +182,8 @@ describe('UsersTab, the users in Configuración', () => {
       open();
 
       expect(rows()[1].querySelector<HTMLInputElement>('td input')!.value).toBe('Operador');
-      expect(actions(rows()[1])).toEqual(['Contraseña', 'Hacer agente', 'Desactivar']);
+      expect(actions(rows()[1])).toEqual(['Contraseña', 'Desactivar']);
+      expect(offers(roleSelect(root))).toEqual(['Administrador', 'Agente']);
     }));
 
     // A session stored before the update does not say yet that it is of a superadmin.
@@ -180,11 +202,9 @@ describe('UsersTab, the users in Configuración', () => {
     open();
 
     expect(rows()[1].querySelector<HTMLInputElement>('td input')!.value).toBe('Asistente');
-    expect(rows().map((row) => [...row.querySelectorAll('button')].map((button) => button.textContent?.trim()))).toEqual([
-      [],
-      ['Contraseña', 'Desactivar'],
-      ['Contraseña', 'Hacer administrador', 'Activar'],
-    ]);
+    expect(actions(rows()[1])).toEqual(['Contraseña', 'Desactivar']);
+    expect(rows()[1].querySelector('ng-select')).toBeNull();
+    expect(cells(rows()[1])[1]).toBe('Agente');
   }));
 
   // The server tells an agent only the names, and the catalogs are read once for every screen: an
@@ -198,6 +218,8 @@ describe('UsersTab, the users in Configuración', () => {
     expect(rows().length).toBe(0);
 
     catalogsRead([ana, bot]);
+    tick();
+    render();
     expect(rows().map((row) => cells(row).slice(0, 2))).toEqual([
       ['ana', 'Administrador'],
       ['asistente', 'Agente'],
@@ -213,67 +235,214 @@ describe('UsersTab, the users in Configuración', () => {
     );
   }));
 
-  describe('the role of a user', () => {
-    it('is changed with its button, and the list says the new one', fakeAsync(() => {
-      open();
-      buttonIn(rows()[1], 'Hacer administrador').click();
-      render();
-      rolesRead();
+  const supervisor: SpaceRole = { ...TEAM_ROLE, permissions: ['casos.ver', 'casos.cerrar', 'usuarios.gestionar'] };
 
-      const promoted = { ...bot, role: 'ADMIN' as const, spaceRole: userRole('ADMIN') };
+  describe('the role of a user', () => {
+    it('is stored as it is chosen, among the ones of the space, and the list says the new one', fakeAsync(() => {
+      open([...SPACE_ROLES, supervisor]);
+      expect(offers(roleSelect(bot))).toEqual(['Administrador', 'Agente', 'Supervisor']);
+      choose(bot, 'Supervisor');
+
+      const promoted = { ...bot, role: null, spaceRole: TEAM_ROLE };
       const save = http.expectOne({ method: 'PATCH', url: '/api/users/2' });
       // By the id the role has in this space.
-      expect(save.request.body).toEqual({ roleId: 41 });
+      expect(save.request.body).toEqual({ roleId: 43 });
+      expect(cells(rows()[1])[1]).toBe('Supervisor');
       save.flush(promoted);
       catalogsRead([ana, promoted, zoe]);
 
-      expect(cells(rows()[1])[1]).toBe('Administrador');
-      expect(toasts()).toEqual(['Rol de Asistente: Administrador']);
-      // And back: the roles are not read again.
-      buttonIn(rows()[1], 'Hacer agente').click();
-      render();
-      expect(http.expectOne({ method: 'PATCH', url: '/api/users/2' }).request.body).toEqual({ roleId: 42 });
+      expect(cells(rows()[1])[1]).toBe('Supervisor');
+      expect(toasts()).toEqual(['Rol de Asistente: Supervisor']);
+      // The same one again is no change.
+      choose(bot, 'Supervisor');
       tick(3000);
     }));
 
-    it('is not changed when the roles cannot be read, and the next press reads them again', fakeAsync(() => {
+    // Two in a row: neither of the selects goes back while the other one is stored.
+    it('is stored for one while the one of another is on its way', fakeAsync(() => {
       open();
-      buttonIn(rows()[1], 'Hacer administrador').click();
+      choose(bot, 'Administrador');
+      choose(zoe, 'Administrador');
+      const [first, second] = [2, 3].map((id) => http.expectOne({ method: 'PATCH', url: `/api/users/${id}` }));
+      expect(rows().map((row) => cells(row)[1])).toEqual(['Administrador', 'Administrador', 'Administrador']);
+      const admins = [bot, zoe].map((user) => ({ ...user, role: 'ADMIN' as const, spaceRole: userRole('ADMIN') }));
+      first.flush(admins[0]);
+      catalogsRead([ana, admins[0], zoe]);
+      expect(cells(rows()[2])[1]).toBe('Administrador');
+      second.flush(admins[1]);
+      catalogsRead([ana, ...admins]);
+      expect(rows().map((row) => cells(row)[1])).toEqual(['Administrador', 'Administrador', 'Administrador']);
+      tick(3000);
+    }));
+
+    it('is said before the roles are read, also when they cannot be', fakeAsync(() => {
+      TestBed.inject(Catalogs).users.set([ana, listedUser({ ...bot, role: null, spaceRole: TEAM_ROLE })]);
+      open(null);
       render();
+      expect(cells(rows()[1])[1]).toBe('Supervisor');
+
       http.expectOne({ method: 'GET', url: '/api/roles' }).flush(null, { status: 502, statusText: 'Bad Gateway' });
       tick();
       render();
       expect(toasts()).toEqual(['El servidor no está disponible. Intenta de nuevo en un momento.']);
-
-      buttonIn(rows()[1], 'Hacer administrador').click();
-      render();
-      rolesRead();
-      expect(http.expectOne({ method: 'PATCH', url: '/api/users/2' }).request.body).toEqual({ roleId: 41 });
+      expect(cells(rows()[1])[1]).toBe('Supervisor');
       tick(6000);
     }));
 
-    it('is named as the space names it', fakeAsync(() => {
-      TestBed.inject(Catalogs).users.set([ana, listedUser({ ...bot, role: null, spaceRole: { id: 50, name: 'Supervisor', systemKey: null } })]);
+    it('may be one somebody else has just made', fakeAsync(() => {
       open();
-
-      expect(cells(rows()[1])[1]).toBe('Supervisor');
+      TestBed.inject(Live).catalogs.update((version) => version + 1);
+      render();
+      rolesRead([...SPACE_ROLES, supervisor]);
+      expect(offers(roleSelect(bot))).toEqual(['Administrador', 'Agente', 'Supervisor']);
+      expect(offers(ngSelect(el, 'user-role'))).toEqual(['Administrador', 'Agente', 'Supervisor']);
     }));
 
     it('stays as it was when the server refuses the change, and the person reads why', fakeAsync(() => {
       open();
-      buttonIn(rows()[1], 'Hacer administrador').click();
-      render();
-      rolesRead();
+      choose(bot, 'Administrador');
 
       http
         .expectOne({ method: 'PATCH', url: '/api/users/2' })
         .flush({ message: 'Debe quedar al menos un administrador activo. Haz administrador a otra persona antes.' }, { status: 400, statusText: 'Bad Request' });
       tick();
       render();
+      tick();
+      render();
 
       expect(cells(rows()[1])[1]).toBe('Agente');
       expect(toasts()).toEqual(['Debe quedar al menos un administrador activo. Haz administrador a otra persona antes.']);
       tick(6000);
+    }));
+  });
+
+  // The API answers 403 to whoever would give, or take away, more than they have.
+  describe('for who manages the users with a role of the team', () => {
+    const auditor: SpaceRole = { id: 44, name: 'Auditor', systemKey: null, permissions: ['casos.ver', 'dashboard.ver'] };
+    const reader: SpaceRole = { id: 45, name: 'Consulta', systemKey: null, permissions: ['casos.ver'] };
+    const luis = listedUser({ id: 4, username: 'luis', name: 'Luis', role: null, spaceRole: { id: 45, name: 'Consulta', systemKey: null } });
+    const marta = listedUser({ id: 5, username: 'marta', name: 'Marta', role: null, spaceRole: { id: 44, name: 'Auditor', systemKey: null } });
+
+    beforeEach(() => {
+      TestBed.inject(Auth).user.set(sessionWith(supervisor.permissions, { id: 9 }));
+      TestBed.inject(Catalogs).users.set([ana, luis, marta, zoe, listedUser({ id: 9, username: 'sara', name: 'Sara', role: null, spaceRole: TEAM_ROLE })]);
+    });
+
+    it('only who may do no more than them is changed, and their own name', fakeAsync(() => {
+      open([...SPACE_ROLES, supervisor, auditor, reader]);
+
+      expect(rows().map(actions)).toEqual([[], ['Contraseña', 'Desactivar'], [], [], []]);
+      expect(rows().map((row) => !!row.querySelector('td input.cell-control'))).toEqual([false, true, false, false, true]);
+      expect(rows().map((row) => cells(row)[1])).toEqual(['Administrador', 'Consulta', 'Auditor', 'Agente', 'Supervisor']);
+      expect(textOf(el)).toContain('A quien tiene permisos que tú no tienes solo lo cambia un administrador.');
+    }));
+
+    it('only the roles that let do no more than theirs are given, and one has to be chosen when Agente is not among them', fakeAsync(() => {
+      open([...SPACE_ROLES, supervisor, auditor, reader]);
+      expect(offers(roleSelect(luis))).toEqual(['Supervisor', 'Consulta']);
+      const role = ngSelect(el, 'user-role');
+      expect(selectedTexts(role)).toEqual([]);
+      expect(offers(role)).toEqual(['Supervisor', 'Consulta']);
+
+      fill('user-name', 'Pedro');
+      fill('user-username', 'pedro');
+      fill('user-password', 'secreto-de-pedro');
+      buttonIn(el, 'Agregar').click();
+      render();
+      expect(textOf(el)).toContain('Elige el rol.');
+      expect(document.activeElement?.id).toBe('user-role');
+
+      chooseOption(role, 'Consulta');
+      render();
+      expect(textOf(el)).not.toContain('Elige el rol.');
+      buttonIn(el, 'Agregar').click();
+      render();
+      expect(http.expectOne({ method: 'POST', url: '/api/users' }).request.body).toEqual({ name: 'Pedro', username: 'pedro', password: 'secreto-de-pedro', roleId: 45 });
+    }));
+
+    it('nobody else is changed before the roles are read', fakeAsync(() => {
+      open(null);
+      expect(rows().flatMap(actions)).toEqual([]);
+      rolesRead([...SPACE_ROLES, supervisor, auditor, reader]);
+      expect(actions(rows()[1])).toEqual(['Contraseña', 'Desactivar']);
+    }));
+  });
+
+  // Their name and their password are the ones of every space: the API answers 403 to an administrator of one of them.
+  describe('the row of somebody who is in another space too', () => {
+    const luis = listedUser({ id: 4, username: 'luis', name: 'Luis', accountEditable: false });
+    const marta = listedUser({ id: 5, username: 'marta', name: 'Marta', active: false, accountEditable: false });
+    const closed = listedUser({ id: 6, username: 'noa', name: 'Noa', active: false, accountActive: false, accountEditable: false });
+
+    it('has their name as a text and no "Contraseña", and their role and their state in this one are changed as any other', fakeAsync(() => {
+      TestBed.inject(Auth).user.set(sessionUser({ role: 'ADMIN', multiSpace: true }));
+      TestBed.inject(Catalogs).users.set([ana, luis, marta, closed]);
+      open();
+
+      expect(rows().map((row) => !!row.querySelector('td input.cell-control'))).toEqual([true, false, false, false]);
+      expect(rows().slice(1).map((row) => cells(row)[0])).toEqual(['Luisluis', 'Martamarta', 'Noanoa']);
+      // Deactivated by a superadmin in every space: so it is a superadmin who activates them.
+      expect(rows().map(actions)).toEqual([[], ['Desactivar', 'Quitar del espacio'], ['Activar', 'Quitar del espacio'], ['Quitar del espacio']]);
+      expect(offers(roleSelect(luis))).toEqual(['Administrador', 'Agente']);
+
+      buttonIn(el, 'Desactivar').click();
+      http.expectOne({ method: 'PATCH', url: '/api/users/4' }).flush({});
+      catalogsRead([ana, { ...luis, active: false }]);
+      expect(toasts()).toEqual(['Usuario desactivado']);
+      tick(6000);
+    }));
+
+    it('is also the one of an administrator themselves: their name, here, is not a field', fakeAsync(() => {
+      TestBed.inject(Catalogs).users.set([{ ...ana, accountEditable: false }, zoe]);
+      open();
+
+      expect(rows().map((row) => !!row.querySelector('td input.cell-control'))).toEqual([false, true]);
+      expect(cells(rows()[0])[3]).toBe('Tu contraseña, en Mi cuenta');
+    }));
+  });
+
+  // Out of this space, and not only deactivated in it: with a single one there is nowhere else to be.
+  describe('"Quitar del espacio"', () => {
+    let ask: jasmine.Spy<Confirm['ask']>;
+    beforeEach(() => (ask = spyOn(TestBed.inject(Confirm), 'ask').and.resolveTo(true)));
+
+    it('is not there with a single space, and nothing is said about spaces', fakeAsync(() => {
+      for (const user of [sessionUser({ role: 'ADMIN' }), sessionUser({ role: 'ADMIN', superadmin: true, viaSuperadmin: true })]) {
+        TestBed.inject(Auth).user.set(user);
+        open();
+        expect(actions(rows()[1])).toEqual(['Contraseña', 'Desactivar']);
+        expect(textOf(el)).not.toContain('espacio');
+        fixture.destroy();
+      }
+    }));
+
+    it('asks first, with what it leaves them, and their row goes', fakeAsync(() => {
+      TestBed.inject(Auth).user.set(sessionUser({ role: 'ADMIN', multiSpace: true }));
+      open();
+      // Nobody takes themselves out.
+      expect(rows().map(actions)).toEqual([[], ['Contraseña', 'Desactivar', 'Quitar del espacio'], ['Contraseña', 'Activar', 'Quitar del espacio']]);
+      expect(textOf(el)).toContain('Si alguien trabaja también en otro espacio, su nombre y su contraseña son los mismos en todos: solo un superadmin los cambia.');
+
+      const quit = el.querySelector<HTMLButtonElement>('button[aria-label="Quitar del espacio a Zoe"]')!;
+      ask.and.resolveTo(false);
+      quit.click();
+      render();
+      http.expectNone('/api/users/3/membership');
+
+      ask.and.resolveTo(true);
+      quit.click();
+      render();
+      expect(ask.calls.mostRecent().args[0]).toEqual({
+        title: '¿Quitar a Zoe de este espacio?',
+        message: 'Deja de ver sus casos y sale de esta lista. Lo que registró se conserva con su nombre. Solo un superadmin puede volver a agregar a esta persona.',
+        confirmLabel: 'Quitar',
+        danger: true,
+      });
+      http.expectOne({ method: 'DELETE', url: '/api/users/3/membership' }).flush(null);
+      catalogsRead([ana, bot]);
+      expect(rows().length).toBe(2);
+      expect(toasts()).toEqual(['Zoe ya no está en este espacio']);
+      tick(3000);
     }));
   });
 
@@ -341,15 +510,12 @@ describe('UsersTab, the users in Configuración', () => {
     // Registering cases, or attending them, is not something a user is created with.
     it('is created with a name, a user name, a password and the role of agent, and the form is left empty', fakeAsync(() => {
       open();
-      // A field of a form takes its first value a moment after it is drawn.
-      render();
       expect(selectedTexts(ngSelect(el, 'user-role'))).toEqual(['Agente']);
       fill('user-name', ' Luis ');
       fill('user-username', ' luis ');
       fill('user-password', 'secreto-de-luis');
       submit().click();
       render();
-      rolesRead();
 
       const save = http.expectOne({ method: 'POST', url: '/api/users' });
       expect(save.request.body).toEqual({ name: 'Luis', username: 'luis', password: 'secreto-de-luis', roleId: 42 });
@@ -367,9 +533,7 @@ describe('UsersTab, the users in Configuración', () => {
     it('can be created as an administrator, and the next one starts as an agent again', fakeAsync(() => {
       open();
       const role = ngSelect(el, 'user-role');
-      openSelect(role);
-      render();
-      expect(optionTexts(role)).toEqual(['Agente', 'Administrador']);
+      expect(offers(role)).toEqual(['Administrador', 'Agente']);
       chooseOption(role, 'Administrador');
       render();
       fill('user-name', 'Marta');
@@ -377,7 +541,6 @@ describe('UsersTab, the users in Configuración', () => {
       fill('user-password', 'secreto-de-luis');
       submit().click();
       render();
-      rolesRead();
 
       const save = http.expectOne({ method: 'POST', url: '/api/users' });
       expect(save.request.body).toEqual({ name: 'Marta', username: 'marta', password: 'secreto-de-luis', roleId: 41 });
@@ -388,6 +551,19 @@ describe('UsersTab, the users in Configuración', () => {
       tick(3000);
     }));
 
+    // The server gives the role of an agent to who is created without one.
+    it('is created before the roles are read too, as an agent', fakeAsync(() => {
+      open(null);
+      fill('user-name', 'Luis');
+      fill('user-username', 'luis');
+      fill('user-password', 'secreto-de-luis');
+      submit().click();
+      render();
+      const { body } = http.expectOne({ method: 'POST', url: '/api/users' }).request;
+      expect(JSON.parse(JSON.stringify(body))).toEqual({ name: 'Luis', username: 'luis', password: 'secreto-de-luis' });
+      rolesRead(SPACE_ROLES);
+    }));
+
     it('refused by the server, keeps what was typed and says why', fakeAsync(() => {
       open();
       fill('user-name', 'Ana');
@@ -395,7 +571,6 @@ describe('UsersTab, the users in Configuración', () => {
       fill('user-password', 'secreto-de-luis');
       submit().click();
       render();
-      rolesRead();
 
       http.expectOne({ method: 'POST', url: '/api/users' }).flush({ message: 'Ya existe un usuario con ese nombre de usuario' }, { status: 409, statusText: 'Conflict' });
       tick();
