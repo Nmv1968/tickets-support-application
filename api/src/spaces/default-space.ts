@@ -1,10 +1,10 @@
 import type { ScopedClient } from './tenant-prisma';
 
 /**
- * The key of `InstanceSetting` that names the default space of the installation: the space the API
- * works in while there is only one, and the one the seed, the mover of the attachments and the public
- * routes use (docs/multi-tenant.md 2 and 6.1). Its value is the id of the space, a JSON number. The
- * migration 20261209120000_spaces writes it, for the space it makes.
+ * The key of `InstanceSetting` that names the default space of the installation: the one the seed and
+ * the mover of the attachments use (docs/multi-tenant.md 2 and 6.1). No request works in it because it
+ * is the default one: each has the space it names, or the one that needs no choice. Its value is the id
+ * of the space, a JSON number. The migration 20261209120000_spaces writes it, for the space it makes.
  */
 export const DEFAULT_SPACE_SETTING = 'defaultSpaceId';
 

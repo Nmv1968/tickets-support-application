@@ -29,6 +29,8 @@ test('cada acción de un administrador deja su fila: quién, en qué espacio, so
 
   try {
     expected.push({ action: 'auth.login_succeeded', target: null, details: null });
+    // They are in one space: the login takes them in to it.
+    expected.push({ action: 'auth.space_entered', target: null, details: { viaSuperadmin: false } });
 
     const username = `e2e.${uid}.auditado`;
     const person = await asAdmin.createUser({ username, name: `Persona Demo ${uid}`, password: `clave-${uid}` });
@@ -91,8 +93,8 @@ test('cada acción de un administrador deja su fila: quién, en qué espacio, so
   expect([...rows].sort(byAction)).toEqual(
     [...expected].sort(byAction).map(({ action, target, details }) => ({
       // A login is of the whole installation, and so is in no space.
-      spaceId: action.startsWith('auth.') ? null : FIRST_SPACE.id,
-      spaceSlug: action.startsWith('auth.') ? null : FIRST_SPACE.slug,
+      spaceId: action === 'auth.login_succeeded' ? null : FIRST_SPACE.id,
+      spaceSlug: action === 'auth.login_succeeded' ? null : FIRST_SPACE.slug,
       actorUserId: admin.id,
       actorUsername: admin.username,
       asSuperadmin: false,
@@ -109,7 +111,7 @@ test('cada acción de un administrador deja su fila: quién, en qué espacio, so
   expect(JSON.stringify(rows)).not.toMatch(new RegExp(`(clave|otra)-${uid}`));
 });
 
-test('lo que el API rechaza no deja ninguna fila', async ({ newUser, uid }) => {
+test('lo que el API rechaza no deja ninguna fila, salvo el nombre de usuario que ya existe', async ({ newUser, uid }) => {
   const admin = await newUser('ADMIN');
   const asAdmin = await Api.loggedIn(admin);
   try {
@@ -122,8 +124,9 @@ test('lo que el API rechaza no deja ninguna fila', async ({ newUser, uid }) => {
   } finally {
     await asAdmin.dispose();
   }
-  const rows = await rowsOf(admin.username, 2);
-  expect(rows.map(({ action }) => action).sort()).toEqual(['auth.login_succeeded', 'catalog.company.created']);
+  // But a username that is taken: it tells that a user exists, maybe in another space, and who went on asking is kept.
+  const rows = await rowsOf(admin.username, 4);
+  expect(rows.map(({ action }) => action).sort()).toEqual(['auth.login_succeeded', 'auth.space_entered', 'catalog.company.created', 'users.create_conflict']);
 });
 
 test('un ingreso fallido deja el nombre de quien existe, y de quien no, solo una huella', async ({ newUser, uid }) => {
@@ -141,7 +144,7 @@ test('un ingreso fallido deja el nombre de quien existe, y de quien no, solo una
   expect(await loginStatus(typed, 'cualquier-clave')).toBe(401);
   // The next row of the same writer, which goes in order: once it is there, the one before is too.
   await login(agent.username, agent.password);
-  await rowsOf(agent.username, 1);
+  await rowsOf(agent.username, 2);
   const unknown = await auditRows(`"action" = 'auth.login_failed' AND "details" ->> 'reason' = 'unknown_user' AND ("details" ->> 'usernameLength')::int = ${sqlInt(typed.length)}`);
   expect(unknown.map((row) => row.details)).toContainEqual({ usernameHash: expect.stringMatching(/^[0-9a-f]+$/), usernameLength: typed.length, reason: 'unknown_user' });
   expect(await auditRows(`position(${sqlText(typed)} in "AuditLog"::text) > 0`)).toEqual([]);

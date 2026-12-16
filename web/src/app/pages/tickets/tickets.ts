@@ -10,7 +10,7 @@ import { DialogPending } from '../../core/dialog-pending';
 import { focusAfterRender } from '../../core/focus';
 import { Hint } from '../../core/hint';
 import { Icon } from '../../core/icon';
-import { liveResource } from '../../core/loading';
+import { latest, liveResource } from '../../core/loading';
 import { popoverSide } from '../../core/popover-side';
 import { SoftDisabled } from '../../core/soft-disabled';
 import { Status } from '../../core/status';
@@ -126,8 +126,6 @@ export class TicketsPage {
    * among the flags of the row is for when neither is on show.
    */
   protected readonly promiseWritten = computed(() => this.shown().has('promisedDate') || this.shown().has('description'));
-  /** Names of the users, for "Registrado por": a case carries only the id of who registered it. */
-  private readonly userNames = computed(() => new Map(this.catalogs.users().map((user) => [user.id, user.name])));
 
   // Data
   /** The page of the list, read again whenever the filters, the order or the page change (see liveResource). */
@@ -156,10 +154,7 @@ export class TicketsPage {
   /** A read the person asked for is on its way: a search, a filter, a page, the order (see liveResource). */
   protected readonly asked = this.list.asked;
   /** The cases of the page, as their rows and cards show them (see CaseRow). */
-  protected readonly rows = computed(() => {
-    const names = this.userNames();
-    return (this.list.value()?.items ?? []).map((ticket) => caseRow(ticket, names));
-  });
+  protected readonly rows = computed(() => (this.list.value()?.items ?? []).map(caseRow));
   protected readonly total = computed(() => this.list.value()?.total ?? 0);
   /** How many cases there are is known: the first read was answered. Before, the list has not 0 of them, it is "Cargando…". */
   protected readonly counted = computed(() => this.list.value() !== undefined);
@@ -193,6 +188,8 @@ export class TicketsPage {
   /** Where the focus goes when what had it leaves the screen and nothing closer is left. */
   private readonly searchBox = viewChild.required<ElementRef<HTMLInputElement>>('searchBox');
 
+  /** The case a link names by its code, while its id is asked for. */
+  private readonly linked = latest();
   /** A case was registered with the form above the table: the next page that arrives takes the list to it (see pageAfter). */
   private toNewCase = false;
   private searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -205,15 +202,16 @@ export class TicketsPage {
     // A search typed just before leaving the screen has no list left to filter.
     inject(DestroyRef).onDestroy(() => clearTimeout(this.searchTimer));
 
-    // Links from the bell: `?caso=12` opens that case, `?olvidados=1` turns on the forgotten
-    // filter and `?promesa=due` the delivery promise filter.
+    // Links from the bell, and the ones people share: `?caso=SOP-00012` opens that case (`?caso=12`,
+    // its id, in a link saved before), `?olvidados=1` turns on the forgotten filter and
+    // `?promesa=due` the delivery promise filter.
     effect(() => {
       const query = this.query();
-      const caseId = Number(query?.get('caso'));
+      const caso = query?.get('caso');
       const forgotten = query?.get('olvidados') === '1';
       const promise = PROMISE_OPTIONS.find((option) => option.id === query?.get('promesa'))?.id;
       untracked(() => {
-        if (caseId) this.openId.set(caseId);
+        if (caso) void this.openLinked(caso);
         if (forgotten || promise) {
           this.clearFilters();
           this.panelFilters.update((filters) => ({ ...filters, stale: forgotten, promise: promise ?? null }));
@@ -223,6 +221,30 @@ export class TicketsPage {
         }
       });
     });
+  }
+
+  /** Opens the case a link names. By its code, its id is asked for first: the panel and the list know a case by it. */
+  private async openLinked(caso: string): Promise<void> {
+    const turn = this.linked.next();
+    if (/^\d+$/.test(caso)) return this.openId.set(Number(caso));
+    const before = this.openId();
+    try {
+      const { id } = await this.api.ticketByCode(caso, turn.signal);
+      // Not over a case the person opened meanwhile.
+      if (turn.current() && this.openId() === before) this.openId.set(id);
+    } catch (error) {
+      if (!turn.current()) return;
+      this.toast.error(error);
+      this.forgetLink();
+    }
+  }
+
+  /** The case the address names is no longer the one on screen. */
+  private forgetLink(): void {
+    this.linked.end();
+    if (this.query()?.has('caso')) {
+      void this.router.navigate([], { queryParams: { caso: null }, queryParamsHandling: 'merge', replaceUrl: true });
+    }
   }
 
   private onTicketEvent(event: TicketEvent): void {
@@ -322,9 +344,7 @@ export class TicketsPage {
     const id = this.openId();
     focusAfterRender(this.injector, () => document.querySelector(`[data-case-id="${id}"]`), this.searchBox().nativeElement);
     this.openId.set(null);
-    if (this.query()?.has('caso')) {
-      void this.router.navigate([], { queryParams: { caso: null }, queryParamsHandling: 'merge', replaceUrl: true });
-    }
+    this.forgetLink();
   }
 
   /**

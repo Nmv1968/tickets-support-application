@@ -2,7 +2,7 @@ import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import type { TestRequest } from '@angular/common/http/testing';
 import type { ComponentFixture } from '@angular/core/testing';
-import { DeferBlockBehavior, DeferBlockState, TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
+import { DeferBlockBehavior, DeferBlockState, TestBed, fakeAsync, flush, flushMicrotasks, tick } from '@angular/core/testing';
 import type { DeferBlockFixture } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { SAID_MS } from '../../core/announcer';
@@ -244,11 +244,13 @@ describe('TicketsPage', () => {
       settle();
     }));
 
-    // The bell takes the person to a case with a link that carries its number.
+    // The bell takes the person to a case with a link that carries its code, as the links people share do.
     it('is not the only way to its case: a link with `?caso=` opens it too, and closing it clears the address', fakeAsync(() => {
       const router = TestBed.inject(Router);
       open();
-      void router.navigateByUrl('/?caso=7');
+      void router.navigateByUrl('/?caso=SOP-00007');
+      settle();
+      http.expectOne({ method: 'GET', url: '/api/tickets/by-code/SOP-00007' }).flush(ticket());
       settle();
 
       expect(panel()).not.toBeNull();
@@ -261,6 +263,46 @@ describe('TicketsPage', () => {
       // Left in the address, the same link would not open the case a second time.
       settle();
       expect(router.url).toBe('/');
+    }));
+
+    it('opens with a link that has its id too, as the ones saved before have it', fakeAsync(() => {
+      open();
+      void TestBed.inject(Router).navigateByUrl('/?caso=7');
+      settle();
+
+      expect(panel()).not.toBeNull();
+      http.expectOne({ method: 'GET', url: '/api/tickets/7' }).flush(ticket());
+      settle();
+    }));
+
+    it('says that the case of a link is not there, and takes it out of the address', fakeAsync(() => {
+      const router = TestBed.inject(Router);
+      open();
+      void router.navigateByUrl('/?caso=SOP-99999');
+      settle();
+      http.expectOne('/api/tickets/by-code/SOP-99999').flush({ message: 'El caso no existe' }, { status: 404, statusText: 'Not Found' });
+      settle();
+      settle();
+
+      expect(panel()).toBeNull();
+      expect(toasts()).toEqual(['El caso no existe']);
+      expect(router.url).toBe('/');
+      flush();
+    }));
+
+    // The person did not wait for the case of the link, and opened another one.
+    it('keeps the case the person opened when the one of a link comes after it', fakeAsync(() => {
+      open([ticket(), OTHER]);
+      void TestBed.inject(Router).navigateByUrl('/?caso=SOP-00007');
+      settle();
+      const linked = http.expectOne('/api/tickets/by-code/SOP-00007');
+
+      click(button(OTHER.code, rows()[1]));
+      http.expectOne({ method: 'GET', url: `/api/tickets/${OTHER.id}` }).flush(OTHER);
+      linked.flush(ticket());
+      settle();
+      expect(panel()!.textContent).toContain(OTHER.code);
+      http.expectNone('/api/tickets/7');
     }));
 
     it('does not open when the press ends a selection: the person is copying a text of the row', fakeAsync(() => {
@@ -875,7 +917,8 @@ describe('TicketsPage', () => {
   // Which columns the table shows is each person's own choice. It is kept with their user on
   // the server, and a copy in the browser lets the table start right before the server answers.
   describe('the columns', () => {
-    const COPY = 'st.tickets.columns.1';
+    // Of the space 1, and of Ana, its user 1.
+    const COPY = 'st.tickets.columns.1.1';
     const columnsButton = (): HTMLButtonElement => find('app-ticket-columns > button');
     const popover = (): HTMLElement | null => el.querySelector('#ticket-columns');
 
@@ -1049,7 +1092,7 @@ describe('TicketsPage', () => {
       toggle('Empresa');
       columnsSave().flush(null, STORED);
       settle();
-      expect(JSON.parse(localStorage.getItem('st.tickets.columns.2')!)).toEqual({ visible: STARTING_IDS.filter((id) => id !== 'company') });
+      expect(JSON.parse(localStorage.getItem('st.tickets.columns.1.2')!)).toEqual({ visible: STARTING_IDS.filter((id) => id !== 'company') });
       expect(localStorage.getItem(COPY)).toBe(mine);
 
       // And she finds hers again.
@@ -1238,6 +1281,7 @@ describe('TicketsPage', () => {
         estimatedMinutes: 95,
         spentMinutes: 30,
         createdById: 2,
+        createdByName: 'Luis',
         lastNote: 'Se llamó al cliente',
         notesCount: 3,
       });
@@ -1300,7 +1344,7 @@ describe('TicketsPage', () => {
   });
 
   describe('the filters', () => {
-    const COPY = 'st.tickets.filters-open.1';
+    const COPY = 'st.tickets.filters-open.1.1';
     const filtersButton = (): HTMLButtonElement => find('button[aria-controls="ticket-filters"]');
     const filters = (): HTMLElement | null => el.querySelector('#ticket-filters');
     /** How many filters the button says are on. No number at all with none. */

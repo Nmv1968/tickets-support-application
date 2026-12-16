@@ -9,11 +9,10 @@ import { Icon } from '../../core/icon';
 import { SELECT } from '../../core/select';
 import { SoftDisabled } from '../../core/soft-disabled';
 import { Toast } from '../../core/toast';
-import { ROLE_LABEL, ROLE_OPTIONS } from '../../core/ui';
+import { PASSWORD_MIN, ROLE_LABEL, ROLE_OPTIONS } from '../../core/ui';
 
-/** The shortest username and password a new user can have: what the API asks for. */
+/** The shortest username a new user can have: what the API asks for. */
 const USERNAME_MIN = 3;
-const PASSWORD_MIN = 6;
 
 /** The users of the space and their role in it. Only whoever manages the users has this tab (see SettingsPage). */
 @Component({
@@ -172,7 +171,8 @@ const PASSWORD_MIN = 6;
       <p class="text-xs text-muted">
         Un agente trabaja los casos y agrega responsables, empresas, tipos de soporte y módulos. Un administrador, además, maneja los usuarios, el SLA, los
         recordatorios, la IA y el logo. Un usuario inactivo no puede ingresar, ni uno «Sin contraseña» hasta que le asignes una con «Contraseña». Una
-        contraseña nueva, otro rol o desactivar a alguien cierra las sesiones que tenga abiertas. Quienes atienden los casos se administran aparte, en la pestaña Responsables.
+        contraseña nueva cierra las sesiones que tenga abiertas. Otro rol, o desactivar a alguien, vale al momento, pero no las cierra: si lo vuelves a activar,
+        siguen sirviendo. Quienes atienden los casos se administran aparte, en la pestaña Responsables.
       </p>
     </div>
   `,

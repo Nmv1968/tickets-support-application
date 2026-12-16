@@ -82,6 +82,9 @@ Se instala en tu propia máquina o servidor con un comando. Tus datos no salen d
   registrar y cerrar casos conversando.
 - **Tu logo.** Sube el logo de tu empresa y reemplaza el icono del menú, de la pantalla de ingreso y
   de la pestaña del navegador.
+- **Varios equipos, si hace falta.** Una instalación puede tener varios espacios, uno por equipo, sin
+  que ninguno vea nada de los demás (ver [Varios espacios](#varios-espacios)). Con un solo equipo no hay
+  nada que configurar ni que elegir.
 - **Respaldos automáticos** de la base de datos y los adjuntos, con restauración documentada.
 - **Tema claro y oscuro**, y diseño que se adapta al teléfono.
 
@@ -239,15 +242,21 @@ migraciones a mano, sin iniciar el API, el comando es `sh docker-entrypoint.sh -
 (`docker compose run --rm --no-deps api sh docker-entrypoint.sh --migrate-only`).
 
 Al actualizar desde una versión sin espacios, como la v1.0.0, la migración
-`20261209120000_spaces` prepara la base de datos para que una instalación pueda tener más adelante
-varios espacios de trabajo, cada uno con sus casos, sus catálogos y su configuración. Por ahora hay
-uno solo, «Espacio 1», con todos los datos, y en la aplicación nada cambia: cada caso conserva su
-código (`SOP-00012`) y el siguiente sigue la numeración de siempre. La migración vuelve a escribir
-cada caso, así que tarda más cuantos más casos haya (en las pruebas, con 20 000 casos, la
-actualización entera tomó unos segundos). Al arrancar, el API pasa los adjuntos a la carpeta del
-espacio dentro del volumen, `/data/uploads/1/`, y lo dice en su log; desde entonces el servicio de
-respaldos los copia a `backups/adjuntos/1/` (ver [Respaldos](#respaldos)). Un servidor MCP de una
-versión anterior sigue funcionando con este API.
+`20261209120000_spaces` prepara la base de datos para que una instalación pueda tener [varios
+espacios](#varios-espacios) de trabajo, cada uno con sus casos, sus catálogos y su configuración.
+Después de actualizar hay uno solo, «Espacio 1», con todos los datos, y en la aplicación nada
+cambia: las direcciones y las pantallas son las de siempre, quien tenía la sesión abierta sigue en
+ella, cada caso conserva su código (`SOP-00012`) y el siguiente sigue la numeración. La migración
+vuelve a escribir cada caso, así que tarda más cuantos más casos haya (en las pruebas, con 20 000
+casos, la actualización entera tomó unos segundos). Al arrancar, el API pasa los adjuntos a la
+carpeta del espacio dentro del volumen, `/data/uploads/1/`, y lo dice en su log; desde entonces el
+servicio de respaldos los copia a `backups/adjuntos/1/` (ver [Respaldos](#respaldos)). Un servidor
+MCP de una versión anterior sigue funcionando con este API mientras haya un solo espacio (ver
+[Varios espacios](#varios-espacios)).
+
+Si la IA de tu equipo es un servidor compatible de la propia red que no es un Ollama en esta misma
+máquina, agrégalo a `AI_ALLOWED_HOSTS` en `.env`: sin eso, el API ya no lo llama (ver [Inteligencia
+artificial](#inteligencia-artificial)).
 
 Al actualizar desde una versión sin superadministrador, como la v1.0.0, nadie pierde su rol ni su
 sesión: la migración `20261215120000_roles_memberships` deja a cada usuario en «Espacio 1» con el
@@ -296,17 +305,26 @@ Los demás equipos de la red entran con `http://<ip-de-la-máquina>:4300`. El pu
 `WEB_PORT` en `.env`.
 
 La aplicación sirve HTTP sin cifrar: está pensada para una red interna. Para publicarla en internet,
-ponla detrás de un proxy inverso con HTTPS (Caddy, nginx, Traefik). El proxy no debe retener en búfer
-la ruta `/api/events`, que es un flujo abierto para la actualización en vivo. Debe enviar la dirección
-del cliente en `X-Forwarded-For` (Caddy y Traefik lo hacen solos), y en `.env` va
+ponla detrás de un proxy inverso con HTTPS (Caddy, nginx, Traefik). El proxy no debe retener en
+búfer la ruta `/api/events`, que es un flujo abierto para la actualización en vivo. Debe enviar la
+dirección del cliente en `X-Forwarded-For` (Caddy y Traefik lo hacen solos), y en `.env` va
 `TRUST_PROXY_HOPS=2`: sin eso, el API ve a todos los clientes con la dirección del proxy, y sus
 ingresos fallidos y sus solicitudes sin sesión cuentan como de uno solo (las solicitudes con sesión
-cuentan por usuario). Con ese proxy, cada equipo tiene su dirección real también con Docker
-Desktop, que sin él muestra a todos con una sola dirección interna (ver [Seguridad](#seguridad)).
-Con `TRUST_PROXY_HOPS=2`, el puerto de la web debe quedar al alcance del proxy y de nadie más (por
-ejemplo `WEB_PORT=127.0.0.1:4300` si el proxy corre en la misma máquina): quien llegue a ese puerto
-sin pasar por el proxy puede escribir en `X-Forwarded-For` la dirección que quiera, y con cada una
-tendría de nuevo los ingresos fallidos y las solicitudes sin sesión de una dirección.
+cuentan por usuario). Con ese proxy, cada equipo tiene su dirección real también con Docker Desktop,
+que sin él muestra a todos con una sola dirección interna (ver [Seguridad](#seguridad)). Los límites
+del nginx de la web cuentan también por esa dirección. Con `TRUST_PROXY_HOPS=2`, el puerto de la web
+debe quedar al alcance del proxy y de nadie más (por ejemplo `WEB_PORT=127.0.0.1:4300` si el proxy
+corre en la misma máquina): quien llegue a ese puerto sin pasar por el proxy puede escribir en
+`X-Forwarded-For` la dirección que quiera, y con cada una tendría de nuevo los ingresos fallidos y
+las solicitudes sin sesión de una dirección.
+
+El proxy también debe pasar el `Host` que usó el navegador, con su puerto si lo lleva, o decirlo en
+`X-Forwarded-Host`: el API lo compara con el sitio del que viene cada cambio, para que otra página no
+haga cambios con la sesión de alguien (ver [Seguridad](#seguridad)). Caddy y Traefik lo hacen solos;
+en nginx es `proxy_set_header Host $http_host;`. Y en `X-Forwarded-Proto`, si el navegador llegó por
+HTTPS (`proxy_set_header X-Forwarded-Proto $scheme;` en nginx): con él, la cookie de la sesión solo
+viaja cifrada. Si alguien ve «Esta petición no viene de la página de la aplicación» al guardar,
+`docker compose logs api` dice qué dirección recibió el API y cuál esperaba.
 
 La web no envía `Strict-Transport-Security` (HSTS), porque se sirve por HTTP en la red interna. Si
 la publicas por HTTPS, el proxy puede agregarlo; desde entonces, un navegador que lo recibió ya no
@@ -412,17 +430,18 @@ Las pruebas de extremo a extremo (`e2e/`, con [Playwright](https://playwright.de
 recorren la aplicación como lo haría una persona: ingresar, registrar un caso y crear su empresa,
 editarlo, archivarlo y eliminarlo, elegir columnas, los tipos de soporte, la importación y los
 reportes del dashboard. También revisan las cabeceras de seguridad y recorren cada pantalla
-comprobando que el navegador no informe ninguna infracción de su política de contenido, y prueban los
-límites de las subidas: el envío más grande de adjuntos, uno que nginx rechaza, y la hoja más pesada
-que el API lee dentro de la memoria de su contenedor, además de que el API explique en español,
-campo por campo, lo que no acepta de una solicitud, y vigilan la accesibilidad y que cada pantalla quepa
-en un teléfono (ver [Accesibilidad](#accesibilidad)). Y leen en la base de datos lo que deja cada
-acción en la auditoría. Corren contra una instalación desechable que se construye con Docker
-Compose desde el código del repositorio, con su propio proyecto (`support-e2e`), sus propios
-volúmenes y su propio puerto (4321). No tocan la instalación con Docker de la máquina ni sus
-respaldos: el servicio `backup` de esa pila solo lo corre `npm run stack:backup-check`, mientras
-comprueba lo que deja, hacia una carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que
-borra al terminar.
+comprobando que el navegador no informe ninguna infracción de su política de contenido, y prueban
+los límites de las subidas: el envío más grande de adjuntos, uno que nginx rechaza, y la hoja más
+pesada que el API lee dentro de la memoria de su contenedor, además de que el API explique en
+español, campo por campo, lo que no acepta de una solicitud, y vigilan la accesibilidad y que cada
+pantalla quepa en un teléfono (ver [Accesibilidad](#accesibilidad)). Y leen en la base de datos lo
+que deja cada acción en la auditoría. Y comprueban que nada de un espacio se vea, se encuentre ni se
+cambie desde otro: casos, catálogos, usuarios, exportaciones, configuración y avisos en vivo. Corren
+contra una instalación desechable que se construye con Docker Compose desde el código del
+repositorio, con su propio proyecto (`support-e2e`), sus propios volúmenes y su propio puerto
+(4321). No tocan la instalación con Docker de la máquina ni sus respaldos: el servicio `backup` de
+esa pila solo lo corre `npm run stack:backup-check`, mientras comprueba lo que deja, hacia una
+carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que borra al terminar.
 
 ```bash
 cd e2e
@@ -616,6 +635,11 @@ Todo va en el archivo `.env` de la raíz, que nunca se sube al repositorio.
 | `WEB_PORT` | Puerto donde se publica la web. | `4300` |
 | `LOGIN_RATE_LIMIT` | Ingresos fallidos por minuto desde una misma dirección IP; pasado ese número, se rechaza todo ingreso desde ella hasta que termine el minuto. Los ingresos correctos no cuentan. Con Docker Desktop, todos los equipos llegan desde una sola dirección y el límite es de toda la instalación (ver [Seguridad](#seguridad)). | `20` |
 | `API_RATE_LIMIT` | Solicitudes por minuto a todo el API: de cada usuario, con su sesión; de cada dirección IP, las que llegan sin sesión (el ingreso entre ellas). Un token que el API ya no acepta (de antes de un cambio de contraseña, por ejemplo) cuenta aparte del de las sesiones vigentes. | `1000` |
+| `EVENTS_MAX_STREAMS` | Flujos de la actualización en vivo que un usuario puede tener abiertos a la vez, entre todos sus navegadores: uno por pestaña. En una pestaña de más la aplicación funciona igual, pero muestra lo que hacen los demás solo cuando vuelve a cargar. | `10` |
+| `NGINX_API_RATE_LIMIT` | Solicitudes por minuto al API desde una misma dirección IP, que cuenta el nginx de la web antes de pasarlas. Hasta la décima parte puede llegar de una vez. | `30000` |
+| `NGINX_LOGIN_RATE_LIMIT` | Ingresos por minuto desde una misma dirección IP, correctos o no, que cuenta el nginx de la web. | `120` |
+| `NGINX_MAX_CONNECTIONS` | Solicitudes en curso a la vez desde una misma dirección IP, entre ellas cada flujo de la actualización en vivo. | `500` |
+| `AI_ALLOWED_HOSTS` | Servidores de la red interna a los que puede llamar el proveedor de IA compatible, separados por comas, cada uno con su puerto: `host.docker.internal:11434,192.168.1.20:8000`. Vacía (`AI_ALLOWED_HOSTS=`), ninguno. Ver [Inteligencia artificial](#inteligencia-artificial). | `host.docker.internal:11434` |
 | `TRUST_PROXY_HOPS` | Proxies delante del API cuyo `X-Forwarded-For` se cree para saber la dirección de cada cliente. `1` es el nginx de la web; `2` si hay otro proxy delante (ver [Acceso desde otras máquinas](#acceso-desde-otras-máquinas)). | `1` |
 | `TZ` | Zona horaria. Define qué día es "hoy" para fechas, avisos y respaldos. | `America/Guayaquil` |
 | `BACKUP_DIR` | Carpeta de la máquina que recibe los respaldos. | `./backups` |
@@ -641,6 +665,18 @@ entero desde 1 (lo comprueba antes de aplicar las migraciones); o si, en producc
 contraseña del usuario (`APP_DB_PASSWORD`, o `APP_SECRET` cuando de él sale) sigue en `change-me` o
 tiene menos de 32 caracteres. Lo dice una línea `[db-roles] ERROR: …` de `docker compose logs api`.
 
+El API tampoco inicia si `EVENTS_MAX_STREAMS` no es un número entero desde 1, o si algo de
+`AI_ALLOWED_HOSTS` no es un nombre o una dirección IP, con su puerto o sin él (no lleva `http://` ni
+ruta). Y el contenedor de la web no arranca si uno de los tres límites de nginx no es un número
+entero: lo dice `docker compose logs web`. Sus valores alcanzan para unas 30 personas con varias
+pestañas cada una detrás de una misma dirección, que es lo que pasa en una oficina o con Docker
+Desktop; para un equipo más grande, súbelos.
+
+Dos cosas más detienen al API, y las dos tienen que ver con [tener varios espacios](#varios-espacios):
+más de un espacio con un usuario de PostgreSQL al que no alcanza la seguridad por filas (superusuario o
+con BYPASSRLS), y archivos en la carpeta de adjuntos de un espacio que no está en la base de datos, lo
+que pasa al restaurar un respaldo hecho antes de crear ese espacio.
+
 Lo demás se configura desde la aplicación, en **Configuración**, que tiene una pestaña para cada
 cosa: Usuarios, Responsables, Empresas, Tipos de soporte, Módulos, SLA (horas por prioridad),
 Recordatorios, IA (el proveedor), Logo y Mi cuenta. Usuarios, SLA, Recordatorios, IA y Logo son
@@ -648,9 +684,9 @@ solo para administradores: un agente no ve esas pestañas, y donde la aplicació
 ellas (la IA apagada, los recordatorios apagados) le dice que eso lo activa un administrador.
 Eliminar una empresa, un responsable o un tipo de soporte pide confirmación antes de borrarlo.
 
-Esa configuración es de todo el equipo. Lo que cada persona elige para su propia vista (las columnas
-de la lista de casos y si tiene los filtros a la vista) no está ahí: se guarda con su usuario, así
-que no cambia lo que ven los demás.
+Esa configuración es de todo el equipo, y cada [espacio](#varios-espacios) tiene la suya. Lo que
+cada persona elige para su propia vista (las columnas de la lista de casos y si tiene los filtros a
+la vista) no está ahí: se guarda con su usuario, así que no cambia lo que ven los demás.
 
 ### Base de datos
 
@@ -845,8 +881,8 @@ Docker:
   así que el de hoy tiene el estado del último respaldo del día.
 - `adjuntos/1/`: copia de todos los adjuntos. Solo se copian los nuevos. Un adjunto eliminado en la
   aplicación se conserva aquí. Los archivos que todavía se están subiendo (la carpeta `.incoming` del
-  volumen) no se copian. La carpeta lleva el número del espacio de la instalación, como la carpeta
-  donde el API guarda los adjuntos dentro del volumen; por ahora hay un solo espacio, el 1.
+  volumen) no se copian. La carpeta lleva el número del espacio, como la carpeta donde el API guarda los
+  adjuntos dentro del volumen: el 1 es el de toda instalación, y cada espacio que se cree tiene la suya.
 - Las copias sueltas en `adjuntos/`, sin carpeta, son las que hacían los respaldos de las versiones
   anteriores. Se conservan, porque son las que usa la versión anterior si vuelves a ella (ver
   [Restaurar un respaldo anterior a una actualización](#restaurar-un-respaldo-anterior-a-una-actualización)),
@@ -909,6 +945,10 @@ anteriores, enlazados desde las copias sueltas de `adjuntos/` (ver [Respaldos](#
 `backups/adjuntos/` todavía no tiene la carpeta `1/` (ningún respaldo se hizo con esta versión),
 copia `./backups/adjuntos/.` en su lugar: el API pasa a `/data/uploads/1/` los adjuntos que
 encuentre sueltos al arrancar.
+
+Si la instalación tiene [varios espacios](#varios-espacios), repite el paso 3 con la carpeta de cada uno.
+Un respaldo hecho antes de crear un espacio no lo trae, y el API no arranca mientras el volumen tenga
+archivos suyos: su log dice cuáles, y qué hacer con ellos.
 
 En el paso 2, `ANALYZE` calcula las estadísticas con las que PostgreSQL decide cómo leer las tablas,
 que un respaldo no trae. Sin ellas, la lista de una instalación con miles de casos puede no responder
@@ -1012,6 +1052,21 @@ Sobre las API keys y la privacidad:
 Con Ollama en la misma máquina y la aplicación en Docker, la URL del servidor es
 `http://host.docker.internal:11434/v1`.
 
+El API no llama a cualquier dirección que se escriba ahí: rechaza las de la propia máquina, las de
+los demás contenedores y las de la red interna, para que quien configura la IA de un equipo no
+llegue por ella a lo que solo el servidor alcanza. Los proveedores de internet no necesitan nada. Un
+servidor propio tiene que estar en `AI_ALLOWED_HOSTS`, en `.env`, con su nombre o su dirección IP
+tal como va en la URL, y su puerto:
+
+```dotenv
+AI_ALLOWED_HOSTS=host.docker.internal:11434,192.168.1.20:8000
+```
+
+El cambio vale al volver a crear el contenedor (`docker compose up -d`). Sin la variable, Docker
+Compose deja pasar el Ollama de esta misma máquina; si la defines, inclúyelo si lo usas. En
+desarrollo, sin Docker, no pasa ninguno hasta que la definas en `api/.env` (`localhost:11434` para
+ese Ollama).
+
 ## Asistentes de IA: MCP y skills
 
 Un asistente de IA puede trabajar con tus casos conversando: le envías la captura que mandó un
@@ -1078,13 +1133,15 @@ El servidor se configura con variables de entorno, todas opcionales:
 
 En desarrollo, el API está en `http://localhost:3300/api`. Si la aplicación corre en otra máquina,
 pon su dirección en `SUPPORT_API_URL` y el usuario asistente en `SUPPORT_USERNAME` y
-`SUPPORT_PASSWORD`.
+`SUPPORT_PASSWORD`. En una instalación con [varios espacios](#varios-espacios), ese usuario tiene que
+estar en uno solo.
 
 Cuando el asistente nombra un caso por su código, el servidor lo busca por ese código
 (`GET /api/tickets/by-code/SOP-00012`) y, si el API responde con otro caso, no hace nada y lo
 dice. En cada solicitud, también al ingresar, se identifica con la cabecera
-`X-Soporte-Client: mcp/2`. Funciona también con el API de la v1.0.0, que no tiene esa ruta: ahí lee
-el caso por el número de su código.
+`X-Soporte-Client: mcp/2`: en una instalación con [varios espacios](#varios-espacios), el API no
+atiende sin ella lo que el usuario asistente pida de un caso. Funciona también con el API de la v1.0.0,
+que no tiene esa ruta: ahí lee el caso por el número de su código.
 
 El asistente puede tomar la ruta de un archivo de lo que lee, por ejemplo de un mensaje que le pides
 registrar. Si quieres que solo adjunte lo que guardas para eso, define `SUPPORT_ATTACH_DIRS`, por
@@ -1401,15 +1458,21 @@ periodo; nunca entrega un archivo incompleto.
 - **Lo que ve un agente de los demás.** Solo los nombres, para saber quién registró cada caso. El
   nombre de usuario, el rol y el estado de cada uno los ve quien administra los usuarios.
 - **Sesiones.** Una sesión dura 12 horas (`JWT_EXPIRES_IN`); después, la web vuelve a la pantalla de
-  ingreso. Una contraseña nueva, otro rol o desactivar a un usuario cierra todas las sesiones que
-  tenga abiertas, en cualquier navegador o equipo. La actualización en vivo termina con la sesión:
-  al instante cuando el API la cierra, al vencer la sesión, o en la siguiente comprobación (cada
-  25 segundos) si se cambió algo directamente en la base de datos; la pantalla abierta vuelve sola
-  al ingreso, sin esperar a que la persona haga algo. Cada uno cambia su propia contraseña en
+  ingreso, y quien ingresa de nuevo sigue en la pantalla donde estaba. **Salir** la cierra antes, y
+  necesita que el API responda: si no, un aviso dice que la sesión sigue abierta. Una contraseña
+  nueva cierra todas las sesiones que el usuario tenga abiertas, en cualquier navegador o equipo.
+  Otro rol vale desde su siguiente acción, sin que tenga que ingresar de nuevo, y a quien se
+  desactiva el API deja de atenderlo en ese momento. La actualización en vivo termina con la sesión:
+  al instante cuando el API la cierra, al vencer la sesión, o en la siguiente comprobación (cada 25
+  segundos) si se cambió algo directamente en la base de datos; la pantalla abierta vuelve sola al
+  ingreso, sin esperar a que la persona haga algo. Cada uno cambia su propia contraseña en
   **Configuración > Mi cuenta**, con la actual, y sigue en la sesión desde la que la cambió; en
   Usuarios, un administrador cambia la de los demás, salvo la de un superadministrador, que solo la
   cambia otro superadministrador. Cinco intentos seguidos con una contraseña actual incorrecta
-  bloquean un minuto a ese usuario, como cinco ingresos fallidos.
+  bloquean un minuto a ese usuario desde ese equipo, como cinco ingresos fallidos.
+- **Contraseñas.** Una contraseña nueva tiene al menos 10 caracteres, no es de las más usadas
+  («contraseña123») ni igual al nombre de usuario. Las de antes siguen sirviendo para ingresar. Las de
+  `ADMIN_PASSWORD` y `MCP_PASSWORD` no se rechazan: el log del API avisa si son fáciles de adivinar.
 
 Si el superadministrador olvida su contraseña, ningún administrador puede ponerle otra desde la
 aplicación: la recupera quien tiene acceso al servidor, en la base de datos
@@ -1442,6 +1505,67 @@ arranque no toca a nadie, y la marca se quita en la base de datos, como arriba:
 ```sql
 UPDATE "User" SET "isAssistant" = false WHERE username = 'persona';
 ```
+
+### Varios espacios
+
+Una instalación puede tener varios espacios, uno por equipo: cada uno con sus casos, sus catálogos,
+su configuración y sus usuarios, sin ver nada de los demás. Los crea y los administra un
+superadministrador, por ahora con el API, porque todavía no hay una pantalla para eso.
+
+**Con un solo espacio no se nota nada**: las direcciones son `/casos`, `/tablero`, `/dashboard` y
+`/configuracion`, y ninguna pantalla habla de espacios. Desde el segundo:
+
+- Las direcciones llevan el espacio: `/o/equipo-norte/casos`. Así, dos pestañas del mismo navegador
+  pueden estar en dos espacios, y un enlace lleva siempre al suyo. Las de antes, sin espacio, siguen
+  sirviendo: `/casos?caso=SOP-00012` abre esa pantalla en el último espacio que la persona usó en ese
+  navegador, o después de elegir uno.
+- Quien está en un solo espacio entra directo a él. Quien está en varios elige uno al ingresar,
+  salvo que llegue por un enlace de los de arriba, y pasa a otro con **Cambiar de espacio**, en el
+  menú. El menú dice en cuál está.
+- Un superadministrador puede entrar a todos, también a los que no son suyos, y mientras está en uno
+  lo dice un aviso sobre la pantalla, con **Salir del espacio**. Cada entrada queda en la
+  [auditoría](#auditoría).
+- A quien se saca de un espacio, o está en uno que se suspende, se le cierra la pantalla que tenga
+  abierta. Si está en otro, lo elige, y su sesión sigue. Si era el único, vuelve a la pantalla de
+  ingreso, y no puede entrar hasta que lo agreguen a un espacio o el suyo se vuelva a abrir: el
+  ingreso le responde lo mismo que a una contraseña incorrecta.
+- **Un servidor MCP trabaja por ahora en un solo espacio**, el único de su usuario, porque todavía no
+  puede decir en cuál. No agregues el usuario asistente a un segundo espacio: el API le respondería
+  409 en los dos. Para que otro equipo tenga el suyo, conéctalo con un usuario que esté solo en el
+  espacio de ese equipo.
+- La pantalla de ingreso, que es de todos, muestra el icono de la aplicación y no el logo de un equipo.
+
+Un espacio que no existe y uno donde la persona no trabaja responden lo mismo, también en el API.
+
+Las solicitudes llevan un token en `Authorization: Bearer`: es el campo `token` de lo que responde
+`POST /api/auth/login` con `{"username": "…", "password": "…"}`. Las de abajo son de toda la
+instalación. Las de los casos, los catálogos y la configuración son de un espacio: quien está en
+varios dice cuál con su `slug` en la cabecera `X-Space`, y sin ella recibe 409.
+
+| Solicitud | Qué hace |
+| --- | --- |
+| `GET /api/admin/spaces` | Lista los espacios. |
+| `POST /api/admin/spaces` con `{"slug": "equipo-norte", "name": "Equipo Norte"}` | Crea uno, con los roles Administrador y Agente y el SLA de siempre, sin módulos ni miembros. El `slug`, de 2 a 40 letras minúsculas sin tildes, números y guiones, no se puede cambiar después. |
+| `PATCH /api/admin/spaces/2` con `{"status": "SUSPENDED"}` o `{"status": "ACTIVE"}` | Lo suspende, y nadie más que un superadministrador puede entrar, o lo vuelve a abrir. |
+| `PUT /api/admin/spaces/2/members/5` con `{"roleId": 4}` | Pone al usuario 5 en el espacio, o le cambia el rol. Los roles de un espacio los da `GET /api/roles`, con su `slug` en la cabecera `X-Space`. |
+| `DELETE /api/admin/spaces/2/members/5` | Lo saca del espacio. Sus casos quedan, con su nombre. |
+
+Antes de crear el segundo espacio:
+
+- **Actualiza el servidor MCP** de cada persona que lo use a la versión que viene con esta
+  aplicación. Desde que hay dos espacios, el número de un caso ya no es su id, y un servidor MCP de la
+  versión 1 confundiría un caso con otro. Al usuario asistente el API le responde 409 a lo que pida de
+  un caso, y dice que hay que actualizarlo. **A los demás usuarios no**: un servidor de la versión 1
+  conectado con el de una persona cambiaría otro caso sin avisar, así que actualízalo o detenlo antes.
+  Los casos que ya existen conservan su código, y cada espacio sigue su propia numeración; uno nuevo
+  empieza en `SOP-00001`.
+- **El API tiene que conectarse con su propio usuario** de PostgreSQL, como hace Docker Compose (ver
+  [Base de datos](#base-de-datos)). Con un superusuario o un usuario con BYPASSRLS, la base de datos no
+  separa los datos de un espacio de los de otro: el API no crea el segundo, y no arranca si ya lo hay.
+- **Espera a que termine cualquier importación** de casos. Mientras una está en curso, crear el segundo
+  espacio responde 503 y no cambia nada.
+
+No hay vuelta atrás a la numeración de antes, ni todavía una forma de eliminar un espacio.
 
 ## Arquitectura
 
@@ -1481,12 +1605,13 @@ api/
   src/transfer/            importación, plantilla y exportación (Excel, PDF)
   src/dashboard/           métricas y su reporte (Excel, PDF)
   src/users/               usuarios del espacio, sus roles y quién puede cambiar cada cuenta
+  src/admin/               los espacios de la instalación y sus miembros, para un superadministrador
   src/preferences/         preferencias de cada usuario (las columnas de la lista de casos…)
   src/settings/            recordatorios
   src/branding/            logo de la empresa
   src/events/              aviso en vivo de cada cambio (Server-Sent Events)
   src/health/              GET /api/health: el API está en marcha y llega a su base de datos
-  src/spaces/              espacio de la instalación (por ahora uno solo), el espacio de cada solicitud, los clientes de la base de datos y la numeración de los casos
+  src/spaces/              el espacio de cada solicitud y el que usa la instalación por defecto, los clientes de la base de datos, la numeración de los casos y lo que se revisa de los espacios al arrancar
   src/common/              sesión, permisos de cada ruta, límites de solicitudes, validación de la entrada, cifrado, fechas, revisión de la configuración al arrancar, lo común a los catálogos de nombres, a los PDF, a las hojas de Excel y a los archivos que se descargan
 web/
   src/app/core/            cliente del API, sesión, tema, utilidades
@@ -1504,7 +1629,11 @@ docker-compose.yml
 ## Seguridad
 
 - **Pensada para un equipo de confianza.** El acceso es con usuario y contraseña. Toda persona con
-  cuenta ve y edita todos los casos y los catálogos.
+  cuenta ve y edita todos los casos y los catálogos de su espacio, y nada de los demás.
+- **Espacios separados.** Cada solicitud corre en un solo espacio, en el que el API comprueba cada
+  vez que la persona trabaja. El id de un caso, un adjunto o una entrada de un catálogo de otro
+  espacio responde lo mismo que uno que no existe, y la base de datos separa los datos por su cuenta
+  (ver **Base de datos**, más abajo).
 - **Roles.** Los usuarios, las contraseñas de los demás, el SLA, los recordatorios, el proveedor de
   IA (sus keys y sus URL) y el logo son solo de los administradores (ver
   [Usuarios y roles](#usuarios-y-roles)). Cada ruta del API dice qué permiso pide, y una que no lo
@@ -1529,35 +1658,67 @@ docker-compose.yml
 - **Secretos fuera del repositorio.** `.env` está en `.gitignore`. El API no arranca con secretos
   ausentes ni, en producción, con los valores de ejemplo o con `JWT_SECRET` o `APP_SECRET` de menos
   de 32 caracteres.
-- **Sesiones** de 12 horas (`JWT_EXPIRES_IN`), guardadas en el navegador. El API cierra todas las de
-  un usuario cuando cambia su contraseña (la cambie él o un administrador), su rol o su estado: un
-  token firmado antes deja de valer, aunque no haya caducado.
-- **Contraseñas** guardadas con bcrypt. Tras cinco intentos fallidos seguidos, el inicio de sesión de
-  ese usuario se bloquea un minuto, venga de donde venga. Cuentan también las contraseñas actuales
-  incorrectas al cambiar la propia en **Mi cuenta**, y el bloqueo vale para el ingreso y para el
-  cambio: una sesión que quedó abierta no sirve para adivinar la contraseña. Un usuario que no existe
-  tarda en ser rechazado lo mismo que uno que existe, así que la respuesta no dice qué usuarios hay.
+- **Sesiones** de 12 horas (`JWT_EXPIRES_IN`). El navegador guarda la suya en una cookie que ningún
+  script puede leer (`HttpOnly`), que no sale hacia otros sitios (`SameSite=Strict`) y que, cuando se
+  llega por HTTPS, solo viaja cifrada (`Secure`). El nombre de la cookie sale de `JWT_SECRET`: dos
+  instalaciones en la misma máquina, en puertos distintos, no se cierran la sesión una a la otra. Con
+  la cookie, el API acepta un cambio solo si lo envía la propia web (la cabecera
+  `X-Soporte-Client: web`, que otra página no puede poner) y desde su misma dirección, y responde 403
+  a lo demás. El navegador tampoco guarda lo que el API responde (`Cache-Control: no-store`), salvo el
+  logo. Los demás clientes, como el servidor MCP, reciben un token al ingresar y lo envían en
+  `Authorization: Bearer`. El API cierra todas las sesiones de un usuario cuando cambia su contraseña
+  (la cambie él o un administrador): un token firmado antes deja de valer, aunque no haya caducado. Su
+  rol y su estado los lee de la base de datos en cada solicitud, así que un cambio vale al momento. Los
+  tokens se firman y se comprueban solo con HS256.
+- **Contraseñas** guardadas con bcrypt (costo 12; una guardada con un costo menor por una versión
+  anterior se vuelve a guardar cuando su dueño ingresa). Las nuevas tienen al menos 10 caracteres, no
+  están en la lista de contraseñas más usadas que trae el API y no son iguales al nombre de usuario.
+  Tras cinco intentos fallidos seguidos desde una dirección, ese usuario queda bloqueado un minuto
+  para quien llega desde ella, y desde las demás sigue pudiendo ingresar: nadie deja fuera a otro solo
+  con equivocarse a propósito. Cien intentos fallidos en 15 minutos, vengan de donde vengan, lo
+  bloquean un minuto en todas partes, menos en las últimas 20 direcciones desde las que ese usuario
+  ingresó, que el API recuerda hasta que se reinicia: quien ataca desde muchas direcciones no lo deja
+  fuera de donde trabaja. Cuentan también las contraseñas actuales incorrectas al cambiar la propia en
+  **Mi cuenta**, y el bloqueo vale para el ingreso y para el cambio: una sesión que quedó abierta no
+  sirve para adivinar la contraseña. Un usuario que no existe tarda en ser rechazado lo mismo que uno
+  que existe, así que la respuesta no dice qué usuarios hay.
 - **Límites de solicitudes.** Cada usuario con sesión puede hacer 1000 solicitudes al API por minuto
   (`API_RATE_LIMIT`), desde donde sea; las que llegan sin sesión, o con un token falso o caducado,
   cuentan para su dirección IP, con el mismo límite, y el ingreso entre ellas. Un token que el API
-  ya no acepta pero que no ha caducado (de antes de un cambio de contraseña o de rol) tiene su propio
-  límite: quien lo conserve no gasta el de las sesiones vigentes de ese usuario. Además, desde una
-  misma dirección se aceptan 20 ingresos fallidos por minuto (`LOGIN_RATE_LIMIT`), en un minuto que
+  ya no acepta pero que no ha caducado (de antes de un cambio de contraseña) tiene su propio límite:
+  quien lo conserve no gasta el de las sesiones vigentes de ese usuario. Además, desde una misma
+  dirección se aceptan 20 ingresos fallidos por minuto (`LOGIN_RATE_LIMIT`), en un minuto que
   empieza con el primer intento de ingreso desde ella, correcto o no: pasado ese número, el API
   rechaza todo ingreso desde ella, aun con la contraseña correcta, hasta que termine ese minuto. Los
   ingresos correctos no cuentan, así que un equipo que llega desde una sola dirección nunca queda
   fuera por ingresar. Cada respuesta 429 pide en español que se espere, y la cabecera `Retry-After`
-  dice cuántos segundos faltan. La dirección es la que ve el
-  nginx de la web: la que un cliente escribe en `X-Forwarded-For` no cuenta.
+  dice cuántos segundos faltan. La dirección es la que ve el nginx de la web: la que un cliente
+  escribe en `X-Forwarded-For` no cuenta. Un usuario tiene como máximo 10 flujos de la actualización
+  en vivo abiertos a la vez (`EVENTS_MAX_STREAMS`).
+- **Antes del API, el nginx de la web** corta una avalancha: hasta 30 000 solicitudes y 120 ingresos
+  por minuto, y 500 solicitudes a la vez, desde cada dirección (`NGINX_API_RATE_LIMIT`,
+  `NGINX_LOGIN_RATE_LIMIT` y `NGINX_MAX_CONNECTIONS`). Pasado un límite responde 429, también con
+  `Retry-After`. Una conexión que no termina de enviar lo suyo se cierra a los pocos segundos.
+  Contra un ataque desde muchas direcciones no alcanza: eso se frena antes de que llegue al
+  servidor.
 - **Con Docker Desktop (Windows, macOS)**, el nginx de la web ve llegar a todos los equipos de la red
   desde una sola dirección interna, la de Docker. Los 20 ingresos fallidos por minuto son entonces de
   toda la instalación: cualquier equipo de la red que los gaste deja a todos sin poder ingresar
-  hasta que termine ese minuto (quien ya tiene la sesión abierta sigue trabajando). Docker Engine en
+  hasta que termine ese minuto (quien ya tiene la sesión abierta sigue trabajando), y los cinco
+  seguidos que bloquean a un usuario lo bloquean para todos los equipos. Docker Engine en
   Linux, o un proxy con HTTPS delante y `TRUST_PROXY_HOPS=2` (ver
   [Acceso desde otras máquinas](#acceso-desde-otras-máquinas)), dan a cada equipo su dirección real.
 - **API keys de IA** cifradas en la base de datos con AES-256-GCM y una clave que sale de
   `APP_SECRET`: quien lee la base de datos o un respaldo no las ve, y una key alterada ahí no se
   acepta. Una key solo se envía al servidor con el que se guardó.
+- **El servidor de IA compatible**, cuya dirección escribe un administrador, no puede ser de la red
+  interna: el API resuelve el nombre, rechaza las direcciones de la propia máquina, de la red
+  privada, de los demás contenedores y de los metadatos de una nube, y se conecta a la misma que
+  revisó, sin seguir redirecciones. Solo pasan los que quien administra la instalación puso en
+  `AI_ALLOWED_HOSTS` (ver [Inteligencia artificial](#inteligencia-artificial)). De su respuesta lee
+  hasta 5 MB, y cada equipo tiene como máximo 10 solicitudes a la IA en curso, con cualquier
+  proveedor: así, un servidor que responde sin fin no agota la memoria del API, que es la de todos
+  los equipos.
 - **Adjuntos** servidos siempre como descarga, nunca interpretados por el navegador.
 - **Datos de entrada revisados** antes de que el API haga nada con ellos: cada campo contra las
   reglas de su ruta, y un campo que la ruta no admite se rechaza, de modo que nadie escribe lo que
@@ -1567,21 +1728,23 @@ docker-compose.yml
   sesión terminó o no es válida. Vuelve a ingresar.`), un cuerpo de más de 100 KB o en otra
   codificación que UTF-8, y una dirección con caracteres mal codificados.
 - **Subidas con límites de memoria.** Los adjuntos se escriben en disco a medida que llegan, en una
-  carpeta aparte (`.incoming`), y pasan a la de los adjuntos solo si el caso existe; sus registros se
-  guardan juntos, y si algo falla no queda ningún archivo suelto. Una importación o las imágenes para
-  la IA se leen en memoria, con su límite de tamaño. Antes de abrir un `.xlsx`, el API comprueba
-  cuánto ocupa descomprimido y que cada parte descomprima a lo que dice (un archivo pequeño hecho
-  para inflarse a gigas se rechaza), y deja de leer un CSV pasadas las filas que se pueden importar.
-  El nginx de la web no acepta solicitudes de más de 151 MB (el envío más grande: 10 adjuntos de
-  15 MB), y el contenedor del API tiene 1,5 GB de memoria como máximo, sin swap. Los límites se
-  explican en español al que los supera.
+  carpeta aparte (`.incoming`), y pasan a la de los adjuntos solo si el caso existe; sus registros
+  se guardan juntos, y si algo falla no queda ningún archivo suelto. Una importación o las imágenes
+  para la IA se leen en memoria, con su límite de tamaño. Antes de abrir un `.xlsx`, el API
+  comprueba cuánto ocupa descomprimido y que cada parte descomprima a lo que dice (un archivo
+  pequeño hecho para inflarse a gigas se rechaza), y deja de leer un CSV pasadas las filas que se
+  pueden importar. El nginx de la web no acepta solicitudes de más de 1 MB, salvo en las rutas que
+  reciben archivos: 151 MB para los adjuntos y la importación (el envío más grande: 10 adjuntos de
+  15 MB), y 34 MB para las imágenes de la IA y el logo. El contenedor del API tiene 1,5 GB de
+  memoria como máximo, sin swap. Los límites se explican en español al que los supera.
 - **Archivos que adjunta el asistente.** El servidor MCP solo sube los de los tipos que acepta, de
   hasta 15 MB y con su ruta completa, nunca uno oculto o de una carpeta oculta (`.env`, `.ssh`...)
   ni de una ruta de red, y con `SUPPORT_ATTACH_DIRS` solo de esas carpetas (ver
   [Asistentes de IA](#asistentes-de-ia-mcp-y-skills)).
-- **Logo** visible sin iniciar sesión, porque lo usa la pantalla de ingreso. El servidor solo acepta
-  imágenes PNG, JPG o WebP comprobadas por su contenido; un SVG se convierte en imagen en el navegador
-  antes de enviarse.
+- **Logo** visible sin iniciar sesión, porque lo usa la pantalla de ingreso; con varios espacios,
+  esa pantalla no lo muestra, y la imagen se sirve solo a quien tiene su dirección exacta. El
+  servidor solo acepta imágenes PNG, JPG o WebP comprobadas por su contenido; un SVG se convierte en
+  imagen en el navegador antes de enviarse.
 - **Auditoría.** El API anota en la tabla `AuditLog` quién hizo qué, cuándo y desde dónde (la
   dirección IP y el navegador): los ingresos y los fallidos, los bloqueos, los cambios de contraseña,
   de usuarios, de catálogos y de configuración, las importaciones, las exportaciones y los casos
@@ -1642,8 +1805,9 @@ lo que cambió, antes y después.
 
 | `action` | Qué guarda |
 | --- | --- |
-| `auth.…` | Los ingresos, los fallidos y los cambios de la propia contraseña, y los bloqueos de un usuario o de una dirección. Si hay más de 30 de una misma clase en un minuto, el resto solo se cuenta, en una fila `auth.login_failed_summary`. |
-| `users.…` y `memberships.…` | Un usuario creado, su nombre, otra contraseña (no cuál), su rol, y si se desactivó o se volvió a activar. |
+| `auth.…` | Los ingresos, los fallidos y los cambios de la propia contraseña, los bloqueos de un usuario o de una dirección, y las entradas a un espacio (`auth.space_entered`): al ingresar o al elegirlo, y de un superadministrador, una por sesión y espacio. Si hay más de 30 de una misma clase en un minuto, el resto solo se cuenta, en una fila `auth.login_failed_summary`. |
+| `users.…` y `memberships.…` | Un usuario creado, su nombre, otra contraseña (no cuál), su rol, si se desactivó o se volvió a activar, y cuándo un superadministrador lo puso en un espacio o lo sacó de él. `users.create_conflict`, un usuario que alguien quiso crear y ya existía. |
+| `space.…` | Un espacio creado, suspendido o vuelto a abrir: dos filas, una de toda la instalación y otra del espacio. |
 | `catalog.…` | Lo que se agrega, se edita o se elimina en las empresas, los responsables, los tipos de soporte y los módulos. |
 | `config.…` | Los cambios del SLA, de los recordatorios, del logo y de la IA (de una API key, solo si se puso o se quitó). |
 | `import.completed` y `export.…` | Las hojas importadas, con cuántos casos, y los archivos de casos y del dashboard que alguien descargó, con sus filtros. |

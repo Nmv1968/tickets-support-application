@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import { AuditService } from '../audit/audit.service';
 import { BrandingService } from '../branding/branding.service';
 import { inRequest, inSpace } from '../common/testing';
-import { setDefaultSpaceId } from '../spaces/current-space';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { SCHEMA, createTestDatabase, describeDatabase, prismaCli } from './testing';
@@ -50,10 +49,6 @@ describeDatabase(__filename, 'the hash of the logo of each space', () => {
     await db?.drop();
   }, SLOW_MS);
 
-  // The default space of the installation, the one of the public routes when the address names no logo.
-  beforeEach(() => setDefaultSpaceId(1));
-  afterEach(() => setDefaultSpaceId(undefined));
-
   // As an installation updated from v1 has it: the logo in the settings of space 1, written by v1,
   // and no hash on the space.
   it('fills in the hash of the logo v1 stored as the API starts, and finds the logo by it', async () => {
@@ -80,7 +75,7 @@ describeDatabase(__filename, 'the hash of the logo of each space', () => {
     const logo = await inSpace(2, () => service().setLogo(JPEG), asAna);
     expect((await hashes()).find((space) => space.id === 2)?.logoHash).toBe(logo.version);
 
-    // The public address, with no space: the hash finds space 2, not the default one.
+    // The public address, with no space: the hash finds space 2.
     expect(await inRequest(() => service().logoByHash(logo.version))).toEqual(logo);
 
     await inSpace(2, () => service().removeLogo(), asAna);
@@ -106,14 +101,21 @@ describeDatabase(__filename, 'the hash of the logo of each space', () => {
   });
 
   // What the login page asks before there is a session (GET /branding), with no space of its own.
-  it('reads the logo of the default space with no space in the context', async () => {
+  it('gives the login page the logo of the only space in use, and none with more', async () => {
     const own = await inSpace(1, () => service().logo(1));
     expect(own?.mime).toBe('image/png');
     const logo = await inSpace(2, () => service().setLogo(JPEG), asAna);
+    const set = (id: number, status: 'ACTIVE' | 'SUSPENDED') => client.space.update({ where: { id }, data: { status } });
 
+    expect(await inRequest(() => service().defaultLogo())).toBeNull();
+    await set(2, 'SUSPENDED');
     expect(await inRequest(() => service().defaultLogo())).toEqual(own);
-    setDefaultSpaceId(2);
+    // Whichever it is: not the first one, nor the default one of the installation.
+    await set(1, 'SUSPENDED');
+    await set(2, 'ACTIVE');
     expect(await inRequest(() => service().defaultLogo())).toEqual(logo);
+    await set(1, 'ACTIVE');
+    // The one of each space, for who is in it, whatever the login page shows.
     expect(await service().logo(2)).toEqual(logo);
   });
 

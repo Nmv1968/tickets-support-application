@@ -1,6 +1,9 @@
+import { HttpErrorResponse } from '@angular/common/http';
 import { Injectable, inject, signal } from '@angular/core';
 import { Auth } from './auth';
 import { CLIENT_ID } from './client-id';
+import { SPACE_HEADER, WEB_HEADERS } from './headers';
+import { SpaceSession, spaceProblem } from './space';
 import { TicketEvents } from './ticket-events';
 import { Toast } from './toast';
 
@@ -47,16 +50,20 @@ const RETRY_MIN_MS = 2_000;
 const RETRY_MAX_MS = 30_000;
 
 /**
- * Live updates. Keeps a Server-Sent Events stream open to the API and passes on each change
- * made elsewhere (another person, another tab, an assistant through MCP): changes to cases go
- * to TicketEvents, one by one; the rest are signals the screens watch to reload themselves.
+ * Live updates. Keeps a Server-Sent Events stream open to the API and passes on each change made
+ * elsewhere in the space (another person, another tab, an assistant through MCP): changes to cases
+ * go to TicketEvents, one by one; the rest are signals the screens watch to reload themselves.
+ *
+ * The API ends the stream when what it was opened with is no longer so: the session, the space, or
+ * what the person may do there. It opens again, and the answer to that says how things are now.
  *
  * The stream is read with `fetch` instead of `EventSource` because `EventSource` cannot send
- * the Authorization header, and the token must not travel in the URL.
+ * headers, and the space of this tab goes in one.
  */
 @Injectable({ providedIn: 'root' })
 export class Live {
   private readonly auth = inject(Auth);
+  private readonly space = inject(SpaceSession);
   private readonly toast = inject(Toast);
   private readonly ticketEvents = inject(TicketEvents);
 
@@ -88,29 +95,34 @@ export class Live {
     const controller = new AbortController();
     this.abort = controller;
     try {
-      const token = this.auth.token;
+      await this.auth.opened();
+      const renewals = this.auth.renewals();
+      const slug = this.space.slug();
       const response = await fetch('/api/events', {
-        headers: { Authorization: `Bearer ${token ?? ''}`, Accept: 'text/event-stream' },
+        credentials: 'same-origin',
+        headers: { ...WEB_HEADERS, ...(slug && { [SPACE_HEADER]: slug }), Accept: 'text/event-stream' },
         signal: controller.signal,
       });
-      if (response.status === 401) {
-        // A change of password replaced the token meanwhile: the stream opens again with the new
-        // one. Otherwise the session is over (it expired, or the API ended it).
-        const renewed = await this.auth.renewed(token);
+      if (!response.ok || !response.body) {
+        const next = await this.refused(response, renewals, slug);
         if (controller.signal.aborted) return;
-        if (renewed) void this.run();
-        else this.auth.logout();
-        return;
+        this.connected.set(false);
+        if (next === 'over') return;
+        if (next === 'again') return void this.run();
+        throw new Error(`HTTP ${response.status}`);
       }
-      if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
 
       this.connected.set(true);
       this.retryMs = RETRY_MIN_MS;
-      // Changes made while the stream was down were missed: reload everything once.
-      if (this.everConnected) this.reloadAll();
+      if (this.everConnected) {
+        // The API ends the stream when the role of the person changes: it is read again.
+        this.space.refresh().catch(() => undefined);
+        // Changes made while the stream was down were missed: reload everything once.
+        this.reloadAll();
+      }
       this.everConnected = true;
 
-      await this.read(response.body);
+      if ((await this.read(response.body)) === 'again' && !controller.signal.aborted) return void this.run();
     } catch {
       // Network drop, server restart or abort: handled below.
     }
@@ -121,16 +133,42 @@ export class Live {
     this.retryMs = Math.min(this.retryMs * 2, RETRY_MAX_MS);
   }
 
-  private async read(body: ReadableStream<Uint8Array>): Promise<void> {
+  /**
+   * What follows a stream the API did not open: another try at once (`again`: the session was renewed
+   * meanwhile, or the tab did not name its space and does now), one later, or none, with the person on
+   * their way to the login or to another space.
+   */
+  private async refused(response: Response, renewals: number, slug: string | null): Promise<'again' | 'later' | 'over'> {
+    if (response.status === 401) {
+      if (await this.auth.renewed(renewals)) return 'again';
+      this.auth.ended();
+      return 'over';
+    }
+    const error = new HttpErrorResponse({ status: response.status, error: await response.json().catch(() => null) });
+    const problem = spaceProblem(error);
+    if (problem === 'SPACE_NOT_FOUND' && slug) {
+      this.space.lost(slug, error);
+      return 'over';
+    }
+    if (problem === 'SPACE_REQUIRED' && (await this.space.name())) return 'again';
+    return 'later';
+  }
+
+  /** Until the stream ends. `again` when the API ended it for what the person may do there, which changed: it lets them in again at once. */
+  private async read(body: ReadableStream<Uint8Array>): Promise<'again' | 'later'> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let pending = '';
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) return;
+      if (done) return 'later';
       const parsed = parseSse(decoder.decode(value, { stream: true }), pending);
       pending = parsed.pending;
       for (const event of parsed.events) {
+        if (event.type === 'session') {
+          void reader.cancel().catch(() => undefined);
+          return 'again';
+        }
         if (event.type !== 'change' || !event.data) continue;
         let change: ChangeEvent;
         try {

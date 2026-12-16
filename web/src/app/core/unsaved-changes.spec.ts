@@ -4,11 +4,11 @@ import { ChangeDetectionStrategy, Component } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
-import { sessionUser } from '../testing/users';
+import { sessionUser, withoutSpace } from '../testing/users';
 import { Auth } from './auth';
 import { UnsavedChanges, unsavedChangesGuard } from './unsaved-changes';
 
-// Three screens of the app, each stood in for by its name.
+// The screens of the app, each stood in for by its name.
 @Component({ selector: 'app-cases-screen', changeDetection: ChangeDetectionStrategy.OnPush, template: 'Casos' })
 class Cases {}
 
@@ -17,6 +17,9 @@ class Board {}
 
 @Component({ selector: 'app-login-screen', changeDetection: ChangeDetectionStrategy.OnPush, template: 'Ingresar' })
 class Login {}
+
+@Component({ selector: 'app-spaces-screen', changeDetection: ChangeDetectionStrategy.OnPush, template: 'Espacios' })
+class Spaces {}
 
 // The case form asks before it is closed with unsaved changes. The Back button of the browser
 // does not close it: it takes away the screen the form is on. The screens that show the form are
@@ -37,6 +40,7 @@ describe('UnsavedChanges, on leaving a screen', () => {
           { path: 'casos', component: Cases, canDeactivate: [unsavedChangesGuard] },
           { path: 'tablero', component: Board },
           { path: 'login', component: Login },
+          { path: 'espacios', component: Spaces },
         ]),
       ],
     });
@@ -87,7 +91,7 @@ describe('UnsavedChanges, on leaving a screen', () => {
     expect(asked).toBe(0);
   });
 
-  // The token was refused, or the person logged out: nothing can be saved any more, and a form
+  // The session was refused, or the person logged out: nothing can be saved any more, and a form
   // that held the screen would keep them from logging in again.
   it('holds nobody back once the session has ended', async () => {
     formOnScreen();
@@ -97,5 +101,16 @@ describe('UnsavedChanges, on leaving a screen', () => {
     expect(await router.navigateByUrl('/login')).toBeTrue();
     expect(asked).toBe(0);
     expect(router.url).toBe('/login');
+  });
+
+  // The space was suspended, or the person is not in it any more: nothing can be saved in it either.
+  it('holds nobody back once the space is not there for them', async () => {
+    formOnScreen();
+    answer = false;
+    TestBed.inject(Auth).user.set(withoutSpace());
+
+    expect(await router.navigateByUrl('/espacios')).toBeTrue();
+    expect(asked).toBe(0);
+    expect(router.url).toBe('/espacios');
   });
 });

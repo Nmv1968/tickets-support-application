@@ -2,7 +2,7 @@ import type { CanActivate, ExecutionContext, INestApplication } from '@nestjs/co
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { TestingModule, TestingModuleBuilder } from '@nestjs/testing';
 import { Prisma } from '@prisma/client';
-import type { SystemRole } from '@prisma/client';
+import type { SpaceStatus, SystemRole } from '@prisma/client';
 import type request from 'supertest';
 import type { App } from 'supertest/types';
 import { configureApp } from '../app.setup';
@@ -21,7 +21,9 @@ import { requestSpace } from './auth';
 import type { AuthUser } from './auth';
 import { searchKey } from './labels';
 import type { NameKeyColumn } from './named-catalog';
+import { WEB_CLIENT } from './own-site';
 import { PERMISSION_KEYS, SYSTEM_PERMISSIONS } from './permissions';
+import { sessionCookieName } from './session-cookie';
 
 // What the tests of the API share, whatever part of it they are about. Only tests load this file:
 // the build leaves it out (tsconfig.build.json). What the tests of one folder share is in the
@@ -39,6 +41,9 @@ export const TEST_SPACE = 1;
 /** The system role `systemKey` of the space TEST_SPACE, as a membership carries it: no permissions in its row, they come from the code. */
 export const systemRole = (systemKey: SystemRole) => ({ id: systemKey === 'ADMIN' ? 1 : 2, name: SYSTEM_ROLE_NAMES[systemKey], systemKey, permissions: [] });
 
+/** The space `id` as the answers name it: `espacio-1`, «Espacio 1». */
+export const spaceOf = (id: number) => ({ id, slug: `espacio-${id}`, name: `Espacio ${id}` });
+
 /**
  * Who a test acts as: the user of a request once `JwtGuard` let it in, a member of TEST_SPACE with the
  * system role `role` (ADMIN unless given) and its permissions, or every one for a superadmin. Any
@@ -54,7 +59,7 @@ export function testUser(overrides: Partial<AuthUser> = {}): AuthUser {
     username: 'admin',
     name: 'Admin',
     superadmin,
-    space: { id: TEST_SPACE, slug: 'espacio-1', name: 'Espacio 1' },
+    space: spaceOf(TEST_SPACE),
     role,
     spaceRole,
     permissions: [...permissions],
@@ -63,20 +68,67 @@ export function testUser(overrides: Partial<AuthUser> = {}): AuthUser {
   };
 }
 
+/** What a user who has not chosen a space is of it: `testUser({ ...NO_SPACE })`. */
+export const NO_SPACE = { space: null, role: null, spaceRole: null, permissions: [], viaSuperadmin: false } satisfies Partial<AuthUser>;
+
 /** The administrator a test acts as when who acts is not what it is about. */
 export const ADMIN_USER: AuthUser = testUser();
 
 /** An agent, for what an agent may not do. */
 export const AGENT_USER: AuthUser = testUser({ id: 2, username: 'ana', name: 'Ana', role: 'AGENT' });
 
+/** The row of a space, as far as a session reads it. */
+export interface StoredSpace {
+  id: number;
+  slug: string;
+  name: string;
+  status: SpaceStatus;
+  deletedAt: Date | null;
+}
+
+/** The row of the space `id`, in use unless `overrides` says: `storedSpace(2, { status: 'SUSPENDED' })`. */
+export const storedSpace = (id: number = TEST_SPACE, overrides: Partial<StoredSpace> = {}): StoredSpace => ({
+  ...spaceOf(id),
+  status: 'ACTIVE',
+  deletedAt: null,
+  ...overrides,
+});
+
 /** A membership of TEST_SPACE with the system role `role`, as the query of a session reads it (`SESSION_USER`). */
 export function storedMembership(role: SystemRole = 'ADMIN', overrides: Partial<SessionUser['memberships'][number]> = {}): SessionUser['memberships'][number] {
+  return { active: true, removedAt: null, role: systemRole(role), space: storedSpace(), ...overrides };
+}
+
+/**
+ * A membership of the space `spaceId`, as an agent unless `role` says. A user of several spaces:
+ * `storedUser({ memberships: [memberOf(1, 'ADMIN'), memberOf(2)] })`.
+ */
+export const memberOf = (spaceId: number, role: SystemRole = 'AGENT', overrides: Partial<SessionUser['memberships'][number]> = {}) =>
+  storedMembership(role, { space: storedSpace(spaceId), ...overrides });
+
+/**
+ * The table of the spaces of an installation, for the fake database of a test that logs in or goes
+ * through `JwtGuard` (`fakeTenantPrisma({ space: spaceTable(storedSpace(1), storedSpace(2)), … })`): what a
+ * session asks of it. Every call is a mock.
+ */
+export function spaceTable(...rows: StoredSpace[]) {
+  type Where = { id?: number; slug?: string; deletedAt?: null };
+  const found = (where: Where = {}): StoredSpace[] =>
+    rows.filter(
+      (row) =>
+        (where.id === undefined || row.id === where.id) &&
+        (where.slug === undefined || row.slug === where.slug) &&
+        (where.deletedAt === undefined || row.deletedAt === null),
+    );
+  /** The columns the query asked for, all of them when it names none. */
+  const picked = (row: StoredSpace, select?: Record<string, boolean>): Partial<StoredSpace> =>
+    select ? Object.fromEntries(Object.entries(row).filter(([column]) => select[column])) : { ...row };
+  type Args = { where?: Where; select?: Record<string, boolean> };
   return {
-    active: true,
-    removedAt: null,
-    role: systemRole(role),
-    space: { id: TEST_SPACE, slug: 'espacio-1', name: 'Espacio 1', status: 'ACTIVE', deletedAt: null },
-    ...overrides,
+    findUnique: jest.fn(({ where, select }: Args) => Promise.resolve(found(where).map((row) => picked(row, select))[0] ?? null)),
+    findFirst: jest.fn(({ where, select }: Args) => Promise.resolve(found(where).map((row) => picked(row, select))[0] ?? null)),
+    findMany: jest.fn(({ where, select }: Args = {}) => Promise.resolve(found(where).map((row) => picked(row, select)))),
+    count: jest.fn(({ where }: Args = {}) => Promise.resolve(found(where).length)),
   };
 }
 
@@ -98,6 +150,20 @@ export const EDIT_LOCK = 'SELECT pg_advisory_xact_lock(?::int, hashtext(?))';
 /** The message of an error the API answered over HTTP. */
 export const said = (answer: request.Response): string => (answer.body as { message: string }).message;
 
+/** The header `Cookie` of a browser with the session `token`, for the installation of `env` (its JWT_SECRET names the cookie). */
+export const sessionCookie = (token: string, env: NodeJS.ProcessEnv = process.env): string => `${sessionCookieName(env)}=${token}`;
+
+/**
+ * `sent` as the web sends it: the session in its cookie and `X-Soporte-Client: web`, with no token in
+ * sight, and `X-Space` when the tab is in a space that the address names.
+ * `asWeb(request(server).post('/api/companies'), token, 'espacio-2').send({ name: 'Acme' })`. Any other
+ * client: `.set('Authorization', \`Bearer ${token}\`).set('X-Space', 'espacio-2')`.
+ */
+export function asWeb(sent: request.Test, token: string, space?: string): request.Test {
+  const test = sent.set('Cookie', sessionCookie(token)).set('X-Soporte-Client', WEB_CLIENT);
+  return space === undefined ? test : test.set('X-Space', space);
+}
+
 /** The application of a test module as main.ts sets it up (`configureApp`, with `env` for its variables), started. Without Nest's logs. */
 export async function startedApp(moduleRef: TestingModule, env: NodeJS.ProcessEnv = {}): Promise<INestApplication<App>> {
   const app = moduleRef.createNestApplication<NestExpressApplication>({ logger: false });
@@ -117,9 +183,9 @@ export function testStore(spaceId: number | null = TEST_SPACE, more: Partial<Spa
  * Runs `work` in the space `spaceId`, as a request of that space runs once `JwtGuard` filled its
  * context: `currentSpaceId()` answers it, and TenantPrisma goes to it. Awaited inside, so a query
  * returned as it is still runs in the space. The test of a service wraps its body:
- * `it('…', () => inSpace(TEST_SPACE, async () => { … }))`.
+ * `it('…', () => inSpace(TEST_SPACE, async () => { … }))`. Null: a request of who has not chosen one.
  */
-export function inSpace<T>(spaceId: number, work: () => T | Promise<T>, more: Partial<SpaceStore> = {}): Promise<T> {
+export function inSpace<T>(spaceId: number | null, work: () => T | Promise<T>, more: Partial<SpaceStore> = {}): Promise<T> {
   return spaceContext.run(testStore(spaceId, more), async () => await work());
 }
 
@@ -133,13 +199,13 @@ export function inRequest<T>(work: () => T | Promise<T>, ip: string | null = nul
  * methods runs in `inSpace`, in the space `spaceId` gives at the time of the call. So a test calls
  * `service.list()` and not `inSpace(TEST_SPACE, () => service.list())`.
  */
-export function inRequests<T extends object>(target: T, spaceId: number | (() => number) = TEST_SPACE): T {
+export function inRequests<T extends object>(target: T, spaceId: number | null | (() => number) = TEST_SPACE): T {
   return new Proxy(target, {
     get(object, property, receiver) {
       const value: unknown = Reflect.get(object, property, receiver);
       if (typeof value !== 'function') return value;
       const method = value as (...args: unknown[]) => unknown;
-      return (...args: unknown[]) => inSpace(typeof spaceId === 'number' ? spaceId : spaceId(), () => method.apply(object, args));
+      return (...args: unknown[]) => inSpace(typeof spaceId === 'function' ? spaceId() : spaceId, () => method.apply(object, args));
     },
   });
 }
@@ -242,7 +308,7 @@ export interface FakeAudit {
   /** What the audit holds, in order. An event of a transaction of `fakeTenantPrisma` that failed is not there, as in the database. */
   readonly events: RecordedEvent[];
   readonly record: jest.Mock<Promise<void>, [tx: ScopedTx, event: AuditEvent]>;
-  readonly recordDetached: jest.Mock<void, [event: AuditEvent, copies?: () => Promise<readonly number[]>]>;
+  readonly recordDetached: jest.Mock<void, [event: AuditEvent, copies?: () => Promise<readonly number[]>, lost?: () => void]>;
 }
 
 /**
@@ -256,8 +322,9 @@ export function fakeAudit(): FakeAudit {
   const kept: { event: RecordedEvent; store: SpaceStore }[] = [];
   const keep = (event: AuditEvent, how: { detached?: true }): void => {
     const store = requireStore('fakeAudit');
-    const spaceId = AUDIT_SCOPES[event.action] === 'space' ? currentSpaceId() : null;
-    kept.push({ event: { ...event, spaceId, ...how }, store });
+    const scope = AUDIT_SCOPES[event.action];
+    if (scope !== 'space') kept.push({ event: { ...event, spaceId: null, ...how }, store });
+    if (scope !== 'global') kept.push({ event: { ...event, spaceId: currentSpaceId(), ...how }, store });
   };
   const record: FakeAudit['record'] = jest.fn((tx, event) => {
     if (spaceContext.getStore()?.tx !== tx) return Promise.reject(new Error(`${event.action}: record() va dentro de la tenantTransaction del cambio, con su tx.`));

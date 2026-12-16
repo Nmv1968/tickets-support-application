@@ -2,6 +2,7 @@ import type { JwtService } from '@nestjs/jwt';
 import { normalizeIp } from '@nestjs/throttler';
 import type { ThrottlerModuleOptions } from '@nestjs/throttler';
 import type { Request } from 'express';
+import { credentialOf, sessionCookieName } from './session-cookie';
 import { verifiedPayload } from './session-token';
 
 /** The limits count in windows of this length: the requests of each user or address, the failed logins of each address. */
@@ -14,7 +15,7 @@ export const RATE_WINDOW_MS = 60_000;
 export const THROTTLE_ENV = {
   /**
    * Failed logins per minute from one client address (see `AddressFailures`), on top of the lock of
-   * each username. A login that works does not count.
+   * each username (`LoginFailures`). A login that works does not count.
    */
   LOGIN_RATE_LIMIT: { fallback: 20, min: 1 },
   /**
@@ -58,15 +59,17 @@ export function clientAddress(ip: string | undefined): string {
 
 /**
  * Whose budget of the general limit a request spends: `user:<id>:<version>` for one with a valid
- * session token, checked as `JwtGuard` checks it but without reading the database, so a team behind
+ * session token, in the header or in the cookie `cookieName`, checked as `JwtGuard` checks it but
+ * without reading the database, so a team behind
  * one address (every client of Docker Desktop reaches nginx from the same one) does not share it.
  * The version of the sessions is the token's: a token the API has since revoked (a new password,
  * another role) but that has not expired spends a budget of its own, and whoever still has it
  * cannot use up the one of the user's sessions that stand. `ip:<address>` for any other request:
  * without a token, or with one forged or expired.
  */
-export async function requestTracker(req: Request, jwt: JwtService): Promise<string> {
-  const payload = await verifiedPayload(jwt, req.headers.authorization);
+export async function requestTracker(req: Request, jwt: JwtService, cookieName: string): Promise<string> {
+  const credential = credentialOf(req, cookieName);
+  const payload = credential && (await verifiedPayload(jwt, credential.token));
   return payload ? `user:${payload.sub}:${payload.ver}` : `ip:${clientAddress(req.ip)}`;
 }
 
@@ -77,9 +80,10 @@ export async function requestTracker(req: Request, jwt: JwtService): Promise<str
  * has no suffix). The failed logins of each address have a counter of their own (`AddressFailures`).
  */
 export function throttlerOptions(env: NodeJS.ProcessEnv, jwt: JwtService): ThrottlerModuleOptions {
+  const cookieName = sessionCookieName(env);
   return {
     throttlers: [{ name: 'default', ttl: RATE_WINDOW_MS, limit: read(env, 'API_RATE_LIMIT') }],
-    getTracker: (req) => requestTracker(req as Request, jwt),
+    getTracker: (req) => requestTracker(req as Request, jwt, cookieName),
     // Without the route in it, unlike the key of the library: the limit is for the whole API.
     generateKey: (_context, tracker, throttler) => `${throttler}:${tracker}`,
     errorMessage: (_context, detail) =>

@@ -15,8 +15,23 @@ import { AppModule } from './app.module';
 import { closeOnStopSignals } from './app.setup';
 import { ADMIN_ONLY_MESSAGE, SESSION_OVER_MESSAGE } from './common/auth';
 import { BAD_PATH_MESSAGE, NO_ROUTE_MESSAGE } from './common/route-errors.filter';
+import { sessionCookieName } from './common/session-cookie';
 import { tokenPayload } from './common/session-token';
-import { ADMIN_USER, AGENT_USER, fakeTenantPrisma, startedApp, storedMembership, storedUser, withFakeDatabase } from './common/testing';
+import {
+  ADMIN_USER,
+  AGENT_USER,
+  NO_SPACE,
+  fakeTenantPrisma,
+  memberOf,
+  sessionCookie,
+  spaceOf,
+  spaceTable,
+  startedApp,
+  storedMembership,
+  storedSpace,
+  storedUser,
+  withFakeDatabase,
+} from './common/testing';
 import { DATABASE_DOWN_MESSAGE } from './health/health.service';
 import { SeedService } from './seed.service';
 import type { SessionUser } from './spaces/access';
@@ -25,6 +40,17 @@ import type { SessionUser } from './spaces/access';
 // turns @nestjs/jwt alone into CommonJS), and the real one would read the .env files of whoever
 // runs the tests. What the API reads from them, these tests set on process.env (see `start`).
 jest.mock('@nestjs/config', () => ({ ConfigModule: { forRoot: () => ({ module: class ConfigModule {} }) } }));
+
+// At the cost of the passwords of now, bcrypt takes a quarter of a second each time. Here it takes the
+// least it can, with the same answers: its work is for auth.controller.spec.ts and credentials.spec.ts.
+jest.mock('bcryptjs', () => {
+  const actual = jest.requireActual<typeof import('bcryptjs')>('bcryptjs');
+  return {
+    ...actual,
+    hash: (password: string) => actual.hash(password, 4),
+    compare: (password: string, stored: string) => actual.compare(password, stored.replace(/^\$2b\$\d\d/, '$2b$$04')),
+  };
+});
 
 const SECRET = 'secreto-de-las-pruebas-de-la-api-con-32-caracteres';
 const TWELVE_HOURS = 12 * 3600;
@@ -36,9 +62,9 @@ type StoredUser = SessionUser & { passwordHash: string | null };
  * (`withFakeDatabase`): the root one, ScopedPrisma and TenantPrisma. Users are kept as stored, each
  * with their one membership; the
  * writes of the routes that must refuse are watched. An update of a company fails as Prisma fails
- * for a record that does not exist.
+ * for a record that does not exist. The installation has one space, unless `spaces` says which ones.
  */
-function fakeDatabase() {
+function fakeDatabase(...spaces: ReturnType<typeof storedSpace>[]) {
   const users: StoredUser[] = [
     // A low bcrypt cost keeps the logins quick.
     storedUser({ id: 1, username: 'admin', name: 'Admin', passwordHash: hashSync('clave-admin', 4) }),
@@ -70,6 +96,8 @@ function fakeDatabase() {
         }
         return Promise.resolve({ ...user });
       }),
+      // Their passwords have a lower cost than the ones of now: each login stores them again.
+      updateMany: jest.fn(() => Promise.resolve({ count: 1 })),
     },
     // The same memberships from the other side, as the edits of the users read them.
     membership: {
@@ -85,9 +113,9 @@ function fakeDatabase() {
     // The audit: the rows of a space, and the ones of the whole installation, which go through a function.
     auditLog: { createMany: jest.fn<Promise<{ count: number }>, [{ data: Record<string, unknown>[] }]>().mockResolvedValue({ count: 1 }) },
     $executeRaw: jest.fn<Promise<number>, [sql: TemplateStringsArray, ...values: unknown[]]>().mockResolvedValue(1),
-    // The default space, which the API reads as it starts (DefaultSpaceLoader): space 1.
+    // The default space, which the start of the API reads: space 1.
     instanceSetting: { findUnique: jest.fn().mockResolvedValue({ key: 'defaultSpaceId', value: 1 }) },
-    space: { findFirst: jest.fn().mockResolvedValue({ id: 1 }), findUnique: jest.fn().mockResolvedValue({ slug: 'espacio-1' }) },
+    space: spaceTable(...(spaces.length > 0 ? spaces : [storedSpace()])),
     setting: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn().mockResolvedValue({}) },
     company: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn().mockResolvedValue(null), create: jest.fn(), update: jest.fn(() => Promise.reject(notFound())) },
     ticket: { findMany: jest.fn().mockResolvedValue([]) },
@@ -151,6 +179,20 @@ describe('the API as main.ts builds it, through HTTP', () => {
   const tokenOf = (username: string) => jwt.signAsync(tokenPayload(db.users.find((user) => user.username === username)!));
   const login = (username: string, password: string) => http().post('/api/auth/login').send({ username, password });
 
+  // The same address for every space and every user: a browser going back would show what it kept of another one.
+  it('lets no browser keep an answer, errors included', async () => {
+    const token = bearer(await tokenOf('ana'));
+    for (const answer of [
+      await http().get('/api/auth/me').set(token),
+      await http().get('/api/companies').set(token),
+      await http().get('/api/companies'),
+      await http().get('/api/nada-por-aqui').set(token),
+      await http().post('/api/auth/login').set('Content-Type', 'application/json').send('{'),
+    ]) {
+      expect(answer.headers['cache-control']).toBe('no-store');
+    }
+  });
+
   describe('a route marked @Public()', () => {
     it('answers without a token: the logo of the login page, and the login', async () => {
       const branding = await http().get('/api/branding');
@@ -160,7 +202,9 @@ describe('the API as main.ts builds it, through HTTP', () => {
 
       const answer = await login('admin', 'clave-admin');
       expect(answer.status).toBe(200);
-      expect((answer.body as { user: unknown }).user).toEqual(ADMIN_USER);
+      expect(answer.body).toEqual({ token: expect.any(String) as string, user: ADMIN_USER, space: ADMIN_USER.space, multiSpace: false });
+      // The MCP server and the programs keep the token themselves.
+      expect(answer.headers['set-cookie']).toBeUndefined();
     });
   });
 
@@ -196,7 +240,7 @@ describe('the API as main.ts builds it, through HTTP', () => {
 
       const me = await http().get('/api/auth/me').set(bearer(token));
       expect(me.status).toBe(200);
-      expect(me.body).toEqual(AGENT_USER);
+      expect(me.body).toEqual({ ...AGENT_USER, multiSpace: false });
       const payload = jwt.decode<{ sub: number; ver: number; iat: number; exp: number }>(token);
       expect(payload).toEqual({ sub: 2, ver: 0, iat: expect.any(Number) as number, exp: expect.any(Number) as number });
       expect(payload.exp - payload.iat).toBe(TWELVE_HOURS);
@@ -209,7 +253,7 @@ describe('the API as main.ts builds it, through HTTP', () => {
       const me = await http().get('/api/auth/me').set(bearer(token));
 
       expect(me.status).toBe(200);
-      expect(me.body).toEqual(AGENT_USER);
+      expect(me.body).toEqual({ ...AGENT_USER, multiSpace: false });
       expect((await http().get('/api/ai/config').set(bearer(token))).status).toBe(403);
     });
 
@@ -331,14 +375,28 @@ describe('the API as main.ts builds it, through HTTP', () => {
       expect(db.company.create).not.toHaveBeenCalled();
     });
 
-    it('gets a 400 for a new password shorter than six characters, and the password and the sessions stay', async () => {
+    // docs/multi-tenant.md 10.4. A password somebody already has, of the six characters of before, goes on working.
+    it('gets a 400 for a new password shorter than ten characters or of the most used ones, wherever it is written', async () => {
       const token = await tokenOf('ana');
+      const admin = bearer(await tokenOf('admin'));
       db.user.update.mockClear();
+      db.tenantTransaction.mockClear();
 
-      const answer = await http().post('/api/auth/password').set(bearer(token)).send({ current: 'clave-ana', next: 'corta' });
+      for (const [password, message] of [
+        ['nueve-car', ['La contraseña debe tener al menos 10 caracteres']],
+        ['Password123', 'Esa contraseña es de las más usadas y se adivina enseguida. Elige otra.'],
+      ] as const) {
+        for (const answer of [
+          await http().post('/api/auth/password').set(bearer(token)).send({ current: 'clave-ana', next: password }),
+          await http().post('/api/users').set(admin).send({ username: 'luis', name: 'Luis', password }),
+          await http().patch('/api/users/2').set(admin).send({ password }),
+        ]) {
+          expect(answer.status).toBe(400);
+          expect(answer.body).toEqual({ statusCode: 400, error: 'Bad Request', message });
+        }
+      }
 
-      expect(answer.status).toBe(400);
-      expect(answer.body).toEqual({ statusCode: 400, error: 'Bad Request', message: ['El campo «next» debe tener al menos 6 caracteres'] });
+      expect(db.tenantTransaction).not.toHaveBeenCalled();
       expect(db.user.update).not.toHaveBeenCalled();
       expect((await http().get('/api/auth/me').set(bearer(token))).status).toBe(200);
     });
@@ -635,10 +693,11 @@ describe('the audit, as AppModule wires it', () => {
     const from = { ip: expect.stringContaining('127.0.0.1') as string, userAgent: 'Navegador/1.0' };
     expect(reached.filter((what) => what !== 'closed')).toEqual([
       { actorId: 2, actor: 'ana', action: 'auth.login_succeeded', ...from },
+      { action: 'auth.space_entered', spaceId: 1, ...from },
       { actorId: null, actor: 'anonymous', action: 'auth.login_failed', ...from },
       { action: 'auth.login_failed', spaceId: 1, ...from },
     ]);
-    expect(reached.indexOf('closed')).toBe(3);
+    expect(reached.indexOf('closed')).toBe(4);
   });
 
   // The limits of a minute are counted in memory: the rest of that minute is written as the API stops.
@@ -661,6 +720,140 @@ describe('the audit, as AppModule wires it', () => {
     expect(rows.filter((action) => action === 'auth.login_failed')).toHaveLength(30);
     expect(rows.at(-1)).toBe('auth.login_failed_summary');
     expect(JSON.parse(db.$executeRaw.mock.calls.at(-1)![7] as string)).toMatchObject({ unknownUsers: 2, knownUsers: 0 });
+  });
+});
+
+// docs/multi-tenant.md 10.2, as a browser goes through it: the cookie of the login, what it lets do and how it goes away.
+describe('the session of a browser, as AppModule wires it', () => {
+  let app: INestApplication<App> | undefined;
+  let db: FakeDatabase;
+  afterEach(() => app?.close());
+
+  const http = () => request(app!.getHttpServer());
+  const env = { JWT_SECRET: SECRET };
+  const COOKIE = sessionCookieName(env);
+  const loginAsWeb = (username: string, password: string, headers: Record<string, string> = {}) =>
+    http()
+      .post('/api/auth/login')
+      .set({ 'X-Soporte-Client': 'web', ...headers })
+      .send({ username, password });
+  /** The only cookie an answer sets: its value and its attributes. */
+  const cookieOf = (answer: request.Response) => {
+    const set = answer.headers['set-cookie'] as unknown as string[];
+    expect(set).toHaveLength(1);
+    const [pair, ...attributes] = set[0].split('; ');
+    expect(pair.startsWith(`${COOKIE}=`)).toBe(true);
+    return { token: pair.slice(COOKIE.length + 1), attributes: attributes.filter((attribute) => !attribute.startsWith('Expires=')) };
+  };
+
+  it('is a cookie of the API alone, out of reach of the page, for as long as the token, and never in an answer', async () => {
+    db = fakeDatabase();
+    app = await start(db, { JWT_EXPIRES_IN: '8h' });
+
+    const answer = await loginAsWeb('ana', 'clave-ana');
+
+    expect(answer.status).toBe(200);
+    const { token, attributes } = cookieOf(answer);
+    const { exp, iat } = app.get(JwtService).decode<{ exp: number; iat: number }>(token);
+    expect(exp - iat).toBe(8 * 3600);
+    expect(attributes).toEqual([expect.stringMatching(/^Max-Age=(28800|2879\d)$/), 'Path=/api', 'HttpOnly', 'SameSite=Strict']);
+    expect(answer.body).toEqual({ user: AGENT_USER, space: AGENT_USER.space, multiSpace: false });
+
+    const me = await http().get('/api/auth/me').set('Cookie', sessionCookie(token, env));
+    expect(me.status).toBe(200);
+    expect(me.body).toEqual({ ...AGENT_USER, multiSpace: false });
+    expect(JSON.stringify([answer.body, me.body])).not.toContain(token);
+    // Over HTTPS, which only a proxy in front says, the browser must not send it over HTTP.
+    expect(cookieOf(await loginAsWeb('ana', 'clave-ana', { 'X-Forwarded-Proto': 'https' })).attributes).toContain('Secure');
+  });
+
+  it('changes something only from the web of this API', async () => {
+    db = fakeDatabase();
+    app = await start(db);
+    const { token } = cookieOf(await loginAsWeb('admin', 'clave-admin'));
+    const cookie = sessionCookie(token, env);
+    const save = () => http().put('/api/settings/reminders').set('Cookie', cookie);
+
+    const forged = await save().set('Content-Type', 'application/json').send({ staleHours: 1 });
+    expect(forged.status).toBe(403);
+    expect((forged.body as { message: string }).message).toBe('Esta petición no viene de la página de la aplicación. Recarga la página y vuelve a intentarlo.');
+    const elsewhere = await save().set({ 'X-Soporte-Client': 'web', 'Sec-Fetch-Site': 'cross-site' }).send({ staleHours: 1 });
+    expect(elsewhere.status).toBe(403);
+    expect(db.setting.upsert).not.toHaveBeenCalled();
+
+    const own = await save().set({ 'X-Soporte-Client': 'web', Host: 'servidor:4300', Origin: 'http://servidor:4300' }).send({ staleHours: 1 });
+    expect(own.status).toBe(204);
+    expect(db.setting.upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it('goes away with the logout, also when the session was already over', async () => {
+    app = await start(fakeDatabase());
+
+    expect((await http().post('/api/auth/logout')).status).toBe(403);
+    for (const cookie of [sessionCookie(cookieOf(await loginAsWeb('ana', 'clave-ana')).token, env), sessionCookie('vencida', env), 'otra=1']) {
+      const out = await http().post('/api/auth/logout').set({ Cookie: cookie, 'X-Soporte-Client': 'web' });
+      expect(out.status).toBe(204);
+      const [gone] = out.headers['set-cookie'] as unknown as string[];
+      expect(gone).toBe(`${COOKIE}=; Path=/api; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict`);
+    }
+  });
+
+  // Whoever had the page open while the API was updated has the token in the storage of the browser.
+  it('takes the place of the token that the web of before kept, with no new login', async () => {
+    db = fakeDatabase();
+    app = await start(db);
+    const jwt = app.get(JwtService);
+    const before = await jwt.signAsync(tokenPayload(db.users[1]), { expiresIn: 600 });
+
+    const answer = await http().post('/api/auth/session').set({ Authorization: `Bearer ${before}`, 'X-Soporte-Client': 'web' });
+
+    expect(answer.status).toBe(200);
+    expect(answer.body).toEqual({ user: AGENT_USER, space: AGENT_USER.space, multiSpace: false });
+    const { token, attributes } = cookieOf(answer);
+    expect(token).toBe(before);
+    const left = Number(/^Max-Age=(\d+)$/.exec(attributes[0])?.[1]);
+    expect(left).toBeGreaterThan(590);
+    expect(left).toBeLessThanOrEqual(600);
+  });
+
+  it('works in each space its tabs name, and has none until it chooses', async () => {
+    db = fakeDatabase(storedSpace(1), storedSpace(2));
+    db.users[1].memberships = [memberOf(1, 'ADMIN'), memberOf(2)];
+    app = await start(db);
+
+    const answer = await loginAsWeb('ana', 'clave-ana');
+    const choice = [
+      { ...spaceOf(1), status: 'ACTIVE', role: 'Administrador', enter: true },
+      { ...spaceOf(2), status: 'ACTIVE', role: 'Agente', enter: true },
+    ];
+    expect(answer.body).toEqual({ user: { ...AGENT_USER, ...NO_SPACE }, space: null, spaces: choice, multiSpace: true });
+    const { token } = cookieOf(answer);
+    const cookie = sessionCookie(token, env);
+    const get = (path: string) => http().get(path).set('Cookie', cookie);
+
+    expect((await get('/api/auth/spaces')).body).toEqual(choice);
+    expect((await get('/api/auth/me')).body).toMatchObject({ space: null, permissions: [], multiSpace: true });
+    const undecided = await get('/api/companies');
+    expect(undecided.status).toBe(409);
+    expect(undecided.body).toMatchObject({ code: 'SPACE_REQUIRED' });
+
+    const entered = await http().post('/api/auth/space').set({ Cookie: cookie, 'X-Soporte-Client': 'web' }).send({ slug: 'espacio-2' });
+    expect(entered.status).toBe(200);
+    expect(entered.body).toEqual({ ...AGENT_USER, space: spaceOf(2), multiSpace: true });
+    expect(entered.headers['set-cookie']).toBeUndefined();
+
+    // The same session, and what it may do in each one.
+    const inSpace = (slug: string) => get('/api/ai/config').set('X-Space', slug);
+    db.users[1].memberships[0].role.systemKey = 'AGENT';
+    expect((await inSpace('espacio-1')).status).toBe(403);
+    expect((await get('/api/companies').set('X-Space', 'espacio-2')).status).toBe(200);
+    const none = await get('/api/companies').set('X-Space', 'espacio-3');
+    expect(none.status).toBe(404);
+    expect(none.body).toMatchObject({ code: 'SPACE_NOT_FOUND' });
+
+    for (const slug of ['', 'a\0', 'x'.repeat(101), 5]) {
+      expect((await http().post('/api/auth/space').set({ Cookie: cookie, 'X-Soporte-Client': 'web' }).send({ slug })).status).toBe(400);
+    }
   });
 });
 
@@ -709,6 +902,7 @@ describe('a stream of events, as AppModule wires it', () => {
     const first = await open(port, before);
     expect(first.response.statusCode).toBe(200);
     expect(first.response.headers['content-type']).toContain('text/event-stream');
+    expect(first.response.headers['cache-control']).toContain('no-store');
     const changed = await http().post('/api/auth/password').set('Authorization', `Bearer ${before}`).send({ current: 'clave-ana', next: 'clave-nueva' });
     expect(changed.status).toBe(200);
     await first.ended;

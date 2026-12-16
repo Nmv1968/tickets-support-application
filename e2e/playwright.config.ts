@@ -13,10 +13,11 @@ const realCopy = readSnapshot()?.fixture === null;
 /**
  * End-to-end tests against a throwaway stack of scripts/stack.mjs, one suite per stack, each in a
  * Docker Compose project of its own (E2E_PROJECT):
- *   - chromium: the application, on a stack of `npm run stack:up`. Every test makes its own data
- *     under unique names, so they run in parallel and in any order on the same database. Starts
- *     with the session the project "setup" saves.
+ *   - chromium: the application, on a stack of `npm run stack:up`, with several spaces: the project
+ *     "setup" makes the second one, and saves the session the tests start with. Every test makes its
+ *     own data under unique names, so they run in parallel and in any order on the same database.
  *   - fresh: a new installation, on a stack of `npm run stack:up -- --mcp` that no other test used.
+ *     Its only space stays the only one, as in the suite "upgrade".
  *   - upgrade: an installation of the v1 updated by this checkout, on a stack of
  *     `npm run stack:upgrade:v1`. Only reads, so it can run in parallel too.
  * Each suite runs on its own: `npm test` (chromium), `npm run test:fresh`, `npm run test:upgrade`.
@@ -41,7 +42,7 @@ export default defineConfig({
     screenshot: 'only-on-failure',
   },
   projects: [
-    // Logs in once as the admin of the stack and saves the session in .auth-<project>/ (support/admin.setup.ts).
+    // Makes the second space, logs in once as the admin of the stack and saves the session in .auth-<project>/ (support/admin.setup.ts).
     { name: 'setup', testDir: './support', testMatch: /admin\.setup\.ts$/ },
     {
       name: 'chromium',

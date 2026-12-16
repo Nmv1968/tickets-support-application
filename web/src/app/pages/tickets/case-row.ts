@@ -51,8 +51,8 @@ export interface CaseRow {
   readonly text: Readonly<Partial<Record<ColumnId, string>>>;
 }
 
-/** The case as its row shows it. `userNames` names the users by id, for "Registrado por". */
-export function caseRow(t: Ticket, userNames: ReadonlyMap<number, string>): CaseRow {
+/** The case as its row shows it. */
+export function caseRow(t: Ticket): CaseRow {
   const promiseDay = formatDay(t.promisedDate);
   const promiseDue = t.promiseState ? promiseText(t.promisedDate) : '';
   return {
@@ -79,7 +79,7 @@ export function caseRow(t: Ticket, userNames: ReadonlyMap<number, string>): Case
       // Zero is a case nobody has put time on: nothing to say.
       spentMinutes: t.spentMinutes ? formatMinutes(t.spentMinutes) : '',
       lastNote: t.lastNote ?? '',
-      createdBy: (t.createdById !== null && userNames.get(t.createdById)) || '',
+      createdBy: t.createdByName ?? '',
       lastActivityAt: formatDateTime(t.lastActivityAt),
     },
   };

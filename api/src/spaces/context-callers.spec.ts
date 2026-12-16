@@ -19,10 +19,11 @@ const CALLERS: Record<Use, Record<string, string>> = {
   },
   asConsole: {
     'seed.service.ts': 'the start looks at the spaces, and at whether there are users',
+    'spaces/boot-checks.ts': 'the start looks at the spaces, and at the role the API connects as, before anything else',
   },
   forUser: {
     'auth/auth.service.ts': 'the spaces of who logs in, to tell the audit of each',
-    'common/auth.ts': 'JwtGuard reads the user of a session, with their memberships, before there is a space',
+    'common/auth.ts': 'JwtGuard reads the user of a session, with their memberships, before there is a space, and so does the list of the spaces to choose from',
   },
   detached: {
     'audit/audit.service.ts': 'the rows of what is not a change, written after the answer',
@@ -30,6 +31,7 @@ const CALLERS: Record<Use, Record<string, string>> = {
   },
   'withSpace console': {
     'seed.service.ts': 'the superadmin and the assistant are marked with their memberships, in one transaction',
+    'admin/admin-spaces.service.ts': 'the console writes in the space it manages, and puts in it users who are in none of its own',
   },
   'spaceContext.run': {
     'spaces/space-context.ts': 'the middleware and the helpers',

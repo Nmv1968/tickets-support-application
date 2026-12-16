@@ -46,6 +46,23 @@ export function spaceUploadDir(spaceId: number): string {
   return join(uploadDir(), String(spaceId));
 }
 
+/** The ids of the spaces that have files: the names of the folders of `UPLOAD_DIR` with something inside, in order. */
+export async function spaceFolders(): Promise<number[]> {
+  const ids = (await entriesOf(uploadDir())).filter((entry) => entry.isDirectory() && /^[1-9]\d*$/.test(entry.name)).map((entry) => Number(entry.name));
+  const used = await Promise.all(ids.map(async (id) => (await readdir(spaceUploadDir(id))).length > 0));
+  return ids.filter((_, index) => used[index]).sort((a, b) => a - b);
+}
+
+/** What is right inside `folder`, nothing when it does not exist yet. */
+async function entriesOf(folder: string): Promise<Dirent[]> {
+  try {
+    return await readdir(folder, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
 /** The file `name` right inside `folder`, never anywhere else. */
 function inside(folder: string, name: string): string {
   if (!isStoredName(name)) throw new StoredNameError(name);
@@ -107,14 +124,7 @@ export async function removeStoredFiles(files: { spaceId: number; storedName: st
 
 /** The files of attachments at the root of the folder of the attachments, as v1 kept them, by name. None when the folder does not exist yet. */
 export async function flatStoredNames(): Promise<string[]> {
-  let entries: Dirent[];
-  try {
-    entries = await readdir(uploadDir(), { withFileTypes: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
-  return entries
+  return (await entriesOf(uploadDir()))
     .filter((entry) => entry.isFile() && isStoredName(entry.name))
     .map((entry) => entry.name)
     .sort();

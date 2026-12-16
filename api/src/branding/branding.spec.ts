@@ -1,11 +1,11 @@
 import { BadRequestException, Logger, NotFoundException, StreamableFile } from '@nestjs/common';
 import type { ExecutionContext } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { SpaceStatus } from '@prisma/client';
 import type { Response } from 'express';
 import { isPublicRoute } from '../common/auth';
 import { fakeAudit, fakeTenantPrisma, inRequest, inSpace } from '../common/testing';
 import type { FakeAudit, FakeTenantPrisma } from '../common/testing';
-import { setDefaultSpaceId } from '../spaces/current-space';
 import { spaceContext } from '../spaces/space-context';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { BrandingController } from './branding.controller';
@@ -18,12 +18,9 @@ const SVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1
 
 /** The space of the requests of these tests that have a session: 1, unless a test moves to another. */
 let requestSpace = 1;
-// The default space of the installation, the one of the public routes: 1, unless a test says otherwise.
 beforeEach(() => {
   requestSpace = 1;
-  setDefaultSpaceId(1);
 });
-afterEach(() => setDefaultSpaceId(undefined));
 
 /** Runs `work` as a request of `requestSpace` once `JwtGuard` let it in: what the settings screen does. */
 const asRequest = <T>(work: () => T | Promise<T>): Promise<T> => inSpace(requestSpace, work);
@@ -63,9 +60,13 @@ const asRoutes = (controller: BrandingController): BrandingController =>
 /** A row of the table of the spaces, with what BrandingService reads and writes of it. */
 interface SpaceRow {
   id: number;
+  status: SpaceStatus;
   logoHash: string | null;
   deletedAt: Date | null;
 }
+
+/** The row of the space `id`, in use and without a logo unless `overrides` says. */
+const spaceRow = (id: number, overrides: Partial<SpaceRow> = {}): SpaceRow => ({ id, status: SpaceStatus.ACTIVE, logoHash: null, deletedAt: null, ...overrides });
 
 /** The space a query of the settings runs in, as TenantPrisma takes it from the context: without one, it throws. */
 function contextSpace(): number {
@@ -76,7 +77,7 @@ function contextSpace(): number {
 
 /**
  * The settings table, in memory: each row under "<space>/<key>", as its primary key is the pair. And
- * the spaces, 1 and 2 to begin with, with the hash of their logo (`Space.logoHash`). Like
+ * the spaces, 1 and 2 in use to begin with, with the hash of their logo (`Space.logoHash`). Like
  * TenantPrisma, a query of the settings needs a space in its context, and finds and writes rows only
  * in that one; the spaces are a global table, read and written without one.
  */
@@ -89,7 +90,7 @@ function database(): {
   spaceReads: () => number;
 } {
   const rows = new Map<string, string>();
-  const spaces = new Map<number, SpaceRow>([1, 2].map((id) => [id, { id, logoHash: null, deletedAt: null }]));
+  const spaces = new Map<number, SpaceRow>([1, 2].map((id) => [id, spaceRow(id)]));
   let reads = 0;
   let spaceReads = 0;
   const at = ({ spaceId, key }: { spaceId: number; key: string }): string => `${spaceId}/${key}`;
@@ -116,9 +117,10 @@ function database(): {
     },
   };
   const space = {
-    findMany: ({ where }: { where: { deletedAt: null } }) => {
-      expect(where).toEqual({ deletedAt: null });
-      return Promise.resolve([...spaces.values()].filter((row) => row.deletedAt === null).map(({ id, logoHash }) => ({ id, logoHash })));
+    findMany: ({ where, take }: { where: { status?: SpaceStatus; deletedAt: null }; take?: number }) => {
+      expect(where).toHaveProperty('deletedAt', null);
+      const found = [...spaces.values()].filter((row) => row.deletedAt === null && (where.status === undefined || row.status === where.status));
+      return Promise.resolve(found.slice(0, take).map(({ id, logoHash }) => ({ id, logoHash })));
     },
     findFirst: ({ where }: { where: { logoHash: string; deletedAt: null } }) => {
       spaceReads++;
@@ -362,37 +364,62 @@ describe('BrandingService, the hash of the logo', () => {
     expect(spaceReads()).toBe(2);
   });
 
-  // An address from before a change of the logo, or none: the logo of the default space, as the
-  // address served before there was more than one space.
+  // An address from before a change of the logo, or none: the logo of the login page.
   it.each([
     ['no hash', undefined],
     ['a hash no space has', 'ffffffffffffffff'],
     ['a text that is no hash', "'; DROP TABLE"],
     ['a list', ['a', 'b']],
-  ])('answers the logo of the default space for %s', async (_case, hash) => {
-    const { prisma, spaceReads } = database();
-    const writer = inRequests(prisma);
-    const own = await writer.setLogo(WEBP);
-    requestSpace = 2;
-    await writer.setLogo(PNG);
-    requestSpace = 1;
+  ])('answers the logo of the login page for %s', async (_case, hash) => {
+    const { prisma, spaces, spaceReads } = database();
+    spaces.delete(2);
+    const own = await inRequests(prisma).setLogo(WEBP);
     const service = forVisitors(prisma);
     const reads = spaceReads();
 
     expect(await service.logoByHash(hash)).toEqual(own);
     if (typeof hash !== 'string' || !/^[0-9a-f]{16}$/.test(hash)) expect(spaceReads()).toBe(reads);
+
+    // With another team in the installation, the address of no logo answers none, not the one of a team.
+    spaces.set(2, spaceRow(2));
+    expect(await service.logoByHash(hash)).toBeNull();
   });
 
-  it('answers the logo of the default space whichever space that is', async () => {
-    const { prisma } = database();
-    const writer = inRequests(prisma);
-    await writer.setLogo(WEBP);
-    requestSpace = 2;
-    const other = await writer.setLogo(PNG);
-    setDefaultSpaceId(2);
+  describe('the logo of the login page', () => {
+    it('is the one of the only space in use, whichever it is', async () => {
+      const { prisma, spaces } = database();
+      const writer = inRequests(prisma);
+      await writer.setLogo(WEBP);
+      requestSpace = 2;
+      const other = await writer.setLogo(PNG);
+      spaces.get(1)!.status = SpaceStatus.SUSPENDED;
+      spaces.set(3, spaceRow(3, { deletedAt: new Date() }));
 
-    expect(await forVisitors(prisma).defaultLogo()).toEqual(other);
-    expect(await forVisitors(prisma).logoByHash(undefined)).toEqual(other);
+      expect(await forVisitors(prisma).defaultLogo()).toEqual(other);
+    });
+
+    it('is none with more than one space in use, though only one has a logo, nor with none', async () => {
+      const { prisma, spaces } = database();
+      await inRequests(prisma).setLogo(PNG);
+      const visitors = forVisitors(prisma);
+
+      expect(await visitors.defaultLogo()).toBeNull();
+      for (const row of spaces.values()) row.status = SpaceStatus.SUSPENDED;
+      expect(await visitors.defaultLogo()).toBeNull();
+    });
+
+    // The second team comes while the API runs: the login page stops showing the logo of the first at once.
+    it('follows the spaces there are, without a restart', async () => {
+      const { prisma, spaces } = database();
+      spaces.delete(2);
+      const own = await inRequests(prisma).setLogo(PNG);
+      const visitors = forVisitors(prisma);
+      expect(await visitors.defaultLogo()).toEqual(own);
+
+      spaces.set(2, spaceRow(2));
+
+      expect(await visitors.defaultLogo()).toBeNull();
+    });
   });
 
   it('fills in the hash of each space as the API starts, from the logo it has, and writes only what changed', async () => {
@@ -401,8 +428,8 @@ describe('BrandingService, the hash of the logo', () => {
     // As the migration leaves them: no hash. Space 2 with a logo it cannot read, space 3 deleted.
     for (const row of spaces.values()) row.logoHash = null;
     rows.set('2/logo', 'esto no es JSON');
-    spaces.set(2, { id: 2, logoHash: 'aaaaaaaaaaaaaaaa', deletedAt: null });
-    spaces.set(3, { id: 3, logoHash: null, deletedAt: new Date() });
+    spaces.set(2, spaceRow(2, { logoHash: 'aaaaaaaaaaaaaaaa' }));
+    spaces.set(3, spaceRow(3, { deletedAt: new Date() }));
     rows.set('3/logo', rows.get('1/logo') ?? '');
     // As the API starts: outside any request, with no context.
     const service = serviceOn(prisma);
@@ -435,9 +462,14 @@ describe('BrandingService, the hash of the logo', () => {
 });
 
 describe('BrandingController', () => {
-  /** The controller as requests reach it (`asRoutes`), and its service as a request of `requestSpace` calls it. */
-  const setup = (): { controller: BrandingController; service: BrandingService; res: { set: jest.Mock } } => {
-    const service = serviceOn(database().prisma);
+  /**
+   * The controller as requests reach it (`asRoutes`), and its service as a request of `requestSpace`
+   * calls it, in an installation with a single space unless a test asks for two.
+   */
+  const setup = (teams: 1 | 2 = 1): { controller: BrandingController; service: BrandingService; res: { set: jest.Mock } } => {
+    const { prisma, spaces } = database();
+    if (teams === 1) spaces.delete(2);
+    const service = serviceOn(prisma);
     return { controller: asRoutes(new BrandingController(service)), service: calledWithin(service, () => asRequest), res: { set: jest.fn() } };
   };
 
@@ -464,8 +496,8 @@ describe('BrandingController', () => {
     });
   });
 
-  it('serves the logo the version in the address names, which the default space may not have', async () => {
-    const { controller, service, res } = setup();
+  it('serves the logo the version in the address names, of whichever space has it', async () => {
+    const { controller, service, res } = setup(2);
     requestSpace = 2;
     const other = await service.setLogo(JPEG);
     requestSpace = 1;
@@ -477,22 +509,19 @@ describe('BrandingController', () => {
     expect(res.set).toHaveBeenLastCalledWith(expect.objectContaining({ 'Content-Type': 'image/png' }));
   });
 
-  // The login page asks before there is a session: the logo it shows is the one of the default space.
-  it('tells the login page the logo of the default space', async () => {
-    const { controller, service } = setup();
-    await service.setLogo(PNG);
+  // The login page they share is of no team; each one sees its own once it is in.
+  it('tells the login page of no logo with two teams, and each team of its own inside', async () => {
+    const { controller, service, res } = setup(2);
+    const own = await service.setLogo(PNG);
     requestSpace = 2;
+    expect(await controller.spaceInfo()).toEqual({ logoVersion: null });
     const other = await service.setLogo(JPEG);
-    setDefaultSpaceId(2);
 
-    expect(await controller.info()).toEqual({ logoVersion: other.version });
-  });
-
-  // As every route that needs a space, until the row is fixed and the API restarts.
-  it('fails while the installation has no default space', async () => {
-    setDefaultSpaceId(null);
-
-    await expect(setup().controller.info()).rejects.toThrow('La instalación no tiene espacio por defecto');
+    expect(await controller.spaceInfo()).toEqual({ logoVersion: other.version });
+    expect(await controller.info()).toEqual({ logoVersion: null });
+    await expect(controller.logo(res as unknown as Response)).rejects.toBeInstanceOf(NotFoundException);
+    requestSpace = 1;
+    expect(await controller.spaceInfo()).toEqual({ logoVersion: own.version });
   });
 
   it('refuses a request without a file', async () => {
@@ -512,6 +541,7 @@ describe('BrandingController', () => {
   it('lets anyone read the logo, and only a logged-in person change it', () => {
     expect(isPublic('info')).toBe(true);
     expect(isPublic('logo')).toBe(true);
+    expect(isPublic('spaceInfo')).toBe(false);
     expect(isPublic('setLogo')).toBe(false);
     expect(isPublic('removeLogo')).toBe(false);
   });

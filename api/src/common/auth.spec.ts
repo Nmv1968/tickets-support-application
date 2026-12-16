@@ -1,4 +1,4 @@
-import { Controller, ForbiddenException, Get, Logger, Module, RequestMethod, UnauthorizedException } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Logger, Module, Post, RequestMethod, UnauthorizedException } from '@nestjs/common';
 import type { ExecutionContext, INestApplication, Type } from '@nestjs/common';
 import { METHOD_METADATA, PATH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
 import { APP_GUARD, Reflector } from '@nestjs/core';
@@ -6,13 +6,15 @@ import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { App } from 'supertest/types';
+import { AuditService } from '../audit/audit.service';
 import { SettingsController } from '../settings/settings.controller';
 import { SettingsService } from '../settings/settings.service';
 import { SESSION_USER } from '../spaces/access';
 import type { SessionUser } from '../spaces/access';
-import { currentSpaceId, setDefaultSpaceId } from '../spaces/current-space';
+import { currentSpaceId } from '../spaces/current-space';
 import { STORE, spaceContext } from '../spaces/space-context';
 import type { SpaceStore } from '../spaces/space-context';
+import { SpaceNotFoundException, SpaceRequiredException } from '../spaces/space-errors';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import { apiControllers } from '../testing';
 import { UsersController } from '../users/users.controller';
@@ -20,8 +22,10 @@ import { UsersService } from '../users/users.service';
 import {
   ADMIN_ONLY_MESSAGE,
   AnyPermission,
+  CurrentSession,
   CurrentUser,
   JwtGuard,
+  MAX_ENTRIES,
   Member,
   NoSpace,
   Permission,
@@ -35,8 +39,29 @@ import {
   routeAccess,
 } from './auth';
 import type { AuthUser } from './auth';
+import { OTHER_SITE_MESSAGE } from './own-site';
 import { PERMISSION_KEYS } from './permissions';
-import { ADMIN_USER, AGENT_USER, fakeTenantPrisma, inRequest, startedApp, storedMembership, storedUser, testStore, testUser } from './testing';
+import { sessionCookieName } from './session-cookie';
+import type { RequestSession } from './session-token';
+import {
+  ADMIN_USER,
+  AGENT_USER,
+  NO_SPACE,
+  asWeb,
+  fakeAudit,
+  fakeTenantPrisma,
+  inRequest,
+  memberOf,
+  sessionCookie,
+  spaceOf,
+  spaceTable,
+  startedApp,
+  storedMembership,
+  storedSpace,
+  storedUser,
+  testStore,
+  testUser,
+} from './testing';
 
 // @nestjs/config is published as ES modules only, which Jest does not load here, and the real one
 // would read the .env files of whoever runs the tests (see app.module.spec.ts). The tokens of these
@@ -65,16 +90,24 @@ function thrownBy(attempt: () => unknown): unknown {
   return undefined;
 }
 
-/** A request as the guards see it: its user, its headers, and the store JwtGuard keeps on it. */
+/** A request as the guards see it: its user, its method and its headers, and the session and the store JwtGuard keeps on it. */
 interface GuardedRequest {
   user?: AuthUser;
+  session?: RequestSession;
+  method: string;
   headers: Record<string, string>;
   [STORE]?: SpaceStore;
 }
 
 /** What a guard is asked about: one route of one controller, for a request of this user. */
-function contextFor(controller: Type, method: string, user?: AuthUser, headers: Record<string, string> = {}): ExecutionContext & { request: GuardedRequest } {
-  const req: GuardedRequest = { user, headers };
+function contextFor(
+  controller: Type,
+  method: string,
+  user?: AuthUser,
+  headers: Record<string, string> = {},
+  verb = 'GET',
+): ExecutionContext & { request: GuardedRequest } {
+  const req: GuardedRequest = { user, method: verb, headers };
   return {
     request: req,
     getHandler: () => (controller.prototype as Record<string, unknown>)[method],
@@ -84,8 +117,8 @@ function contextFor(controller: Type, method: string, user?: AuthUser, headers: 
 }
 
 /** JwtGuard over the fake tables of a test, for a token that says `payload`. */
-const jwtGuard = (payload: object, tables: object): JwtGuard =>
-  new JwtGuard({ verifyAsync: () => Promise.resolve(payload) } as unknown as JwtService, new Reflector(), tables as TenantPrisma);
+const jwtGuard = (payload: object, tables: object, audit = fakeAudit()): JwtGuard =>
+  new JwtGuard({ verifyAsync: () => Promise.resolve(payload) } as unknown as JwtService, new Reflector(), tables as TenantPrisma, audit.service);
 
 /**
  * What JwtGuard answers for `context`, asked as in a request: after spaceContextMiddleware, in a
@@ -158,10 +191,11 @@ describe('PermissionsGuard', () => {
 
   it('lets whoever works in the space through @Member(), and whoever is logged in through @NoSpace()', () => {
     expect(may(withPermissions(), DemoController, 'member')).toBe(true);
-    expect(may(testUser({ role: null, space: null }), DemoController, 'member')).toBe(false);
-    expect(may(testUser({ role: null, space: null }), DemoController, 'session')).toBe(true);
-    // An installation without a default space: what fails then says what is missing, not that they are no administrator.
-    expect(may({ ...superadmin, space: null }, DemoController, 'member')).toBe(true);
+    // Who has not chosen one yet, a superadmin too.
+    for (const user of [agent, superadmin]) {
+      expect(may({ ...user, ...NO_SPACE }, DemoController, 'member')).toBe(false);
+      expect(may({ ...user, ...NO_SPACE }, DemoController, 'session')).toBe(true);
+    }
   });
 
   // The logo: a role of the team with the 11 permissions is still not the administrator of the space.
@@ -171,10 +205,12 @@ describe('PermissionsGuard', () => {
     expect(may(testUser({ superadmin: true, role: 'AGENT' }), DemoController, 'spaceAdmin')).toBe(true);
     expect(may(agent, DemoController, 'spaceAdmin')).toBe(false);
     expect(may(withPermissions(...PERMISSION_KEYS), DemoController, 'spaceAdmin')).toBe(false);
+    expect(may({ ...superadmin, ...NO_SPACE }, DemoController, 'spaceAdmin')).toBe(false);
   });
 
-  it('lets only a superadmin through @Superadmin()', () => {
+  it('lets only a superadmin through @Superadmin(), in a space or in none', () => {
     expect(may(superadmin, DemoController, 'console')).toBe(true);
+    expect(may({ ...superadmin, ...NO_SPACE }, DemoController, 'console')).toBe(true);
     expect(may(admin, DemoController, 'console')).toBe(false);
   });
 
@@ -190,6 +226,10 @@ describe('PermissionsGuard', () => {
     expect(attempt).toThrow(ForbiddenException);
     expect(attempt).toThrow(ADMIN_ONLY_MESSAGE);
     expect(ADMIN_ONLY_MESSAGE).toBe('Solo un administrador puede hacer esto.');
+  });
+
+  it('tells an administrator of a space that the console is for a superadmin', () => {
+    expect(() => guard.canActivate(contextFor(DemoController, 'console', admin))).toThrow('Solo un superadministrador puede hacer esto.');
   });
 
   // Forgotten is closed, never open.
@@ -228,11 +268,17 @@ describe('the inventory of the routes', () => {
   const INVENTORY: Record<string, string> = {
     // Nobody has a session yet there, and the health check never does.
     'POST /auth/login': 'public',
+    // It takes out the cookie of a session that is over, too.
+    'POST /auth/logout': 'public',
     'GET /health': 'public',
     'GET /branding': 'public',
     'GET /branding/logo': 'public',
 
+    // Who they are, and which space they go in to: also while they are in none.
     'GET /auth/me': 'noSpace',
+    'GET /auth/spaces': 'noSpace',
+    'POST /auth/space': 'noSpace',
+    'POST /auth/session': 'noSpace',
     'POST /auth/password': 'noSpace',
 
     // What every screen needs of the space, and what each user keeps. The list of users too: the case
@@ -242,6 +288,7 @@ describe('the inventory of the routes', () => {
     'GET /support-types': 'member',
     'GET /modules': 'member',
     'GET /sla': 'member',
+    'GET /branding/space': 'member',
     'GET /settings/reminders': 'member',
     'GET /ai/status': 'member',
     'GET /users': 'member',
@@ -302,6 +349,13 @@ describe('the inventory of the routes', () => {
     'POST /ai/test/:provider': 'config.ia',
     'PUT /branding/logo': 'spaceAdmin',
     'DELETE /branding/logo': 'spaceAdmin',
+
+    // The console, from no space too.
+    'GET /admin/spaces': 'superadmin',
+    'POST /admin/spaces': 'superadmin',
+    'PATCH /admin/spaces/:id': 'superadmin',
+    'PUT /admin/spaces/:id/members/:userId': 'superadmin',
+    'DELETE /admin/spaces/:id/members/:userId': 'superadmin',
   };
 
   /** "METHOD /path" of every route of a controller, with its method name. */
@@ -334,8 +388,9 @@ describe('the inventory of the routes', () => {
   });
 
   // With the permissions in place of the two roles of v1, an agent and an administrator find every
-  // route as they did: this is the list of what v1 marked @AdminOnly().
-  it('closes to an agent what v1 closed, and nothing to an administrator', () => {
+  // route as they did: this is the list of what v1 marked @AdminOnly(). The console is new.
+  it('closes to an agent what v1 closed, and nothing to an administrator but the console', () => {
+    const ofTheConsole = all.filter((entry) => entry.route.includes(' /admin/')).map((entry) => entry.route);
     const closedTo = (user: AuthUser): string[] => all.filter((entry) => !may(user, entry.controller, entry.method)).map((entry) => entry.route);
 
     expect(closedTo(agent).sort()).toEqual(
@@ -350,9 +405,10 @@ describe('the inventory of the routes', () => {
         'PUT /branding/logo',
         'DELETE /branding/logo',
         'PUT /settings/reminders',
+        ...ofTheConsole,
       ].sort(),
     );
-    expect(closedTo(admin)).toEqual([]);
+    expect(closedTo(admin)).toEqual(ofTheConsole);
     expect(closedTo(superadmin)).toEqual([]);
   });
 });
@@ -379,7 +435,7 @@ describe('JwtGuard and @Public()', () => {
   const guarded = () => {
     const verifyAsync = jest.fn((token: string) => (token === 'de-ana' ? Promise.resolve({ sub: 2, ver: 0 }) : Promise.reject(new Error('firma'))));
     const findUnique = jest.fn().mockResolvedValue(storedAgent());
-    const guard = new JwtGuard({ verifyAsync } as unknown as JwtService, new Reflector(), { user: { findUnique } } as unknown as TenantPrisma);
+    const guard = new JwtGuard({ verifyAsync } as unknown as JwtService, new Reflector(), { user: { findUnique } } as unknown as TenantPrisma, fakeAudit().service);
     return { guard, verifyAsync, findUnique };
   };
 
@@ -411,7 +467,54 @@ describe('JwtGuard and @Public()', () => {
     expect(verifyAsync).not.toHaveBeenCalled();
 
     await activate(guard, contextFor(DemoController, 'closed', undefined, { authorization: 'Bearer de-ana' }));
-    expect(verifyAsync.mock.calls).toEqual([['de-ana']]);
+    expect(verifyAsync.mock.calls).toEqual([['de-ana', { algorithms: ['HS256'] }]]);
+  });
+});
+
+// docs/multi-tenant.md 10.2. The browser sends the cookie by itself, also when another site makes it send a request.
+describe('JwtGuard and the cookie of the session', () => {
+  @Controller('demo')
+  class DemoController {
+    @Member()
+    route(): void {}
+  }
+
+  const guard = () => jwtGuard({ sub: 2, ver: 0, iat: 100, exp: 200 }, { user: { findUnique: () => Promise.resolve(storedAgent()) } });
+  const ask = (headers: Record<string, string>, verb: string) => {
+    const context = contextFor(DemoController, 'route', undefined, headers, verb);
+    return { context, result: activate(guard(), context) };
+  };
+  const cookie = sessionCookie('de-ana');
+  const web = { 'x-soporte-client': 'web', origin: 'http://servidor:4300', host: 'servidor:4300' };
+
+  it('takes the session from the cookie, and keeps on the request what its token says', async () => {
+    const { context, result } = ask({ cookie }, 'GET');
+
+    await expect(result).resolves.toBe(true);
+    expect(context.request.user).toEqual(agent);
+    expect(context.request.session).toEqual({ sub: 2, ver: 0, iat: 100, exp: 200, token: 'de-ana' });
+  });
+
+  it.each(['POST', 'PUT', 'PATCH', 'DELETE'])('lets a %s with the cookie change something only from the web of this API', async (verb) => {
+    const otherSite = new ForbiddenException(OTHER_SITE_MESSAGE);
+
+    await expect(ask({ cookie, ...web }, verb).result).resolves.toBe(true);
+    await expect(ask({ cookie, origin: web.origin, host: web.host }, verb).result).rejects.toEqual(otherSite);
+    await expect(ask({ cookie, ...web, 'sec-fetch-site': 'cross-site' }, verb).result).rejects.toEqual(otherSite);
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    await expect(ask({ cookie, ...web, origin: 'https://malo.example.com' }, verb).result).rejects.toEqual(otherSite);
+    jest.restoreAllMocks();
+  });
+
+  // No page of another site can send this header: the MCP server and the programs go on as before.
+  it('asks nothing of that of a request with its token in the header, nor of one that only reads', async () => {
+    await expect(ask({ authorization: 'Bearer de-ana', origin: 'https://malo.example.com' }, 'POST').result).resolves.toBe(true);
+    await expect(ask({ authorization: 'Bearer de-ana', cookie }, 'DELETE').result).resolves.toBe(true);
+    await expect(ask({ cookie, origin: 'https://malo.example.com', host: web.host }, 'GET').result).resolves.toBe(true);
+  });
+
+  it('does not take the cookie of another installation', async () => {
+    await expect(ask({ cookie: `${sessionCookieName({ JWT_SECRET: 'otro' })}=de-ana` }, 'GET').result).rejects.toEqual(SESSION_OVER);
   });
 });
 
@@ -435,26 +538,29 @@ describe('the user of a session', () => {
   });
 });
 
-describe('@CurrentUser()', () => {
-  /** What the decorator gives a route for a request that carries `user`. */
-  const currentUserOf = (user?: AuthUser): AuthUser => {
+describe('@CurrentUser() and @CurrentSession()', () => {
+  /** What a decorator gives a route for a request that carries `user` and `session`. */
+  const given = (decorator: () => ParameterDecorator, user?: AuthUser, session?: RequestSession): unknown => {
     class Demo {
-      route(@CurrentUser() user: AuthUser): AuthUser {
-        return user;
-      }
+      route(): void {}
     }
-    const args = Reflect.getMetadata(ROUTE_ARGS_METADATA, Demo, 'route') as Record<string, { factory: (data: unknown, ctx: ExecutionContext) => AuthUser }>;
+    decorator()(Demo.prototype, 'route', 0);
+    const args = Reflect.getMetadata(ROUTE_ARGS_METADATA, Demo, 'route') as Record<string, { factory: (data: unknown, ctx: ExecutionContext) => unknown }>;
     const [{ factory }] = Object.values(args);
-    return factory(undefined, contextFor(Demo, 'route', user));
+    const context = contextFor(Demo, 'route', user);
+    context.request.session = session;
+    return factory(undefined, context);
   };
+  const session = { sub: 2, ver: 0, token: 'de-ana' };
 
-  it('gives the route the user JwtGuard loaded for the request', () => {
-    expect(currentUserOf(agent)).toBe(agent);
+  it('give the route the user and the session JwtGuard put on the request', () => {
+    expect(given(CurrentUser, agent, session)).toBe(agent);
+    expect(given(CurrentSession, agent, session)).toBe(session);
   });
 
   // On a public route by mistake, it must not act for nobody.
-  it('answers 401 when the request has no user', () => {
-    expect(thrownBy(() => currentUserOf())).toEqual(SESSION_OVER);
+  it('answer 401 when the request has none', () => {
+    for (const decorator of [CurrentUser, CurrentSession]) expect(thrownBy(() => given(decorator))).toEqual(SESSION_OVER);
   });
 });
 
@@ -529,9 +635,9 @@ describe('JwtGuard and the version of the sessions', () => {
   });
 
   it('answers 401 to a token whose signature or date does not hold, and to a request without one', async () => {
-    const guard = new JwtGuard({ verifyAsync: jest.fn().mockRejectedValue(new Error('jwt expired')) } as unknown as JwtService, new Reflector(), {
-      user: { findUnique: jest.fn() },
-    } as unknown as TenantPrisma);
+    const verifyAsync = jest.fn().mockRejectedValue(new Error('jwt expired'));
+    const tables = { user: { findUnique: jest.fn() } } as unknown as TenantPrisma;
+    const guard = new JwtGuard({ verifyAsync } as unknown as JwtService, new Reflector(), tables, fakeAudit().service);
 
     await expect(activate(guard, contextFor(UsersController, 'list', undefined, { authorization: 'Bearer vencido' }))).rejects.toEqual(SESSION_OVER);
     await expect(activate(guard, contextFor(UsersController, 'list', undefined, {}))).rejects.toEqual(SESSION_OVER);
@@ -539,14 +645,35 @@ describe('JwtGuard and the version of the sessions', () => {
 });
 
 // What spaces/access.ts decides, as a request finds it.
-describe('JwtGuard and the space of the user', () => {
-  afterEach(() => setDefaultSpaceId(undefined));
+describe('JwtGuard and the space of the request', () => {
+  @Controller('demo')
+  class DemoController {
+    @Member()
+    ofTheSpace(): void {}
 
-  const check = (stored: SessionUser) => {
-    const findFirst = jest.fn().mockResolvedValue({ id: 1, slug: 'espacio-1', name: 'Espacio 1' });
-    const context = contextFor(UsersController, 'list', undefined, { authorization: 'Bearer token' });
-    const guard = jwtGuard({ sub: stored.id, ver: 0 }, { user: { findUnique: () => Promise.resolve(stored) }, space: { findFirst } });
-    return { context, result: activate(guard, context) };
+    @NoSpace()
+    ofTheUser(): void {}
+
+    @Superadmin()
+    ofTheConsole(): void {}
+
+    forgotten(): void {}
+  }
+
+  /** An installation with the spaces 1 and 2 in use, the 3 suspended and the 4 deleted. */
+  const SPACES = [storedSpace(1), storedSpace(2), storedSpace(3, { status: 'SUSPENDED' }), storedSpace(4, { deletedAt: new Date() })];
+  const everywhere = SPACES.map((space) => storedMembership('AGENT', { space }));
+  const raiz = (overrides: Partial<SessionUser> = {}) => storedUser({ id: 3, username: 'raiz', name: 'Raíz', isSuperadmin: true, memberships: [], ...overrides });
+
+  const setup = (stored: SessionUser, spaces = SPACES) => {
+    const audit = fakeAudit();
+    const tables = { user: { findUnique: () => Promise.resolve(stored) }, space: spaceTable(...spaces) };
+    const guard = jwtGuard({ sub: stored.id, ver: 0, iat: 100 }, tables, audit);
+    const ask = (slug?: string, route = 'ofTheSpace', on = guard) => {
+      const context = contextFor(DemoController, route, undefined, { authorization: 'Bearer token', ...(slug === undefined ? {} : { 'x-space': slug }) });
+      return { context, result: activate(on, context) };
+    };
+    return { audit, tables, ask };
   };
 
   // Deactivated in their space while logged in: the same answer as any other session that is over.
@@ -554,29 +681,186 @@ describe('JwtGuard and the space of the user', () => {
     ['no membership', []],
     ['only a deactivated one', [storedMembership('AGENT', { active: false })]],
     ['only one they were taken out of', [storedMembership('AGENT', { removedAt: new Date() })]],
-  ])('answers the 401 of a session that is over to a user with %s', async (_case, memberships) => {
-    setDefaultSpaceId(1);
-    const { context, result } = check(storedAgent({ memberships }));
+  ])('answers the 401 of a session that is over to a user with %s, whatever they ask for', async (_case, memberships) => {
+    const { ask } = setup(storedAgent({ memberships }));
 
-    await expect(result).rejects.toEqual(SESSION_OVER);
-    expect(context.request.user).toBeUndefined();
+    for (const [slug, route] of [
+      [undefined, 'ofTheSpace'],
+      ['espacio-1', 'ofTheSpace'],
+      [undefined, 'ofTheUser'],
+    ]) {
+      const { context, result } = ask(slug, route);
+      await expect(result).rejects.toEqual(SESSION_OVER);
+      expect(context.request.user).toBeUndefined();
+      expect(context.request[STORE]).toBeUndefined();
+    }
+  });
+
+  it('gives the one X-Space names to who is a member of it, with their role there', async () => {
+    const { ask } = setup(storedAgent({ memberships: [memberOf(1, 'ADMIN'), memberOf(2)] }));
+
+    for (const [slug, id, role] of [
+      ['espacio-1', 1, 'ADMIN'],
+      ['espacio-2', 2, 'AGENT'],
+    ] as const) {
+      const { context, result } = ask(slug);
+      await expect(result).resolves.toBe(true);
+      expect(context.request.user).toMatchObject({ space: spaceOf(id), role });
+      expect(context.request[STORE]).toMatchObject({ spaceId: id, userId: 2 });
+    }
+  });
+
+  // The same answer, or somebody would learn which spaces there are by asking.
+  it('answers one and the same 404 for a space that does not exist, was deleted, is suspended or is of others', async () => {
+    const { ask } = setup(storedAgent({ memberships: everywhere.filter(({ space }) => space.id !== 2) }));
+    const refused = [];
+
+    for (const slug of ['no-existe', 'espacio-4', 'espacio-3', 'espacio-2', '', 'ESPACIO-1', ' espacio-1', '1', 'espacio-1, espacio-2']) {
+      for (const route of ['ofTheSpace', 'ofTheUser']) {
+        const { context, result } = ask(slug, route);
+        refused.push(
+          await result.then(
+            () => slug,
+            (error: unknown) => error,
+          ),
+        );
+        expect(context.request[STORE]).toBeUndefined();
+      }
+    }
+
+    expect(refused).toEqual(refused.map(() => new SpaceNotFoundException()));
+    expect((refused[0] as SpaceNotFoundException).getResponse()).toEqual((refused.at(-1) as SpaceNotFoundException).getResponse());
+  });
+
+  // A v1 token, the MCP server, and the web while there is one space: none of them names it.
+  it('needs no name with only one to go in to: the suspended and the deleted ones do not count', async () => {
+    const { context, result } = setup(storedAgent({ memberships: everywhere.filter(({ space }) => space.id !== 1) })).ask();
+
+    await expect(result).resolves.toBe(true);
+    expect(context.request.user).toMatchObject({ space: spaceOf(2) });
+  });
+
+  it('answers 409 without a name to who has several, in a route of a space and in no other', async () => {
+    const { ask } = setup(storedAgent({ memberships: everywhere }));
+
+    const { context, result } = ask();
+    await expect(result).rejects.toEqual(new SpaceRequiredException());
     expect(context.request[STORE]).toBeUndefined();
+
+    const own = ask(undefined, 'ofTheUser');
+    await expect(own.result).resolves.toBe(true);
+    expect(own.context.request.user).toEqual({ ...agent, ...NO_SPACE });
+    // Nobody may use these, and the guard after this one says so: not that they have to choose a space.
+    for (const route of ['ofTheConsole', 'forgotten']) await expect(ask(undefined, route).result).resolves.toBe(true);
   });
 
-  it('lets a superadmin without a membership in the default space, with every permission, and says how they came in', async () => {
-    setDefaultSpaceId(1);
-    const { context, result } = check(storedUser({ id: 3, username: 'raiz', name: 'Raíz', isSuperadmin: true, memberships: [] }));
+  describe('for a superadmin', () => {
+    it('is any one that is not deleted, the suspended ones too, with every permission, and says how they came in', async () => {
+      const { ask } = setup(raiz());
 
-    await expect(result).resolves.toBe(true);
-    expect(context.request.user).toEqual(superadmin);
-    expect(context.request[STORE]).toMatchObject({ spaceId: 1, userId: 3, superadmin: true, permissions: PERMISSION_KEYS });
+      for (const id of [1, 2, 3]) {
+        const { context, result } = ask(`espacio-${id}`);
+        await expect(result).resolves.toBe(true);
+        expect(context.request.user).toEqual({ ...superadmin, space: spaceOf(id) });
+        expect(context.request[STORE]).toMatchObject({ spaceId: id, userId: 3, superadmin: true, permissions: PERMISSION_KEYS });
+      }
+      await expect(ask('espacio-4').result).rejects.toEqual(new SpaceNotFoundException());
+      await expect(ask('no-existe').result).rejects.toEqual(new SpaceNotFoundException());
+    });
+
+    it('is the one of their membership with their own role there', async () => {
+      const { context, result } = setup(raiz({ memberships: [memberOf(2)] })).ask('espacio-2');
+
+      await expect(result).resolves.toBe(true);
+      expect(context.request.user).toMatchObject({ role: 'AGENT', viaSuperadmin: false, permissions: PERMISSION_KEYS });
+    });
+
+    // docs/multi-tenant.md, Q16.
+    it('needs no name only when it is the only one of the installation and they are a member of it', async () => {
+      const member = raiz({ memberships: [memberOf(1)] });
+      const direct = setup(member, [storedSpace(1), storedSpace(4, { deletedAt: new Date() })]).ask();
+      await expect(direct.result).resolves.toBe(true);
+      expect(direct.context.request.user).toMatchObject({ space: spaceOf(1) });
+
+      await expect(setup(member).ask().result).rejects.toEqual(new SpaceRequiredException());
+      await expect(setup(raiz(), [storedSpace(1)]).ask().result).rejects.toEqual(new SpaceRequiredException());
+    });
   });
 
-  it('gives a superadmin who is a member their own role there', async () => {
-    const { context, result } = check(storedUser({ isSuperadmin: true }));
+  // "Auditoría de entradas": nobody goes in to a space as a superadmin without a row, not even with a hand-made request.
+  describe('in the audit', () => {
+    const entered = (id: number, viaSuperadmin: boolean) => ({
+      action: 'auth.space_entered',
+      details: { viaSuperadmin },
+      dedupeKey: `3:${id}:100`,
+      spaceId: id,
+      detached: true,
+    });
 
-    await expect(result).resolves.toBe(true);
-    expect(context.request.user).toEqual(testUser({ superadmin: true }));
+    it('has a row the first time the session of a superadmin asks for something of each space, and only then', async () => {
+      const { ask, audit } = setup(raiz({ memberships: [memberOf(2)] }));
+
+      for (const slug of ['espacio-1', 'espacio-1', 'espacio-2', 'espacio-1', 'espacio-2']) await ask(slug).result;
+      await ask(undefined, 'ofTheUser').result;
+      await ask('no-existe').result.catch(() => undefined);
+
+      expect(audit.events).toEqual([entered(1, true), entered(2, false)]);
+    });
+
+    // The `dedupeKey` is unique in the table: a process that forgot it writes no second row.
+    it('is told again by a process that does not remember it, with the same key', async () => {
+      const { ask, audit, tables } = setup(raiz());
+
+      await ask('espacio-1').result;
+      await ask('espacio-1', 'ofTheSpace', jwtGuard({ sub: 3, ver: 0, iat: 100 }, tables, audit)).result;
+
+      expect(audit.events).toEqual([entered(1, true), entered(1, true)]);
+    });
+
+    // The database may have refused the row of the first request: the session would go on with none.
+    it('is told again by the next request when it could not be written, and only then', async () => {
+      const { ask, audit } = setup(raiz());
+
+      await ask('espacio-1').result;
+      const [, , lost] = audit.recordDetached.mock.calls[0];
+      lost!();
+      await ask('espacio-1').result;
+      await ask('espacio-1').result;
+
+      expect(audit.events).toEqual([entered(1, true), entered(1, true)]);
+    });
+
+    it('remembers a bounded number of them', async () => {
+      const { audit, tables } = setup(raiz());
+      let iat = 0;
+      const guard = new JwtGuard(
+        { verifyAsync: () => Promise.resolve({ sub: 3, ver: 0, iat }) } as unknown as JwtService,
+        new Reflector(),
+        tables as unknown as TenantPrisma,
+        audit.service,
+      );
+      const enter = (at: number) => {
+        iat = at;
+        return activate(guard, contextFor(DemoController, 'ofTheSpace', undefined, { authorization: 'Bearer token', 'x-space': 'espacio-1' }));
+      };
+
+      for (let i = 0; i <= MAX_ENTRIES; i++) await enter(i);
+      audit.recordDetached.mockClear();
+      await enter(MAX_ENTRIES);
+      expect(audit.recordDetached).not.toHaveBeenCalled();
+      // The oldest made room.
+      await enter(0);
+      expect(audit.recordDetached).toHaveBeenCalledTimes(1);
+    });
+
+    // Everybody else goes in through the login or the selector, which write their own.
+    it('has no row for each member', async () => {
+      const { ask, audit } = setup(storedAgent());
+
+      await ask().result;
+
+      expect(audit.events).toEqual([]);
+    });
   });
 });
 
@@ -601,6 +885,7 @@ describe('an agent and an administrator, through HTTP', () => {
             user: { findUnique: ({ where }: { where: { id: number } }) => Promise.resolve(Object.values(people).find((person) => person.id === where.id)) },
           }).client,
         },
+        { provide: AuditService, useValue: fakeAudit().service },
         { provide: SettingsService, useValue: { saveReminders: () => Promise.resolve() } },
         // What the routes do past the guards is not what this is about.
         { provide: UsersService, useValue: { list: () => Promise.resolve([updated]), update: () => Promise.resolve(updated) } },
@@ -655,11 +940,14 @@ describe('JwtGuard and the context of the request', () => {
 
     @Get('closed')
     closed(): void {}
+
+    @NoSpace()
+    @Get('session')
+    session(): void {}
   }
 
-  const inSpaceFour = storedMembership('AGENT', { space: { id: 4, slug: 'espacio-4', name: 'Espacio 4', status: 'ACTIVE', deletedAt: null } });
   const guardOver = (stored: SessionUser): JwtGuard => jwtGuard({ sub: stored.id, ver: 0 }, { user: { findUnique: () => Promise.resolve(stored) } });
-  const guard = guardOver(storedAgent({ memberships: [inSpaceFour] }));
+  const guard = guardOver(storedAgent({ memberships: [memberOf(4)] }));
   const withToken = { authorization: 'Bearer de-ana' };
 
   it('fills the store of the request with the space, the user and the permissions, and keeps it on the request', async () => {
@@ -678,12 +966,12 @@ describe('JwtGuard and the context of the request', () => {
     expect(context.request[STORE]).toBe(seen.store);
   });
 
-  it('leaves the space empty for a superadmin of no space in an installation without a default one: only what needs a space fails', async () => {
-    const context = contextFor(DemoController, 'closed', undefined, withToken);
+  it('leaves the space empty for who has not chosen one: what needs a space fails, and is no one of theirs', async () => {
+    const context = contextFor(DemoController, 'session', undefined, withToken);
 
     await inRequest(async () => {
-      await expect(guardOver(storedUser({ isSuperadmin: true, memberships: [] })).canActivate(context)).resolves.toBe(true);
-      expect(spaceContext.getStore()).toMatchObject({ spaceId: null, userId: 1 });
+      await expect(guardOver(storedAgent({ memberships: [memberOf(1), memberOf(2)] })).canActivate(context)).resolves.toBe(true);
+      expect(spaceContext.getStore()).toMatchObject({ spaceId: null, userId: 2, permissions: [] });
       expect(() => currentSpaceId()).toThrow('El contexto no tiene un espacio');
     });
   });
@@ -712,9 +1000,16 @@ describe('the context of the spaces, through HTTP', () => {
 
   @Controller('contexto')
   class ContextController {
+    @Member()
     @Get()
     seen(): { space: number; user: number | null | undefined } {
       return { space: currentSpaceId(), user: spaceContext.getStore()?.userId };
+    }
+
+    @Member()
+    @Post()
+    changed(@Body() body: object): { space: number; body: object } {
+      return { space: currentSpaceId(), body };
     }
 
     @Public()
@@ -725,9 +1020,8 @@ describe('the context of the spaces, through HTTP', () => {
   }
 
   beforeAll(async () => {
-    // Each token is the id of its user, and each user is in the space of the same number.
-    const inOwnSpace = (id: number): SessionUser =>
-      storedAgent({ id, memberships: [storedMembership('AGENT', { space: { id, slug: `espacio-${id}`, name: `Espacio ${id}`, status: 'ACTIVE', deletedAt: null } })] });
+    // Each token is the id of its user, and each user is in the space of the same number. The 12 is in the 1 and the 2.
+    const inOwnSpace = (id: number): SessionUser => storedAgent({ id, memberships: id === 12 ? [memberOf(1), memberOf(2)] : [memberOf(id)] });
     const moduleRef = await Test.createTestingModule({
       controllers: [ContextController],
       providers: [
@@ -736,6 +1030,7 @@ describe('the context of the spaces, through HTTP', () => {
           provide: TenantPrisma,
           useValue: fakeTenantPrisma({ user: { findUnique: ({ where }: { where: { id: number } }) => Promise.resolve(inOwnSpace(where.id)) } }).client,
         },
+        { provide: AuditService, useValue: fakeAudit().service },
         { provide: APP_GUARD, useClass: JwtGuard },
       ],
     }).compile();
@@ -748,6 +1043,39 @@ describe('the context of the spaces, through HTTP', () => {
     const answers = await Promise.all([1, 2, 3].map((id) => request(app.getHttpServer()).get('/api/contexto').set('Authorization', `Bearer ${id}`)));
 
     expect(answers.map((answer) => answer.body as unknown)).toEqual([1, 2, 3].map((id) => ({ space: id, user: id })));
+  });
+
+  // Two tabs of the same browser, each in its space: the same cookie, and only the header tells them apart.
+  it('runs each request of a user of several spaces in the one it names, and tells them to choose when it names none', async () => {
+    const tab = (space?: string) => asWeb(request(app.getHttpServer()).get('/api/contexto'), '12', space);
+
+    const answers = await Promise.all(['espacio-1', 'espacio-2', 'espacio-1'].map((space) => tab(space)));
+    expect(answers.map((answer) => answer.body as unknown)).toEqual([1, 2, 1].map((space) => ({ space, user: 12 })));
+
+    const without = await tab();
+    expect(without.status).toBe(409);
+    expect(without.body).toEqual({ statusCode: 409, error: 'Conflict', code: 'SPACE_REQUIRED', message: 'Elige un espacio para continuar.' });
+    const wrong = await tab('espacio-3');
+    expect(wrong.status).toBe(404);
+    expect(wrong.body).toEqual({ statusCode: 404, error: 'Not Found', code: 'SPACE_NOT_FOUND', message: 'Ese espacio no existe o no tienes acceso a él.' });
+  });
+
+  // docs/multi-tenant.md 3.1: the header, and nothing else of the request.
+  it('never takes the space from the address, the query, the body or another header', async () => {
+    const url = '/api/contexto?space=espacio-2&spaceId=2&o=espacio-2';
+    const named = { space: 'espacio-2', spaceId: 2, slug: 'espacio-2' };
+
+    const without = await asWeb(request(app.getHttpServer()).post(url), '12').set('X-Space-Id', '2').set('Referer', 'http://localhost/o/espacio-2/casos').send(named);
+    expect(without.status).toBe(409);
+    const other = await asWeb(request(app.getHttpServer()).post(url), '12', 'espacio-1').send(named);
+    expect(other.body).toEqual({ space: 1, body: named });
+  });
+
+  it('refuses the cookie of the session to a request that changes something and is not of the web', async () => {
+    const answer = await request(app.getHttpServer()).post('/api/contexto').set('Cookie', sessionCookie('1')).send({});
+
+    expect(answer.status).toBe(403);
+    expect(answer.body).toEqual({ statusCode: 403, error: 'Forbidden', message: OTHER_SITE_MESSAGE });
   });
 
   it('gives a public route a context without a space', async () => {

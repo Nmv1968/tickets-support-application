@@ -33,7 +33,7 @@ export interface Attempt {
  * it drops the windows that are over, then the oldest windows still under the limit, and only then
  * the oldest refused ones. Dropping a refused address lets it try again early, but only someone
  * failing logins from more addresses than the map holds gets there, and each username still locks
- * after five failures (`LoginFailures`).
+ * after a number of failures wherever they come from (`LoginFailures`).
  */
 export class AddressFailures {
   /** In the order their windows started, the oldest first: a new window goes to the end. */

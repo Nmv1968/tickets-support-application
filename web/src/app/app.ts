@@ -1,7 +1,8 @@
-import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
+import { ChangeDetectionStrategy, Component, effect, inject, untracked } from '@angular/core';
 import { RouterOutlet } from '@angular/router';
 import { Announcements } from './core/announcer';
 import { Branding } from './core/branding';
+import { SpaceSession } from './core/space';
 import { Theme } from './core/theme';
 import { Toasts } from './core/toast';
 
@@ -22,7 +23,13 @@ export class App {
 
   constructor() {
     // The company logo, for every screen and for the browser tab. The login page shows it too,
-    // so it is asked for before anyone has a session.
-    void inject(Branding).load();
+    // so it is asked for before anyone has a session. And again for the logo of the space the
+    // person goes into, or leaves: with a single space, which nothing names, that never happens.
+    const branding = inject(Branding);
+    const space = inject(SpaceSession);
+    effect(() => {
+      space.slug();
+      untracked(() => void branding.load());
+    });
   }
 }

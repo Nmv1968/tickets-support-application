@@ -1,5 +1,6 @@
 import type { BrowserContextOptions, Page } from '@playwright/test';
 import { expectAccessible } from '../support/a11y';
+import { ADMIN_STATE, BASE_URL } from '../support/env';
 import { expect, test } from '../support/fixtures';
 import {
   OPEN_LIST,
@@ -17,9 +18,11 @@ import {
   openSettingsTab,
   settingsTabs,
   settled,
+  trackApi,
   watchShowcase,
 } from '../support/screens';
 import type { Showcase } from '../support/screens';
+import { enterSpace, selectorTitle, spaceEntry, spaceStrip } from '../support/spaces';
 import { announced, toast } from '../support/ui';
 
 /**
@@ -103,6 +106,44 @@ for (const theme of THEMES) {
         await expectAccessible(page, 'el error de ingreso');
       });
     });
+
+    for (const [where, size] of [['', SCREEN], [' en un teléfono', PHONE]] as const) {
+      test(`la lista para elegir un espacio y el aviso de en cuál se está no tienen fallas graves de accesibilidad${where}`, async ({ api, newSpace, newUser, pageAs, browser }) => {
+        const [space, suspended] = [await newSpace(), await newSpace()];
+        const member = await newUser();
+        for (const item of [space, suspended]) await api.addMember(item, member, 'ADMIN');
+        await api.setSpaceStatus(suspended, 'SUSPENDED');
+
+        await test.step('como miembro de varios', async () => {
+          const page = await pageAs(member, { colorScheme: theme.colorScheme, ...size });
+          await trackApi(page);
+          await page.goto('/espacios');
+          await expectTheme(page, theme.colorScheme);
+          await expect(selectorTitle(page)).toBeVisible();
+          await expect(spaceEntry(page, suspended)).toContainText('Suspendido');
+          await settled(page);
+          await expectAccessible(page, `la lista de espacios${where}`);
+          await enterSpace(page, space);
+          await settled(page);
+          await expectAccessible(page, `la lista de casos de quien está en varios espacios${where}`);
+        });
+
+        await test.step('como superadmin', async () => {
+          const context = await browser.newContext({ baseURL: BASE_URL, storageState: ADMIN_STATE, colorScheme: theme.colorScheme, ...size });
+          try {
+            const page = await context.newPage();
+            await trackApi(page);
+            await page.goto(`/o/${space.slug}/casos`);
+            await expect(spaceStrip(page)).toContainText(`Estás en ${space.name} como superadmin`);
+            await settled(page);
+            await expectAccessible(page, `el aviso del superadmin${where}`, ['section[aria-label="Espacio"]']);
+            await expectAccessible(page, `la lista de casos con el aviso del superadmin${where}`);
+          } finally {
+            await context.close();
+          }
+        });
+      });
+    }
 
     test('como administrador, ninguna pantalla ni diálogo tiene fallas graves de accesibilidad', async ({ api, uid, newUser, pageAs }) => {
       test.slow();

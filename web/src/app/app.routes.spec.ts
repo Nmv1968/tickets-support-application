@@ -6,12 +6,29 @@ import { unsavedChangesGuard } from './core/unsaved-changes';
 // it takes away the screen the form is on, and only the guard of that route asks first. What
 // the guard does is in unsaved-changes.spec.ts; this is that the routes of the app have it.
 describe('The routes of the app', () => {
-  const screens: Route[] = routes.find((route) => route.path === '')?.children ?? [];
-  const screen = (path: string): Route | undefined => screens.find((route) => route.path === path);
+  /** The screens under an address: without a space, and in one. */
+  const screensOf = (parent: string): Route[] => routes.filter((route) => route.path === parent).flatMap((route) => route.children ?? []);
 
-  for (const path of ['casos', 'tablero']) {
-    it(`ask about the unsaved changes of the case form before "${path}" is left`, () => {
-      expect(screen(path)?.canDeactivate).toContain(unsavedChangesGuard);
-    });
+  for (const parent of ['', 'o/:slug']) {
+    for (const path of ['casos', 'tablero']) {
+      it(`ask about the unsaved changes of the case form before "${parent}/${path}" is left`, () => {
+        expect(screensOf(parent).find((route) => route.path === path)?.canDeactivate).toContain(unsavedChangesGuard);
+      });
+    }
   }
+
+  it('have the same screens with the space in the address and without it', () => {
+    const paths = (parent: string): (string | undefined)[] =>
+      screensOf(parent)
+        .filter((route) => route.loadComponent)
+        .map((route) => route.path);
+    expect(paths('')).toEqual(['casos', 'tablero', 'dashboard', 'configuracion']);
+    expect(paths('o/:slug')).toEqual(paths(''));
+  });
+
+  // Only the login is for anyone. What each guard does is in space-guards.spec.ts.
+  it('let nobody into a screen without its guard', () => {
+    const open = routes.filter((route) => !route.canActivate && !route.redirectTo && route.path !== '**').map((route) => route.path);
+    expect(open).toEqual(['login']);
+  });
 });

@@ -2,12 +2,12 @@ import { SpaceStatus, SystemRole } from '@prisma/client';
 import type { Prisma } from '@prisma/client';
 import { PERMISSION_KEYS, rolePermissions } from '../common/permissions';
 import type { PermissionKey } from '../common/permissions';
-import { defaultSpaceIdOrNull } from './current-space';
+import { SpaceNotFoundException } from './space-errors';
 import type { ScopedClient } from './tenant-prisma';
 
-// In which space a user works, and what they may do there (docs/multi-tenant.md 1D). The login, the
-// guard of every request and the heartbeat of each stream of events ask it here, through `sessionUser`
-// (common/auth.ts), so that the three always agree on who may come in.
+// In which space a user works, and what they may do there (docs/multi-tenant.md, 1D and phase 2). The
+// login, the guard of every request and the heartbeat of each stream of events ask it here, through
+// `sessionUser` (common/auth.ts), so that the three always agree on who may come in, and where.
 
 /**
  * What says who a user is and where they may work, in one query: the user, and each of their
@@ -39,14 +39,15 @@ type Access = Pick<SessionUser, 'isSuperadmin' | 'memberships'>;
 
 /** Where a user works and what they may do there. */
 export interface SpaceAccess {
-  /** Null only for a superadmin of an installation without a default space, who is a member of none. */
+  /** Null while no space is chosen and there is more than one to choose from (`spaceAccess`): the rest is then empty. */
   space: { id: number; slug: string; name: string } | null;
   /**
-   * The system role of `spaceRole`, null for a role the team made: what v1 called the role of the
-   * user, for the clients that still read it. ADMIN for a superadmin who comes in without a membership.
+   * The system role of `spaceRole`, null for a role the team made and without a space: what v1 called
+   * the role of the user, for the clients that still read it. ADMIN for a superadmin who comes in
+   * without a membership.
    */
   role: SystemRole | null;
-  /** The role of the membership, null for a superadmin who comes in without one. */
+  /** The role of the membership, null for a superadmin who comes in without one, and without a space. */
   spaceRole: { id: number; name: string; systemKey: SystemRole | null } | null;
   /** What the role lets do, with what each permission implies; everything for a superadmin. */
   permissions: PermissionKey[];
@@ -54,39 +55,84 @@ export interface SpaceAccess {
   viaSuperadmin: boolean;
 }
 
-/** Whether a membership lets its user in: active, not taken out, and of a space that is neither suspended nor deleted. */
-const isUsable = ({ active, removedAt, space }: Access['memberships'][number]): boolean =>
-  active && removedAt === null && space.deletedAt === null && space.status === SpaceStatus.ACTIVE;
+/** A space as the list of the ones a user may choose from shows it (`GET /auth/spaces`). */
+export interface SpaceSummary {
+  id: number;
+  slug: string;
+  name: string;
+  status: SpaceStatus;
+  /** The name of their role there, null for a superadmin who is not a member. */
+  role: string | null;
+  /** Whether they can go in: a member cannot while the space is suspended. */
+  enter: boolean;
+}
 
-/**
- * The membership a user works with: the only usable one. Until phase 2 lets them choose, the few with
- * several (made by hand in the database) work in the default space if they are in it, and if not in
- * the one with the lowest id (`SESSION_USER` gives them in that order). Null without a usable one.
- */
-function membershipInUse(user: Access): Access['memberships'][number] | null {
-  const usable = user.memberships.filter(isUsable);
-  return usable.find(({ space }) => space.id === defaultSpaceIdOrNull()) ?? usable.at(0) ?? null;
+type Membership = Access['memberships'][number];
+
+/** Whether the user is in the space of a membership: active there, not taken out, and the space not deleted. */
+const belongs = ({ active, removedAt, space }: Membership): boolean => active && removedAt === null && space.deletedAt === null;
+
+/** Whether a membership lets its user in: a suspended space is closed for its members, and not for a superadmin. */
+const letsIn = (membership: Membership, superadmin: boolean): boolean => belongs(membership) && (superadmin || membership.space.status === SpaceStatus.ACTIVE);
+
+/** What the user may do in the space of their membership. */
+const throughMembership = ({ role, space }: Membership, superadmin: boolean): SpaceAccess => ({
+  space: { id: space.id, slug: space.slug, name: space.name },
+  role: role.systemKey,
+  spaceRole: { id: role.id, name: role.name, systemKey: role.systemKey },
+  permissions: superadmin ? [...PERMISSION_KEYS] : rolePermissions(role),
+  viaSuperadmin: false,
+});
+
+/** Whether the installation has more than one space that is not deleted: from the second one on, the web writes the space in its addresses. */
+export async function hasSeveralSpaces(db: Pick<ScopedClient, 'space'>): Promise<boolean> {
+  return (await db.space.count({ where: { deletedAt: null } })) > 1;
 }
 
 /**
- * Where the user works and what they may do there, or null for one who may not come in: who is not a
- * superadmin needs a usable membership. A superadmin without a usable membership goes to the default space, suspended or not, which is read
- * here: the only case that asks the database for something more.
+ * Where the user works and what they may do there. Null for one who may not come in at all: who is not
+ * a superadmin needs a membership that lets them in.
+ *
+ * With `slug`, the space the request names (`X-Space`): through their membership or, for a superadmin,
+ * through being one, in any space that is not deleted, suspended or not. Throws the 404 of a space that
+ * is not there for them, the same whatever the reason (`SpaceNotFoundException`).
+ *
+ * Without it, the space that needs no choice: the only one their memberships let them in, as with one
+ * space nobody chooses, in the web nor in a client that never heard of them. A superadmin goes in by
+ * themselves only when that space is also the only one of the installation (docs/multi-tenant.md, Q16).
+ * In any other case, no space: a route that needs one answers 409 (`SpaceRequiredException`).
  */
-export async function spaceAccess(db: Pick<ScopedClient, 'space'>, user: Access): Promise<SpaceAccess | null> {
-  const membership = membershipInUse(user);
-  if (membership) {
-    const { role, space } = membership;
-    return {
-      space: { id: space.id, slug: space.slug, name: space.name },
-      role: role.systemKey,
-      spaceRole: { id: role.id, name: role.name, systemKey: role.systemKey },
-      permissions: user.isSuperadmin ? [...PERMISSION_KEYS] : rolePermissions(role),
-      viaSuperadmin: false,
-    };
+export async function spaceAccess(db: Pick<ScopedClient, 'space'>, user: Access, slug?: string): Promise<SpaceAccess | null> {
+  const superadmin = user.isSuperadmin;
+  const usable = user.memberships.filter((membership) => letsIn(membership, superadmin));
+  if (usable.length === 0 && !superadmin) return null;
+
+  if (slug !== undefined) {
+    const membership = usable.find(({ space }) => space.slug === slug);
+    if (membership) return throughMembership(membership, superadmin);
+    const space = superadmin ? await db.space.findFirst({ where: { slug, deletedAt: null }, select: { id: true, slug: true, name: true } }) : null;
+    if (!space) throw new SpaceNotFoundException();
+    return { space, role: SystemRole.ADMIN, spaceRole: null, permissions: [...PERMISSION_KEYS], viaSuperadmin: true };
   }
-  if (!user.isSuperadmin) return null;
-  const id = defaultSpaceIdOrNull();
-  const space = id === null ? null : await db.space.findFirst({ where: { id, deletedAt: null }, select: { id: true, slug: true, name: true } });
-  return { space, role: SystemRole.ADMIN, spaceRole: null, permissions: [...PERMISSION_KEYS], viaSuperadmin: true };
+
+  const direct = usable.length === 1 && !(superadmin && (await hasSeveralSpaces(db)));
+  return direct ? throughMembership(usable[0], superadmin) : { space: null, role: null, spaceRole: null, permissions: [], viaSuperadmin: false };
+}
+
+/** The spaces the user may choose from, by name: the ones they belong to, the suspended ones too, and all of them for a superadmin. Never a deleted one. */
+export async function spaceSummaries(db: Pick<ScopedClient, 'space'>, user: Access): Promise<SpaceSummary[]> {
+  const memberships = user.memberships.filter(belongs);
+  const spaces = user.isSuperadmin
+    ? await db.space.findMany({ where: { deletedAt: null }, select: { id: true, slug: true, name: true, status: true } })
+    : memberships.map(({ space }) => space);
+  return spaces
+    .map(({ id, slug, name, status }) => ({
+      id,
+      slug,
+      name,
+      status,
+      role: memberships.find(({ space }) => space.id === id)?.role.name ?? null,
+      enter: user.isSuperadmin || status === SpaceStatus.ACTIVE,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'es') || a.id - b.id);
 }

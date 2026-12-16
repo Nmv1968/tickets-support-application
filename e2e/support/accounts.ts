@@ -27,7 +27,10 @@ export const ADMIN_PERMISSIONS = [
 /** What an agent could do in the v1, as permissions (docs/multi-tenant.md 4). */
 export const AGENT_PERMISSIONS = ADMIN_PERMISSIONS.filter((key) => !['usuarios.gestionar', 'config.sla', 'config.ia'].includes(key));
 
-/** The only space of an installation of one team: the one the migration makes, with all the data of the v1. */
+/**
+ * The only space of an installation of one team: the one the migration makes, with all the data of the
+ * v1. In the suite "chromium" there are more, and it is where a test works unless it makes its own.
+ */
 export const FIRST_SPACE = { id: 1, slug: 'espacio-1', name: 'Espacio 1' };
 
 /** The roles every space has, by the role of the v1 each one is. */
@@ -66,7 +69,7 @@ export interface SpaceUser extends User {
   spaceRole: UserRole;
 }
 
-/** What a session of a member of the only space says, all but the ids: `role`, the one of the v1, names its role there. */
+/** What a session of a member says in the first space, all but the ids: `role`, the one of the v1, names its role there. */
 export function sessionOf(user: { username: string; name: string; role: Role; superadmin?: boolean }): Record<string, unknown> {
   const { username, name, role, superadmin = false } = user;
   return {
@@ -83,9 +86,9 @@ export function sessionOf(user: { username: string; name: string; role: Role; su
   };
 }
 
-/** GET of the API with this token; fails with its answer when it is refused. */
-export async function getJson<T>(request: APIRequestContext, token: string, path: string): Promise<T> {
-  const response = await request.get(path, { headers: { Authorization: `Bearer ${token}` } });
+/** GET of the API with this token, in the space named or in the one that needs no choice; fails with its answer when it is refused. */
+export async function getJson<T>(request: APIRequestContext, token: string, path: string, space?: string): Promise<T> {
+  const response = await request.get(path, { headers: { Authorization: `Bearer ${token}`, ...(space && { 'X-Space': space }) } });
   expect(response.ok(), `${path} → ${response.status()} ${await response.text()}`).toBe(true);
   return (await response.json()) as T;
 }

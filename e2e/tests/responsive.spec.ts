@@ -18,8 +18,10 @@ import {
   openSettingsTab,
   settingsTabs,
   settled,
+  trackApi,
   watchShowcase,
 } from '../support/screens';
+import { enterSpace, selectorTitle, spaceEntry, spaceStrip } from '../support/spaces';
 
 /**
  * The layout guard: the main screens and dialogs at the size of two phones held upright, a phone on
@@ -132,6 +134,41 @@ test('en un teléfono, un toque abre la lista de cada select del panel del caso 
     expect(right, `la lista de ${name} no pasa del borde derecho de la pantalla`).toBeLessThanOrEqual(0);
     await closeSelect(combobox);
   }
+});
+
+test.describe('con varios espacios', () => {
+  test.use(OPTIONS);
+
+  test('la lista para elegir uno y el aviso de en cuál se está caben en cada tamaño', async ({ page: ofTheAdmin, api, uid, newSpace, newUser, pageAs }) => {
+    test.slow();
+    // The longest name that a space takes, with a word longer than a phone is wide.
+    const name = `Soporte de la Distribuidora Demo ${uid} `.padEnd(80, 'm');
+    const [space, suspended] = [await newSpace(name), await newSpace()];
+    const member = await newUser();
+    for (const item of [space, suspended]) await api.addMember(item, member, 'ADMIN');
+    await api.setSpaceStatus(suspended, 'SUSPENDED');
+
+    await test.step('quien está en varios', async () => {
+      const page = await pageAs(member, OPTIONS);
+      await trackApi(page);
+      await page.goto('/espacios');
+      await expect(selectorTitle(page)).toBeVisible();
+      await expect(spaceEntry(page, suspended)).toContainText('Suspendido');
+      await atEverySize(page, 'la lista de espacios');
+      await enterSpace(page, space);
+      await atEverySize(page, 'la lista de casos con el nombre del espacio');
+    });
+
+    await test.step('el superadmin', async () => {
+      await trackApi(ofTheAdmin);
+      await ofTheAdmin.goto(`/o/${space.slug}/casos`);
+      await expect(spaceStrip(ofTheAdmin)).toContainText(`Estás en ${name} como superadmin`);
+      await atEverySize(ofTheAdmin, 'el aviso del superadmin');
+      await ofTheAdmin.goto(`/o/${space.slug}/tablero`);
+      await expect(ofTheAdmin.getByRole('heading', { name: 'Tablero' })).toBeVisible();
+      await atEverySize(ofTheAdmin, 'el tablero con el aviso del superadmin');
+    });
+  });
 });
 
 test('las pantallas principales caben en cada tamaño y se llega a cada control', async ({ api, uid, newUser, pageAs }) => {

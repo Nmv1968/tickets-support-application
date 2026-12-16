@@ -1,4 +1,7 @@
+import { allowedHosts } from '../ai/guarded-fetch';
+import { DEFAULT_MAX_STREAMS, maxStreamsValue } from '../events/open-streams';
 import { seededUsernames } from '../users/credentials';
+import { MIN_PASSWORD_LENGTH, weakPassword } from '../users/passwords';
 import { MIN_SECRET_LENGTH, PLACEHOLDER } from './secret-rules';
 import { DEFAULT_TOKEN_LIFETIME, tokenLifetimeSeconds } from './session-token';
 import { THROTTLE_ENV, throttleEnvValue } from './throttle';
@@ -54,6 +57,20 @@ export function checkEnv(env: NodeJS.ProcessEnv): EnvProblems {
     else warnings.push(`${found} En producción la API no inicia así.`);
   }
 
+  // What the screens refuse as a new password. Only a warning: the installations of before start as they did.
+  const { assistant, admin } = seededUsernames(env);
+  const weak = Object.entries({ ADMIN_PASSWORD: admin, MCP_PASSWORD: assistant })
+    .filter(([name, username]) => {
+      const password = env[name]?.trim();
+      return !!password && password !== PLACEHOLDER && (password.length < MIN_PASSWORD_LENGTH || weakPassword(password, username) !== null);
+    })
+    .map(([name]) => name);
+  if (weak.length) {
+    warnings.push(
+      `Fácil de adivinar en el archivo .env: ${weak.join(' y ')}. Tiene menos de ${MIN_PASSWORD_LENGTH} caracteres, es de las contraseñas más usadas o es igual a su nombre de usuario. La API inicia igual; si ese usuario todavía la usa, cámbiala.`,
+    );
+  }
+
   // A typo must not leave the sessions without an end, or make them last a few milliseconds.
   if (tokenLifetimeSeconds(env) === null) {
     errors.push(
@@ -63,14 +80,11 @@ export function checkEnv(env: NodeJS.ProcessEnv): EnvProblems {
 
   // The start-up makes the assistant user an agent and looks for the superadmin in the first user (see
   // SeedService): one user cannot be both, and each start would undo the other half.
-  if (env.MCP_PASSWORD) {
-    const { assistant, admin } = seededUsernames(env);
-    if (assistant === admin) {
-      errors.push(
-        `MCP_USERNAME y ADMIN_USERNAME son el mismo usuario ("${assistant}") en el archivo .env. El del asistente es un agente y el ` +
-          'inicial un superadministrador: usa un nombre distinto para cada uno.',
-      );
-    }
+  if (env.MCP_PASSWORD && assistant === admin) {
+    errors.push(
+      `MCP_USERNAME y ADMIN_USERNAME son el mismo usuario ("${assistant}") en el archivo .env. El del asistente es un agente y el ` +
+        'inicial un superadministrador: usa un nombre distinto para cada uno.',
+    );
   }
 
   // A typo here must not leave the API without its limits, or with the wrong address for each client.
@@ -79,6 +93,17 @@ export function checkEnv(env: NodeJS.ProcessEnv): EnvProblems {
       const { fallback, min } = THROTTLE_ENV[name];
       errors.push(`Corrige ${name} en el archivo .env: debe ser un número entero de ${min} o más (sin definirla, vale ${fallback}).`);
     }
+  }
+  if (maxStreamsValue(env) === null) {
+    errors.push(`Corrige EVENTS_MAX_STREAMS en el archivo .env: debe ser un número entero de 1 o más (sin definirla, vale ${DEFAULT_MAX_STREAMS}).`);
+  }
+
+  // It would let nothing through, and the AI of that host would fail with no hint of why.
+  const { invalid } = allowedHosts(env);
+  if (invalid.length) {
+    errors.push(
+      `Corrige AI_ALLOWED_HOSTS en el archivo .env, con lo que no es un nombre ni una dirección IP: ${invalid.join(', ')}. Escribe cada servidor con su puerto y sin http:// ni ruta, como host.docker.internal:11434.`,
+    );
   }
 
   return { errors, warnings };

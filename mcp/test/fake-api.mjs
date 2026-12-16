@@ -182,7 +182,7 @@ function ticket(data, fields) {
 
 /** A case as a list answers it (listDto): the detail without its notes, attachments and history. */
 export function listItem(detail) {
-  const { createdByName: _name, notes: _notes, attachments: _attachments, history: _history, ...item } = detail;
+  const { notes: _notes, attachments: _attachments, history: _history, ...item } = detail;
   return item;
 }
 

@@ -4,8 +4,8 @@ import { E2E_DIR, PROJECT } from './env';
 
 /**
  * The stack of E2E_PROJECT seen from inside, for what the screens and the API do not show: the
- * database, through `node scripts/stack.mjs psql` as support/upgrade.ts reads it, and the api
- * container, through `docker exec`. Only for a stack of scripts/stack.mjs: E2E_BASE_URL alone does
+ * database, through `node scripts/stack.mjs psql` as support/upgrade.ts reads it, and the api and web
+ * containers, through `docker exec`. Only for a stack of scripts/stack.mjs: E2E_BASE_URL alone does
  * not say which stack that is.
  */
 
@@ -77,20 +77,64 @@ export async function refusal(sql: string[]): Promise<{ code: string; message: s
   return { code: error[1], message: error[2].trim() };
 }
 
-let apiName: Promise<string> | undefined;
+const containers: Partial<Record<'api' | 'web', Promise<string>>> = {};
 
-/** The running api container of the stack, by the labels Docker Compose gives it. */
-function apiContainer(): Promise<string> {
-  apiName ??= run('docker', ['ps', '--filter', `label=com.docker.compose.project=${PROJECT}`, '--filter', 'label=com.docker.compose.service=api', '--format', '{{.Names}}']).then(
-    (result) => {
-      const names = result.stdout.split(/\r?\n/).filter(Boolean);
-      if (result.status !== 0 || names.length !== 1) {
-        throw new Error(`No se encontró un solo contenedor api corriendo en el proyecto "${PROJECT}" (${names.join(', ') || 'ninguno'}).\n${result.stderr.trim()}`);
-      }
-      return names[0];
-    },
-  );
-  return apiName;
+/** The running container of a service of the stack, by the labels Docker Compose gives it. */
+function containerOf(service: 'api' | 'web'): Promise<string> {
+  const labels = [`project=${PROJECT}`, `service=${service}`].flatMap((label) => ['--filter', `label=com.docker.compose.${label}`]);
+  return (containers[service] ??= run('docker', ['ps', ...labels, '--format', '{{.Names}}']).then((result) => {
+    const names = result.stdout.split(/\r?\n/).filter(Boolean);
+    if (result.status !== 0 || names.length !== 1) {
+      throw new Error(`No se encontró un solo contenedor ${service} corriendo en el proyecto "${PROJECT}" (${names.join(', ') || 'ninguno'}).\n${result.stderr.trim()}`);
+    }
+    return names[0];
+  }));
+}
+
+/**
+ * What web/limits.sh does with these variables as the web container starts: the configuration it would
+ * write for nginx, printed here in place of written, or the error it stops with.
+ */
+export async function nginxLimits(variables: Record<string, string>): Promise<{ status: number | null; conf: string; error: string }> {
+  const given = Object.entries(variables).flatMap(([name, value]) => ['-e', `${name}=${value}`]);
+  const script = "sed 's#/etc/nginx/conf.d/limits.conf#/dev/stdout#' /docker-entrypoint.d/40-limits.sh | sh";
+  const { status, stdout, stderr } = await run('docker', ['exec', ...given, await containerOf('web'), 'sh', '-c', script]);
+  return { status, conf: stdout, error: stderr.trim() };
+}
+
+/**
+ * Whose address the limits of nginx count behind `hops` proxies (TRUST_PROXY_HOPS), for each of `times`
+ * requests with this X-Forwarded-For: the `$client_address` of web/limits.sh, as a second nginx of the web
+ * container says it, with that configuration and nothing else. It is reached by a socket, so the address
+ * of the connection is `unix:`.
+ */
+export async function nginxClients(hops: number, forwardedFor: string, times = 1): Promise<string[]> {
+  const script = String.raw`
+set -eu
+dir=$(mktemp -d)
+trap 'nginx -c "$dir/nginx.conf" -s stop; rm -r "$dir"' EXIT
+sed "s#/etc/nginx/conf.d/limits.conf#$dir/limits.conf#" /docker-entrypoint.d/40-limits.sh | sh
+cat > "$dir/nginx.conf" <<CONF
+pid $dir/nginx.pid;
+error_log stderr crit;
+events {}
+http {
+  access_log off;
+  include $dir/limits.conf;
+  server {
+    listen unix:$dir/web.sock;
+    return 200 "\$client_address\n";
+  }
+}
+CONF
+nginx -c "$dir/nginx.conf"
+curl -sS --unix-socket "$dir/web.sock" -H "X-Forwarded-For: $FORWARDED_FOR" "http://web/[1-$TIMES]"
+`;
+  const given = ['-e', `TRUST_PROXY_HOPS=${hops}`, '-e', `FORWARDED_FOR=${forwardedFor}`, '-e', `TIMES=${times}`];
+  const container = await containerOf('web');
+  const { status, stdout, stderr } = await run('docker', ['exec', '-i', ...given, container, 'sh', '-s'], script);
+  if (status !== 0) throw new Error(`El nginx de prueba en ${container} terminó con ${status}:\n${stderr.trim()}`);
+  return stdout.split('\n').filter(Boolean);
 }
 
 /**
@@ -98,7 +142,7 @@ function apiContainer(): Promise<string> {
  * printed. `secrets` reach it as variables of its environment, never on a command line.
  */
 async function nodeInApi(script: string, secrets: Record<string, string> = {}): Promise<string> {
-  const container = await apiContainer();
+  const container = await containerOf('api');
   const names = Object.keys(secrets);
   const result = await run('docker', ['exec', '-i', ...names.flatMap((name) => ['-e', name]), container, 'node', '-'], script, { ...process.env, ...secrets });
   if (result.status !== 0) throw new Error(`El script de Node en ${container} terminó con ${result.status}:\n${result.stderr.trim()}`);
@@ -107,7 +151,7 @@ async function nodeInApi(script: string, secrets: Record<string, string> = {}): 
 
 /** The lines the api container has written since it was made, its first start among them. */
 export async function apiLog(): Promise<string[]> {
-  const container = await apiContainer();
+  const container = await containerOf('api');
   const result = await run('docker', ['logs', container]);
   if (result.status !== 0) throw new Error(`docker logs ${container} falló:\n${result.stderr.trim()}`);
   // What Nest writes goes to one or the other by its level.
@@ -135,7 +179,10 @@ const MIN_PIECES = 8;
  * a slow connection sends them. Spike S5 (docs/multi-tenant-spikes.md) lost the context of the
  * request this way, with 16 KB every 5 ms, where a body sent at once never did.
  */
-export async function slowRequest(request: { method: 'POST' | 'PUT'; path: string; token: string; contentType: string; body: Buffer }, pace: Pace): Promise<Answer> {
+export async function slowRequest(
+  request: { method: 'POST' | 'PUT'; path: string; token: string; space: string; contentType: string; body: Buffer },
+  pace: Pace,
+): Promise<Answer> {
   const piece = Math.max(1, Math.min(pace.bytes, Math.ceil(request.body.length / MIN_PIECES)));
   const script = `
 const http = require('node:http');
@@ -145,7 +192,12 @@ const request = http.request({
   port: Number(process.env.PORT) || 3000,
   method: ${JSON.stringify(request.method)},
   path: ${JSON.stringify(request.path)},
-  headers: { Authorization: 'Bearer ' + process.env.E2E_TOKEN, 'Content-Type': ${JSON.stringify(request.contentType)}, 'Content-Length': body.length },
+  headers: {
+    Authorization: 'Bearer ' + process.env.E2E_TOKEN,
+    'X-Space': ${JSON.stringify(request.space)},
+    'Content-Type': ${JSON.stringify(request.contentType)},
+    'Content-Length': body.length,
+  },
 });
 request.on('response', (response) => {
   const parts = [];

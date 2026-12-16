@@ -33,7 +33,7 @@ test('quien cambia su contraseña sigue en su sesión y las demás sesiones suya
     await page.goto('/configuracion');
     await page.getByRole('tab', { name: 'Mi cuenta' }).click();
     await page.getByLabel('Contraseña actual').fill(user.password);
-    await page.getByLabel('Contraseña nueva (mínimo 6 caracteres)').fill(next);
+    await page.getByLabel('Contraseña nueva (mínimo 10 caracteres)').fill(next);
     await page.getByRole('button', { name: 'Cambiar contraseña' }).click();
     await expect(toast(page, 'Contraseña cambiada. Si tenías la sesión abierta en otro navegador o equipo, allí se cerró.')).toBeVisible();
 

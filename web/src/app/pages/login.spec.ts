@@ -1,11 +1,14 @@
 import type { HttpTestingController } from '@angular/common/http/testing';
 import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
+import { Router, provideRouter } from '@angular/router';
+import { RELOAD_TAB } from '../core/auth';
+import type { LoginState } from '../core/auth';
 import { httpTestBed } from '../testing/http';
 import { Announcer, SAID_MS } from '../core/announcer';
 import { heardOnFocus, isDisabled, said, screenOf } from '../testing/screen';
 import { textOf } from '../testing/text';
+import { memberOf, sessionAnswer, sessionUser, withoutSpace } from '../testing/users';
 import { LoginPage } from './login';
 
 describe('LoginPage', () => {
@@ -136,4 +139,47 @@ describe('LoginPage', () => {
     expect(find('#login-error').closest('[role=alert], [role=status], [aria-live]')).toBeNull();
     tick(SAID_MS);
   }));
+
+  // The session expired on a case, or a link to one was opened without a session.
+  describe('goes to', () => {
+    afterEach(() => localStorage.removeItem('st.user'));
+
+    /** Where the login of Ana, user 1, goes, with what the page was opened with. */
+    function goesTo(from: LoginState | undefined, user = sessionUser()): string[] {
+      TestBed.resetTestingModule();
+      localStorage.removeItem('st.user');
+      http = httpTestBed(provideRouter([]), { provide: RELOAD_TAB, useValue: () => undefined });
+      const router = TestBed.inject(Router);
+      const addresses: string[] = [];
+      spyOn(router, 'navigateByUrl').and.callFake((url) => {
+        addresses.push(url as string);
+        return Promise.resolve(true);
+      });
+      // The navigation that brought the person here.
+      Object.assign(router, { currentNavigation: () => ({ extras: { state: from } }) });
+      open();
+      type(username(), 'ana');
+      type(password(), 'clave-de-ana');
+      click(submit());
+      http.expectOne('/api/auth/login').flush(sessionAnswer(user));
+      tick();
+      render();
+      return addresses;
+    }
+
+    it('the start, with no screen to come back to', fakeAsync(() => {
+      expect(goesTo(undefined)).toEqual(['/']);
+    }));
+
+    it('the screen the person was on, or was going to', fakeAsync(() => {
+      expect(goesTo({ returnUrl: '/casos?caso=SOP-00012', userId: 1 })).toEqual(['/casos?caso=SOP-00012']);
+      expect(goesTo({ returnUrl: '/o/norte/tablero', userId: null }, memberOf('norte'))).toEqual(['/o/norte/tablero']);
+      // With a space to choose first, the guard of that screen sees to it.
+      expect(goesTo({ returnUrl: '/tablero', userId: 1 }, withoutSpace())).toEqual(['/tablero']);
+    }));
+
+    it('the start, when that screen was of someone else', fakeAsync(() => {
+      expect(goesTo({ returnUrl: '/casos?caso=SOP-00012', userId: 2 })).toEqual(['/']);
+    }));
+  });
 });

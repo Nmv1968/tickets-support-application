@@ -39,6 +39,7 @@ describeDatabase(__filename, 'the users and the seed', () => {
   let prisma: TenantPrisma;
   let users: UsersService;
   let events: EventsService;
+  let audit: AuditService;
 
   beforeAll(async () => {
     db = await createTestDatabase('accounts');
@@ -49,7 +50,8 @@ describeDatabase(__filename, 'the users and the seed', () => {
     root = new PrismaClient({ datasourceUrl: await db.apiUrl() });
     prisma = createTenantPrisma(root, createScopedPrisma(root));
     events = new EventsService();
-    users = new UsersService(prisma, events, new AuditService(prisma));
+    audit = new AuditService(prisma);
+    users = new UsersService(prisma, events, audit);
 
     await owner.space.create({ data: { id: 2, slug: 'espacio-2', name: 'Espacio 2', lastTicketNumber: 0 } });
     await owner.$executeRaw`SELECT setval(pg_get_serial_sequence('"Space"', 'id'), 2)`;
@@ -71,7 +73,9 @@ describeDatabase(__filename, 'the users and the seed', () => {
     await owner.membership.deleteMany();
     await owner.user.deleteMany();
   });
-  afterEach(() => {
+  afterEach(async () => {
+    // The rows written after the answer (`recordDetached`), before the next test looks for its own.
+    await audit.onApplicationShutdown();
     process.env = { ...saved };
     jest.restoreAllMocks();
   });
@@ -114,7 +118,7 @@ describeDatabase(__filename, 'the users and the seed', () => {
   const manager = (id: number, overrides: Partial<AuthUser> = {}): AuthUser => testUser({ id, ...overrides });
 
   /** Makes a user from the space `spaceId`, as a request of `me`: the audit says who did it. */
-  const create = (spaceId: number, dto: CreateUserDto, me = manager(900)) => inSpace(spaceId, () => users.create(dto), { ...requestSpace(me), spaceId });
+  const create = (spaceId: number, dto: CreateUserDto, me = manager(900)) => inSpace(spaceId, () => users.create(dto, me), { ...requestSpace(me), spaceId });
 
   /** Edits the user `id` from the space `spaceId`, as a request of `me`. */
   const edit = (spaceId: number, id: number, changes: UpdateUserDto, me: AuthUser) =>
@@ -290,14 +294,15 @@ describeDatabase(__filename, 'the users and the seed', () => {
       expect(JSON.stringify(rows)).not.toMatch(/secreto|\$2/);
     });
 
-    it('has nothing of a change that was undone: a username taken at once, the last administrator', async () => {
+    it('has nothing of a change that was undone, but the username that was taken: at once, the last administrator', async () => {
       const ana = await person('ana.prueba', { 2: 'ADMIN' });
       const before = await lastId();
 
       await Promise.allSettled([1, 2].map((spaceId) => create(spaceId, { username: 'luis.prueba', name: 'Luis', password: 'secreto1' })));
       await expect(edit(2, ana, { name: 'Otra', active: false }, manager(ana + 99, { superadmin: true }))).rejects.toThrow('Debe quedar al menos un administrador activo.');
 
-      expect((await since(before)).map(({ action }) => action)).toEqual(['users.created']);
+      await audit.onApplicationShutdown();
+      expect((await since(before)).map(({ action }) => action)).toEqual(['users.created', 'users.create_conflict']);
     });
 
     it('takes the change with it when its row cannot be written', async () => {
@@ -307,7 +312,7 @@ describeDatabase(__filename, 'the users and the seed', () => {
       const me = manager(900, { superadmin: true });
       const asMe = <T>(work: () => Promise<T>) => inSpace(2, work, { ...requestSpace(me), spaceId: 2 });
 
-      await expect(asMe(() => failing.create({ username: 'luis.prueba', name: 'Luis', password: 'secreto1' }))).rejects.toThrow('sin auditoría');
+      await expect(asMe(() => failing.create({ username: 'luis.prueba', name: 'Luis', password: 'secreto1' }, me))).rejects.toThrow('sin auditoría');
       await expect(asMe(() => failing.update(ana, { password: 'secreto2', role: 'ADMIN' }, me))).rejects.toThrow('sin auditoría');
 
       expect([await stored('ana.prueba'), await lastId()]).toEqual(before);

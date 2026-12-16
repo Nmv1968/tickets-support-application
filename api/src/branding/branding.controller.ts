@@ -14,8 +14,9 @@ import {
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
-import { Public, SpaceAdmin } from '../common/auth';
+import { Member, Public, SpaceAdmin } from '../common/auth';
 import { FEW_FIELDS, MB, Uploads } from '../common/uploads';
+import { currentSpaceId } from '../spaces/current-space';
 import { BrandingService } from './branding.service';
 
 /**
@@ -29,11 +30,18 @@ const LOGO_LIMITS = { fileSize: UPLOAD_LIMIT_BYTES, files: 1, ...FEW_FIELDS };
 export class BrandingController {
   constructor(private readonly branding: BrandingService) {}
 
-  /** What the web needs before anyone logs in: whether there is a logo, and which one. The logo of the default space. */
+  /** What the web needs before anyone logs in: whether there is a logo, and which one (`BrandingService.defaultLogo`). */
   @Public()
   @Get()
   async info(): Promise<{ logoVersion: string | null }> {
     return { logoVersion: (await this.branding.defaultLogo())?.version ?? null };
+  }
+
+  /** The same inside a space: its own logo, whatever the login page shows. */
+  @Member()
+  @Get('space')
+  async spaceInfo(): Promise<{ logoVersion: string | null }> {
+    return { logoVersion: (await this.branding.logo(currentSpaceId()))?.version ?? null };
   }
 
   /**

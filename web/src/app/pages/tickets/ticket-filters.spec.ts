@@ -2,7 +2,7 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import type { AuthUser } from '../../core/api';
+import type { SessionUser } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { textOf } from '../../testing/text';
 import { sessionUser } from '../../testing/users';
@@ -14,7 +14,7 @@ describe('TicketFiltersPanel', () => {
   beforeEach(() => TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([])] }));
 
   /** The hint of "Olvidados", in a session of `user`. */
-  function staleHint(user: AuthUser): string {
+  function staleHint(user: SessionUser): string {
     TestBed.inject(Auth).user.set(user);
     const fixture = TestBed.createComponent(TicketFiltersPanel);
     fixture.componentRef.setInput('filters', NO_FILTERS);

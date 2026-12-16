@@ -1,13 +1,28 @@
 import { expect, request as playwrightRequest } from '@playwright/test';
 import type { APIRequestContext, APIResponse } from '@playwright/test';
+import type { SessionUser, SpaceRole } from './accounts';
 import { BASE_URL } from './env';
 
 export type Role = 'ADMIN' | 'AGENT';
 
-/** What the API answers to a login, and what the web keeps in localStorage (core/auth.ts). */
+/** A space of the installation, as its superadmins read it. */
+export interface Space {
+  id: number;
+  slug: string;
+  name: string;
+}
+
+/**
+ * What the API answers to the login of a program: the token goes in `Authorization: Bearer`. The web
+ * gets no token but a cookie (support/session.ts).
+ */
 export interface Session {
   token: string;
-  user: { id: number; username: string; name: string; role: Role };
+  user: SessionUser;
+  /** The same as `user.space`: null while there is one to choose, from `spaces`. */
+  space: Space | null;
+  spaces?: (Space & { status: 'ACTIVE' | 'SUSPENDED'; role: string | null; enter: boolean })[];
+  multiSpace: boolean;
 }
 
 /** A user as the list of users gives it. */
@@ -93,23 +108,45 @@ async function body<T>(response: APIResponse): Promise<T> {
   return (await response.json()) as T;
 }
 
-/** A login as the web sends it, from a context of its own, and what `read` takes from the answer. */
-async function postLogin<T>(username: string, password: string, read: (response: APIResponse) => Promise<T>): Promise<T> {
-  const context = await playwrightRequest.newContext({ baseURL: BASE_URL });
+/**
+ * Requests that carry these headers and nothing else: never the cookie of the browser of the test,
+ * which Playwright would give them too.
+ */
+export function requests(headers: Record<string, string> = {}): Promise<APIRequestContext> {
+  return playwrightRequest.newContext({ baseURL: BASE_URL, extraHTTPHeaders: headers, storageState: { cookies: [], origins: [] } });
+}
+
+/** A login, from a context of its own, and what `read` takes from the answer. */
+async function postLogin<T>(username: string, password: string, space: string | undefined, read: (response: APIResponse) => Promise<T>): Promise<T> {
+  const context = await requests();
   try {
-    return await read(await context.post('/api/auth/login', { data: { username, password } }));
+    return await read(await context.post('/api/auth/login', { data: { username, password, space } }));
   } finally {
     await context.dispose();
   }
 }
 
-export function login(username: string, password: string): Promise<Session> {
-  return postLogin(username, password, (response) => body<Session>(response));
+/**
+ * A login as a program sends it. `space` is the slug of the space to go in to, for who has to choose:
+ * whoever is in several, and a superadmin from the second space of the installation on.
+ */
+export function login(username: string, password: string, space?: string): Promise<Session> {
+  return postLogin(username, password, space, (response) => body<Session>(response));
 }
 
 /** The status the API answers to this login, a refusal included. */
 export function loginStatus(username: string, password: string): Promise<number> {
-  return postLogin(username, password, (response) => Promise.resolve(response.status()));
+  return postLogin(username, password, undefined, (response) => Promise.resolve(response.status()));
+}
+
+/** Goes in to the space `slug` with a session that is open, as the selector of the web does: who the user is there. The requests that follow name it in X-Space (`Api.as`). */
+export async function selectSpace(token: string, slug: string): Promise<SessionUser & { multiSpace: boolean }> {
+  const context = await requests({ Authorization: `Bearer ${token}` });
+  try {
+    return await body(await context.post('/api/auth/space', { data: { slug } }));
+  } finally {
+    await context.dispose();
+  }
 }
 
 /**
@@ -119,13 +156,14 @@ export function loginStatus(username: string, password: string): Promise<number>
 export class Api {
   private constructor(private readonly http: APIRequestContext) {}
 
-  static async as(token: string): Promise<Api> {
-    return new Api(await playwrightRequest.newContext({ baseURL: BASE_URL, extraHTTPHeaders: { Authorization: `Bearer ${token}` } }));
+  /** In the space `space`, by its slug, or in the one that needs no choice: the only one the user is in. */
+  static async as(token: string, space?: string): Promise<Api> {
+    return new Api(await requests({ Authorization: `Bearer ${token}`, ...(space && { 'X-Space': space }) }));
   }
 
   /** The API as this user in a session opened now: another one, besides those the user already has. */
-  static async loggedIn(user: { username: string; password: string }): Promise<Api> {
-    return Api.as((await login(user.username, user.password)).token);
+  static async loggedIn(user: { username: string; password: string }, space?: string): Promise<Api> {
+    return Api.as((await login(user.username, user.password, space)).token, space);
   }
 
   dispose(): Promise<void> {
@@ -205,6 +243,55 @@ export class Api {
 
   async users(): Promise<User[]> {
     return body<User[]>(await this.http.get('/api/users'));
+  }
+
+  /** The spaces of the installation. For a superadmin, as the three that follow. */
+  async spaces(): Promise<Space[]> {
+    return body<Space[]>(await this.http.get('/api/admin/spaces'));
+  }
+
+  /** A new space: with its two roles and its SLA, and nothing else nor anyone in it. */
+  async createSpace(space: { slug: string; name: string }): Promise<Space> {
+    const { id, slug, name } = await body<Space>(await this.http.post('/api/admin/spaces', { data: space }));
+    return { id, slug, name };
+  }
+
+  /** Suspends a space, which closes it for its members, or opens it again. */
+  async setSpaceStatus(space: Space, status: 'ACTIVE' | 'SUSPENDED'): Promise<void> {
+    await succeeded(await this.http.patch(`/api/admin/spaces/${space.id}`, { data: { status } }));
+  }
+
+  /** Puts a user in the space with that role, or gives them that role if they are in it already. */
+  async addMember(space: Space, user: { id: number }, role: Role = 'AGENT'): Promise<void> {
+    const roles = await body<SpaceRole[]>(await this.http.get('/api/roles', { headers: { 'X-Space': space.slug } }));
+    const roleId = roles.find((item) => item.systemKey === role)?.id;
+    await succeeded(await this.http.put(`/api/admin/spaces/${space.id}/members/${user.id}`, { data: { roleId } }));
+  }
+
+  async removeMember(space: Space, user: { id: number }): Promise<void> {
+    await succeeded(await this.http.delete(`/api/admin/spaces/${space.id}/members/${user.id}`));
+  }
+
+  /** What a GET answers, for a test that looks at it whole. */
+  async get<T>(path: string): Promise<T> {
+    return body<T>(await this.http.get(path));
+  }
+
+  /** The bytes a GET downloads. */
+  async download(path: string): Promise<Buffer> {
+    const response = await this.http.get(path);
+    await succeeded(response);
+    return response.body();
+  }
+
+  /** A change made with a request of the API the rest of this class has no name for. */
+  async send(method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, data?: unknown): Promise<void> {
+    await succeeded(await this.http.fetch(path, { method, data }));
+  }
+
+  /** A file sent as the only field of a form. */
+  async upload(method: 'POST' | 'PUT', path: string, file: FileUpload): Promise<void> {
+    await succeeded(await this.http.fetch(path, { method, multipart: { file } }));
   }
 
   /** Any request, for a test about what the API refuses: its status and its message, whatever they are. */

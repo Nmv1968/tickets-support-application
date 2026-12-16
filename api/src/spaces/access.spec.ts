@@ -1,75 +1,87 @@
 import { PERMISSION_KEYS, SYSTEM_PERMISSIONS } from '../common/permissions';
-import { storedMembership, storedUser } from '../common/testing';
-import { SESSION_USER, spaceAccess } from './access';
+import { NO_SPACE, memberOf, spaceOf, spaceTable, storedMembership, storedSpace, storedUser } from '../common/testing';
+import { SESSION_USER, hasSeveralSpaces, spaceAccess, spaceSummaries } from './access';
 import type { SessionUser } from './access';
-import { setDefaultSpaceId } from './current-space';
+import { SPACE_NOT_FOUND, SPACE_REQUIRED, SpaceNotFoundException, SpaceRequiredException } from './space-errors';
 import type { TenantPrisma } from './tenant-prisma';
 
 type Membership = SessionUser['memberships'][number];
 
-/** A usable membership of the space `id`, as an agent unless `overrides` says. */
-const memberOf = (id: number, overrides: Partial<Membership> = {}): Membership =>
-  storedMembership('AGENT', { space: { id, slug: `espacio-${id}`, name: `Espacio ${id}`, status: 'ACTIVE', deletedAt: null }, ...overrides });
+const SUSPENDED = storedSpace(3, { status: 'SUSPENDED' });
+const DELETED = storedSpace(4, { deletedAt: new Date() });
+/** The spaces 1 and 2 in use, the 3 suspended and the 4 deleted. */
+const FOUR = [storedSpace(1), storedSpace(2), SUSPENDED, DELETED];
 
 /** A database with these spaces, and what was asked of it. */
-function spacesDb(...ids: number[]) {
-  const findFirst = jest.fn(({ where }: { where: { id: number } }) =>
-    Promise.resolve(ids.includes(where.id) ? { id: where.id, slug: `espacio-${where.id}`, name: `Espacio ${where.id}` } : null),
-  );
-  return { findFirst, db: { space: { findFirst } } as unknown as TenantPrisma };
+function spacesDb(...spaces: ReturnType<typeof storedSpace>[]) {
+  const space = spaceTable(...spaces);
+  return { space, db: { space } as unknown as TenantPrisma };
 }
 
-/** The id of the space `user` works in, or null when they may not come in. */
-async function spaceOf(user: SessionUser): Promise<number | null> {
-  const { db, findFirst } = spacesDb();
-  const access = await spaceAccess(db, user);
-  // Where a member works is known from the first query.
-  expect(findFirst).not.toHaveBeenCalled();
-  return access?.space?.id ?? null;
+const superadmin = (...memberships: Membership[]) => storedUser({ isSuperadmin: true, memberships });
+
+/** The id of the space `user` works in, null for who is in none yet, or 'out' for who may not come in. */
+async function worksIn(user: SessionUser, slug?: string, spaces = FOUR): Promise<number | null | 'out'> {
+  const access = await spaceAccess(spacesDb(...spaces).db, user, slug);
+  return access ? (access.space?.id ?? null) : 'out';
 }
 
 describe('where a user works', () => {
-  afterEach(() => setDefaultSpaceId(undefined));
+  it('is the space of the only membership they can use, without asking for anything else', async () => {
+    const { db, space } = spacesDb(...FOUR);
 
-  it('is the space of the only membership they can use, the default one or not', async () => {
-    setDefaultSpaceId(1);
+    for (const memberships of [[memberOf(2)], [memberOf(1, 'AGENT', { active: false }), memberOf(2), memberOf(3, 'AGENT', { space: SUSPENDED })]]) {
+      expect((await spaceAccess(db, storedUser({ memberships })))?.space).toEqual(spaceOf(2));
+    }
 
-    expect(await spaceOf(storedUser({ memberships: [memberOf(1)] }))).toBe(1);
-    expect(await spaceOf(storedUser({ memberships: [memberOf(7)] }))).toBe(7);
-    expect(await spaceOf(storedUser({ memberships: [memberOf(1, { active: false }), memberOf(7)] }))).toBe(7);
+    // Where a member works is known from the query of the session.
+    for (const query of Object.values(space)) expect(query).not.toHaveBeenCalled();
   });
 
-  // Only made by hand in the database until phase 2 lets the user choose.
-  it('is the default space for who has several, or the first one of them by id when they are not in it', async () => {
-    const user = storedUser({ memberships: [memberOf(2), memberOf(3), memberOf(5)] });
+  it('is the one the request names when they have several, and none while it names none', async () => {
+    const user = storedUser({ memberships: [memberOf(1), memberOf(2)] });
 
-    setDefaultSpaceId(3);
-    expect(await spaceOf(user)).toBe(3);
-    setDefaultSpaceId(9);
-    expect(await spaceOf(user)).toBe(2);
-    setDefaultSpaceId(null);
-    expect(await spaceOf(user)).toBe(2);
-    // Which is the order the query gives them in.
-    expect(SESSION_USER.memberships.orderBy).toEqual({ spaceId: 'asc' });
+    expect(await worksIn(user, 'espacio-1')).toBe(1);
+    expect(await worksIn(user, 'espacio-2')).toBe(2);
+    expect(await spaceAccess(spacesDb(...FOUR).db, user)).toEqual(NO_SPACE);
   });
 
-  const space = memberOf(1).space;
   it.each([
     ['no membership', []],
-    ['one that an administrator deactivated', [memberOf(1, { active: false })]],
-    ['one they were taken out of', [memberOf(1, { removedAt: new Date() })]],
-    ['one of a suspended space', [memberOf(1, { space: { ...space, status: 'SUSPENDED' } })]],
-    ['one of a deleted space', [memberOf(1, { space: { ...space, deletedAt: new Date() } })]],
-  ] satisfies [string, Membership[]][])('is nowhere with %s', async (_case, memberships) => {
-    setDefaultSpaceId(1);
+    ['one that an administrator deactivated', [memberOf(1, 'AGENT', { active: false })]],
+    ['one they were taken out of', [memberOf(1, 'AGENT', { removedAt: new Date() })]],
+    ['one of a suspended space', [storedMembership('AGENT', { space: SUSPENDED })]],
+    ['one of a deleted space', [storedMembership('AGENT', { space: DELETED })]],
+  ] satisfies [string, Membership[]][])('is nowhere with %s, whatever the request names', async (_case, memberships) => {
+    expect(await worksIn(storedUser({ memberships }))).toBe('out');
+    expect(await worksIn(storedUser({ memberships }), 'espacio-1')).toBe('out');
+  });
 
-    expect(await spaceOf(storedUser({ memberships }))).toBeNull();
+  it.each([
+    ['does not exist', 'otro'],
+    ['was deleted', 'espacio-4'],
+    ['is suspended', 'espacio-3'],
+    ['is of others', 'espacio-1'],
+  ])('is a 404 when the one the request names %s, the same for all of them', async (_case, slug) => {
+    const user = storedUser({ memberships: [memberOf(2), storedMembership('AGENT', { space: SUSPENDED }), storedMembership('AGENT', { space: DELETED })] });
+
+    const refused = await worksIn(user, slug).catch((error: unknown) => error);
+
+    expect(refused).toBeInstanceOf(SpaceNotFoundException);
+    expect((refused as SpaceNotFoundException).getResponse()).toEqual({
+      statusCode: 404,
+      error: 'Not Found',
+      code: SPACE_NOT_FOUND,
+      message: 'Ese espacio no existe o no tienes acceso a él.',
+    });
+  });
+
+  it('is read from the memberships in the order of their spaces', () => {
+    expect(SESSION_USER.memberships.orderBy).toEqual({ spaceId: 'asc' });
   });
 });
 
 describe('what a user may do there', () => {
-  afterEach(() => setDefaultSpaceId(undefined));
-
   it('is what their system role lets do, from the code and not from the row of the role', async () => {
     const { db } = spacesDb();
 
@@ -86,58 +98,108 @@ describe('what a user may do there', () => {
   it('is what the row of a role of the team says, with what each permission implies', async () => {
     const role = { id: 9, name: 'Supervisión', systemKey: null, permissions: ['CASOS_CERRAR' as const] };
 
-    expect(await spaceAccess(spacesDb().db, storedUser({ memberships: [memberOf(1, { role })] }))).toMatchObject({
+    expect(await spaceAccess(spacesDb().db, storedUser({ memberships: [memberOf(1, 'AGENT', { role })] }))).toMatchObject({
       role: null,
       spaceRole: { id: 9, name: 'Supervisión', systemKey: null },
       permissions: ['casos.ver', 'casos.cerrar'],
     });
   });
 
-  it('is everything for a superadmin, in the space of their membership and with the role they have there', async () => {
-    const user = storedUser({ isSuperadmin: true, memberships: [memberOf(4)] });
-    setDefaultSpaceId(1);
-    const { db, findFirst } = spacesDb(1);
+  it('is what the role of that space says, and not the one of another', async () => {
+    const user = storedUser({ memberships: [memberOf(1, 'ADMIN'), memberOf(2)] });
 
-    expect(await spaceAccess(db, user)).toMatchObject({
-      space: { id: 4 },
-      role: 'AGENT',
-      spaceRole: { systemKey: 'AGENT' },
-      permissions: PERMISSION_KEYS,
-      viaSuperadmin: false,
-    });
-    expect(findFirst).not.toHaveBeenCalled();
+    expect(await spaceAccess(spacesDb(...FOUR).db, user, 'espacio-2')).toMatchObject({ role: 'AGENT', permissions: SYSTEM_PERMISSIONS.AGENT });
   });
 });
 
-describe('a superadmin without a membership they can use', () => {
-  afterEach(() => setDefaultSpaceId(undefined));
-
-  it.each([
-    ['none', []],
-    ['one deactivated', [memberOf(2, { active: false })]],
-  ] satisfies [string, Membership[]][])('works in the default space, with every permission and no role of it: %s', async (_case, memberships) => {
-    const user = storedUser({ isSuperadmin: true, memberships });
-    setDefaultSpaceId(3);
-    const { db, findFirst } = spacesDb(3);
-
-    expect(await spaceAccess(db, user)).toEqual({
-      space: { id: 3, slug: 'espacio-3', name: 'Espacio 3' },
-      role: 'ADMIN',
-      spaceRole: null,
-      permissions: PERMISSION_KEYS,
-      viaSuperadmin: true,
-    });
-    // A suspended space too, which a superadmin may enter, but not a deleted one.
-    expect(findFirst.mock.calls).toEqual([[{ where: { id: 3, deletedAt: null }, select: { id: true, slug: true, name: true } }]]);
+describe('a superadmin', () => {
+  it('works in any space that is not deleted, suspended or not, with every permission and no role of it', async () => {
+    for (const id of [1, 3]) {
+      expect(await spaceAccess(spacesDb(...FOUR).db, superadmin(), `espacio-${id}`)).toEqual({
+        space: spaceOf(id),
+        role: 'ADMIN',
+        spaceRole: null,
+        permissions: PERMISSION_KEYS,
+        viaSuperadmin: true,
+      });
+    }
+    await expect(worksIn(superadmin(), 'espacio-4')).rejects.toThrow(SpaceNotFoundException);
+    await expect(worksIn(superadmin(), 'otro')).rejects.toThrow(SpaceNotFoundException);
   });
 
-  // They can still log in to see what is wrong: only what needs a space fails.
-  it.each([
-    ['has no default space', null],
-    ['deleted it since the API started', 8],
-  ])('works in none when the installation %s', async (_case, defaultSpace) => {
-    setDefaultSpaceId(defaultSpace);
+  it('has the role of their membership where they have one they can use, and every permission', async () => {
+    const { db } = spacesDb(...FOUR);
 
-    expect(await spaceAccess(spacesDb().db, storedUser({ isSuperadmin: true, memberships: [] }))).toMatchObject({ space: null, role: 'ADMIN', viaSuperadmin: true });
+    expect(await spaceAccess(db, superadmin(memberOf(2)), 'espacio-2')).toMatchObject({
+      space: { id: 2 },
+      role: 'AGENT',
+      permissions: PERMISSION_KEYS,
+      viaSuperadmin: false,
+    });
+    expect(await spaceAccess(db, superadmin(storedMembership('AGENT', { space: SUSPENDED })), 'espacio-3')).toMatchObject({ role: 'AGENT', viaSuperadmin: false });
+    expect(await spaceAccess(db, superadmin(memberOf(2, 'AGENT', { active: false })), 'espacio-2')).toMatchObject({
+      role: 'ADMIN',
+      spaceRole: null,
+      viaSuperadmin: true,
+    });
+  });
+
+  // docs/multi-tenant.md, Q16: they go in by themselves only where there is nothing to choose.
+  it('chooses the space, unless it is the only one of the installation and they are a member of it', async () => {
+    const one = [storedSpace(1), DELETED];
+
+    expect(await worksIn(superadmin(memberOf(1)), undefined, one)).toBe(1);
+    expect(await worksIn(superadmin(memberOf(1)), undefined, [storedSpace(1), SUSPENDED])).toBeNull();
+    expect(await worksIn(superadmin(), undefined, one)).toBeNull();
+    expect(await worksIn(superadmin(), undefined, [])).toBeNull();
+    expect(await spaceAccess(spacesDb(...FOUR).db, superadmin())).toEqual(NO_SPACE);
+  });
+});
+
+describe('the spaces to choose from', () => {
+  const summary = (id: number, role: string | null, overrides: object = {}) => ({ ...spaceOf(id), status: 'ACTIVE', role, enter: true, ...overrides });
+
+  it('are the ones of the user, with their role in each one, and the suspended ones, where they cannot go in', async () => {
+    const { db, space } = spacesDb(...FOUR);
+    const user = storedUser({
+      memberships: [
+        memberOf(1, 'ADMIN'),
+        memberOf(2, 'AGENT', { removedAt: new Date() }),
+        storedMembership('AGENT', { space: SUSPENDED }),
+        storedMembership('AGENT', { space: DELETED }),
+      ],
+    });
+
+    expect(await spaceSummaries(db, user)).toEqual([summary(1, 'Administrador'), summary(3, 'Agente', { status: 'SUSPENDED', enter: false })]);
+    expect(space.findMany).not.toHaveBeenCalled();
+  });
+
+  it('are all of them for a superadmin, with the role of the ones they belong to', async () => {
+    expect(await spaceSummaries(spacesDb(...FOUR).db, superadmin(memberOf(2)))).toEqual([
+      summary(1, null),
+      summary(2, 'Agente'),
+      summary(3, null, { status: 'SUSPENDED' }),
+    ]);
+  });
+
+  it('come by name, as it is read in Spanish', async () => {
+    const named = (id: number, name: string) => storedSpace(id, { name });
+    const db = spacesDb(named(1, 'Zona Norte'), named(2, 'Ñandú'), named(3, 'acme'), named(4, 'Ágora'), named(5, 'Nube')).db;
+
+    expect((await spaceSummaries(db, superadmin())).map(({ name }) => name)).toEqual(['acme', 'Ágora', 'Nube', 'Ñandú', 'Zona Norte']);
+  });
+});
+
+describe('whether there is more than one space', () => {
+  it('counts the suspended ones and not the deleted ones', async () => {
+    expect(await hasSeveralSpaces(spacesDb(storedSpace(1), DELETED).db)).toBe(false);
+    expect(await hasSeveralSpaces(spacesDb(storedSpace(1), SUSPENDED).db)).toBe(true);
+    expect(await hasSeveralSpaces(spacesDb().db)).toBe(false);
+  });
+});
+
+describe('a request that needs a space and names none', () => {
+  it('is a 409 with a code a program can read', () => {
+    expect(new SpaceRequiredException().getResponse()).toEqual({ statusCode: 409, error: 'Conflict', code: SPACE_REQUIRED, message: 'Elige un espacio para continuar.' });
   });
 });
