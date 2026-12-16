@@ -212,7 +212,7 @@ describe('TicketsService', () => {
     it('shows each case with its company, its responsibles and its support types by name, and whether it is archived', async () => {
       const archivedAt = new Date('2026-11-05T12:00:00.000Z');
       const rows = [
-        row({ id: 1, assignees: assignedTo(LUIS, ANA), supportTypes: carrying(FAILURE, USER_ERROR, TRAINING), createdById: 4 }),
+        { ...row({ id: 1, assignees: assignedTo(LUIS, ANA), supportTypes: carrying(FAILURE, USER_ERROR, TRAINING), createdById: 4 }), createdBy: { name: 'Rosa' } },
         row({ id: 2, companyId: 5, company: { id: 5, name: 'Corporación Ñandú' }, assignees: [], archivedAt, createdById: null }),
       ];
 
@@ -226,8 +226,10 @@ describe('TicketsService', () => {
         supportTypes: [TRAINING, USER_ERROR, FAILURE],
         archivedAt: null,
         createdById: 4,
+        // Who registered it may be in the space no more, and then GET /users does not name them.
+        createdByName: 'Rosa',
       });
-      expect(items[1]).toMatchObject({ companyId: 5, company: 'Corporación Ñandú', assignees: [], supportTypes: [], archivedAt, createdById: null });
+      expect(items[1]).toMatchObject({ companyId: 5, company: 'Corporación Ñandú', assignees: [], supportTypes: [], archivedAt, createdById: null, createdByName: null });
       // The responsibles are people of the catalog or nobody: the client is no longer a switch of the case.
       expect(items[0]).not.toHaveProperty('assignedToClient');
       // The one responsible a case used to have is not answered any more.

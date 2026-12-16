@@ -62,27 +62,30 @@ export class SpaceProvisioner {
    * `tenantTransaction`.
    */
   async provision(spaceId: number, options: ProvisionOptions = {}): Promise<void> {
-    await withSpace(spaceId, async () => {
-      // First the roles: nobody can be in a space without one. Each role it already has stays as it is.
-      await this.prisma.spaceRole.createMany({
-        data: Object.values(SystemRole).map((systemKey) => ({ spaceId, systemKey, name: SYSTEM_ROLE_NAMES[systemKey], nameKey: searchKey(SYSTEM_ROLE_NAMES[systemKey]) })),
-        skipDuplicates: true,
-      });
+    await withSpace(spaceId, () => this.fill(spaceId, options));
+  }
 
-      // One statement: a priority that already has its hours keeps them.
-      await this.prisma.slaPolicy.createMany({
-        data: Object.values(Priority).map((priority) => ({ spaceId, priority, hours: INITIAL_SLA[priority] })),
-        skipDuplicates: true,
-      });
-
-      if (options.modules && (await this.prisma.systemModule.count({ where: { spaceId } })) === 0) {
-        // The unique index of the modules compares the keys of their names: each one goes with its own.
-        await this.prisma.systemModule.createMany({
-          data: INITIAL_MODULES.map((name) => ({ spaceId, name, nameKey: searchKey(name) })),
-          skipDuplicates: true,
-        });
-      }
+  /** The same, for work that is already in the space `spaceId`: in its transaction, when it has one. */
+  async fill(spaceId: number, options: ProvisionOptions = {}): Promise<void> {
+    // First the roles: nobody can be in a space without one. Each role it already has stays as it is.
+    await this.prisma.spaceRole.createMany({
+      data: Object.values(SystemRole).map((systemKey) => ({ spaceId, systemKey, name: SYSTEM_ROLE_NAMES[systemKey], nameKey: searchKey(SYSTEM_ROLE_NAMES[systemKey]) })),
+      skipDuplicates: true,
     });
+
+    // One statement: a priority that already has its hours keeps them.
+    await this.prisma.slaPolicy.createMany({
+      data: Object.values(Priority).map((priority) => ({ spaceId, priority, hours: INITIAL_SLA[priority] })),
+      skipDuplicates: true,
+    });
+
+    if (options.modules && (await this.prisma.systemModule.count({ where: { spaceId } })) === 0) {
+      // The unique index of the modules compares the keys of their names: each one goes with its own.
+      await this.prisma.systemModule.createMany({
+        data: INITIAL_MODULES.map((name) => ({ spaceId, name, nameKey: searchKey(name) })),
+        skipDuplicates: true,
+      });
+    }
   }
 
   /**

@@ -74,24 +74,41 @@ export interface HttpResult {
   body: unknown;
 }
 
+/** What the adapters send. */
+export interface AiCall {
+  method?: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export interface AiRequestInit extends AiCall {
+  signal: AbortSignal;
+}
+
+/** What makes a request: `fetch`, or `guardedFetch` for an address a user typed. */
+export type Send = (url: string, init: AiRequestInit) => Promise<Pick<Response, 'status' | 'text'>>;
+
 /**
- * JSON request for the fetch-based adapters. Network failures become AiError, before the response
+ * JSON request for the fetch-based adapters, made with `send`: the fixed addresses of the providers with
+ * `fetch`, one a user typed with `guardedFetch`. Network failures become AiError, before the response
  * starts or in the middle of it.
  *
  * A body that is not JSON is dropped, not handed back as text. The URL can be any server a user
- * typed, including one that only this machine reaches, and what such a server answers must not
- * travel back to that user inside an error message.
+ * typed, also one of the internal network that AI_ALLOWED_HOSTS lets through, and what such a server
+ * answers must not travel back to that user inside an error message.
  */
-export async function httpJson(url: string, init: RequestInit, timeoutMs: number): Promise<HttpResult> {
-  let res: Response;
+export async function httpJson(url: string, call: AiCall, timeoutMs: number, send: Send = (to, init) => fetch(to, init)): Promise<HttpResult> {
+  let res: Awaited<ReturnType<Send>>;
   let text: string;
   try {
-    res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    res = await send(url, { ...call, signal: AbortSignal.timeout(timeoutMs) });
     // The body is read in here too: the timeout or a dropped connection can also come after the
     // headers, while the body is still arriving.
     text = await res.text();
   } catch (error) {
-    const reason = error instanceof Error && error.name === 'TimeoutError' ? 'tiempo de espera agotado' : 'sin conexión';
+    // Written for the user already: an address the API does not call.
+    if (error instanceof AiError) throw error;
+    const reason = (error as { name?: unknown } | undefined)?.name === 'TimeoutError' ? 'tiempo de espera agotado' : 'sin conexión';
     throw new AiError(`No se pudo conectar con el proveedor de IA (${reason}).`);
   }
   try {

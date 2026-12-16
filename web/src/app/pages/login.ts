@@ -4,6 +4,7 @@ import { Router } from '@angular/router';
 import { Say } from '../core/announcer';
 import { AppLogo } from '../core/app-logo';
 import { Auth } from '../core/auth';
+import type { LoginState } from '../core/auth';
 import { focusProblem } from '../core/focus';
 import { Icon } from '../core/icon';
 import { SoftDisabled } from '../core/soft-disabled';
@@ -92,8 +93,17 @@ export class LoginPage {
   private readonly passwordBox = viewChild.required<ElementRef<HTMLInputElement>>('passwordBox');
   private readonly injector = inject(Injector);
 
+  /** The screen the person was on, or was going to, when they had to log in. Read while the page opens, also again after a reload of it. */
+  private readonly from = this.router.currentNavigation()?.extras.state as Partial<LoginState> | undefined;
+
   constructor() {
     if (this.auth.user()) void this.router.navigateByUrl('/');
+  }
+
+  /** Where the login goes: back to that screen, unless it was someone else's. To the start otherwise. */
+  private next(): string {
+    const { returnUrl, userId = null } = this.from ?? {};
+    return returnUrl && (userId === null || userId === this.auth.user()?.id) ? returnUrl : '/';
   }
 
   protected async submit(): Promise<void> {
@@ -111,7 +121,7 @@ export class LoginPage {
     this.busy.set(true);
     try {
       await this.auth.login(this.username(), this.password());
-      await this.router.navigateByUrl('/');
+      await this.router.navigateByUrl(this.next());
     } catch (error) {
       this.error.set(errorMessage(error));
     } finally {

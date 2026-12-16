@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import type { HttpException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { compareSync } from 'bcryptjs';
 import { plainToInstance } from 'class-transformer';
@@ -6,12 +7,15 @@ import { validate } from 'class-validator';
 import type { ClassConstructor } from 'class-transformer';
 import type { AuthUser } from '../common/auth';
 import { SYSTEM_PERMISSIONS } from '../common/permissions';
+import { TooManyAttemptsException } from '../common/retry-after';
 import { ADMIN_USER, AGENT_USER, TEST_SPACE, fakeAudit, inRequests, testUser, uniqueViolation } from '../common/testing';
+import type { EventsService } from '../events/events.service';
 import { ADMINS_LOCK, WORKING_SUPERADMIN, workingSpaceAdmin } from './admins';
+import { CONFLICT_WINDOW_MS } from './create-conflicts';
 import { CUSTOM_ROLE, fakeAccounts } from './testing';
 import type { AccountRow } from './testing';
 import { UsersController } from './users.controller';
-import { UsersService } from './users.service';
+import { TOO_MANY_CONFLICTS_MESSAGE, UsersService } from './users.service';
 
 type UserChanges = Parameters<UsersController['update']>[1];
 
@@ -67,11 +71,11 @@ describe('user edit', () => {
 
     expect(await controller.update(5, { active: false }, me)).toMatchObject({ active: false });
     expect(member('ana')).toMatchObject({ active: false });
-    expect(user('ana')).toMatchObject({ active: true, tokenVersion: 1 });
+    expect(user('ana')).toMatchObject({ active: true, tokenVersion: 0 });
 
     expect(await controller.update(5, { active: true }, me)).toMatchObject({ active: true });
     expect(member('ana')).toMatchObject({ active: true });
-    expect(user('ana')).toMatchObject({ active: true, tokenVersion: 1 });
+    expect(user('ana')).toMatchObject({ active: true, tokenVersion: 0 });
   });
 
   // The update from v1 leaves both inactive for somebody who was deactivated there.
@@ -99,7 +103,7 @@ describe('user edit', () => {
       spaceRole: { id: 2, name: 'Agente', systemKey: 'AGENT' },
       role: 'AGENT',
     });
-    expect(await controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' })).toEqual({
+    expect(await controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' }, me)).toEqual({
       id: 6,
       username: 'luis',
       name: 'Luis',
@@ -138,7 +142,7 @@ describe('a new user', () => {
   it('has the username in lowercase and the name without the spaces around it', async () => {
     const { db, user, controller } = setup();
 
-    await controller.create({ username: 'Luis', name: ' Luis ', password: 'secreto1' });
+    await controller.create({ username: 'Luis', name: ' Luis ', password: 'secreto1' }, me);
 
     expect(user('luis')).toMatchObject({ username: 'luis', name: 'Luis' });
     // Only these columns are written: the password goes in hashed, never as it was typed.
@@ -153,34 +157,67 @@ describe('a new user', () => {
   it('is written with its membership in one transaction, with an id taken from the sequence first', async () => {
     const { db, calls, controller } = setup();
 
-    await controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' });
+    await controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' }, me);
 
     expect(calls).toEqual(['create user luis', 'create membership of luis']);
     expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
     expect(db.membership.create).toHaveBeenCalledWith({ data: { userId: 6, spaceId: TEST_SPACE, roleId: 2 } });
   });
 
-  it('is refused with a username that is already taken', async () => {
-    const { calls, controller } = setup();
+  it('is refused with a username that is already taken, and the audit is told', async () => {
+    const { audit, calls, controller } = setup();
 
-    const refused = await refusalOf(controller.create({ username: 'ANA', name: 'Ana', password: 'secreto1' }));
+    const refused = await refusalOf(controller.create({ username: 'ANA', name: 'Ana', password: 'secreto1' }, me));
 
     expect(refused).toBeInstanceOf(ConflictException);
     expect(refused).toHaveProperty('message', 'Ya existe un usuario con ese nombre de usuario');
     expect(calls).toEqual([]);
+    expect(audit.events).toEqual([{ action: 'users.create_conflict', details: { username: 'ana' }, spaceId: TEST_SPACE, detached: true }]);
+  });
+
+  // The 409 tells that somebody has that name, in another space too (docs/multi-tenant.md, Q5).
+  describe('after ten taken usernames in a quarter of an hour', () => {
+    const attempt = (controller: ReturnType<typeof setup>['controller'], username: string, who: AuthUser): Promise<unknown> =>
+      refusalOf(controller.create({ username, name: 'Otra', password: 'secreto1' }, who));
+
+    beforeEach(() => jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] }));
+    afterEach(() => jest.useRealTimers());
+
+    it('is refused whoever has the name, to who tried them and to nobody else, until the time is over', async () => {
+      const { audit, user, controller } = setup();
+      const other = { ...me, id: 5 };
+
+      // At once: no more than ten of them are told.
+      const answers = await Promise.all(Array.from({ length: 12 }, () => attempt(controller, 'ana', me)));
+      expect(answers.map((answer) => (answer as HttpException).getStatus()).sort()).toEqual([...Array<number>(10).fill(409), 429, 429]);
+
+      const refused = await attempt(controller, 'nadie', me);
+      expect(refused).toBeInstanceOf(TooManyAttemptsException);
+      expect(refused).toMatchObject({ message: TOO_MANY_CONFLICTS_MESSAGE, retryAfter: 900 });
+      expect(user('nadie')).toBeUndefined();
+      // The refusals over the limit leave no row: they tell nothing.
+      expect(audit.events).toHaveLength(10);
+
+      expect(await attempt(controller, 'ana', other)).toBeInstanceOf(ConflictException);
+
+      jest.advanceTimersByTime(CONFLICT_WINDOW_MS);
+      expect(await attempt(controller, 'nadie', me)).toBeUndefined();
+      expect(user('nadie')).toBeDefined();
+    });
   });
 
   it('gets the same answer when somebody takes the username in the meantime', async () => {
-    const { db, stored, controller } = setup();
+    const { audit, db, stored, controller } = setup();
     const before = stored();
     db.user.createMany.mockRejectedValueOnce(uniqueViolation('User'));
 
-    await expect(controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' })).rejects.toThrow('Ya existe un usuario con ese nombre de usuario');
+    await expect(controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' }, me)).rejects.toThrow('Ya existe un usuario con ese nombre de usuario');
     expect(stored()).toEqual(before);
+    expect(audit.events).toEqual([expect.objectContaining({ action: 'users.create_conflict', details: { username: 'luis' } })]);
 
     // Any other failure is not said to be that.
     db.user.createMany.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('x', { code: 'P2028', clientVersion: 'x' }));
-    await expect(controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' })).rejects.toMatchObject({ code: 'P2028' });
+    await expect(controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' }, me)).rejects.toMatchObject({ code: 'P2028' });
   });
 
   // Whoever made them would know the password of a user the start-up makes superadmin or assistant.
@@ -191,7 +228,7 @@ describe('a new user', () => {
     process.env[variable] = written;
     const { calls, controller } = setup();
 
-    const refused = await refusalOf(controller.create({ username: name.toUpperCase(), name: 'Otra', password: 'secreto1' }));
+    const refused = await refusalOf(controller.create({ username: name.toUpperCase(), name: 'Otra', password: 'secreto1' }, me));
 
     expect(refused).toBeInstanceOf(ConflictException);
     expect(refused).toHaveProperty('message', 'Ya existe un usuario con ese nombre de usuario');
@@ -204,7 +241,7 @@ describe('a new user', () => {
     const { controller } = setup([{ id: 1, username: 'jefa', passwordHash: 'x', role: 'ADMIN' }]);
 
     for (const username of ['admin', 'claude']) {
-      await expect(controller.create({ username, name: 'Otra', password: 'secreto1' })).rejects.toBeInstanceOf(ConflictException);
+      await expect(controller.create({ username, name: 'Otra', password: 'secreto1' }, me)).rejects.toBeInstanceOf(ConflictException);
     }
   });
 });
@@ -276,11 +313,11 @@ describe('role of a user', () => {
   it('is agent for a new user unless the administrator says otherwise', async () => {
     const { member, controller } = setup();
 
-    await controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' });
-    await controller.create({ username: 'marta', name: 'Marta', password: 'secreto1', role: 'ADMIN' });
-    await controller.create({ username: 'nora', name: 'Nora', password: 'secreto1', roleId: 1 });
+    await controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' }, me);
+    await controller.create({ username: 'marta', name: 'Marta', password: 'secreto1', role: 'ADMIN' }, me);
+    await controller.create({ username: 'nora', name: 'Nora', password: 'secreto1', roleId: 1 }, me);
     // Both sent: the id wins.
-    await controller.create({ username: 'olga', name: 'Olga', password: 'secreto1', roleId: CUSTOM_ROLE.id, role: 'ADMIN' });
+    await controller.create({ username: 'olga', name: 'Olga', password: 'secreto1', roleId: CUSTOM_ROLE.id, role: 'ADMIN' }, me);
 
     expect(['luis', 'marta', 'nora', 'olga'].map((username) => member(username)?.role)).toEqual(['Agente', 'Administrador', 'Administrador', 'Consulta']);
   });
@@ -289,22 +326,20 @@ describe('role of a user', () => {
     ['its id', { roleId: 1 }, { roleId: 2 }],
     ['the name v1 gave it', { role: 'ADMIN' }, { role: 'AGENT' }],
   ] as [string, UserChanges, UserChanges][])('is changed by an administrator, for someone else, by %s', async (_case, promotion, demotion) => {
-    const { user, member, controller } = setup();
+    const { member, controller } = setup();
 
     expect(await controller.update(5, promotion, me)).toMatchObject({ role: 'ADMIN', spaceRole: { id: 1, name: 'Administrador' } });
     expect(member('ana')?.role).toBe('Administrador');
-    expect(user('ana')?.tokenVersion).toBe(1);
 
     expect(await controller.update(5, demotion, me)).toMatchObject({ role: 'AGENT', spaceRole: { id: 2, name: 'Agente' } });
     expect(member('ana')?.role).toBe('Agente');
-    expect(user('ana')?.tokenVersion).toBe(2);
   });
 
   it('is none that the space does not have', async () => {
     const { stored, controller } = setup();
     const before = stored();
 
-    for (const work of [controller.update(5, { roleId: 99 }, me), controller.create({ username: 'luis', name: 'Luis', password: 'secreto1', roleId: 99 })]) {
+    for (const work of [controller.update(5, { roleId: 99 }, me), controller.create({ username: 'luis', name: 'Luis', password: 'secreto1', roleId: 99 }, me)]) {
       const refused = await refusalOf(work);
       expect(refused).toBeInstanceOf(BadRequestException);
       expect(refused).toHaveProperty('message', 'El rol no existe');
@@ -336,12 +371,12 @@ describe('role of a user', () => {
       (Reflect.getMetadata('design:paramtypes', UsersController.prototype, method) as ClassConstructor<object>[])[index];
     const [createDto, updateDto] = [bodyOf('create', 0), bodyOf('update', 1)];
 
-    expect(await errors(createDto, { username: 'luis', name: 'Luis', password: 'secreto1', role: 'OWNER' })).toEqual([message]);
+    expect(await errors(createDto, { username: 'luis', name: 'Luis', password: 'clave-de-luis', role: 'OWNER' })).toEqual([message]);
     expect(await errors(updateDto, { role: 'admin' })).toEqual([message]);
     expect(await errors(updateDto, { role: 'AGENT' })).toEqual([]);
     // An id that no role can have: the database would not take the number.
     for (const roleId of [0, 2_147_483_648]) expect(await errors(updateDto, { roleId })).toEqual(['El rol no existe']);
-    expect(await errors(createDto, { username: 'luis', name: 'Luis', password: 'secreto1', roleId: 7 })).toEqual([]);
+    expect(await errors(createDto, { username: 'luis', name: 'Luis', password: 'clave-de-luis', roleId: 7 })).toEqual([]);
   });
 });
 
@@ -421,7 +456,7 @@ describe('the accounts an administrator of the space does not edit', () => {
 
   // What they are in this space is still of its administrators.
   it('are still given another role, deactivated and activated in this space when they are in others', async () => {
-    const { user, member, ended, controller } = setup(people({ otherSpaces: 1 }));
+    const { user, member, controller } = setup(people({ otherSpaces: 1 }));
 
     await controller.update(5, { role: 'ADMIN' }, me);
     await controller.update(5, { active: false }, me);
@@ -429,9 +464,7 @@ describe('the accounts an administrator of the space does not edit', () => {
     await controller.update(5, { active: true }, me);
 
     expect(member('ana')).toMatchObject({ role: 'Administrador', active: true });
-    // Their sessions are of every space they are in, and go on: only the streams of events end.
     expect(user('ana')).toMatchObject({ active: true, tokenVersion: 0 });
-    expect(ended).toEqual(['ana 0', 'ana 0']);
   });
 
   it('are open to a superadmin', async () => {
@@ -461,12 +494,10 @@ describe('the accounts an administrator of the space does not edit', () => {
 });
 
 // The tokens signed before carry the old version of the user and are refused (JwtGuard): a session
-// open with a password that is no longer the one, or by someone demoted or deactivated, ends there.
+// open with a password that is no longer the one ends there.
 describe('the sessions a user has open', () => {
   it.each([
     ['a password reset by an administrator', { password: 'secreto2' }],
-    ['a deactivation', { active: false }],
-    ['a promotion to administrator', { role: 'ADMIN' }],
     ['several changes at once', { password: 'secreto2', active: false, role: 'ADMIN' }],
   ] as [string, UserChanges][])('end with %s, once, in the transaction that writes it', async (_case, changes) => {
     const { db, user, calls, controller } = setup();
@@ -496,18 +527,20 @@ describe('the sessions a user has open', () => {
     expect(stored()).toEqual(before);
   });
 
-  // Undone with the rest if it would leave no administrator: the sessions go on then.
-  it('end with a demotion, inside the transaction that checks the last administrator', async () => {
+  it('are not touched by a demotion, whose membership alone is written, before the last administrator is looked for', async () => {
     const { user, calls, controller } = setup(people({ role: 'ADMIN' }));
 
     await controller.update(5, { role: 'AGENT' }, me);
 
-    expect(user('ana')?.tokenVersion).toBe(1);
-    expect(calls).toEqual([`lock ${ADMINS_LOCK} ${TEST_SPACE}`, 'lock 7313 user:5', 'update membership of ana', 'update user ana', 'count administrators']);
+    expect(user('ana')?.tokenVersion).toBe(0);
+    expect(calls).toEqual([`lock ${ADMINS_LOCK} ${TEST_SPACE}`, 'lock 7313 user:5', 'update membership of ana', 'count administrators']);
   });
 
+  // Each request reads the membership again (docs/multi-tenant.md, phase 2): there is nothing to end.
   it.each([
     ['a new name', { name: 'Ana María' }],
+    ['a deactivation', { active: false }],
+    ['a promotion to administrator', { role: 'ADMIN' }],
     ['the user active again', { active: true }],
     ['the role the user already has', { role: 'AGENT' }],
   ] as [string, UserChanges][])('go on with %s', async (_case, changes) => {
@@ -549,8 +582,8 @@ describe('the audit of the users', () => {
   it('has a row for a new user, with their role and nothing of their password', async () => {
     const { audit, controller } = setup();
 
-    await controller.create({ username: 'Luis', name: ' Luis ', password: 'secreto1' });
-    await controller.create({ username: 'marta', name: 'Marta', password: 'secreto1', roleId: CUSTOM_ROLE.id });
+    await controller.create({ username: 'Luis', name: ' Luis ', password: 'secreto1' }, me);
+    await controller.create({ username: 'marta', name: 'Marta', password: 'secreto1', roleId: CUSTOM_ROLE.id }, me);
 
     expect(audit.events).toEqual([
       { action: 'users.created', target: { type: 'user', id: 6 }, details: { username: 'luis', name: 'Luis', role: AGENT }, spaceId: TEST_SPACE },
@@ -606,15 +639,12 @@ describe('the audit of the users', () => {
     expect(inactive.audit.events).toEqual([]);
   });
 
+  // A username that is taken has a row of its own, `users.create_conflict`.
   it('has none for what is refused', async () => {
-    const { audit, db, controller } = setup([...people(), { id: 8, username: 'jefa', role: 'ADMIN', isSuperadmin: true }, { id: 9, username: 'claude', isAssistant: true }]);
-    db.user.createMany.mockRejectedValueOnce(uniqueViolation('User'));
+    const { audit, controller } = setup([...people(), { id: 8, username: 'jefa', role: 'ADMIN', isSuperadmin: true }, { id: 9, username: 'claude', isAssistant: true }]);
 
     for (const work of [
-      // Taken in the meantime, and taken before.
-      () => controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' }),
-      () => controller.create({ username: 'ana', name: 'Ana', password: 'secreto1' }),
-      () => controller.create({ username: 'luis', name: 'Luis', password: 'secreto1', roleId: 99 }),
+      () => controller.create({ username: 'luis', name: 'Luis', password: 'secreto1', roleId: 99 }, me),
       () => controller.update(99, { name: 'Nadie' }, me),
       () => controller.update(5, { name: 'Otra', roleId: 99 }, me),
       () => controller.update(1, { role: 'AGENT' }, me),
@@ -647,7 +677,7 @@ describe('the audit of the users', () => {
     const failure = new Error('sin auditoría');
 
     audit.record.mockRejectedValueOnce(failure);
-    expect(await refusalOf(controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' }))).toBe(failure);
+    expect(await refusalOf(controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' }, me))).toBe(failure);
     // The second row of the two: the first one goes too.
     audit.record.mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
     expect(await refusalOf(controller.update(5, { password: 'secreto2', active: false }, me))).toBe(failure);
@@ -658,53 +688,57 @@ describe('the audit of the users', () => {
   });
 });
 
-// JwtGuard looks at the token of a stream only when it opens: the stream has to hear that the
-// session is over, from the write that ended it.
+// JwtGuard looks at who a stream is for only when it opens: the stream has to hear what changed, from
+// the write that changed it.
 describe('the open streams of events of a user', () => {
+  /** Each thing the streams are told, in order. */
+  const toldBy = (events: EventsService): string[] => {
+    const told: string[] = [];
+    events.sessionsEnded$.subscribe((userId) => told.push(`sessions of ${userId} ended`));
+    events.membershipChanged$.subscribe(({ userId, spaceId }) => told.push(`${userId} changed in ${spaceId}`));
+    events.membershipEnded$.subscribe(({ userId, spaceId }) => told.push(`${userId} out of ${spaceId}`));
+    return told;
+  };
+  const inactive: Partial<AccountRow> = { member: { active: false } };
+
   it.each([
-    ['a password reset by an administrator', { password: 'secreto2' }],
-    ['a deactivation', { active: false }],
-    ['a promotion to administrator', { roleId: 1 }],
-    ['a demotion to agent', { roleId: 2 }],
-  ] as [string, UserChanges][])('end with %s, once the transaction is done', async (_case, changes) => {
-    const { db, events, ended, controller } = setup(people({ role: changes.roleId === 2 ? 'ADMIN' : 'AGENT' }));
+    ['a password reset by an administrator', {}, { password: 'secreto2' }, ['sessions of 5 ended']],
+    ['a deactivation', {}, { active: false }, ['5 out of 1']],
+    ['a promotion to administrator', {}, { roleId: 1 }, ['5 changed in 1']],
+    ['a demotion to agent', { role: 'ADMIN' }, { roleId: 2 }, ['5 changed in 1']],
+    ['an activation', inactive, { active: true }, ['5 changed in 1']],
+    ['the activation of the whole user', { active: false }, { active: true }, ['5 changed in 1']],
+    ['another role and a deactivation', {}, { roleId: 1, active: false }, ['5 out of 1']],
+    ['another password and another role', {}, { password: 'secreto2', roleId: 1 }, ['sessions of 5 ended', '5 changed in 1']],
+    ['a new name', {}, { name: 'Ana María' }, []],
+    ['the role and the state the user already has', {}, { role: 'AGENT', active: true }, []],
+    ['a deactivation of who is inactive already', inactive, { active: false }, []],
+  ] as [string, Partial<AccountRow>, UserChanges, string[]][])('hear of %s, once the transaction is done', async (_case, ana, changes, heard) => {
+    const { db, events, controller } = setup(people(ana));
+    const told = toldBy(events);
     // Committed: the transaction done, a moment after its last write, as a database does.
-    let committed = false;
     const run = db.tenantTransaction.getMockImplementation()!;
     db.tenantTransaction.mockImplementationOnce(async (work, options) => {
       const result = await run(work, options);
       await new Promise((done) => setImmediate(done));
-      committed = true;
+      expect(told).toEqual([]);
       return result;
     });
-    let committedWhenAnnounced: boolean | undefined;
-    events.sessionsEnded$.subscribe(() => (committedWhenAnnounced = committed));
 
     await controller.update(5, changes, me);
 
-    expect(ended).toEqual(['ana 1']);
-    expect(committedWhenAnnounced).toBe(true);
+    expect(told).toEqual(heard);
   });
 
-  it.each([
-    ['a new name', { name: 'Ana María' }],
-    ['the user active again', { active: true }],
-    ['the role the user already has', { role: 'AGENT' }],
-  ] as [string, UserChanges][])('go on with %s', async (_case, changes) => {
-    const { ended, controller } = setup();
+  it('hear nothing when the edit is refused', async () => {
+    const { events, controller } = setup();
+    const told = toldBy(events);
 
-    await controller.update(5, changes, me);
+    for (const [id, changes] of [[1, { password: 'secreto2' }], [1, { active: false }], [1, { role: 'AGENT' }], [5, { roleId: 99 }]] as [number, UserChanges][]) {
+      expect(await refusalOf(controller.update(id, changes, me))).toBeInstanceOf(BadRequestException);
+    }
 
-    expect(ended).toEqual([]);
-  });
-
-  it('go on when the edit is refused before anything is written', async () => {
-    const { ended, controller } = setup();
-
-    await controller.update(1, { password: 'secreto2' }, me).catch(() => undefined);
-    await controller.update(1, { active: false }, me).catch(() => undefined);
-
-    expect(ended).toEqual([]);
+    expect(told).toEqual([]);
   });
 });
 
@@ -734,7 +768,7 @@ describe('the last administrator', () => {
     expect(refused).toBeInstanceOf(BadRequestException);
     expect(refused).toHaveProperty('message', 'Debe quedar al menos un administrador activo. Haz administrador a otra persona antes.');
     // Asked inside the transaction that wrote the edit, after it: thrown there, it undoes the edit, and the sessions go on.
-    expect(calls.slice(-2)).toEqual(['update user ana', 'count administrators']);
+    expect(calls.slice(-2)).toEqual(['update membership of ana', 'count administrators']);
     expect(stored()).toEqual(before);
     expect(ended).toEqual([]);
   });

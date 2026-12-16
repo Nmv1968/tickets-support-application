@@ -1,5 +1,9 @@
+import { RefusedAddressError } from './guarded-fetch';
 import { openAiAdapter } from './openai.adapter';
-import type { AiRequest } from './types';
+import type { AiAdapter, AiRequest } from './types';
+
+/** The adapter of the compatible servers, with the `fetch` of the test instead of the way out of the API (guarded-fetch.spec.ts). */
+const compatibleAdapter = (): AiAdapter => openAiAdapter(false, (url, init) => fetch(url, init));
 
 describe('openAiAdapter: where the requests go', () => {
   const ELSEWHERE = 'https://otro.example/v1';
@@ -28,7 +32,7 @@ describe('openAiAdapter: where the requests go', () => {
   });
 
   it('calls the configured server for a compatible provider', async () => {
-    const compatible = openAiAdapter(false);
+    const compatible = compatibleAdapter();
 
     await compatible.listModels({ apiKey: '', baseUrl: ' http://localhost:11434/v1/ ' });
     await compatible.complete({ apiKey: 'sk-0000', baseUrl: ELSEWHERE }, request);
@@ -36,8 +40,17 @@ describe('openAiAdapter: where the requests go', () => {
     expect(urls).toEqual(['http://localhost:11434/v1/models', `${ELSEWHERE}/chat/completions`]);
   });
 
-  it('does not fall back to api.openai.com when a compatible provider has no URL', async () => {
+  // Typed by a user: never with a `fetch` that goes anywhere.
+  it('calls a compatible provider only through guardedFetch', async () => {
     const compatible = openAiAdapter(false);
+
+    await expect(compatible.listModels({ apiKey: 'sk-0000', baseUrl: 'http://127.0.0.1:3000/v1' })).rejects.toThrow(RefusedAddressError);
+    await expect(compatible.complete({ apiKey: 'sk-0000', baseUrl: 'http://127.0.0.1:3000/v1' }, request)).rejects.toThrow(RefusedAddressError);
+    expect(urls).toEqual([]);
+  });
+
+  it('does not fall back to api.openai.com when a compatible provider has no URL', async () => {
+    const compatible = compatibleAdapter();
 
     for (const baseUrl of [undefined, null, '', '  ']) {
       await expect(compatible.listModels({ apiKey: 'sk-0000', baseUrl })).rejects.toThrow('Falta la URL del servidor.');
@@ -47,7 +60,7 @@ describe('openAiAdapter: where the requests go', () => {
   });
 
   it('accepts only http and https servers', async () => {
-    const compatible = openAiAdapter(false);
+    const compatible = compatibleAdapter();
 
     for (const baseUrl of ['ia.example/v1', 'ftp://ia.example/v1', 'file:///etc/hosts']) {
       await expect(compatible.listModels({ apiKey: 'sk-0000', baseUrl })).rejects.toThrow('La URL del servidor debe empezar con http:// o https://');
@@ -67,7 +80,7 @@ describe('openAiAdapter: the list of models of a server that answers 200 with an
   it('skips what is not a model and keeps the rest, in order', async () => {
     answerWith({ data: [null, 'modelo-suelto', 7, ['modelo-c'], {}, { id: null }, { id: 7 }, { id: { nombre: 'x' } }, { id: '' }, { id: 'modelo-b' }, { id: 'modelo-a' }] });
 
-    await expect(openAiAdapter(false).listModels(cred)).resolves.toEqual([
+    await expect(compatibleAdapter().listModels(cred)).resolves.toEqual([
       { id: 'modelo-a', name: 'modelo-a', vision: null },
       { id: 'modelo-b', name: 'modelo-b', vision: null },
     ]);
@@ -78,7 +91,7 @@ describe('openAiAdapter: the list of models of a server that answers 200 with an
 
     for (const body of bodies) {
       answerWith(body);
-      await expect(openAiAdapter(false).listModels(cred)).resolves.toEqual([]);
+      await expect(compatibleAdapter().listModels(cred)).resolves.toEqual([]);
     }
   });
 });

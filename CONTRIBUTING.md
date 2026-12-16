@@ -355,15 +355,15 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   importación agrega lo que falta con el `newEntry` de esas mismas reglas. Un cambio en cómo se
   guarda o se compara un nombre se hace ahí, una vez; los módulos usan de ahí el nombre reservado
   y el nombre obligatorio.
-- Los datos de un equipo son de un espacio ([docs/multi-tenant.md](docs/multi-tenant.md), fases 1B
-  a 1D). Las 14 tablas de los casos, los catálogos y la configuración llevan `spaceId`, y también
-  `SpaceRole` y `Membership`; `User`, `Space` e `InstanceSetting` son de toda la instalación. Por
-  ahora hay un solo espacio, el que nombra la fila `defaultSpaceId` de `InstanceSetting`:
-  `DefaultSpaceLoader` lo lee una vez al arrancar (`defaultSpaceId()` de
-  `src/spaces/current-space.ts`, con `readDefaultSpaceId` de `src/spaces/default-space.ts`), y nada
-  da por hecho el id 1. Es el de las rutas públicas y el del arranque, no el de una solicitud con
-  sesión, que trabaja en el de la membresía del usuario. Sin espacio por defecto, el API arranca y lo
-  registra como error, y falla lo que lo necesita.
+- Los datos de un equipo son de un espacio ([docs/multi-tenant.md](docs/multi-tenant.md), fases 1B a
+  2). Las 14 tablas de los casos, los catálogos y la configuración llevan `spaceId`, y también
+  `SpaceRole` y `Membership`; `User`, `Space` e `InstanceSetting` son de toda la instalación. Una
+  instalación empieza con un solo espacio, el que nombra la fila `defaultSpaceId` de
+  `InstanceSetting`, y nada da por hecho el id 1. Solo lo usan el arranque (los usuarios del `.env`)
+  y el paso de los adjuntos sueltos a su carpeta, con `readDefaultSpaceId` de
+  `src/spaces/default-space.ts`. Ninguna solicitud trabaja en él por serlo: una con sesión trabaja
+  en el espacio que nombra (`X-Space`) o en el único donde puede trabajar su usuario, y las dos
+  rutas públicas del logo buscan el suyo (el único en uso, o el de la versión que se pide).
 - Un usuario (`User`) es uno solo en toda la instalación: su nombre de usuario, su nombre y su
   contraseña. En qué espacio trabaja, con qué rol y si está activo ahí lo dice su membresía
   (`Membership`), y el rol es una fila de `SpaceRole` de ese mismo espacio. `User.active` en falso lo
@@ -375,9 +375,30 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     (`src/common/permissions.ts`), y los de cualquier rol se leen con `rolePermissions(rol)`.
   - Dónde trabaja un usuario y qué puede hacer ahí lo decide `spaceAccess` (`src/spaces/access.ts`),
     para el ingreso, `JwtGuard` y el latido de los avisos en vivo. Hace falta una membresía activa, sin
-    baja (`removedAt`) y de un espacio activo; sin ella, la respuesta es el 401 de siempre, el de una
-    contraseña incorrecta en el ingreso. Un superadministrador (`User.isSuperadmin`) entra igual, al
-    espacio por defecto y con todos los permisos, aunque su membresía esté desactivada.
+    baja (`removedAt`) y de un espacio activo; sin ninguna, la respuesta es el 401 de siempre, el de una
+    contraseña incorrecta en el ingreso. Un superadministrador (`User.isSuperadmin`) entra a cualquier
+    espacio que no esté eliminado, también a uno suspendido, con todos los permisos.
+  - El espacio de una solicitud es el de su cabecera `X-Space`, con el slug, y nada más de la
+    solicitud lo elige. Sin ella, es el único donde el usuario puede trabajar; el de un
+    superadministrador, solo si la instalación tiene un espacio y es miembro de él. Quien tiene varios
+    y no nombró ninguno recibe 409 `SPACE_REQUIRED` en las rutas de un espacio, y las de `@NoSpace()`
+    le responden sin espacio (`space` en `null`, sin permisos). Un slug que no existe, el de un
+    espacio eliminado, el de uno donde no trabaja y, para un miembro, el de uno suspendido reciben el
+    mismo 404 `SPACE_NOT_FOUND`, también en las rutas de `@NoSpace()`. El código va en `code`, en el
+    cuerpo de la respuesta, y las dos excepciones están en `src/spaces/space-errors.ts`.
+  - Los demás espacios los crea un superadministrador, con las rutas `/admin/spaces` de `src/admin`
+    (`@Superadmin()`), que también los suspenden y ponen o quitan a sus miembros. El espacio va en la
+    ruta, nunca en `X-Space`, y cada cambio corre en él con `{ console: true }`: en la auditoría queda
+    con `asSuperadmin`. Un espacio se crea en una sola transacción, con sus roles y su SLA
+    (`SpaceProvisioner.fill`), sin módulos ni miembros, y su slug no cambia nunca. El API responde 409 si
+    se conecta con un usuario al que no alcanza la seguridad por filas, y por lo mismo no arranca con más
+    de un espacio (`src/spaces/boot-checks.ts`, que corre antes que todo lo demás del arranque). Tampoco
+    arranca si `UPLOAD_DIR` tiene la carpeta de un espacio que no está en la base de datos: el próximo
+    espacio tomaría su id y sus archivos.
+  - Un usuario que ya existe, en este espacio o en otro, recibe el mismo 409 al crearlo desde Usuarios. Es
+    la única señal de quién está en los otros espacios: por eso cada uno queda en la auditoría
+    (`users.create_conflict`), y quien llega a 10 en 15 minutos (`CreateConflicts`, en memoria) recibe
+    429 hasta que pasen.
   - Lo que se hace con una cuenta está en `src/users/`: `createAccount` crea el usuario con su
     membresía, y `refuseProtectedAccount` es la única regla de quién puede cambiar a quién
     (`accounts.ts`): solo un superadministrador cambia a otro, o la cuenta de quien también está en
@@ -463,16 +484,18 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     (7310 a 7313) está en el comentario de `EDITS_LOCK`.
   - Lo que no es un cambio (un ingreso, una exportación), con
     `this.audit.recordDetached({ action, target, details })`, sin `await`: se escribe después de
-    responder, nunca lanza un error, y si no se puede escribir lo dice el log. Al detenerse, el API
-    espera un momento a las que falten.
+    responder, nunca lanza un error, y si no se puede escribir lo dice el log. Quien puede anotarla
+    otra vez, como `JwtGuard` con la entrada de un superadministrador, da `lost`, que se llama
+    entonces. Al detenerse, el API espera un momento a las que falten.
 
-  Las acciones y la forma de los `details` de cada una están en `src/audit/actions.ts`: un dato de más
-  no compila, y una acción nueva se agrega ahí (`AuditDetails` y `AUDIT_SCOPES`, que dice si su fila es
-  del espacio del contexto o de toda la instalación). Nunca van una contraseña, una clave ni su
-  pista, los bytes de un archivo ni el texto de un caso; `sanitizeDetails` quita además lo que tenga
-  un nombre así y recorta los textos largos. Quién, el espacio, la dirección y el navegador salen del
-  contexto; solo lo que el contexto no sabe (el ingreso, el arranque) da su `actor`. Las filas no se
-  cambian ni se borran, tampoco como dueño de la tabla: en una base de pruebas se van con la base.
+  Las acciones y la forma de los `details` de cada una están en `src/audit/actions.ts`: un dato de
+  más no compila, y una acción nueva se agrega ahí (`AuditDetails` y `AUDIT_SCOPES`, que dice si su
+  fila es del espacio del contexto, de toda la instalación o una de cada una, `both`, como
+  `space.suspended`). Nunca van una contraseña, una clave ni su pista, los bytes de un archivo ni el
+  texto de un caso; `sanitizeDetails` quita además lo que tenga un nombre así y recorta los textos
+  largos. Quién, el espacio, la dirección y el navegador salen del contexto; solo lo que el contexto
+  no sabe (el ingreso, el arranque) da su `actor`. Las filas no se cambian ni se borran, tampoco
+  como dueño de la tabla: en una base de pruebas se van con la base.
 - `src/spaces/client-guard.spec.ts` falla si `PrismaService`, `PrismaClient`, `TransactionClient`
   o `ScopedPrisma` aparecen en el código fuera de los archivos que los necesitan (el cliente raíz y
   su módulo, los clientes de los espacios, el health, `db-roles`, las pruebas de la base de datos y
@@ -510,16 +533,23 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   en la búsqueda se busca por él; las rutas siguen yendo por el id. El número se asigna con
   `allocateTicketNumbers(tx, spaceId, cantidad)` (`src/spaces/ticket-numbers.ts`), dentro de la
   transacción que crea los casos: `Ticket.number` no tiene default, así que un create sin él no
-  compila. Mientras el espacio numera por id (`Space.lastTicketNumber` nulo, el único modo por
-  ahora), cada caso recibe un id de la secuencia de `Ticket` y ese mismo número, y se crea con los
-  dos (`{ ...slot, ... }`): así los códigos siguen siendo los de siempre, también con altas a la
-  vez desde la web, el MCP y una importación. Con un contador (fase 2), el número sale de
-  `lastTicketNumber` y el id, de la secuencia; la importación, que mantiene abierta su transacción
-  hasta 120 s, reserva antes su bloque de números en una transacción corta. Las asignaciones toman
-  `pg_advisory_xact_lock_shared(7312, spaceId)` (`TICKET_NUMBERING_LOCK`), y el paso al contador
-  lo toma en exclusivo. `src/database/numbering.db-spec.ts` prueba las altas simultáneas en los dos
-  modos, y que el historial, las observaciones de un caso y el SLA de una importación quedan en el
-  espacio del caso.
+  compila. Mientras la instalación tiene un solo espacio, este numera por id
+  (`Space.lastTicketNumber` nulo): cada caso recibe un id de la secuencia de `Ticket` y ese mismo
+  número, y se crea con los dos (`{ ...slot, ... }`), así que los códigos siguen siendo los de
+  siempre, también con altas a la vez desde la web, el MCP y una importación. Con un contador, el
+  número sale de `lastTicketNumber` y el id, de la secuencia; la importación, que mantiene abierta
+  su transacción hasta 120 s, reserva antes su bloque de números en una transacción corta. Crear el
+  segundo espacio pasa al contador, en la misma transacción, a los que numeraban por id
+  (`switchToCounters`): siguen desde el mayor número que dieron, el de un caso ya eliminado también,
+  y no hay vuelta atrás. Las asignaciones toman `pg_advisory_xact_lock_shared(7312, spaceId)`
+  (`TICKET_NUMBERING_LOCK`), y el paso al contador lo toma en exclusivo: espera hasta 3 s a los
+  casos que se están guardando y, si no terminan (una importación), el espacio no se crea (503). Con
+  contador, el número de un caso ya no es su id, que es lo que el servidor MCP de la v1 daba por
+  hecho: `McpClientGuard` (`src/tickets/mcp-client.guard.ts`) responde 409 al usuario asistente en
+  las rutas de un caso o de un adjunto por su id, si su servidor no dice ser `mcp/2` o posterior.
+  `src/database/admin-spaces.db-spec.ts` prueba el paso al contador con altas en curso, y
+  `numbering.db-spec.ts`, las altas simultáneas en los dos modos, y que el historial, las
+  observaciones de un caso y el SLA de una importación quedan en el espacio del caso.
 - El archivo de un adjunto va en la carpeta de su espacio, `UPLOAD_DIR/<spaceId>/` (`api/uploads/1/`
   en desarrollo, `/data/uploads/1/` en Docker); las subidas en curso siguen en `.incoming`, en la
   raíz. Sus rutas salen de `src/tickets/upload-dir.ts`, nunca de unir a mano la carpeta y el nombre:
@@ -542,29 +572,57 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   Su valor es una columna `json` (no `jsonb`, que reordena las claves de un objeto): vuelve tal como
   se envió.
 - Toda ruta cuenta para el límite general de `src/common/throttle.ts`, sin hacer nada: por usuario
-  cuando la solicitud trae un token válido (se revisan la firma y la caducidad, sin leer la base de
-  datos) y por dirección IP cuando no. La dirección es `req.ip`, que sale del `X-Forwarded-For` de
-  nginx por el `trust proxy` de `src/app.setup.ts`, agrupada con `clientAddress`: nunca se lee ese
-  encabezado a mano.
+  cuando la solicitud trae un token válido, en la cabecera o en la cookie (se revisan la firma y la
+  caducidad, sin leer la base de datos) y por dirección IP cuando no. La dirección es `req.ip`, que
+  sale del `X-Forwarded-For` de nginx por el `trust proxy` de `src/app.setup.ts`, agrupada con
+  `clientAddress`: nunca se lee ese encabezado a mano. Antes que el API, el nginx de la web pone sus
+  propios límites a cada dirección, que escribe `web/limits.sh` al arrancar el contenedor con las
+  variables `NGINX_*`. Son altos porque un equipo entero puede llegar desde una sola dirección (una
+  oficina, o Docker Desktop), y la suite e2e corre con los valores por defecto: si una pantalla
+  nueva los alcanza, pide de más. nginx necesita la dirección antes de contar nada: la expresión de
+  `limits.sh` que la saca de `X-Forwarded-For` no puede demorarse con una cabecera larga.
 - El ingreso tiene además dos contadores en memoria, en `src/auth/`: los ingresos fallidos de cada
-  dirección (`AddressFailures`, `LOGIN_RATE_LIMIT`) y los intentos fallidos seguidos de cada usuario
+  dirección (`AddressFailures`, `LOGIN_RATE_LIMIT`) y los intentos fallidos de cada usuario
   (`LoginFailures`), que también cuentan las contraseñas actuales incorrectas de
-  `POST /auth/password`. Cada intento se cuenta antes de comparar la contraseña, sin nada esperado
-  entre la revisión y la cuenta, y uno correcto lo descuenta: así, intentos enviados a la vez no
-  pasan juntos la revisión. Un 429 propio se lanza con `TooManyAttemptsException`
-  (`src/common/retry-after.ts`), que escribe `Retry-After` con los segundos que faltan.
+  `POST /auth/password`: cinco seguidos desde una dirección lo bloquean para ella, y cien en 15
+  minutos, para todas menos las últimas desde las que ese usuario ingresó (`KnownAddresses`), de modo
+  que nadie deja fuera a otro de donde trabaja, ni con muchas direcciones. Cada intento se cuenta
+  antes de comparar la contraseña, sin nada esperado entre la revisión y la cuenta, y uno correcto
+  lo descuenta: así, intentos enviados a la vez no pasan juntos la revisión. Un 429 propio se lanza
+  con `TooManyAttemptsException` (`src/common/retry-after.ts`), que escribe `Retry-After` con los
+  segundos que faltan.
+- La sesión es un JWT que solo dice quién es el usuario (`{ sub, ver }`, `src/common/session-token.ts`).
+  Lo que responden sus rutas está en `src/auth/session.dto.ts`.
+  - La web, que envía `X-Soporte-Client: web` en cada petición, la recibe en una cookie `HttpOnly`
+    (`src/common/session-cookie.ts`) y nunca en el cuerpo. Cualquier otro cliente recibe `token` en el
+    cuerpo, para `Authorization: Bearer`, y ninguna cookie. Si llegan las dos, gana la cabecera.
+  - El nombre de la cookie, `st_session_` y 8 cifras hexadecimales, sale de `JWT_SECRET`: un navegador
+    envía las cookies de una máquina a todos sus puertos, y con un nombre fijo, dos instalaciones en la
+    misma se quitarían la sesión.
+  - Una petición con la cookie que no sea GET, HEAD ni OPTIONS pasa por `requireOwnSite`
+    (`src/common/own-site.ts`): pide `X-Soporte-Client: web`, y que `Sec-Fetch-Site` o, sin él, el
+    `Origin` sean los de la propia web. El `Origin` se compara con el `Host` que usó el navegador, con
+    su puerto, así que `web/nginx.conf` lo pasa con `$http_host`. El API no habilita CORS, y no se
+    habilita: es lo que impide que otra página ponga esa cabecera.
+  - `POST /auth/session` cambia el token que guardaba la web de antes por la cookie, con la misma
+    caducidad. `POST /auth/space` comprueba que el usuario puede trabajar en un espacio y lo anota en la
+    auditoría; no da otro token, porque cada petición nombra su espacio.
+- Una contraseña nueva pasa por `refuseWeakPassword` (`src/users/passwords.ts`): al menos 10
+  caracteres, fuera de la lista de `assets/common-passwords.txt` (una por línea, en minúsculas) y
+  distinta del nombre de usuario. `PASSWORD_COST` es el costo de bcrypt; si sube, cada contraseña se
+  vuelve a guardar cuando su dueño ingresa, y `DUMMY_HASH` se calcula de nuevo con él.
 - Toda ruta dice quién puede usarla con un decorador de `src/common/auth.ts`, en el método o en el
   controlador (el del método gana):
 
   | Decorador | Quién entra |
   | --- | --- |
   | `@Public()` | Cualquiera, sin sesión y sin espacio. |
-  | `@NoSpace()` | Quien tiene sesión, para lo que es del usuario y no de un espacio (Mi cuenta). |
+  | `@NoSpace()` | Quien tiene sesión, también sin haber elegido un espacio: lo que es del usuario y no de un espacio (Mi cuenta, la lista de sus espacios). |
   | `@Member()` | Todos los que trabajan en el espacio. |
   | `@Permission('casos.ver', …)` | Quien tiene todos esos permisos. |
   | `@AnyPermission('casos.editar', …)` | Quien tiene al menos uno. |
   | `@SpaceAdmin()` | El rol de sistema Administrador y los superadministradores: solo el logo, que ningún permiso cubre. |
-  | `@Superadmin()` | Los superadministradores: la consola, desde la fase 3. |
+  | `@Superadmin()` | Los superadministradores, en un espacio o en ninguno: la consola. |
 
   Se niega por defecto: `PermissionsGuard` rechaza a todos en una ruta sin decorador, también a un
   superadministrador, y lo registra como error. Dos decoradores en la misma ruta no dejan arrancar el
@@ -578,10 +636,17 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 - `@CurrentUser()` da el usuario de la sesión (`AuthUser`), como `JwtGuard` lo leyó de la base de
   datos en esa misma solicitud, nunca como lo dice el token: `superadmin`, `space`, `spaceRole`,
   `permissions` (lo que se mira para decidir) y `viaSuperadmin`, si entró al espacio sin ser miembro.
+  Sin un espacio elegido, `space`, `role` y `spaceRole` son `null` y no hay permisos.
+  `@CurrentSession()` da lo que dice el token, y el token mismo.
   `role` es el rol de sistema, `ADMIN` o `AGENT`, y `null` en un rol propio del espacio: queda para los
   clientes de la v1. Quien no tiene el permiso recibe el 403 «Solo un administrador puede hacer
-  esto.», que citan `mcp/GUIA.md` y las pruebas.
-- Todo lo que cambia la contraseña, el rol o el estado activo de un usuario escribe además
+  esto.», que citan `mcp/GUIA.md` y las pruebas, y en una ruta `@Superadmin()`, «Solo un
+  superadministrador puede hacer esto.».
+- Un cambio de rol, una baja y una activación no cierran la sesión de nadie, que es la de todos sus
+  espacios: valen desde la siguiente solicitud, porque `JwtGuard` lee la membresía en cada una. Lo que
+  avisan, confirmada la transacción, es a los flujos de `/api/events`: `membershipChanged` (otro rol, o
+  entrar a un espacio), `membershipEnded` (desactivado o fuera de él) y `spaceClosed` (suspendido).
+- Todo lo que cambia la contraseña de un usuario, o lo deja fuera de toda la instalación, escribe además
   `END_SESSIONS` (`src/common/session-token.ts`) en el mismo `update`: sube su `tokenVersion`, y
   `JwtGuard` rechaza desde entonces todo token firmado antes. Un token se firma siempre con
   `tokenPayload(user)`, que lleva esa versión. Una vez hecha la escritura (y confirmada la
@@ -595,18 +660,44 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 - Una ruta que recibe archivos fija en `limits` de multer el tamaño y el número de archivos, y los
   campos de texto que admite (`FEW_FIELDS` de `src/common/uploads.ts` si no lee ninguno), y declara
   sus interceptores con `@Uploads(limits, FileInterceptor(…))` (o `FilesInterceptor`), de ese mismo
-  archivo, y ningún otro `@UseInterceptors`: antes de multer pone `uploadErrors(limits)`, porque
-  sus mensajes llegan en inglés, y después `SpaceContextInterceptor`, que vuelve a entrar al contexto
-  de la solicitud. Los callbacks de multer (`fileFilter`, el storage, los límites) corren fuera del
+  archivo, y ningún otro `@UseInterceptors`: antes de multer pone `uploadErrors(limits)`, porque sus
+  mensajes llegan en inglés, y después `SpaceContextInterceptor`, que vuelve a entrar al contexto de
+  la solicitud. Los callbacks de multer (`fileFilter`, el storage, los límites) corren fuera del
   contexto: no leen el espacio ni usan `TenantPrisma`, y lo que necesita el espacio se hace en el
   servicio. `src/spaces/route-inventory.spec.ts` falla si una ruta con archivos no usa `@Uploads`, y
   si cambian las rutas con archivos o las `@Public()` sin que nadie lo decida: una ruta pública
   corre sin espacio, y la que lee los datos de uno lo nombra con `withSpace`, como el logo de la
   pantalla de ingreso. Lo que se guarda en disco va con `diskStorage` a una carpeta temporal en el
   mismo volumen y se mueve a su lugar con sus registros, como los adjuntos
-  (`src/tickets/attachments.controller.ts` y `attachments.service.ts`). Una subida nueva más
-  grande que las de hoy cambia también `client_max_body_size` de `web/nginx.conf`, y una lectura
-  más pesada en memoria se mide contra el `mem_limit` del API en `docker-compose.yml`.
+  (`src/tickets/attachments.controller.ts` y `attachments.service.ts`). El nginx de la web no deja
+  pasar más de 1 MB salvo en las rutas que reciben archivos: una nueva se agrega a una de las dos
+  `location` de `web/nginx.conf` con su propio `client_max_body_size`, o responde 413 antes de
+  llegar al API. Una lectura más pesada en memoria se mide contra el `mem_limit` del API en
+  `docker-compose.yml`.
+- Lo que el API pide a una dirección que escribió una persona va con `guardedFetch`
+  (`src/ai/guarded-fetch.ts`), y hoy es solo la del proveedor de IA compatible: resuelve el nombre,
+  rechaza las direcciones que no son de internet salvo las de `AI_ALLOWED_HOSTS`, se conecta a la
+  que revisó, no sigue redirecciones y lee hasta `MAX_ANSWER_BYTES` de la respuesta. Con el `fetch`
+  de Node, quien configura un espacio llegaría por el API a la base de datos, a los demás
+  contenedores y a la red donde corre, y podría agotar su memoria con una respuesta sin fin. Por lo
+  mismo, toda ruta que llama a la IA lo hace dentro de `run` de `AiController`, que no deja a un
+  espacio pasar de `MAX_CALLS` a la vez.
+- Un tope a lo que alguien tiene en curso a la vez (los flujos en vivo de un usuario, las solicitudes a
+  la IA de un espacio) se cuenta con `Slots` (`src/common/slots.ts`), y el 429 se lanza con
+  `TooManyAttemptsException`.
+- El flujo de `/api/events` es de un espacio: toma al abrirse el espacio, el usuario y los permisos,
+  y solo recibe los cambios de ese espacio (`SpaceEvent.spaceId`, que no sale del API), así que el
+  navegador no tiene nada que filtrar. Los casos llegan a quien tiene `casos.ver`. Cuando cambia lo
+  que el usuario puede hacer ahí, el API manda `session` y lo cierra; la web vuelve a leer quién es y
+  abre otro. El flujo comprueba la sesión al abrirse y en cada latido: al abrirse, por lo que cambió
+  entre `JwtGuard` y él, que ningún aviso le dijo. Cada usuario tiene hasta `EVENTS_MAX_STREAMS`
+  abiertos (`src/events/open-streams.ts`). Uno cuyo navegador se fue mientras `JwtGuard` leía no se
+  abre (`socket.destroyed`): Nest ya no se enteraría de que se fue.
+- El navegador no guarda ninguna respuesta del API: `configureApp` les pone
+  `Cache-Control: no-store` a todas. La dirección es la misma en todos los espacios, y con **Atrás**
+  el navegador muestra lo que guardó sin volver a pedirlo: los casos del último espacio, bajo la
+  dirección de otro. Solo una respuesta que vale igual para todos dice otra cosa en su ruta, como el
+  logo, que se pide por su versión.
 - Las pruebas de `npm test` no usan base de datos: sustituyen `TenantPrisma` por un objeto con las
   llamadas que esperan, armado con `fakeTenantPrisma(tablas)` de `src/common/testing.ts`
   (`new Servicio(db.client)`, o `{ provide: TenantPrisma, useValue: db.client }`), que le agrega un
@@ -616,57 +707,62 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `inRequests(servicio)`, que corre así cada uno de sus métodos; la de un guard corre en
   `inRequest`. El usuario con el que actúa una prueba sale de `testUser({ role: 'AGENT' })`, de
   `ADMIN_USER` o de `AGENT_USER`; la fila que leen el ingreso y `JwtGuard`, de `storedUser` con
-  `storedMembership`; y las tablas de usuarios, membresías y roles, con su rollback, de
-  `fakeAccounts(filas)` de `src/users/testing.ts`. Un servicio que escribe en la auditoría recibe
-  `audit.service`, con `const audit = fakeAudit()`, y la prueba mira `audit.events`: lo que anotó, en
-  orden, con su espacio y sin lo de una transacción que falló. Una aplicación de prueba con un guard
-  de mentira usa `{ provide: APP_GUARD, useValue: spaceGuard() }`, que llena el contexto como
-  `JwtGuard` (las rutas con archivos lo necesitan), y una que importa el `AppModule`,
-  `withFakeDatabase`, que da el mismo objeto como los tres clientes. `src/app.http.spec.ts` arranca
-  el `AppModule` entero, con `configureApp` como `main.ts`, y le habla por HTTP con supertest: ahí
-  se prueba lo que solo existe al unir las piezas (los guards globales y su orden, el
-  `ValidationPipe`, el filtro de errores de Prisma). Jest carga el `@nestjs/jwt` real, que se
-  publica solo como módulo ES: `jest.esm-transform.cjs` lo pasa a CommonJS (los paquetes que
-  convierte están en `transformIgnorePatterns` de `package.json`). `@nestjs/config` se sustituye
-  siempre en las pruebas, para que nunca lean un `.env`.
+  `storedMembership`, o con varias `memberOf(espacio, rol)` para quien está en varios espacios,
+  junto con las filas de `spaceTable(storedSpace(1), …)`; una petición de la web, con su cookie y su
+  `X-Space`, de `asWeb(petición, token, 'espacio-2')`; y las tablas de usuarios, membresías y roles,
+  con su rollback, de `fakeAccounts(filas)` de `src/users/testing.ts`. Un servicio que escribe en la
+  auditoría recibe `audit.service`, con `const audit = fakeAudit()`, y la prueba mira
+  `audit.events`: lo que anotó, en orden, con su espacio y sin lo de una transacción que falló. Una
+  aplicación de prueba con un guard de mentira usa `{ provide: APP_GUARD, useValue: spaceGuard() }`,
+  que llena el contexto como `JwtGuard` (las rutas con archivos lo necesitan), y una que importa el
+  `AppModule`, `withFakeDatabase`, que da el mismo objeto como los tres clientes.
+  `src/app.http.spec.ts` arranca el `AppModule` entero, con `configureApp` como `main.ts`, y le
+  habla por HTTP con supertest: ahí se prueba lo que solo existe al unir las piezas (los guards
+  globales y su orden, el `ValidationPipe`, el filtro de errores de Prisma). Jest carga el
+  `@nestjs/jwt` real, que se publica solo como módulo ES: `jest.esm-transform.cjs` lo pasa a
+  CommonJS (los paquetes que convierte están en `transformIgnorePatterns` de `package.json`).
+  `@nestjs/config` se sustituye siempre en las pruebas, para que nunca lean un `.env`.
 - Lo que solo se ve en un PostgreSQL de verdad va en un `*.db-spec.ts` de `src/database/`, que solo
   corre `npm run test:db`: las migraciones sobre los datos de una instalación (`migrations`), el rol
   del API (`db-roles`), las claves y el trigger de los espacios (`spaces`), el nombre repetido de un
   catálogo, que solo una base de verdad rechaza (`named-catalog`), la numeración de los casos con
-  altas a la vez (`numbering`), los archivos de los adjuntos por espacio (`attachments`), el logo
-  de cada espacio (`branding`), los clientes de los espacios (`tenant-context`: dentro de
-  `tenantTransaction`, una llamada de `TenantPrisma` corre en la conexión y la transacción de su
-  `tx`, ve lo que no se confirmó y se deshace con ella, el trabajo que queda corriendo falla, cada
-  llamada se redirige una sola vez, y un `upsert` por la clave de su espacio es una sola sentencia)
-  y el default de `spaceId` (`guc-defaults`: una fila sin espacio se rechaza, `set_config` dura
-  solo su transacción y no pasa a otra del pool, y los creates anidados toman el espacio del caso),
-  los roles y las membresías (`memberships`: lo que rechazan sus triggers y sus claves, y lo que se
-  lee en `forUser` y en `allSpaces`), las cuentas (`accounts`: el alta, quien también está en otro
-  espacio, el último administrador con dos ediciones a la vez, y lo que hace el arranque) y la
-  auditoría (`audit`: una fila no se cambia ni se borra, tampoco como dueño; quién puede escribir las de
-  toda la instalación, también después de restaurar un respaldo; y lo que escribe `AuditService`), las
-  filas de auditoría que deja un cambio de la configuración (`config-audit`), y las de dos ediciones
-  de lo mismo a la vez (`concurrent-edits`), la lista y la campana recién importados miles de casos,
-  sin estadísticas (`large-import`), y la seguridad por filas (`rls`: en cada tabla de un espacio,
-  qué deja leer y escribir cada contexto, sin el filtro de `TenantPrisma`; los usuarios y sus
-  marcas; el índice que usa la lista de casos; un respaldo restaurado, y un dueño de las tablas que
-  no es superusuario). Lo que hace el API se prueba con su rol de PostgreSQL, `apiUrl()` de la base
-  de prueba, porque las políticas no alcanzan al superusuario de `url`, que prepara los datos y mira
-  cómo quedaron; `urlWithContext` da a un cliente sin `TenantPrisma` el contexto que se le pida.
-  Con `npm run test:db -- tenant-context` corre solo uno. El `testRegex` de `npm test` busca
-  `.spec.ts`, y `.db-spec.ts` no lo cumple. Cada archivo envuelve sus pruebas en
+  altas a la vez (`numbering`), los archivos de los adjuntos por espacio (`attachments`), el logo de
+  cada espacio (`branding`), la sesión de quien está en varios espacios (`session`), los clientes de
+  los espacios (`tenant-context`: dentro de `tenantTransaction`, una llamada de `TenantPrisma` corre
+  en la conexión y la transacción de su `tx`, ve lo que no se confirmó y se deshace con ella, el
+  trabajo que queda corriendo falla, cada llamada se redirige una sola vez, y un `upsert` por la
+  clave de su espacio es una sola sentencia) y el default de `spaceId` (`guc-defaults`: una fila sin
+  espacio se rechaza, `set_config` dura solo su transacción y no pasa a otra del pool, y los creates
+  anidados toman el espacio del caso), los roles y las membresías (`memberships`: lo que rechazan
+  sus triggers y sus claves, y lo que se lee en `forUser` y en `allSpaces`), las cuentas
+  (`accounts`: el alta, quien también está en otro espacio, el último administrador con dos
+  ediciones a la vez, y lo que hace el arranque), los espacios y sus miembros como los maneja un
+  superadministrador (`admin-spaces`: varios creados a la vez, el paso al contador de los casos con
+  altas en curso, y lo que no deja arrancar al API) y la auditoría (`audit`: una fila no se cambia
+  ni se borra, tampoco como dueño; quién puede escribir las de toda la instalación, también después
+  de restaurar un respaldo; y lo que escribe `AuditService`), las filas de auditoría que deja un
+  cambio de la configuración (`config-audit`), y las de dos ediciones de lo mismo a la vez
+  (`concurrent-edits`), la lista y la campana recién importados miles de casos, sin estadísticas
+  (`large-import`), y la seguridad por filas (`rls`: en cada tabla de un espacio, qué deja leer y
+  escribir cada contexto, sin el filtro de `TenantPrisma`; los usuarios y sus marcas; el índice que
+  usa la lista de casos; un respaldo restaurado, y un dueño de las tablas que no es superusuario).
+  Lo que hace el API se prueba con su rol de PostgreSQL, `apiUrl()` de la base de prueba, porque las
+  políticas no alcanzan al superusuario de `url`, que prepara los datos y mira cómo quedaron;
+  `urlWithContext` da a un cliente sin `TenantPrisma` el contexto que se le pida. Con
+  `npm run test:db -- tenant-context` corre solo uno. El `testRegex` de `npm test` busca `.spec.ts`,
+  y `.db-spec.ts` no lo cumple. Cada archivo envuelve sus pruebas en
   `describeDatabase(__filename, ...)`: `src/common/dto-messages.spec.ts` carga todo `src/` para
   encontrar los DTO, y sin esa guarda sus pruebas correrían dentro de `npm test`, que no tiene base
   de datos. Cada uno trabaja en bases propias, que crea con `createTestDatabase('<etiqueta>')` (una
   etiqueta distinta por archivo, solo minúsculas y dígitos; las que ya se usan son `empty`, `v1`,
   las que empiezan por `roles`, `spaces`, `catalogs`, `numbering`, `attachments`, `branding`,
-  `tenant`, `guc`, `memberships`, `accounts`, `configaudit`, `edits`, `largeimport`, `audit`,
-  `auditrestored`, `rls`, `rlsrestored` y `rlsowned`; el rol de `apiUrl()` se llama como su base,
-  con `app` al final de la etiqueta, y `auditother`, `rlsowner` y `rlsownedapp` son otros roles de
-  PostgreSQL) y borra al terminar. Lo que comparten (el CLI de Prisma contra una base, `pg_dump`,
-  `pg_restore`, un cliente que se cierra solo) está en `src/database/testing.ts`. Para correrlas
-  basta un PostgreSQL 17 desechable en un puerto libre, creado como el de `docker-compose.yml`, y
-  Docker:
+  `tenant`, `guc`, `memberships`, `accounts`, `adminspaces`, `session`, `configaudit`, `edits`,
+  `largeimport`, `audit`, `auditrestored`, `rls`, `rlsrestored` y `rlsowned`; el rol de `apiUrl()`
+  se llama como su base, con `app` al final de la etiqueta, y `auditother`, `rlsowner` y
+  `rlsownedapp` son otros roles de PostgreSQL) y borra al terminar. Lo que comparten (el CLI de
+  Prisma contra una base, `pg_dump`, `pg_restore`, un cliente que se cierra solo) está en
+  `src/database/testing.ts`. Para correrlas basta un PostgreSQL 17 desechable en un puerto libre,
+  creado como el de `docker-compose.yml`, y Docker:
 
   ```bash
   docker run -d --name soporte-testdb -e POSTGRES_USER=support -e POSTGRES_PASSWORD=support \
@@ -805,10 +901,44 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   que no la ve, que eso lo hace un administrador, y su prueba revisa los dos roles. Un mensaje del API
   que llega también a un agente (los de la IA sin configurar, en `ai.service.ts`) lo dice para
   cualquiera de los dos: "Un administrador debe ... en Configuración > IA".
-- El token de la sesión solo lo guarda `Auth` (`src/app/core/auth.ts`). Un 401 vuelve a la pantalla
-  de ingreso, salvo cuando un cambio de contraseña acaba de dejar otro token (`Auth.changePassword`,
-  en esta pestaña o en otra del mismo usuario): entonces la petición sale otra vez con el nuevo.
-  El cambio de contraseña mismo no espera a nada: si el API lo rechaza con 401, vuelve al ingreso.
+- La sesión es una cookie que la web no puede leer: ningún token pasa por su código ni queda en el
+  navegador. `Auth` (`src/app/core/auth.ts`) guarda solo de quién es, en `st.user`, y un contador de
+  renovaciones, en `st.session`, con el que una pestaña sabe que otra cambió la contraseña. Un token
+  de la versión anterior, si queda alguno en `st.token`, se cambia una vez por la cookie antes de la
+  primera petición (`Auth.opened`).
+- Toda petición al API sale por `HttpClient`, y `authInterceptor`
+  (`src/app/core/auth-interceptor.ts`) le pone `X-Soporte-Client: web` y el espacio de la pestaña.
+  Un `fetch` a mano, como el de `Live`, pone él mismo `WEB_HEADERS` y `SPACE_HEADER`
+  (`src/app/core/headers.ts`). Un 401 vuelve a la pantalla de ingreso, salvo cuando un cambio de
+  contraseña acaba de renovar la cookie (`Auth.changePassword`, en esta pestaña o en otra del mismo
+  usuario): entonces la petición sale otra vez. El cambio de contraseña mismo no espera a nada: si
+  el API lo rechaza con 401, vuelve al ingreso. Un 409 `SPACE_REQUIRED` (alguien creó el segundo
+  espacio con la pestaña abierta) sale otra vez con el espacio en el que estaba, y un 404
+  `SPACE_NOT_FOUND` lleva a elegir otro.
+- El espacio de una pestaña es el de su dirección, y lo lleva `SpaceSession`
+  (`src/app/core/space.ts`). Con un solo espacio no lo nombra nadie: las direcciones son `/casos`,
+  `/tablero`…, y las peticiones van sin `X-Space`. Desde el segundo, las mismas pantallas están en
+  `/o/<slug>/…`, y cada petición lo nombra.
+  - Una dirección de la aplicación se escribe como si hubiera un solo espacio, y pasa por
+    `SpaceSession.link('/casos')`: ni `routerLink="/casos"` ni `navigate(['/casos'])`, que con
+    varios espacios darían la vuelta por la redirección. Las pantallas se declaran una vez en
+    `app.routes.ts` (`screens`) y valen para las dos formas.
+  - Quién puede estar en cada dirección lo deciden los guards de `src/app/core/space-guards.ts`. Una
+    dirección sin espacio va al de la pestaña, o al último que la persona usó en ese navegador
+    (`st.space.<usuario>`), con su query; sin ninguno, a `/espacios`, y de ahí sigue.
+  - Pasar a otro espacio abre otro documento (`OPEN_URL`), nunca una navegación: los catálogos, los
+    avisos, el logo y todo lo que un servicio guarda en memoria es del espacio con el que se abrió
+    la página. Por eso un servicio nuevo no tiene que vaciarse al cambiar de espacio. Lo que se
+    guarda en `localStorage` y es de un espacio lleva su id en la clave, como las columnas
+    (`st.<clave>.<espacio>.<usuario>`). El documento que se deja puede volver con **Atrás** tal como
+    quedó, esperando al otro (la caché de atrás y adelante del navegador): `SpaceSession` lo carga de
+    nuevo. El Chromium de las pruebas e2e no tiene esa caché, así que un cambio ahí se mira también en
+    un Chrome de verdad.
+  - Lo que habla de espacios (el nombre, «Cambiar de espacio», el aviso del superadministrador) se
+    muestra solo si `SpaceSession.slug()` no es nulo: con un solo espacio, ningún equipo debe notar
+    que existen. En las pruebas, `sessionUser()` es de una instalación con un espacio y
+    `memberOf('norte')`, de una con varios; la lista para elegir sale de `listedSpace`
+    (`src/app/testing/spaces.ts`).
 - El fondo oscuro de un diálogo o de un panel lateral lleva la clase `modal-backdrop` o
   `panel-backdrop` de `src/styles.css`. Por ella un desplegable abierto sabe que el clic que cierra
   su lista no debe cerrar también el diálogo. Un diálogo se cierra con un clic en su fondo con
@@ -959,14 +1089,15 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 - Un nombre que no está en un catálogo nunca se resuelve en el servidor, ni creando la entrada ni
   eligiendo la más parecida: el error le dice al asistente qué preguntarle a la persona.
 - Un caso se busca siempre por su código, con `findCase` (`GET /tickets/by-code/<código>`), y su
-  `id` sale de esa respuesta para las rutas que siguen (editar, observaciones, adjuntos): los dígitos
-  del código son el número del caso en su espacio, no su id (`caseNumber` solo los lee). `findCase`
-  rechaza una respuesta con otro código. Contra un API v1.0.0, sin esa ruta (404 «La ruta no
-  existe.»), lee `GET /tickets/<número>`, que ahí es el id, con la misma comprobación. Toda petición,
-  el ingreso incluido, lleva la cabecera `X-Soporte-Client: mcp/2` (`CLIENT`): desde la fase 2, el
-  API la exigirá a los asistentes en un espacio que ya no numere por id. En
-  `mcp/test/fake-api.mjs` el id y el número de cada caso son distintos (`SOP-00007` tiene el id
-  107), para que una prueba falle si el servidor los confunde.
+  `id` sale de esa respuesta para las rutas que siguen (editar, observaciones, adjuntos): los
+  dígitos del código son el número del caso en su espacio, no su id (`caseNumber` solo los lee).
+  `findCase` rechaza una respuesta con otro código. Contra un API v1.0.0, sin esa ruta (404 «La ruta
+  no existe.»), lee `GET /tickets/<número>`, que ahí es el id, con la misma comprobación. Toda
+  petición, el ingreso incluido, lleva la cabecera `X-Soporte-Client: mcp/2` (`CLIENT`): el API la
+  exige a los asistentes en un espacio que ya no numera por id (`McpClientGuard`). Nunca dice `web`:
+  con eso el ingreso no le daría el token. En `mcp/test/fake-api.mjs` el id y el número de cada caso
+  son distintos (`SOP-00007` tiene el id 107), para que una prueba falle si el servidor los
+  confunde.
 - `cd mcp && npm test` prueba sus herramientas con `node:test`, sin dependencias nuevas: el
   servidor se arranca como lo haría un asistente y habla con un API simulado
   (`mcp/test/fake-api.mjs`) que anota cada petición; `startMcpOn(api)` de `mcp/test/mcp-client.mjs`
@@ -997,13 +1128,17 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   solo para las pruebas, `docker-compose.yml` no se la pasa al servicio y el README no la ofrece.
 - Las pruebas se reparten en los proyectos de `playwright.config.ts`, y cada suite corre sola sobre
   una pila hecha para ella:
-  - `setup` entra una vez como el administrador de la pila y guarda la sesión en
-    `.auth-<proyecto>/` (`support/admin.setup.ts`). Solo `chromium` depende de él.
+  - `setup` crea el segundo espacio, «Espacio 2», entra una vez como el administrador de la pila y
+    guarda la sesión en `.auth-<proyecto>/` (`support/admin.setup.ts`). Solo `chromium` depende de
+    él: así toda esa suite corre con varios espacios, sin depender de qué prueba crea el suyo
+    primero.
   - `chromium` (`npm test`): la aplicación, todo `tests/` salvo `fresh/` y `upgrade/`, sobre una
     pila de `npm run stack:up`. Aquí va casi toda prueba nueva. `npm run test:ui` la muestra paso a
     paso, pero ese modo no corre `setup`: antes, un `npm test` sobre la misma pila guarda la sesión.
   - `fresh` (`npm run test:fresh`): una instalación en su primer arranque, que ninguna otra prueba
-    tocó, con el usuario del asistente del MCP (`npm run stack:up -- --mcp`). Solo lee.
+    tocó, con el usuario del asistente del MCP (`npm run stack:up -- --mcp`). Solo lee, y nunca crea
+    un espacio, como `upgrade`: las dos comprueban con `support/single-space.ts` que una instalación
+    con un solo espacio tiene las direcciones, los textos y las paradas del tabulador de la v1.
   - `upgrade` (`npm run test:upgrade`): el respaldo de la v1.0.0 de `fixtures/v1`, restaurado y
     actualizado por el API del checkout, como se actualiza una instalación
     (`npm run stack:upgrade:v1`). Compara la base y lo que responde el API con lo que había antes
@@ -1154,23 +1289,34 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `support/fixtures.ts`), a través del API o de la pantalla. Ninguna depende de otra ni del orden:
   corren en paralelo sobre la misma base de datos. Lo que se guarda por usuario (columnas, filtros
   a la vista) se prueba con un usuario propio de la prueba (`newUser` y `pageAs`). `newUser()` crea
-  un agente y `newUser('ADMIN')`, un administrador; las pruebas que no dicen con quién corren como
-  el administrador de la pila.
+  un agente y `newUser('ADMIN')`, un administrador, en el primer espacio; las pruebas que no dicen con
+  quién corren como el administrador de la pila, en ese mismo espacio.
+- Lo que cambia la configuración de un equipo, o cuenta todos sus casos, va en un espacio de la
+  propia prueba: `newSpace()` lo crea y da `space.api`, el API como superadministrador dentro de él.
+  `api.addMember(espacio, usuario, 'ADMIN')` pone ahí a alguien, `api.removeMember` lo saca (también
+  del primero: `FIRST_SPACE`), `api.setSpaceStatus` lo suspende, y
+  `pageAs(usuario, { space: espacio.slug })` abre un navegador ya dentro. Algo nuevo con datos de un
+  equipo se agrega a `tests/spaces-isolation.spec.ts`, que recorre desde otro espacio todo lo que un
+  equipo tiene.
 - Los selectores son los que usa una persona: roles, etiquetas y textos en español de las
   plantillas. Los desplegables se eligen con `chooseOption` de `support/ui.ts`.
 - Lo que una prueba hace en el API sin pasar por la pantalla está en `support/`: `Api` (como el
-  administrador, `Api.as(token)` o `Api.loggedIn(usuario)` en una sesión nueva), `login` y
-  `loginStatus`, `adminHeaders()` para el `request` de Playwright, y `repoFile(...)` para leer un
-  archivo del repositorio.
+  administrador, `Api.as(token, espacio)` o `Api.loggedIn(usuario, espacio)` en una sesión nueva),
+  `login` y `loginStatus`, `adminHeaders(espacio)` para el `request` de Playwright, y
+  `repoFile(...)` para leer un archivo del repositorio. Esas peticiones van con su token, como las
+  de un cliente que no es la web: `request` no lleva la cookie del navegador de la prueba.
+  `loggedIn(usuario)` de `support/session.ts` da la sesión de un navegador, con su cookie, y
+  `openLive(token, espacio)` de `support/live.ts`, un flujo en vivo con lo que va llegando.
 - Lo que no muestran ni la pantalla ni el API se mira desde dentro de la pila con `support/stack.ts`.
   `queryJson(sql)` corre una consulta en su base (`node scripts/stack.mjs psql`, como dueño de las
   tablas) y devuelve el JSON que arma la consulta; los valores van con `sqlText` y `sqlInt`.
   `slowRequest` manda una petición desde el contenedor del API, directo a él y en trozos, y
-  `spaceFiles` mira la carpeta de adjuntos de un espacio. `support/multipart.ts` arma el cuerpo de
-  un formulario. `apiLog()` lee lo que escribió el contenedor del API. `support/accounts.ts` tiene la
-  forma de una sesión y de la lista de usuarios (`sessionOf`, `SpaceUser`), lo que guarda la base de
-  los espacios, los roles y las membresías (`storedAccounts`), y `markUser`, que hace
-  superadministrador o asistente a un usuario de la prueba: ninguna ruta lo hace.
+  `spaceFiles` mira la carpeta de adjuntos de un espacio. `nginxLimits` corre `web/limits.sh` en el
+  contenedor de la web con otras variables, y devuelve lo que escribiría. `support/multipart.ts` arma
+  el cuerpo de un formulario. `apiLog()` lee lo que escribió el contenedor del API.
+  `support/accounts.ts` tiene la forma de una sesión y de la lista de usuarios (`sessionOf`,
+  `SpaceUser`), lo que guarda la base de los espacios, los roles y las membresías (`storedAccounts`),
+  y `markUser`, que hace superadministrador o asistente a un usuario de la prueba: ninguna ruta lo hace.
   `tests/roles-space.spec.ts` prueba con él que otro administrador no puede tomar la cuenta de un
   superadministrador. `tests/uploads-space.spec.ts` comprueba que las 4 rutas con archivos escriben
   en el espacio de la petición: de una vez por nginx, y en trozos de hasta 16 KB cada 5 ms directo al
@@ -1187,22 +1333,23 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   cambiarían la pila de las demás pruebas y van en `src/database/config-audit.db-spec.ts` de `api/`.
 - Sin esperas fijas: se espera lo que muestra la pantalla o la respuesta del API.
 - Las guardas de accesibilidad (`tests/accessibility.spec.ts`, axe con las reglas de WCAG 2.0, 2.1 y
-  2.2, A y AA, en los dos temas, como administrador y como agente, a 1280 × 800) y de pantallas
-  (`tests/responsive.spec.ts`, a cada tamaño de `SCREENS` en `support/layout.ts`: 360 × 740,
-  320 × 568, 740 × 360, 768 × 1024, 1280 × 800 y 1920 × 1080) recorren las mismas pantallas y diálogos,
-  con los datos que cada prueba crea con `makeShowcase` de `support/screens.ts`: todo lo que una
-  pantalla puede mostrar, en su versión más larga, y la lista, el tablero y el dashboard reducidos a
-  ellos. Su navegador se prepara con `watchShowcase`: del flujo en vivo solo le llegan los cambios de
-  esos casos, no los avisos ni las listas que cambian las demás pruebas mientras tanto. Una pantalla
-  o un diálogo nuevo se agrega a los dos recorridos, con su forma de abrirlo en `support/screens.ts`,
-  que espera su contenido (`settled`: ninguna petición al API sin respuesta). Lo que solo un teléfono
-  muestra (las tarjetas de la lista, el encabezado y la barra de pestañas, el enlace "Saltar al
-  contenido" con el foco, el panel del caso y la campana a lo ancho de la pantalla) pasa también por
-  axe a 375 × 812, con el teléfono emulado como tal (`isMobile`, `hasTouch`: lo que en un escritorio
-  aparece al pasar el puntero, ahí está siempre a la vista); una pantalla que en un teléfono cambia
-  de forma, y no solo de ancho, se agrega a esa pasada. El teléfono de lado (740 × 360) es la única
-  pantalla baja de `SCREENS` (`short:`, 30rem de alto como máximo): ahí el recorrido abre también el
-  "Menú" del encabezado.
+  2.2, A y AA, en los dos temas, como administrador, como agente y como superadministrador en el
+  espacio de otro equipo, a 1280 × 800) y de pantallas (`tests/responsive.spec.ts`, a cada tamaño de
+  `SCREENS` en `support/layout.ts`: 360 × 740, 320 × 568, 740 × 360, 768 × 1024, 1280 × 800 y 1920 ×
+  1080) recorren las mismas pantallas y diálogos, con los datos que cada prueba crea con
+  `makeShowcase` de `support/screens.ts`: todo lo que una pantalla puede mostrar, en su versión más
+  larga, y la lista, el tablero y el dashboard reducidos a ellos. Su navegador se prepara con
+  `watchShowcase`: del flujo en vivo solo le llegan los cambios de esos casos, no los avisos ni las
+  listas que cambian las demás pruebas mientras tanto. Una pantalla o un diálogo nuevo se agrega a
+  los dos recorridos, con su forma de abrirlo en `support/screens.ts`, que espera su contenido
+  (`settled`: ninguna petición al API sin respuesta). Lo que solo un teléfono muestra (las tarjetas
+  de la lista, el encabezado y la barra de pestañas, el enlace "Saltar al contenido" con el foco, el
+  panel del caso y la campana a lo ancho de la pantalla) pasa también por axe a 375 × 812, con el
+  teléfono emulado como tal (`isMobile`, `hasTouch`: lo que en un escritorio aparece al pasar el
+  puntero, ahí está siempre a la vista); una pantalla que en un teléfono cambia de forma, y no solo
+  de ancho, se agrega a esa pasada. El teléfono de lado (740 × 360) es la única pantalla baja de
+  `SCREENS` (`short:`, 30rem de alto como máximo): ahí el recorrido abre también el "Menú" del
+  encabezado.
 - `expectAccessible` (`support/a11y.ts`) falla con cada infracción grave o crítica; las demás quedan
   adjuntas al informe. Ninguna regla se apaga para una página: un hallazgo que no es una falla va a
   `ACCEPTED`, para esa regla y los elementos que nombra, con el motivo. También falla con cada región
@@ -1217,9 +1364,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   misma tiene su prueba, en una página propia, en `tests/responsive.spec.ts`.
 - Lo que se ve solo en el navegador de verdad y no en Karma (las paradas del tabulador dentro de un
   campo de fecha, la media query de "reducir movimiento") está en `tests/focus-and-motion.spec.ts`.
-  Las pantallas bajas (el menú del encabezado a 740 × 360 y a 320 × 200, y que la lista de cada select
-  del panel del caso quepa entera a 320 × 200, con el select al inicio, al centro y al final de la
-  pantalla) están en `tests/short-screens.spec.ts`.
+  Las pantallas bajas (el menú del encabezado a 740 × 360 y a 320 × 200, también para quien está en
+  varios espacios, y que la lista de cada select del panel del caso quepa entera a 320 × 200, con el
+  select al inicio, al centro y al final de la pantalla) están en `tests/short-screens.spec.ts`.
 
 ### Integración continua
 

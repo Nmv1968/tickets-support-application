@@ -104,7 +104,8 @@ test.describe('las cuentas de una instalación v1 actualizada', () => {
       expect(user, username).toBeDefined();
       if (!user) continue;
       if (user.active && !sessionsEnded.includes(username)) {
-        expect(await getJson(request, token, '/api/auth/me'), username).toEqual(sessionOf({ ...user, superadmin: superadmins.includes(username) }));
+        const session = sessionOf({ ...user, superadmin: superadmins.includes(username) });
+        expect(await getJson(request, token, '/api/auth/me'), username).toEqual({ ...session, multiSpace: false });
         // A route that works in the space of the session, and not only who it is of.
         expect((await getJson<{ total: number }>(request, token, '/api/tickets?archived=all')).total, username).toBe(snapshot.invariants.counts.Ticket);
       } else {

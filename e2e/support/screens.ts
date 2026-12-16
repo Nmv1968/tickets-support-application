@@ -212,9 +212,10 @@ export async function watchShowcase(page: Page, showcase: Showcase): Promise<voi
 
 /**
  * Counts, in the page, the requests to the API that have not been answered yet (the live stream
- * aside, which stays open): `settled` waits for them. Called before the page opens anything.
+ * aside, which stays open): `settled` waits for them. Called before the page opens anything. On its
+ * own, for a space where nothing but the test writes.
  */
-async function trackApi(page: Page): Promise<void> {
+export async function trackApi(page: Page): Promise<void> {
   await page.addInitScript(() => {
     let pending = 0;
     (window as unknown as { pendingApi: () => number }).pendingApi = () => pending;

@@ -88,18 +88,19 @@ describe('the public routes', () => {
     } as unknown as ExecutionContext);
 
   // A public route runs without a space: JwtGuard leaves before it gives one, so a tenant model
-  // there throws (fail-closed). Only the branding of the login screen reads a space, the default
-  // one, which it names itself with withSpace(defaultSpaceId(), …). A route added to this list is a
-  // decision of security: what it reads, and of which space.
-  const READ_GLOBAL_ONLY = ['GET /health', 'POST /auth/login'];
-  const READ_THE_DEFAULT_SPACE = ['GET /branding', 'GET /branding/logo'];
+  // there throws (fail-closed). Only the branding reads a space, which it names itself with withSpace:
+  // the only one in use, for the login screen, and the one whose logo has the hash of the address. A
+  // route added to this list is a decision of security: what it reads, and of which space.
+  // The logout reads nothing: it takes the cookie out of the browser.
+  const READ_GLOBAL_ONLY = ['GET /health', 'POST /auth/login', 'POST /auth/logout'];
+  const READ_A_SPACE = ['GET /branding', 'GET /branding/logo'];
 
-  it('are the login, the health check and the branding of the login screen, and no other', () => {
+  it('are the login, the logout, the health check and the branding of the login screen, and no other', () => {
     const open = routes()
       .filter(isPublic)
       .map((entry) => entry.route)
       .sort();
 
-    expect(open).toEqual([...READ_GLOBAL_ONLY, ...READ_THE_DEFAULT_SPACE].sort());
+    expect(open).toEqual([...READ_GLOBAL_ONLY, ...READ_A_SPACE].sort());
   });
 });

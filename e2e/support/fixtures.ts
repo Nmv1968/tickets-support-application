@@ -2,20 +2,32 @@ import { randomBytes } from 'node:crypto';
 import { test as base } from '@playwright/test';
 import type { BrowserContextOptions, Page } from '@playwright/test';
 import { watchLiveRegions } from './a11y';
-import { Api, login } from './api';
-import type { TestUser } from './api';
+import { FIRST_SPACE } from './accounts';
+import { Api } from './api';
+import type { Space, TestUser } from './api';
 import { BASE_URL, TIME_ZONE } from './env';
-import { adminToken, storageStateFor } from './session';
+import { adminToken, loggedIn } from './session';
+
+/** A space made for one test, with the API as the admin in it. */
+export interface TestSpace extends Space {
+  api: Api;
+}
 
 interface Fixtures {
-  /** The API as the admin, to set up what a test needs and to look at what it stored. */
+  /** The API as the admin in the first space, to set up what a test needs and to look at what it stored. */
   api: Api;
   /** Unique to this test: it goes into every name the test creates, so no two tests share data. */
   uid: string;
-  /** A user of its own for the test, for what is kept per user (columns, the filter panel). An agent unless asked for an administrator. */
+  /** A user of its own for the test, for what is kept per user (columns, the filter panel), in the first space. An agent unless asked for an administrator. */
   newUser: (role?: TestUser['role']) => Promise<TestUser>;
-  /** A browser of its own, logged in as that user, with the options given (a theme, a screen size). */
-  pageAs: (user: TestUser, options?: BrowserContextOptions) => Promise<Page>;
+  /** A space of its own for the test, empty and with nobody in it: `api.addMember` puts a user in it. Named after its number in the test unless given a name. */
+  newSpace: (name?: string) => Promise<TestSpace>;
+  /**
+   * A browser of its own, logged in as that user, with the options given (a theme, a screen size). In
+   * `space`, by its slug: who is in a single space needs none, and who is in several gets to the
+   * selector without it.
+   */
+  pageAs: (user: Pick<TestUser, 'username' | 'password'>, options?: BrowserContextOptions & { space?: string }) => Promise<Page>;
 }
 
 export const test = base.extend<Fixtures>({
@@ -25,8 +37,15 @@ export const test = base.extend<Fixtures>({
     await use(context);
   },
 
+  // Without the cookie of the browser: a request of a test says by itself whose it is (adminHeaders), or is of nobody.
+  request: async ({ playwright }, use) => {
+    const request = await playwright.request.newContext({ baseURL: BASE_URL, storageState: { cookies: [], origins: [] } });
+    await use(request);
+    await request.dispose();
+  },
+
   api: async ({}, use) => {
-    const api = await Api.as(adminToken());
+    const api = await Api.as(adminToken(), FIRST_SPACE.slug);
     await use(api);
     await api.dispose();
   },
@@ -44,11 +63,23 @@ export const test = base.extend<Fixtures>({
     });
   },
 
+  newSpace: async ({ api, uid }, use) => {
+    const spaces: TestSpace[] = [];
+    let count = 0;
+    await use(async (name) => {
+      count++;
+      const space = await api.createSpace({ slug: `e2e-${uid}-${count}`, name: name ?? `Equipo Demo ${count} ${uid}` });
+      const made = { ...space, api: await Api.as(adminToken(), space.slug) };
+      spaces.push(made);
+      return made;
+    });
+    await Promise.all(spaces.map((space) => space.api.dispose()));
+  },
+
   pageAs: async ({ browser }, use) => {
     const contexts: Awaited<ReturnType<typeof browser.newContext>>[] = [];
-    await use(async (user, options) => {
-      const session = await login(user.username, user.password);
-      const context = await browser.newContext({ ...options, baseURL: BASE_URL, timezoneId: TIME_ZONE, locale: 'es-EC', storageState: storageStateFor(session) });
+    await use(async (user, { space, ...options } = {}) => {
+      const context = await browser.newContext({ ...options, baseURL: BASE_URL, timezoneId: TIME_ZONE, locale: 'es-EC', storageState: await loggedIn(user, space) });
       contexts.push(context);
       await watchLiveRegions(context);
       return context.newPage();

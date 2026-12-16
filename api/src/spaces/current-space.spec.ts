@@ -1,10 +1,8 @@
-import { Logger } from '@nestjs/common';
 import { inSpace, testStore } from '../common/testing';
-import { DefaultSpaceLoader, currentSpaceId, defaultSpaceId, defaultSpaceIdOrNull, setDefaultSpaceId } from './current-space';
+import { currentSpaceId } from './current-space';
 import { readDefaultSpaceId } from './default-space';
 import type { DefaultSpaceReader } from './default-space';
 import { allSpaces, asConsole, forUser, spaceContext, withSpace } from './space-context';
-import type { TenantPrisma } from './tenant-prisma';
 
 /** A client whose InstanceSetting holds `value` under defaultSpaceId (none if undefined), and whose spaces are `spaces` (not deleted). */
 function fakeDb(value: unknown, spaces: number[] = []) {
@@ -39,42 +37,8 @@ describe('readDefaultSpaceId', () => {
   });
 });
 
-describe('the default space', () => {
-  afterEach(() => setDefaultSpaceId(undefined));
-
-  it('throws before it was read, and is null for JwtGuard', () => {
-    expect(() => defaultSpaceId()).toThrow('Todavía no se leyó el espacio por defecto');
-    expect(defaultSpaceIdOrNull()).toBeNull();
-  });
-
-  it('is the one DefaultSpaceLoader read as the API started, without a context', async () => {
-    const { db } = fakeDb(4, [4]);
-    await new DefaultSpaceLoader(db as unknown as TenantPrisma).onModuleInit();
-    expect(defaultSpaceId()).toBe(4);
-    expect(defaultSpaceIdOrNull()).toBe(4);
-  });
-
-  it('without one, lets the API start, logs why and throws on each call', async () => {
-    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
-    try {
-      const { db } = fakeDb(undefined);
-      await expect(new DefaultSpaceLoader(db as unknown as TenantPrisma).onModuleInit()).resolves.toBeUndefined();
-      expect(error).toHaveBeenCalledWith(expect.stringContaining('No hay espacio por defecto'));
-      expect(() => defaultSpaceId()).toThrow('La instalación no tiene espacio por defecto');
-      expect(defaultSpaceIdOrNull()).toBeNull();
-    } finally {
-      error.mockRestore();
-    }
-  });
-
-  // The default space is what JwtGuard gives a request, never what currentSpaceId answers by itself.
-  it('is not the space of work without a context', () => {
-    setDefaultSpaceId(1);
-    expect(() => currentSpaceId()).toThrow('currentSpaceId() necesita el contexto de un espacio');
-  });
-});
-
 describe('currentSpaceId', () => {
+  // Never the default space of the installation by itself: what forgot its context fails.
   it('throws without a context', () => {
     expect(() => currentSpaceId()).toThrow('currentSpaceId() necesita el contexto de un espacio y aquí no hay ninguno');
   });
@@ -105,7 +69,7 @@ describe('currentSpaceId', () => {
     await expect(Promise.resolve().then(work)).rejects.toThrow('El contexto no tiene un espacio');
   });
 
-  // What the types keep out, and a store filled from a header (phase 2) could still hold.
+  // What the types keep out, and a store filled from what they do not check could still hold.
   it.each([
     ['undefined', undefined, 'undefined'],
     ['NaN', Number.NaN, 'NaN'],

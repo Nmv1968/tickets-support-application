@@ -166,6 +166,9 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+/** Characters a new password needs at least, as the API asks (api/src/users/passwords.ts). The ones people already have go on working. */
+export const PASSWORD_MIN = 10;
+
 /** Message for the user from any thrown value. The API answers `{ message: string | string[] }`. */
 export function errorMessage(error: unknown): string {
   if (error instanceof HttpErrorResponse) {

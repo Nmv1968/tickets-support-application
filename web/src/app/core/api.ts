@@ -1,7 +1,8 @@
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
-import { firstValueFrom, fromEvent, takeUntil } from 'rxjs';
+import { firstValueFrom, fromEvent, takeUntil, tap } from 'rxjs';
 import type { Observable } from 'rxjs';
+import { SPACE_HEADER } from './headers';
 import { TicketEvents } from './ticket-events';
 
 export type TicketStatus = 'UNRESOLVED' | 'PENDING' | 'RESOLVED';
@@ -55,6 +56,30 @@ export interface AuthUser {
   permissions: Permission[];
   /** In that space for being a superadmin, without being a member of it. */
   viaSuperadmin: boolean;
+}
+
+/** The user of the session, as the API answers who is logged in and where they work. */
+export interface SessionUser extends AuthUser {
+  /** There is more than one space in the installation: then the addresses name the one they are in (see `SpaceSession`). */
+  multiSpace: boolean;
+}
+
+/** One of the spaces the user may choose from. */
+export interface SpaceSummary {
+  id: number;
+  slug: string;
+  name: string;
+  status: 'ACTIVE' | 'SUSPENDED';
+  /** The name of their role in it. Null for a superadmin who is not a member of it. */
+  role: string | null;
+  /** Whether they can go in: not a member into a suspended one. */
+  enter: boolean;
+}
+
+/** What opening a session answers. The session itself comes in a cookie this page cannot read. */
+export interface SessionAnswer {
+  user: AuthUser;
+  multiSpace: boolean;
 }
 
 /** A user of the space, as whoever manages the users reads it. */
@@ -156,6 +181,8 @@ export interface Ticket {
   createdAt: string;
   /** The user who registered it, when there is one to name. */
   createdById: number | null;
+  /** Their name, also once they are no longer a user of the space. */
+  createdByName: string | null;
   /** Moment the case was archived. Null = not archived. */
   archivedAt: string | null;
   lastNote: string | null;
@@ -188,7 +215,6 @@ export interface HistoryEntry {
 }
 
 export interface TicketDetail extends Ticket {
-  createdByName: string | null;
   notes: TicketNote[];
   attachments: Attachment[];
   history: HistoryEntry[];
@@ -462,15 +488,44 @@ export class Api {
   }
 
   // Auth
-  login(username: string, password: string): Promise<{ token: string; user: AuthUser }> {
+  login(username: string, password: string): Promise<SessionAnswer> {
     return this.send('POST', 'auth/login', { username, password });
   }
-  me(): Promise<AuthUser> {
-    return this.get('auth/me');
+  /** Changes a token of the version that kept one in this browser for the cookie of the session (see `Auth.opened`). */
+  openSession(token: string): Promise<SessionAnswer> {
+    return firstValueFrom(this.http.post<SessionAnswer>('/api/auth/session', undefined, { headers: { Authorization: `Bearer ${token}` } }));
   }
-  /** The API ends every session of the user, the one that asks included, and answers a new token for it (see `Auth.changePassword`). */
-  changePassword(current: string, next: string): Promise<{ token: string }> {
-    return this.send('POST', 'auth/password', { current, next });
+  /** Only the API can take the cookie of the session away. */
+  logout(): Promise<void> {
+    return this.send('POST', 'auth/logout');
+  }
+  /**
+   * Who is logged in, in the space of this tab or in `space`, given its slug. It fails with an answer of
+   * another space, which something on the way had kept: the tab would go on in that one, under the
+   * address of the one it asked for.
+   */
+  me(space?: string): Promise<SessionUser> {
+    const read = this.http.get<SessionUser>('/api/auth/me', { headers: space ? { [SPACE_HEADER]: space } : {} });
+    return firstValueFrom(
+      read.pipe(
+        tap((user) => {
+          if (space && user.space?.slug !== space) throw new Error(`La respuesta no es del espacio ${space}.`);
+        }),
+      ),
+    );
+  }
+  /** The API ends every session of the user, the one that asks included, and renews the cookie of that one. */
+  async changePassword(current: string, next: string): Promise<void> {
+    await this.send('POST', 'auth/password', { current, next });
+  }
+
+  // Spaces
+  /** The ones the user may choose from, by name. */
+  spaces(abort?: AbortSignal): Promise<SpaceSummary[]> {
+    return this.get('auth/spaces', {}, abort);
+  }
+  enterSpace(slug: string): Promise<SessionUser> {
+    return this.send('POST', 'auth/space', { slug });
   }
 
   // Users
@@ -576,6 +631,10 @@ export class Api {
   branding(): Promise<{ logoVersion: string | null }> {
     return this.get('branding');
   }
+  /** The logo of the space of this tab. */
+  spaceBranding(): Promise<{ logoVersion: string | null }> {
+    return this.get('branding/space');
+  }
   saveLogo(image: File): Promise<{ logoVersion: string }> {
     const form = new FormData();
     form.append('file', image, image.name);
@@ -586,6 +645,10 @@ export class Api {
   }
   ticket(id: number, abort?: AbortSignal): Promise<TicketDetail> {
     return this.get(`tickets/${id}`, {}, abort);
+  }
+  /** The case a link names by its code, as `SOP-00012`. */
+  ticketByCode(code: string, abort?: AbortSignal): Promise<TicketDetail> {
+    return this.get(`tickets/by-code/${encodeURIComponent(code)}`, {}, abort);
   }
   // Every write to a case below announces its result; callers do not refresh other screens.
   createTicket(input: TicketInput): Promise<TicketDetail> {

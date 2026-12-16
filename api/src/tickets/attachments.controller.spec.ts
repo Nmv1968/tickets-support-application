@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import request from 'supertest';
 import type { App } from 'supertest/types';
-import { fakeTenantPrisma, inSpace, said, spaceGuard, startedApp } from '../common/testing';
+import { fakeTenantPrisma, inSpace, said, spaceGuard, spaceTable, startedApp, storedSpace } from '../common/testing';
 import { MB } from '../common/uploads';
 import { spaceContext } from '../spaces/space-context';
 import type { SpaceStore } from '../spaces/space-context';
@@ -77,6 +77,7 @@ function database() {
     written,
     attachment: { createMany: jest.fn<Promise<{ count: number }>, [unknown]>(write({ count: 1 })) },
     ticket: { update: jest.fn<Promise<object>, [unknown]>(write({})) },
+    space: spaceTable(storedSpace(1), storedSpace(3)),
   });
 }
 

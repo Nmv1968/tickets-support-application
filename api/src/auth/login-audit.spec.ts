@@ -20,7 +20,7 @@ describe('LoginAudit', () => {
     const logins = new LoginAudit(audit.service, () => Promise.resolve([]), 20, secret);
     /** A failed login, in a request of its own. */
     const fail = (login: Partial<FailedLogin>) =>
-      inRequest(() => logins.failed({ username: 'ana', userId: 2, reason: 'wrong_password', locked: false, blocked: false, ...login }), '10.0.0.7');
+      inRequest(() => logins.failed({ username: 'ana', userId: 2, reason: 'wrong_password', locked: null, blocked: false, ...login }), '10.0.0.7');
     const failTimes = async (times: number, login: Partial<FailedLogin>) => {
       for (let i = 0; i < times; i++) await fail(login);
     };
@@ -55,7 +55,7 @@ describe('LoginAudit', () => {
       const { audit, fail, failTimes, count } = setup();
       await failTimes(ROWS_PER_MINUTE + 12, {});
       jest.setSystemTime(T0 + 30_000);
-      await fail({ locked: true, blocked: true });
+      await fail({ locked: 5, blocked: true });
 
       expect(count('auth.login_failed')).toBe(ROWS_PER_MINUTE);
       // Each kind has its own limit.

@@ -14,6 +14,7 @@ export const baseInclude = {
 /** What a list loads of each case. How many observations and files it has comes apart (`CaseCounts`). */
 export const listInclude = {
   ...baseInclude,
+  createdBy: { select: { name: true } },
   notes: { orderBy: { createdAt: 'desc' }, take: 1, select: { text: true } },
 } satisfies Prisma.TicketInclude;
 
@@ -101,6 +102,7 @@ export interface CaseCounts {
 export function listDto(t: ListRow, rules: ReminderRules, counts: CaseCounts) {
   return {
     ...baseDto(t, rules),
+    createdByName: t.createdBy?.name ?? null,
     lastNote: t.notes[0]?.text ?? null,
     notesCount: counts.notes,
     attachmentsCount: counts.attachments,

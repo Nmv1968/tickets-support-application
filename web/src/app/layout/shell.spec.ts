@@ -5,13 +5,16 @@ import type { WritableSignal } from '@angular/core';
 import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
+import type { SessionUser, SpaceSummary } from '../core/api';
 import { Auth } from '../core/auth';
 import { Confirm } from '../core/confirm';
 import { Live } from '../core/live';
 import { Reminders } from '../core/reminders';
 import { Theme } from '../core/theme';
 import { answerCatalogs } from '../testing/catalogs';
-import { sessionUser } from '../testing/users';
+import { listedSpace } from '../testing/spaces';
+import { textOf } from '../testing/text';
+import { memberOf, sessionUser } from '../testing/users';
 import { resizeScreen } from '../testing/viewport';
 import { Shell } from './shell';
 
@@ -21,13 +24,9 @@ import { Shell } from './shell';
 // A session stored before an administrator changed its role, or before there were roles, shows
 // what that user may use as soon as the shell has read the user again.
 describe('Shell, with a session', () => {
-  afterEach(() => {
-    localStorage.removeItem('st.token');
-    localStorage.removeItem('st.user');
-  });
+  afterEach(() => localStorage.removeItem('st.user'));
 
   it('reads the user of the session again when it opens', async () => {
-    localStorage.setItem('st.token', 'token-de-ana');
     localStorage.setItem('st.user', JSON.stringify(sessionUser()));
     const live: Partial<Live> = { catalogs: signal(0), settings: signal(0), connected: signal(true), start: () => undefined, stop: () => undefined };
     const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refreshSoon: () => undefined };
@@ -373,5 +372,188 @@ describe('Shell, the link of the screen on', () => {
     const tabs = links('nav.md\\:hidden');
     expect(getComputedStyle(tabs.get('Tablero')!).boxShadow).not.toBe('none');
     expect(getComputedStyle(tabs.get('Casos')!).boxShadow).toBe('none');
+  });
+});
+
+// Whose cases are on screen, and the way to others, only where there are others. A team alone in its
+// installation has the frame it always had: the same words, the same stops of the Tab key.
+describe('Shell, the space it is in', () => {
+  let fixture: ComponentFixture<Shell>;
+  let el: HTMLElement;
+  let http: HttpTestingController;
+
+  afterEach(() => {
+    http.verify();
+    localStorage.removeItem('st.user');
+    localStorage.removeItem('st.space.1');
+    // The focus may have scrolled the test page to the shell.
+    window.scrollTo(0, 0);
+  });
+
+  async function show(): Promise<void> {
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+  }
+
+  /**
+   * The shell at `url`, in the session of `user`, whom the server says is `now`. `spaces`: theirs,
+   * where the shell asks for them.
+   */
+  async function open(url: string, user: SessionUser, { now = user, spaces }: { now?: SessionUser; spaces?: SpaceSummary[] } = {}): Promise<void> {
+    const live: Partial<Live> = { catalogs: signal(0), settings: signal(0), connected: signal(true), start: () => undefined, stop: () => undefined };
+    const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refreshSoon: () => undefined };
+    const screens = ['casos', 'tablero', 'configuracion'].map((path) => ({ path, component: Blank }));
+    TestBed.configureTestingModule({
+      providers: [
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        provideRouter([...screens, { path: 'espacios', component: Blank }, { path: 'o/:slug', children: screens }]),
+        { provide: Live, useValue: live },
+        { provide: Reminders, useValue: reminders },
+      ],
+    });
+    http = TestBed.inject(HttpTestingController);
+    TestBed.inject(Auth).user.set(user);
+    await TestBed.inject(Router).navigateByUrl(url);
+    fixture = TestBed.createComponent(Shell);
+    el = fixture.nativeElement as HTMLElement;
+    fixture.detectChanges();
+    http.expectOne('/api/auth/me').flush(now);
+    answerCatalogs(http);
+    await show();
+    if (spaces) http.expectOne('/api/auth/spaces').flush(spaces);
+    await show();
+  }
+
+  const bothSpaces = [listedSpace('norte'), listedSpace('sur')];
+  const banner = (): HTMLElement | null => el.querySelector('section[aria-label="Espacio"]');
+  /** What the row of the space says, and what its link is called. */
+  const bannerSays = (): string[] => Array.from(banner()!.querySelectorAll('p, a'), textOf);
+  const seen = (element: HTMLElement): boolean => element.getClientRects().length > 0;
+  /** What the Tab key stops at, in the order it does, by what each one is called. */
+  const stops = (): string[] =>
+    Array.from(el.querySelectorAll<HTMLElement>('a[href], button, input, [tabindex="0"]'))
+      .filter(seen)
+      .map((stop) => stop.getAttribute('aria-label') ?? textOf(stop));
+  const addresses = (): (string | null)[] => Array.from(el.querySelectorAll('aside nav a'), (link) => link.getAttribute('href'));
+
+  describe('in an installation with a single one', () => {
+    for (const user of [sessionUser(), sessionUser({ superadmin: true, role: 'ADMIN' })]) {
+      const who = user.superadmin ? 'a superadmin who is a member of it' : 'a member';
+
+      it(`is not named anywhere for ${who}, and nothing is asked about others`, async () => {
+        await open('/casos', user);
+
+        expect(textOf(el.querySelector('[data-space]'))).toBe('Casos técnicos');
+        expect(banner()).toBeNull();
+        expect(el.textContent).not.toContain('Cambiar de espacio');
+        expect(addresses()).toEqual(['/casos', '/tablero', '/dashboard', '/configuracion']);
+        expect(TestBed.inject(Router).url).toBe('/casos');
+      });
+
+      it(`leaves ${who} the same stops of the Tab key`, async () => {
+        await open('/casos', user);
+        const theme = TestBed.inject(Theme).dark() ? 'Tema claro' : 'Tema oscuro';
+        const screens = ['Casos', 'Tablero', 'Dashboard', 'Configuración'];
+
+        resizeScreen(1280, 720);
+        expect(stops()).toEqual(['Saltar al contenido', ...screens, 'Avisos: 0 casos', 'Ayuda sobre En vivo', theme, 'Salir']);
+        resizeScreen(390, 844);
+        expect(stops()).toEqual(['Saltar al contenido', 'Avisos: 0 casos', theme, 'Salir', ...screens]);
+      });
+    }
+
+    // Somebody created the second one while the tab was closed: the address goes on as the ones of a space do.
+    it('goes on in the one it was in when there is a second one now', async () => {
+      await open('/casos?caso=SOP-00012', memberOf('norte', { multiSpace: false }), { now: memberOf('norte'), spaces: bothSpaces });
+
+      expect(TestBed.inject(Router).url).toBe('/o/norte/casos?caso=SOP-00012');
+      expect(textOf(el.querySelector('[data-space]'))).toBe('Equipo Norte');
+      expect(addresses()[0]).toBe('/o/norte/casos');
+    });
+  });
+
+  describe('in an installation with several', () => {
+    it('is named in the menu, whose links stay in it, with the way to another one', async () => {
+      await open('/o/norte/tablero', memberOf('norte'), { spaces: bothSpaces });
+      resizeScreen(1280, 720);
+
+      expect(textOf(el.querySelector('[data-space]'))).toBe('Equipo Norte');
+      expect(addresses()).toEqual(['/o/norte/casos', '/o/norte/tablero', '/o/norte/dashboard', '/o/norte/configuracion']);
+      expect(el.querySelector('aside nav a[aria-current=page]')?.textContent?.trim()).toBe('Tablero');
+      // Said once: the row of a phone is not in the page.
+      expect(seen(banner()!)).toBeFalse();
+      expect(stops().slice(-3)[0]).toBe('Cambiar de espacio');
+
+      el.querySelector<HTMLAnchorElement>('aside a[href="/espacios"]')!.click();
+      await show();
+      expect(TestBed.inject(Router).url).toBe('/espacios');
+    });
+
+    it('is named under the header of a phone, with the way to another one at hand', async () => {
+      await open('/o/norte/casos', memberOf('norte'), { spaces: bothSpaces });
+      resizeScreen(390, 844);
+
+      expect(seen(banner()!)).toBeTrue();
+      expect(bannerSays()).toEqual(['Equipo Norte', 'Cambiar de espacio']);
+      expect(banner()!.querySelector('a')!.getAttribute('href')).toBe('/espacios');
+    });
+
+    it('offers no other one to a member of this one only', async () => {
+      await open('/o/norte/casos', memberOf('norte'), { spaces: [listedSpace('norte')] });
+
+      expect(bannerSays()).toEqual(['Equipo Norte']);
+      expect(el.textContent).not.toContain('Cambiar de espacio');
+    });
+  });
+
+  // They may be in a space that is not theirs: it is said on every screen, whatever its width.
+  describe('for a superadmin', () => {
+    const superadmin = memberOf('sur', { superadmin: true, viaSuperadmin: true, role: 'ADMIN', spaceRole: null });
+
+    for (const width of [320, 1280]) {
+      it(`says where they are, and the way out, on a screen of ${width} px`, async () => {
+        await open('/o/sur/casos', superadmin);
+        resizeScreen(width, 844);
+
+        expect(seen(banner()!)).toBeTrue();
+        expect(bannerSays()).toEqual(['Estás en Equipo Sur como superadmin', 'Salir del espacio']);
+        const out = banner()!.querySelector('a')!;
+        expect(out.getAttribute('href')).toBe('/espacios');
+        expect(out.offsetHeight).toBeGreaterThanOrEqual(24);
+      });
+    }
+
+    it('also in the only space of the installation, when they are not a member of it', async () => {
+      await open('/o/espacio-1/casos', sessionUser({ superadmin: true, viaSuperadmin: true, role: 'ADMIN', spaceRole: null }));
+      expect(bannerSays()).toEqual(['Estás en Espacio 1 como superadmin', 'Salir del espacio']);
+      expect(addresses()[0]).toBe('/o/espacio-1/casos');
+    });
+  });
+
+  // 400 % of zoom, and the smallest phones: the longest name there can be takes more lines, and nothing runs off.
+  it('fits the width of the smallest screen with a name that does not break by itself', async () => {
+    const name = 'CorporaciónÑanduríQuíntupleZafiroDeLaSierraYDeLaCosta';
+    const space = { id: 11, slug: 'norte', name };
+    for (const user of [memberOf('norte', { space }), memberOf('norte', { space, superadmin: true, role: 'ADMIN' })]) {
+      await open('/o/norte/casos', user, user.superadmin ? {} : { spaces: bothSpaces });
+      for (const [width, height] of [
+        [320, 200],
+        [320, 568],
+        [768, 600],
+      ]) {
+        resizeScreen(width, height);
+        const where = `${width} × ${height}`;
+        for (const part of Array.from(el.querySelectorAll<HTMLElement>('section[aria-label="Espacio"], section[aria-label="Espacio"] *, [data-space]')).filter(seen)) {
+          expect(part.getBoundingClientRect().right).withContext(where).toBeLessThanOrEqual(width);
+        }
+        const box = el.querySelector<HTMLElement>('[data-space]')!;
+        if (seen(box)) expect(box.getBoundingClientRect().right).withContext(where).toBeLessThanOrEqual(224);
+      }
+      http.verify();
+      TestBed.resetTestingModule();
+    }
+    await open('/casos', sessionUser());
   });
 });

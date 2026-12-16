@@ -5,6 +5,7 @@ import type { Ticket } from '../core/api';
 import { Auth } from '../core/auth';
 import { Icon } from '../core/icon';
 import { Reminders } from '../core/reminders';
+import { SpaceSession } from '../core/space';
 import { PROMISE_CLASS, formatDateTime, formatDay, formatHours, promiseText, timeAgo } from '../core/ui';
 import { ReminderCard } from './reminder-card';
 
@@ -123,6 +124,7 @@ export class RemindersPanel {
   protected readonly reminders = inject(Reminders);
   private readonly router = inject(Router);
   private readonly auth = inject(Auth);
+  private readonly space = inject(SpaceSession);
 
   readonly closed = output<void>();
 
@@ -140,12 +142,12 @@ export class RemindersPanel {
   /** Opens the case in the list screen, which shows its detail panel. */
   protected open(ticket: Ticket): void {
     this.closed.emit();
-    void this.router.navigate(['/casos'], { queryParams: { caso: ticket.id } });
+    void this.router.navigate([this.space.link('/casos')], { queryParams: { caso: ticket.code } });
   }
 
   /** Opens the list of cases with one of its filters turned on. */
   protected openList(queryParams: { olvidados?: number; promesa?: string }): void {
     this.closed.emit();
-    void this.router.navigate(['/casos'], { queryParams });
+    void this.router.navigate([this.space.link('/casos')], { queryParams });
   }
 }

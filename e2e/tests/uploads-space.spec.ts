@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import ExcelJS from 'exceljs';
 import type { APIRequestContext } from '@playwright/test';
+import { FIRST_SPACE } from '../support/accounts';
 import type { FileUpload } from '../support/api';
 import { expect, test } from '../support/fixtures';
 import { multipart } from '../support/multipart';
@@ -11,14 +12,15 @@ import type { Answer, Pace } from '../support/stack';
 
 // The four routes that take files (@Uploads, docs/multi-tenant.md 3.1) write in the space of the
 // request, although multer runs between the guard that fills the context of the request and the
-// handler (spike S5). In phase 1 an installation has one space, so a write that kept the context
-// has spaceId 1; one that lost it fails closed with a 500: TenantPrisma and currentSpaceId() refuse
-// to run without a context, and the default of spaceId leaves a NULL that NOT NULL refuses (P2011).
+// handler (spike S5). There is more than one space here, and the admin names the first one: a write
+// that kept the context has its spaceId; one that lost it fails closed with a 500: TenantPrisma and
+// currentSpaceId() refuse to run without a context, and the default of spaceId leaves a NULL that NOT
+// NULL refuses (P2011). What each team sees of the others' files is in spaces-isolation.spec.ts.
 // Each route is sent twice: at once through nginx, as the web sends it, and in pieces straight to the
 // API from inside its container, the timing in which S5 saw the callbacks of multer lose the context.
 
-/** The only space of an installation in phase 1, "Espacio 1". */
-const SPACE = 1;
+/** The space of the session of the admin (adminHeaders). */
+const SPACE = FIRST_SPACE.id;
 
 const PACES: { name: string; pace: Pace | null }[] = [
   { name: 'de una vez, por nginx', pace: null },
@@ -39,7 +41,7 @@ const NO_AI = 'La IA no está configurada. Un administrador debe guardar una API
 /** A form to the API as the admin: at once through nginx, or in pieces from inside the api container. */
 async function send(request: APIRequestContext, pace: Pace | null, method: 'POST' | 'PUT', path: string, parts: Part[]): Promise<Answer> {
   const { contentType, body } = multipart(parts);
-  if (pace) return slowRequest({ method, path: `/api${path}`, token: adminToken(), contentType, body }, pace);
+  if (pace) return slowRequest({ method, path: `/api${path}`, token: adminToken(), space: FIRST_SPACE.slug, contentType, body }, pace);
   const answer = await request.fetch(`/api${path}`, { method, headers: { ...adminHeaders(), 'Content-Type': contentType }, data: body });
   return { status: answer.status(), text: await answer.text() };
 }
@@ -52,8 +54,10 @@ const spacesWhere = (table: string, column: string, text: string): string =>
 const spacesOfCases = (table: string, text: string): string =>
   `(SELECT coalesce(json_agg(l."spaceId" ORDER BY l."spaceId"), '[]') FROM "${table}" l JOIN "Ticket" t ON t.id = l."ticketId" WHERE position(${sqlText(text)} in t.description) > 0)`;
 
-test('la instalación tiene un solo espacio, el 1, donde cae todo lo que se sube', async () => {
-  expect(await queryJson<number[]>('SELECT json_agg(id ORDER BY id) FROM "Space"')).toEqual([SPACE]);
+test('la instalación tiene más de un espacio, y todo lo que sube el admin cae en el primero', async () => {
+  const spaces = await queryJson<number[]>('SELECT json_agg(id ORDER BY id) FROM "Space"');
+  expect(spaces.length).toBeGreaterThan(1);
+  expect(spaces[0]).toBe(SPACE);
 });
 
 test('los adjuntos de un caso quedan en su espacio: sus filas y sus archivos', async ({ request, api, uid }) => {
@@ -142,13 +146,13 @@ test('una hoja importada deja sus casos, y lo que agrega a los catálogos, en el
   }
 });
 
-test('el logo queda en el espacio de quien lo sube, y las rutas públicas lo encuentran sin sesión', async ({ request, api, uid }) => {
+test('el logo queda en el espacio de quien lo sube, y sin sesión solo se sirve por su versión', async ({ request, api, uid }) => {
   try {
     for (const [index, { name, pace }] of PACES.entries()) {
       await test.step(name, async () => {
         // 64 KB, and of this test alone: its version (the start of its sha256) is no other logo's.
         const image = pngWith(Buffer.concat([Buffer.alloc(64 * 1024, index), Buffer.from(uid)]));
-        // The logo is one for the whole space, and security-headers.spec.ts puts one and removes it,
+        // The logo is one for the whole space, and security-headers.spec.ts puts one there and removes it,
         // maybe at the same time: after a change of another test in between, this one sends it again.
         await expect(async () => {
           const answer = await send(request, pace, 'PUT', '/branding/logo', [{ name: 'file', file: { name: 'logo.png', mimeType: 'image/png', buffer: image } }]);
@@ -157,16 +161,18 @@ test('el logo queda en el espacio de quien lo sube, y las rutas públicas lo enc
           expect(
             await queryJson(
               'SELECT json_build_object(' +
-                `'settings', (SELECT coalesce(json_agg(json_build_object('spaceId', "spaceId", 'version', value::json->>'version')), '[]') FROM "Setting" WHERE key = 'logo'), ` +
-                `'spaces', (SELECT json_agg(json_build_object('id', id, 'logoHash', "logoHash") ORDER BY id) FROM "Space"))`,
+                `'settings', (SELECT coalesce(json_agg("spaceId"), '[]') FROM "Setting" WHERE key = 'logo' AND value::json->>'version' = ${sqlText(logoVersion)}), ` +
+                `'spaces', (SELECT coalesce(json_agg(id), '[]') FROM "Space" WHERE "logoHash" = ${sqlText(logoVersion)}))`,
             ),
-          ).toEqual({ settings: [{ spaceId: SPACE, version: logoVersion }], spaces: [{ id: SPACE, logoHash: logoVersion }] });
+          ).toEqual({ settings: [SPACE], spaces: [SPACE] });
 
-          // Without a session (this request of Playwright carries none): the routes that resolve
-          // their space themselves, the default one and the one whose logo has that version.
+          // In the space, its logo. Without a session (this request of Playwright carries none), none:
+          // the login screen is of every team (the one of a single team is in the suite "upgrade").
+          expect(await (await request.get('/api/branding/space', { headers: adminHeaders() })).json()).toEqual({ logoVersion });
           const branding = await request.get('/api/branding');
           expect(branding.status()).toBe(200);
-          expect(await branding.json()).toEqual({ logoVersion });
+          expect(await branding.json()).toEqual({ logoVersion: null });
+          // The picture itself goes by its version, which says of which space it is.
           const served = await request.get(`/api/branding/logo?v=${logoVersion}`);
           expect(served.status()).toBe(200);
           expect((await served.body()).equals(image)).toBe(true);
@@ -180,9 +186,10 @@ test('el logo queda en el espacio de quien lo sube, y las rutas públicas lo enc
 });
 
 test('el análisis con IA de unas imágenes lee la configuración del espacio de quien las envía', async ({ request }) => {
-  // The stacks of scripts/stack.mjs have no provider of AI, and no test saves one. The answer that
-  // says so comes after reading the configuration of the space, which needs the context.
-  expect(await queryJson<number>('SELECT count(*) FROM "AiProviderConfig" WHERE active')).toBe(0);
+  // The stacks of scripts/stack.mjs have no provider of AI, and no test saves one in the first space
+  // (spaces-isolation.spec.ts does, in one of its own). The answer that says so comes after reading the
+  // configuration of the space, which needs the context.
+  expect(await queryJson<number>(`SELECT count(*) FROM "AiProviderConfig" WHERE active AND "spaceId" = ${sqlInt(SPACE)}`)).toBe(0);
 
   for (const [index, { name, pace }] of PACES.entries()) {
     await test.step(name, async () => {

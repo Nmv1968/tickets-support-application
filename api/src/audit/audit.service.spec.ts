@@ -107,6 +107,17 @@ describe('AuditService.record', () => {
     ]);
   });
 
+  // Its administrators read what the installation did with their space, and it stays once the space is gone.
+  it('writes what is done to a space twice: for the whole installation and in that space', async () => {
+    const { db, audit, rows } = setup();
+    const suspended: AuditEvent = { action: 'space.suspended', target: { type: 'space', id: 1 }, details: { slug: 'espacio-1', name: 'Espacio 1' } };
+
+    await asAna(() => db.tenantTransaction((tx) => audit.record(tx, suspended)), { console: true });
+
+    const row = { action: 'space.suspended', targetType: 'space', targetId: '1', actorUsername: 'ana', asSuperadmin: true };
+    expect(rows).toEqual([expect.objectContaining({ ...row, spaceId: null }), expect.objectContaining({ ...row, spaceId: 1, spaceSlug: 'espacio-1' })]);
+  });
+
   it('writes an event with a dedupeKey only if it is not there yet', async () => {
     const { db, audit } = setup();
 
@@ -237,15 +248,40 @@ describe('AuditService.recordDetached', () => {
     expect(error).toHaveBeenCalledTimes(1);
   });
 
+  it('tells who recorded an event that it was not written, and not that a copy was not', async () => {
+    const { db, audit, rows } = setup();
+    const lost = jest.fn();
+    db.auditLog.createMany.mockRejectedValueOnce(new Error('sin permiso'));
+
+    await asAna(() => audit.recordDetached(DELETED, undefined, lost));
+    expect(lost).not.toHaveBeenCalled();
+    await written(audit);
+    expect(lost).toHaveBeenCalledTimes(1);
+    // Nobody says who did it: there is no row to write.
+    await inSpace(1, () => audit.recordDetached(DELETED, undefined, lost));
+    expect(lost).toHaveBeenCalledTimes(2);
+
+    await asAna(() => audit.recordDetached(DELETED, undefined, lost));
+    await written(audit);
+    db.auditLog.createMany.mockRejectedValueOnce(new Error('espacio en purga'));
+    await asAna(() => audit.recordDetached(FAILED_LOGIN, () => Promise.resolve([4]), lost));
+    await written(audit);
+
+    expect(rows.map(({ action }) => action)).toEqual(['ticket.deleted', 'auth.login_failed']);
+    expect(lost).toHaveBeenCalledTimes(2);
+  });
+
   it('does not pile up events without end while the database does not answer, and stops without them', async () => {
     const { db, audit } = setup();
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'Date', 'queueMicrotask', 'nextTick'] });
     try {
       db.tenantTransaction.mockImplementation(() => new Promise(() => undefined));
+      const lost = jest.fn();
 
       await asAna(() => {
-        for (let i = 0; i < MAX_WAITING + 5; i++) audit.recordDetached(FAILED_LOGIN);
+        for (let i = 0; i < MAX_WAITING + 5; i++) audit.recordDetached(FAILED_LOGIN, undefined, lost);
       });
+      expect(lost).toHaveBeenCalledTimes(5);
       const stopped = audit.onApplicationShutdown();
       await jest.advanceTimersByTimeAsync(3000);
       await stopped;

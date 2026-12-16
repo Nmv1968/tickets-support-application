@@ -2,18 +2,42 @@ import { inject, signal } from '@angular/core';
 import type { Signal, WritableSignal } from '@angular/core';
 import { Api } from './api';
 import { Auth } from './auth';
+import { SpaceSession } from './space';
 import { Toast } from './toast';
 import { errorMessage } from './ui';
 
 /**
+ * Where this browser keeps the copy of a preference. Before there were spaces it had no space in its
+ * name: that one is taken over, once, in an installation that still has a single space, where it can
+ * only be of that one. With more, whose it is can no longer be told, and the server has it anyway.
+ */
+function copyKeyOf(key: string, userId: number, space: SpaceSession): string {
+  const before = `st.${key}.${userId}`;
+  const active = space.active();
+  // A session older than the spaces, while the server has not said which one it is in.
+  if (!active) return before;
+  const own = `st.${key}.${active.id}.${userId}`;
+  try {
+    const copy = space.slug() ? null : localStorage.getItem(before);
+    if (copy !== null) {
+      if (localStorage.getItem(own) === null) localStorage.setItem(own, copy);
+      localStorage.removeItem(before);
+    }
+  } catch {
+    // No room for one more: the server has the choice.
+  }
+  return own;
+}
+
+/**
  * Something of a screen that each person sets for themselves: the columns of the case list,
  * whether its filters are open. It is kept on the server under the logged-in user, the only one
- * the server gives it to or takes it from. It is never shared, and follows the person to any
- * browser they log in from.
+ * the server gives it to or takes it from, and apart in each space. It is never shared, and follows
+ * the person to any browser they log in from.
  *
  * A copy stays in this browser so that the screen is right from its first paint, before the
- * server answers. The copy is kept by user id: two people who use the same browser do not get
- * each other's.
+ * server answers. The copy is kept by the id of the space and of the user: two people who use the
+ * same browser do not get each other's, and neither do two spaces of the same person.
  *
  * Created as a field of the component that uses it: it injects what it needs, and reads the
  * server once, right then.
@@ -44,7 +68,8 @@ export class UserPreference<T> {
     private readonly read: (stored: unknown) => T | null,
   ) {
     const userId = inject(Auth).user()?.id;
-    this.copyKey = userId === undefined ? null : `st.${key}.${userId}`;
+    const space = inject(SpaceSession);
+    this.copyKey = userId === undefined ? null : copyKeyOf(key, userId, space);
     this.state = signal(this.copy() ?? fallback);
     this.value = this.state.asReadonly();
     void this.load();

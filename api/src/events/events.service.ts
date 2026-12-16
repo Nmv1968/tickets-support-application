@@ -2,14 +2,8 @@ import { Injectable } from '@nestjs/common';
 import type { BeforeApplicationShutdown } from '@nestjs/common';
 import { BehaviorSubject, Subject, filter, take } from 'rxjs';
 
-/** Something changed on the server. Open browsers use it to refresh what they show. */
+/** Something changed on the server. Open browsers use it to refresh what they show: this is what a stream sends them. */
 export interface ChangeEvent {
-  /**
-   * The space the change was made in: the space of the request that made it, taken as the request
-   * came in. Kept on the server: the streams do not send it. From phase 2 a stream passes on only
-   * the changes of its own space (docs/multi-tenant.md 3.8); with one space, all of them are.
-   */
-  spaceId: number;
   /** What kind of data changed: cases, the catalogs behind the selects, or app settings. */
   scope: 'tickets' | 'catalogs' | 'settings';
   /** The case that changed, when the change was on a single case. */
@@ -21,18 +15,56 @@ export interface ChangeEvent {
 }
 
 /**
- * In-memory fan-out to the open streams of events (`EventsController`): the changes, for every
- * connected browser, the end of the sessions of a user, for the streams of that user, and the end
- * of the API, for all of them. One API instance, no broker.
+ * A change and the space it was made in: the one of the request that made it, taken as the request came
+ * in. The space stays on the server: a stream is of one space, and sends only the events of that one.
+ */
+export interface SpaceEvent {
+  spaceId: number;
+  event: ChangeEvent;
+}
+
+/** A user in a space: what their membership of it was about. */
+export interface MembershipEvent {
+  userId: number;
+  spaceId: number;
+}
+
+/** A role of a space whose permissions, or whose name, changed. */
+export interface RoleEvent {
+  roleId: number;
+  spaceId: number;
+}
+
+/**
+ * In-memory fan-out to the open streams of events (`EventsController`): the changes, for the browsers
+ * of their space; what makes a stream end or open again, for the streams it is about (the end of the
+ * sessions of a user, a change of what they may do in a space, the end of a space); and the end of the
+ * API, for all of them. One API instance, no broker.
+ *
+ * Whoever writes what one of these methods is about calls it once the write is committed, never inside
+ * its transaction: a stream that hears of it reads the database again.
  */
 @Injectable()
 export class EventsService implements BeforeApplicationShutdown {
-  private readonly subject = new Subject<ChangeEvent>();
-  readonly changes$ = this.subject.asObservable();
+  private readonly changes = new Subject<SpaceEvent>();
+  readonly changes$ = this.changes.asObservable();
 
   private readonly ended = new Subject<number>();
   /** The ids of the users whose sessions the API has just ended. */
   readonly sessionsEnded$ = this.ended.asObservable();
+
+  private readonly membershipsChanged = new Subject<MembershipEvent>();
+  readonly membershipChanged$ = this.membershipsChanged.asObservable();
+
+  private readonly membershipsEnded = new Subject<MembershipEvent>();
+  readonly membershipEnded$ = this.membershipsEnded.asObservable();
+
+  private readonly roles = new Subject<RoleEvent>();
+  readonly rolesChanged$ = this.roles.asObservable();
+
+  private readonly closed = new Subject<number>();
+  /** The ids of the spaces that have just closed. */
+  readonly spaceClosed$ = this.closed.asObservable();
 
   private readonly stopping = new BehaviorSubject(false);
   /**
@@ -47,8 +79,9 @@ export class EventsService implements BeforeApplicationShutdown {
     this.stopping.next(true);
   }
 
-  emit(event: ChangeEvent): void {
-    this.subject.next(event);
+  /** A change made in a space. The one caller is `ChangeEventsInterceptor`. */
+  emit(event: SpaceEvent): void {
+    this.changes.next(event);
   }
 
   /**
@@ -57,5 +90,29 @@ export class EventsService implements BeforeApplicationShutdown {
    */
   sessionsEnded(userId: number): void {
     this.ended.next(userId);
+  }
+
+  /**
+   * A user goes on in a space with something else to do there: another role, or a membership opened
+   * again. Without `END_SESSIONS`: each request reads the role anew, and only an open stream has to be
+   * told.
+   */
+  membershipChanged(membership: MembershipEvent): void {
+    this.membershipsChanged.next(membership);
+  }
+
+  /** A user is out of a space: their membership was deactivated or ended. Their sessions go on, in the other spaces they are in. */
+  membershipEnded(membership: MembershipEvent): void {
+    this.membershipsEnded.next(membership);
+  }
+
+  /** A role of a space lets do something else than before, to everybody who has it. */
+  rolesChanged(role: RoleEvent): void {
+    this.roles.next(role);
+  }
+
+  /** A space is closed for its members: it was suspended or deleted. */
+  spaceClosed(spaceId: number): void {
+    this.closed.next(spaceId);
   }
 }

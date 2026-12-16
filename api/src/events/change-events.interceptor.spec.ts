@@ -4,7 +4,10 @@ import { testStore } from '../common/testing';
 import { spaceContext } from '../spaces/space-context';
 import { ChangeEventsInterceptor } from './change-events.interceptor';
 import { EventsService } from './events.service';
-import type { ChangeEvent } from './events.service';
+import type { ChangeEvent, SpaceEvent } from './events.service';
+
+/** A change next to its space, as one object: easier to read in a test than its envelope. */
+type Announced = ChangeEvent & Pick<SpaceEvent, 'spaceId'>;
 
 describe('ChangeEventsInterceptor', () => {
   interface FakeRequest {
@@ -20,10 +23,10 @@ describe('ChangeEventsInterceptor', () => {
    * one). The request is one of the space `spaceId` (1 unless given), as JwtGuard leaves its context;
    * null: a request outside any context.
    */
-  function announced(request: FakeRequest, answer: unknown = undefined, spaceId: number | null = 1): ChangeEvent[] {
+  function announced(request: FakeRequest, answer: unknown = undefined, spaceId: number | null = 1): Announced[] {
     const events = new EventsService();
-    const seen: ChangeEvent[] = [];
-    events.changes$.subscribe((event) => seen.push(event));
+    const seen: Announced[] = [];
+    events.changes$.subscribe(({ spaceId: where, event }) => seen.push({ spaceId: where, ...event }));
     const req = { query: {}, headers: {}, ...request };
     const context = { switchToHttp: () => ({ getRequest: () => req }) } as unknown as ExecutionContext;
     const handled = (answer instanceof Object && 'subscribe' in answer ? answer : of(answer)) as Observable<unknown>;
@@ -78,7 +81,12 @@ describe('ChangeEventsInterceptor', () => {
     );
 
     it('leaves the cases out of it when an edit of a catalog fails, and for the catalogs no case shows', () => {
-      expect(announced({ method: 'PATCH', path: '/api/companies/4' }, throwError(() => new Error('Ya existe una empresa con ese nombre')))).toEqual([]);
+      expect(
+        announced(
+          { method: 'PATCH', path: '/api/companies/4' },
+          throwError(() => new Error('Ya existe una empresa con ese nombre')),
+        ),
+      ).toEqual([]);
       // A new entry is on no case yet, and one that could be deleted was on none.
       expect(scopes({ method: 'POST', path: '/api/companies' }, { id: 9, name: 'Beta', active: true, tickets: 0 })).toEqual(['catalogs']);
       expect(scopes({ method: 'DELETE', path: '/api/support-types/4' })).toEqual(['catalogs']);
@@ -116,7 +124,12 @@ describe('ChangeEventsInterceptor', () => {
   });
 
   it('announces nothing for a write that failed', () => {
-    expect(announced({ method: 'PATCH', path: '/api/tickets/7' }, throwError(() => new Error('El caso no existe')))).toEqual([]);
+    expect(
+      announced(
+        { method: 'PATCH', path: '/api/tickets/7' },
+        throwError(() => new Error('El caso no existe')),
+      ),
+    ).toEqual([]);
   });
 
   describe('the case that changed', () => {

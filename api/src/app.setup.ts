@@ -1,8 +1,19 @@
 import type { INestApplication } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import type { NextFunction, Request, Response } from 'express';
 import { trustedProxyHops } from './common/throttle';
 import { bodyErrorsInSpanish, validationPipe } from './common/validation';
 import { spaceContextMiddleware } from './spaces/space-context';
+
+/**
+ * No browser keeps an answer. The address is the same for every space and every user, and a browser that
+ * goes back shows what it kept without asking again: the cases of the space it was in last, under the
+ * address of another one. A route whose answer is worth keeping says so itself: the logo.
+ */
+function keepNothing(_req: Request, res: Response, next: NextFunction): void {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+}
 
 /** What main.ts sets on the application besides its module, apart so that tests set the same. */
 export function configureApp(app: NestExpressApplication, env: NodeJS.ProcessEnv = process.env): void {
@@ -11,6 +22,8 @@ export function configureApp(app: NestExpressApplication, env: NodeJS.ProcessEnv
   // are never believed.
   app.set('trust proxy', trustedProxyHops(env));
   app.setGlobalPrefix('api');
+  // Before anything that answers: an error is not kept either.
+  app.use(keepNothing);
   // Nest's own parsers of a JSON body and of a form, with the options it would give them when it
   // starts (it adds neither once there is one), registered here so that their error handler can
   // follow them.

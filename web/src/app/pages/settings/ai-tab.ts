@@ -56,7 +56,7 @@ import { errorMessage } from '../../core/ui';
               <input id="ai-url" class="input" placeholder="https://openrouter.ai/api/v1" autocomplete="off" [(ngModel)]="baseUrl" />
               <p class="mt-1 text-2xs text-muted">
                 Ejemplos: OpenRouter https://openrouter.ai/api/v1 · Groq https://api.groq.com/openai/v1 · Ollama local http://localhost:11434/v1
-                (con Docker usa http://host.docker.internal:11434/v1).
+                (con Docker usa http://host.docker.internal:11434/v1). Un servidor de la red local tiene que estar en AI_ALLOWED_HOSTS, en el archivo .env.
               </p>
             </div>
           }

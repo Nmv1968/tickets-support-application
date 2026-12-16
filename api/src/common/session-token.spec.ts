@@ -1,5 +1,15 @@
 import { JwtService } from '@nestjs/jwt';
-import { DEFAULT_TOKEN_LIFETIME, END_SESSIONS, jwtOptions, sessionStands, tokenLifetimeSeconds, tokenPayload, verifiedPayload } from './session-token';
+import {
+  DEFAULT_TOKEN_LIFETIME,
+  END_SESSIONS,
+  jwtOptions,
+  sessionStands,
+  signedSession,
+  tokenLifetime,
+  tokenLifetimeSeconds,
+  tokenPayload,
+  verifiedPayload,
+} from './session-token';
 
 describe('lifetime of a login token', () => {
   it('is 12 hours unless JWT_EXPIRES_IN says otherwise', () => {
@@ -21,10 +31,25 @@ describe('lifetime of a login token', () => {
     }
   });
 
-  it('is what JwtModule signs with, in seconds, with the secret of JWT_SECRET', () => {
-    expect(jwtOptions({ JWT_SECRET: 'secreto', JWT_EXPIRES_IN: '8h' })).toEqual({ secret: 'secreto', signOptions: { expiresIn: 8 * 3600 } });
-    expect(jwtOptions({ JWT_SECRET: 'secreto' })).toEqual({ secret: 'secreto', signOptions: { expiresIn: 12 * 3600 } });
+  // docs/multi-tenant.md 10.3: one algorithm, said in both directions.
+  it('is what JwtModule signs with, in seconds, with the secret of JWT_SECRET and HS256 alone', () => {
+    const hours = (count: number) => ({ secret: 'secreto', signOptions: { algorithm: 'HS256', expiresIn: count * 3600 }, verifyOptions: { algorithms: ['HS256'] } });
+
+    expect(jwtOptions({ JWT_SECRET: 'secreto', JWT_EXPIRES_IN: '8h' })).toEqual(hours(8));
+    expect(jwtOptions({ JWT_SECRET: 'secreto' })).toEqual(hours(12));
     expect(() => jwtOptions({})).toThrow('JWT_SECRET is not set');
+  });
+
+  it('is how long the session it opens says it lasts, as its token does', async () => {
+    const env = { JWT_SECRET: 'secreto-de-las-pruebas-de-los-tokens-de-32-caracteres', JWT_EXPIRES_IN: '30m' };
+    const jwt = new JwtService(jwtOptions(env));
+
+    const session = await signedSession(jwt, { sub: 5, ver: 2 }, tokenLifetime(env));
+
+    const now = Math.floor(Date.now() / 1000);
+    expect(now - session.iat).toBeLessThanOrEqual(2);
+    expect(session.exp).toBe(session.iat + 1800);
+    expect(await verifiedPayload(jwt, session.token)).toEqual({ sub: 5, ver: 2, iat: session.iat, exp: session.exp });
   });
 });
 
@@ -42,37 +67,44 @@ describe('what a login token says', () => {
 });
 
 // Read by JwtGuard and by the limit per user of the API: what either one believes, the other does too.
-describe('the token of an Authorization header', () => {
+describe('the token of a request', () => {
   const SECRET = 'secreto-de-las-pruebas-de-los-tokens-de-32-caracteres';
   const jwt = new JwtService({ secret: SECRET });
   const sign = (payload: object, secret = SECRET) => new JwtService({ secret }).signAsync(payload);
+  const iat = Math.floor(Date.now() / 1000) - 60;
 
-  it('says the user, the version and the expiry when this API signed it and it has not expired', async () => {
-    const exp = Math.floor(Date.now() / 1000) + 3600;
+  it('says the user, the version, and from when to when, when this API signed it and it has not expired', async () => {
+    const exp = iat + 3600;
 
-    expect(await verifiedPayload(jwt, `Bearer ${await sign({ sub: 5, ver: 2, exp })}`)).toEqual({ sub: 5, ver: 2, exp });
-    expect(await verifiedPayload(jwt, `Bearer ${await sign({ sub: 5, ver: 2 })}`)).toEqual({ sub: 5, ver: 2, exp: undefined });
+    expect(await verifiedPayload(jwt, await sign({ sub: 5, ver: 2, iat, exp }))).toEqual({ sub: 5, ver: 2, iat, exp });
+    expect(await verifiedPayload(jwt, await sign({ sub: 5, ver: 2, iat }))).toEqual({ sub: 5, ver: 2, iat, exp: undefined });
   });
 
   // The ones signed before the update, open when it is installed: they go on until they expire.
   it('says the same for a token of v1, whose role nothing reads', async () => {
-    expect(await verifiedPayload(jwt, `Bearer ${await sign({ sub: 5, role: 'ADMIN', ver: 2 })}`)).toEqual({ sub: 5, ver: 2, exp: undefined });
+    expect(await verifiedPayload(jwt, await sign({ sub: 5, role: 'ADMIN', ver: 2, iat }))).toEqual({ sub: 5, ver: 2, iat, exp: undefined });
   });
 
   it.each([
-    ['no header', () => Promise.resolve(undefined)],
-    ['a token sent another way', async () => `Basic ${await sign({ sub: 5, ver: 0 })}`],
-    ['a token without its scheme', async () => sign({ sub: 5, ver: 0 })],
-    ['text that is not a token', () => Promise.resolve('Bearer basura')],
-    ['a token signed with another secret', async () => `Bearer ${await sign({ sub: 5, ver: 0 }, 'otro-secreto-de-otra-instalacion-de-32-caracteres')}`],
-    ['an expired token', async () => `Bearer ${await sign({ sub: 5, ver: 0, exp: Math.floor(Date.now() / 1000) - 10 })}`],
-    ['a token without a user', async () => `Bearer ${await sign({ ver: 0 })}`],
-    ['a token without a version, from before there were versions', async () => `Bearer ${await sign({ sub: 5, role: 'ADMIN' })}`],
-    ['a token whose user is not a number', async () => `Bearer ${await sign({ sub: '5', ver: 0 })}`],
-    ['a token whose user is not the id of one', async () => `Bearer ${await sign({ sub: 0, ver: 0 })}`],
-  ])('is nothing for %s', async (_case, header) => {
-    expect(await verifiedPayload(jwt, await header())).toBeNull();
+    ['no text', () => Promise.resolve('')],
+    ['text that is not a token', () => Promise.resolve('basura')],
+    ['a token signed with another secret', () => sign({ sub: 5, ver: 0 }, 'otro-secreto-de-otra-instalacion-de-32-caracteres')],
+    ['a token signed with another algorithm, even with the secret', () => new JwtService({ secret: SECRET }).signAsync({ sub: 5, ver: 0 }, { algorithm: 'HS512' })],
+    ['a token that says it needs no signature', () => Promise.resolve(unsigned({ sub: 5, ver: 0 }))],
+    ['an expired token', () => sign({ sub: 5, ver: 0, exp: Math.floor(Date.now() / 1000) - 10 })],
+    ['a token without a user', () => sign({ ver: 0 })],
+    ['a token without a version, from before there were versions', () => sign({ sub: 5, role: 'ADMIN' })],
+    ['a token whose user is not a number', () => sign({ sub: '5', ver: 0 })],
+    ['a token whose user is not the id of one', () => sign({ sub: 0, ver: 0 })],
+  ])('is nothing for %s', async (_case, token) => {
+    expect(await verifiedPayload(jwt, await token())).toBeNull();
   });
+
+  /** The token `payload` with `alg: none` in its header, the oldest way of making one up. */
+  function unsigned(payload: object): string {
+    const part = (value: object): string => Buffer.from(JSON.stringify(value)).toString('base64url');
+    return `${part({ alg: 'none', typ: 'JWT' })}.${part(payload)}.`;
+  }
 });
 
 // JwtGuard asks it of every request, and an open stream of events at each heartbeat.

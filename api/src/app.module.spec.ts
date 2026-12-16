@@ -84,6 +84,7 @@ describe('AppModule', () => {
 
     expect([...folders].sort()).toEqual(
       [
+        'admin',
         'ai',
         'assignees',
         'auth',

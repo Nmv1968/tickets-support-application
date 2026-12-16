@@ -42,6 +42,21 @@ describe('checkEnv', () => {
     expect(checkEnv({ ...env, NODE_ENV: 'development' })).toEqual({ errors: [], warnings });
   });
 
+  // docs/multi-tenant.md 10.4: the installations of before go on starting.
+  it.each(['production', 'development'])('only warns, in %s too, about a password of the .env that the screens would refuse', (NODE_ENV) => {
+    const weak = (names: string) =>
+      `Fácil de adivinar en el archivo .env: ${names}. Tiene menos de 10 caracteres, es de las contraseñas más usadas o es igual a su nombre de usuario. ` +
+      'La API inicia igual; si ese usuario todavía la usa, cámbiala.';
+    const check = (env: NodeJS.ProcessEnv) => checkEnv({ ...VALID, NODE_ENV, ...env });
+
+    expect(check({ ADMIN_PASSWORD: 'nueve-car' })).toEqual({ errors: [], warnings: [weak('ADMIN_PASSWORD')] });
+    expect(check({ MCP_PASSWORD: 'Password123' })).toEqual({ errors: [], warnings: [weak('MCP_PASSWORD')] });
+    expect(check({ ADMIN_USERNAME: 'Coordinacion', ADMIN_PASSWORD: 'coordinacion', MCP_PASSWORD: 'corta' }).warnings).toEqual([weak('ADMIN_PASSWORD y MCP_PASSWORD')]);
+    expect(check({ ADMIN_PASSWORD: 'tres-patos-cruzan', MCP_PASSWORD: 'el-lago-de-noche' }).warnings).toEqual([]);
+    // It never says which one it is.
+    expect(JSON.stringify(check({ ADMIN_PASSWORD: 'nueve-car' }))).not.toContain('nueve-car');
+  });
+
   it('reports a missing secret and an example value together', () => {
     const { errors, warnings } = checkEnv({ JWT_SECRET: 'change-me', NODE_ENV: 'production' });
     expect(errors).toHaveLength(2);
@@ -118,9 +133,32 @@ describe('checkEnv', () => {
       ['LOGIN_RATE_LIMIT', 'diez', 'Corrige LOGIN_RATE_LIMIT en el archivo .env: debe ser un número entero de 1 o más (sin definirla, vale 20).'],
       ['API_RATE_LIMIT', '1.5', 'Corrige API_RATE_LIMIT en el archivo .env: debe ser un número entero de 1 o más (sin definirla, vale 1000).'],
       ['TRUST_PROXY_HOPS', 'true', 'Corrige TRUST_PROXY_HOPS en el archivo .env: debe ser un número entero de 0 o más (sin definirla, vale 1).'],
+      ['EVENTS_MAX_STREAMS', '0', 'Corrige EVENTS_MAX_STREAMS en el archivo .env: debe ser un número entero de 1 o más (sin definirla, vale 10).'],
+      ['EVENTS_MAX_STREAMS', 'muchas', 'Corrige EVENTS_MAX_STREAMS en el archivo .env: debe ser un número entero de 1 o más (sin definirla, vale 10).'],
     ])('refuses to start, in any environment, with %s=%s', (name, value, message) => {
       for (const NODE_ENV of ['production', undefined]) {
         expect(checkEnv({ ...VALID, NODE_ENV, [name]: value })).toEqual({ errors: [message], warnings: [] });
+      }
+    });
+  });
+
+  describe('the AI servers of the internal network', () => {
+    it('accepts them unset, empty, or as names and addresses with their port or without it', () => {
+      for (const AI_ALLOWED_HOSTS of [undefined, '', 'host.docker.internal:11434', 'ia.interna, 192.168.1.20:8000 [fd00::5]:8000 fd00::6']) {
+        expect(checkEnv({ ...VALID, NODE_ENV: 'production', AI_ALLOWED_HOSTS })).toEqual({ errors: [], warnings: [] });
+      }
+    });
+
+    // A whole address lets nothing through: the AI would fail without saying that the mistake is here.
+    it('refuses to start, in any environment, with a whole address, and says which one', () => {
+      for (const NODE_ENV of ['production', undefined]) {
+        expect(checkEnv({ ...VALID, NODE_ENV, AI_ALLOWED_HOSTS: 'ia.interna:8000,http://otra.interna:8000/v1' })).toEqual({
+          errors: [
+            'Corrige AI_ALLOWED_HOSTS en el archivo .env, con lo que no es un nombre ni una dirección IP: http://otra.interna:8000/v1. ' +
+              'Escribe cada servidor con su puerto y sin http:// ni ruta, como host.docker.internal:11434.',
+          ],
+          warnings: [],
+        });
       }
     });
   });

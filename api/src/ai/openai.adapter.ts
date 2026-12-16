@@ -1,5 +1,6 @@
+import { guardedFetch } from './guarded-fetch';
 import { AiError, NO_BASE_URL, cleanBaseUrl, httpJson, providerError } from './types';
-import type { AiAdapter, AiCredentials, AiRequest, HttpResult } from './types';
+import type { AiAdapter, AiCredentials, AiRequest, HttpResult, Send } from './types';
 
 const OPENAI_URL = 'https://api.openai.com/v1';
 
@@ -26,7 +27,7 @@ function headers(cred: AiCredentials): Record<string, string> {
   };
 }
 
-function chat(url: string, cred: AiCredentials, req: AiRequest, jsonMode: boolean): Promise<HttpResult> {
+function chat(url: string, cred: AiCredentials, req: AiRequest, jsonMode: boolean, send: Send | undefined): Promise<HttpResult> {
   const body = {
     model: req.model,
     messages: [
@@ -44,17 +45,18 @@ function chat(url: string, cred: AiCredentials, req: AiRequest, jsonMode: boolea
     ],
     ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
   };
-  return httpJson(`${url}/chat/completions`, { method: 'POST', headers: headers(cred), body: JSON.stringify(body) }, 120_000);
+  return httpJson(`${url}/chat/completions`, { method: 'POST', headers: headers(cred), body: JSON.stringify(body) }, 120_000, send);
 }
 
 /**
  * Chat Completions API. Serves api.openai.com and every server that copies its
- * shape (OpenRouter, Groq, Ollama, LM Studio…) through a custom base URL.
+ * shape (OpenRouter, Groq, Ollama, LM Studio…) through a custom base URL, which a user typed: the API
+ * calls it only through `guardedFetch`. `send` is for the tests.
  */
-export function openAiAdapter(isOpenAi: boolean): AiAdapter {
+export function openAiAdapter(isOpenAi: boolean, send: Send | undefined = isOpenAi ? undefined : guardedFetch()): AiAdapter {
   return {
     async listModels(cred) {
-      const { status, body } = await httpJson(`${baseUrl(cred, isOpenAi)}/models`, { headers: headers(cred) }, 30_000);
+      const { status, body } = await httpJson(`${baseUrl(cred, isOpenAi)}/models`, { headers: headers(cred) }, 30_000, send);
       if (status !== 200) throw providerError(status, body);
       // A compatible server is any address a user typed, and it can answer 200 with any JSON.
       // Only an object with a text id is a model; the rest is skipped.
@@ -69,9 +71,9 @@ export function openAiAdapter(isOpenAi: boolean): AiAdapter {
 
     async complete(cred, req) {
       const url = baseUrl(cred, isOpenAi);
-      let result = await chat(url, cred, req, req.json);
+      let result = await chat(url, cred, req, req.json, send);
       // Some compatible servers reject `response_format`. The prompt already asks for JSON.
-      if (req.json && result.status === 400) result = await chat(url, cred, req, false);
+      if (req.json && result.status === 400) result = await chat(url, cred, req, false, send);
       if (result.status !== 200) throw providerError(result.status, result.body);
 
       const choices = (result.body as { choices?: { message?: { content?: unknown } }[] } | null)?.choices;

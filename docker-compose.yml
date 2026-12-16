@@ -60,6 +60,11 @@ services:
       LOGIN_RATE_LIMIT: ${LOGIN_RATE_LIMIT:-}
       API_RATE_LIMIT: ${API_RATE_LIMIT:-}
       TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-}
+      # Open streams of live changes of each user. Empty: the default of the API (see .env.example).
+      EVENTS_MAX_STREAMS: ${EVENTS_MAX_STREAMS:-}
+      # The hosts of the internal network the AI may be at. Not set: an Ollama on this machine, at the
+      # address the README gives for it. Set to nothing: none (hence the "-" and not ":-").
+      AI_ALLOWED_HOSTS: ${AI_ALLOWED_HOSTS-host.docker.internal:11434}
       UPLOAD_DIR: /data/uploads
       PORT: 3000
       TZ: ${TZ:-America/Guayaquil}
@@ -93,6 +98,13 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    environment:
+      # Limits of nginx for each client address. Empty: the defaults of web/limits.sh (see .env.example).
+      NGINX_API_RATE_LIMIT: ${NGINX_API_RATE_LIMIT:-}
+      NGINX_LOGIN_RATE_LIMIT: ${NGINX_LOGIN_RATE_LIMIT:-}
+      NGINX_MAX_CONNECTIONS: ${NGINX_MAX_CONNECTIONS:-}
+      # As in the api service: whose address those limits count.
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-}
     ports:
       - "${WEB_PORT:-4300}:80"
 
