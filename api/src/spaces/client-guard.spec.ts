@@ -1,7 +1,6 @@
-import { readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
 import { Prisma } from '@prisma/client';
 import * as ts from 'typescript';
+import { parseSource, readSource, sources } from './testing';
 
 // The clients of the database a file may name (docs/multi-tenant.md 3.2 and 3.3). PrismaService is
 // the root: it runs a query of any space, and its transactions open without the context. Only the
@@ -37,9 +36,6 @@ const ALLOWED = new Map<string, string>([
 /** Whether `file` (relative to src, with /) may name the root client. */
 const allowed = (file: string): boolean => ALLOWED.has(file) || /^database\/[^/]+\.db-spec\.ts$/.test(file);
 
-/** The syntax tree of `text`. */
-const parse = (file: string, text: string): ts.SourceFile => ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
-
 /** The names of ROOT_NAMES that the code of `text` uses, each once: identifiers only, never comments or strings. */
 function rootNamesIn(file: string, text: string): string[] {
   const found = new Set<string>();
@@ -47,7 +43,7 @@ function rootNamesIn(file: string, text: string): string[] {
     if (ts.isIdentifier(node) && ROOT_NAMES.has(node.text)) found.add(node.text);
     ts.forEachChild(node, visit);
   };
-  visit(parse(file, text));
+  visit(parseSource(file, text));
   return [...found].sort();
 }
 
@@ -89,24 +85,15 @@ function fluentCallsIn(file: string, text: string): string[] {
     }
     ts.forEachChild(node, visit);
   };
-  visit(parse(file, text));
+  visit(parseSource(file, text));
   return found;
 }
-
-/** Every .ts file of src, relative to it, with /. */
-const sources = (): string[] =>
-  readdirSync(join(__dirname, '..'), { recursive: true, encoding: 'utf8' })
-    .map((file) => file.replace(/\\/g, '/'))
-    .filter((file) => file.endsWith('.ts') && !file.endsWith('.d.ts'));
-
-/** The text of `file`, relative to src. */
-const read = (file: string): string => readFileSync(join(__dirname, '..', file), 'utf8');
 
 describe('the clients of the database', () => {
   it('reach the root client only from the files that may', () => {
     const byFolder = new Map<string, string[]>();
     for (const file of sources().filter((name) => !allowed(name))) {
-      const names = rootNamesIn(file, read(file));
+      const names = rootNamesIn(file, readSource(file));
       if (names.length === 0) continue;
       const folder = file.includes('/') ? file.slice(0, file.indexOf('/')) : '.';
       byFolder.set(folder, [...(byFolder.get(folder) ?? []), `${file}: ${names.join(', ')}`]);
@@ -119,7 +106,7 @@ describe('the clients of the database', () => {
   it('are never called fluently: include or select instead', () => {
     const fluent = sources()
       .filter((file) => !FLUENT_ALLOWED.has(file))
-      .flatMap((file) => fluentCallsIn(file, read(file)).map((call) => `${file}: ${call}`));
+      .flatMap((file) => fluentCallsIn(file, readSource(file)).map((call) => `${file}: ${call}`));
 
     expect(fluent).toEqual([]);
   });
@@ -154,6 +141,6 @@ describe('the clients of the database', () => {
 
     expect(fluentCallsIn('x.ts', code)).toEqual(['ticket.findUnique(…).notes()', 'ticketNote.findFirstOrThrow(…).author()']);
     // The one of the spec of the extension is found, and so the check reads that kind of call.
-    expect(fluentCallsIn('spaces/prisma-extension.spec.ts', read('spaces/prisma-extension.spec.ts'))).toEqual(['ticket.findUnique(…).notes()']);
+    expect(fluentCallsIn('spaces/prisma-extension.spec.ts', readSource('spaces/prisma-extension.spec.ts'))).toEqual(['ticket.findUnique(…).notes()']);
   });
 });

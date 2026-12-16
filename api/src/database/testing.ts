@@ -1,8 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import type { SpawnSyncReturns } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { Prisma, PrismaClient } from '@prisma/client';
+import { ensureDbRoles } from '../db-roles';
 
 // What the specs that run against a real PostgreSQL share: the `*.db-spec.ts` files, which only
 // `npm run test:db` runs. Plain `npm test` needs no database and never runs them (its testRegex
@@ -29,6 +31,9 @@ const TEST_SUFFIX = '_test';
 
 /** Longest name PostgreSQL keeps whole (NAMEDATALEN - 1); a longer one is cut, and two specs could end up sharing it. */
 const MAX_NAME_BYTES = 63;
+
+/** A secret as an installation has one: the password of the role of `apiUrl` is derived from it. */
+const APP_SECRET = 'secreto-de-prueba-de-la-api-'.padEnd(48, 'x');
 
 /** How long one run of a command (Prisma CLI, docker) may take before it counts as hung. */
 const COMMAND_TIMEOUT_MS = 240_000;
@@ -114,9 +119,16 @@ export async function expectTriggerRefusal(work: Promise<unknown>, message: stri
 /** A database a db-spec created for itself, on the server of `testServerUrl`. */
 export interface TestDatabase {
   name: string;
-  /** The URL of the server with this database, query string included (Prisma's `?schema=`). */
+  /** The URL of the server with this database, query string included (Prisma's `?schema=`). Of the owner of its tables, a superuser: no policy holds it. */
   url: string;
-  /** Drops it, with whatever connection is still open to it. */
+  /**
+   * The URL the API connects with, once the migrations are applied: of the role its start makes
+   * (`ensureDbRoles`), `testName(label + 'app')`, which the policies of row-level security hold. What a
+   * db-spec does as the API goes through it; the data it prepares, and what it looks at afterwards, through
+   * `url`.
+   */
+  apiUrl(): Promise<string>;
+  /** Drops it, with whatever connection is still open to it, and the role of `apiUrl`. */
   drop(): Promise<void>;
 }
 
@@ -184,7 +196,129 @@ export async function createTestDatabase(label: string): Promise<TestDatabase> {
   await withClient(server.href, (db) => db.$executeRaw`CREATE DATABASE ${identifier}`);
   const url = new URL(server.href);
   url.pathname = `/${encodeURIComponent(name)}`;
-  return { name, url: url.href, drop };
+  const roles: string[] = [];
+  return {
+    name,
+    url: url.href,
+    apiUrl: () => {
+      const role = testName(`${label}app`);
+      roles.push(role);
+      return ensureDbRoles({ DIRECT_DATABASE_URL: url.href, APP_DB_USER: role, APP_SECRET }, () => undefined);
+    },
+    // The database first: a role with grants in one cannot be dropped while it exists.
+    drop: async () => {
+      await drop();
+      await dropTestRoles(roles);
+    },
+  };
+}
+
+/** The context of a connection, as TenantPrisma gives each query its own (docs/multi-tenant.md 3.2). */
+export interface ConnectionContext {
+  spaceId?: number;
+  userId?: number;
+  allSpaces?: true;
+  console?: true;
+}
+
+/**
+ * `url` with the settings of `context` on every connection made with it, for a client of its own that
+ * writes without TenantPrisma: what the database lets through by itself is seen, with no filter before it.
+ */
+export function urlWithContext(url: string, { spaceId, userId, allSpaces, console }: ConnectionContext): string {
+  const settings = { space_id: spaceId, user_id: userId, all_spaces: allSpaces && 'on', console: console && 'on' };
+  const given = Object.entries(settings).filter(([, value]) => value !== undefined);
+  const other = new URL(url);
+  other.searchParams.set('options', given.map(([name, value]) => `-c app.${name}=${value}`).join(' '));
+  // Prisma takes the + a URL writes for a space as a +.
+  other.search = other.search.replace(/\+/g, '%20');
+  return other.href;
+}
+
+// The rows of a space, for the db-specs that go over every table.
+
+/** The 16 tables of a space (docs/multi-tenant.md 2): the 14 of a team's data, its roles and its memberships. */
+export const SPACE_TABLES = [
+  'AiProviderConfig',
+  'Assignee',
+  'Attachment',
+  'Company',
+  'Membership',
+  'Setting',
+  'SlaPolicy',
+  'SpaceRole',
+  'SupportType',
+  'SystemModule',
+  'Ticket',
+  'TicketAssignee',
+  'TicketHistory',
+  'TicketNote',
+  'TicketSupportType',
+  'UserPreference',
+] as const;
+
+export type SpaceTable = (typeof SPACE_TABLES)[number];
+
+/** Rows of one space that the ones of `NEW_ROWS` point at. */
+export interface BaseRows {
+  user: number;
+  role: number;
+  company: number;
+  assignee: number;
+  supportType: number;
+  ticket: number;
+}
+
+/** A new case of the company of `rows`, with the number `number`, without its space. */
+export const newCase = (rows: Pick<BaseRows, 'company'>, number: number) => ({
+  number,
+  date: new Date('2026-12-01T00:00:00Z'),
+  companyId: rows.company,
+  description: 'Caso de prueba del espacio de la transacción',
+  searchText: 'caso de prueba del espacio de la transaccion',
+});
+
+/** One new row of a table of a space, written without `spaceId`: it takes the one of its transaction (`setSpace`). */
+type NewRow = (db: PrismaClient, rows: BaseRows) => Prisma.PrismaPromise<{ spaceId: number }>;
+
+const spaceOnly = { select: { spaceId: true } } as const;
+
+/** A row of each table of a space, without its space. Each goes in once in a space: a second one would repeat a key unique in it. */
+export const NEW_ROWS: Record<SpaceTable, NewRow> = {
+  AiProviderConfig: (db) => db.aiProviderConfig.create({ data: { provider: 'falso-guc', model: 'modelo-falso' }, ...spaceOnly }),
+  Assignee: (db) => db.assignee.create({ data: { name: 'Responsable Guc', nameKey: 'responsable guc' }, ...spaceOnly }),
+  Attachment: (db, rows) =>
+    db.attachment.create({
+      data: { ticketId: rows.ticket, filename: 'nota.txt', storedName: `${randomUUID()}.txt`, mime: 'text/plain', size: 1 },
+      ...spaceOnly,
+    }),
+  Company: (db) => db.company.create({ data: { name: 'Empresa Guc', sortKey: 'empresa guc' }, ...spaceOnly }),
+  Membership: (db, rows) => db.membership.create({ data: { userId: rows.user, roleId: rows.role }, ...spaceOnly }),
+  Setting: (db) => db.setting.create({ data: { key: 'guc', value: 'valor' }, ...spaceOnly }),
+  SlaPolicy: (db) => db.slaPolicy.create({ data: { priority: 'LOW', hours: 72 }, ...spaceOnly }),
+  SpaceRole: (db) => db.spaceRole.create({ data: { name: 'Rol Guc', nameKey: 'rol guc' }, ...spaceOnly }),
+  SupportType: (db) => db.supportType.create({ data: { name: 'Consulta Guc', nameKey: 'consulta guc', color: '#0000aa' }, ...spaceOnly }),
+  SystemModule: (db) => db.systemModule.create({ data: { name: 'Inventario', nameKey: 'inventario' }, ...spaceOnly }),
+  Ticket: (db, rows) => db.ticket.create({ data: newCase(rows, 101), ...spaceOnly }),
+  TicketAssignee: (db, rows) => db.ticketAssignee.create({ data: { ticketId: rows.ticket, assigneeId: rows.assignee }, ...spaceOnly }),
+  TicketHistory: (db, rows) => db.ticketHistory.create({ data: { ticketId: rows.ticket, field: 'status' }, ...spaceOnly }),
+  TicketNote: (db, rows) => db.ticketNote.create({ data: { ticketId: rows.ticket, text: 'Nota', searchText: 'nota' }, ...spaceOnly }),
+  TicketSupportType: (db, rows) => db.ticketSupportType.create({ data: { ticketId: rows.ticket, supportTypeId: rows.supportType }, ...spaceOnly }),
+  UserPreference: (db, rows) => db.userPreference.create({ data: { userId: rows.user, key: 'columnas', value: ['fecha'] }, ...spaceOnly }),
+};
+
+/** The statement that names the space of its transaction, as the API runs it: the id as text (S4). */
+export const setSpace = (db: PrismaClient, space: string): Prisma.PrismaPromise<number> => db.$executeRaw`SELECT set_config('app.space_id', ${space}, true)`;
+
+/** Writes the base rows of the space `spaceId`, with their space, and answers their ids. `db` is the owner of the tables. */
+export async function baseRows(db: PrismaClient, spaceId: number): Promise<BaseRows> {
+  const user = await db.user.create({ data: { username: `usuario-base-${spaceId}`, name: 'Usuario Base' } });
+  const company = await db.company.create({ data: { spaceId, name: 'Empresa Base', sortKey: 'empresa base' } });
+  const assignee = await db.assignee.create({ data: { spaceId, name: 'Responsable Base', nameKey: 'responsable base' } });
+  const supportType = await db.supportType.create({ data: { spaceId, name: 'Falla Base', nameKey: 'falla base', color: '#aa0000' } });
+  const role = await db.spaceRole.create({ data: { spaceId, name: 'Rol Base', nameKey: 'rol base' } });
+  const ticket = await db.ticket.create({ data: { ...newCase({ company: company.id }, 1), spaceId } });
+  return { user: user.id, role: role.id, company: company.id, assignee: assignee.id, supportType: supportType.id, ticket: ticket.id };
 }
 
 /** `url` with another user and password, percent-encoded whole (as db-roles.ts makes the URL of the app). */
@@ -201,9 +335,9 @@ export interface CommandRun {
   output: string;
 }
 
-const finished = (run: SpawnSyncReturns<string>): CommandRun => ({
+const finished = (run: SpawnSyncReturns<string | Buffer>): CommandRun => ({
   status: run.status,
-  output: `${run.stdout ?? ''}${run.stderr ?? ''}${run.error ? `\n${run.error.message}` : ''}`,
+  output: `${run.stdout?.toString() ?? ''}${run.stderr?.toString() ?? ''}${run.error ? `\n${run.error.message}` : ''}`,
 });
 
 /**
@@ -234,52 +368,45 @@ export function prismaCli(args: string[], databaseUrl: string): CommandRun {
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 /**
- * Restores a dump of pg_dump in custom format into `database`, with `pg_restore --no-owner
- * --no-privileges --exit-on-error`, as the README restores a backup. Without the grants of the dump:
- * a backup made with them names the role of the app, and restored on a server without that role it
- * fails; the start of the API gives the grants again (db-roles.ts).
- *
- * pg_restore runs inside the image `image` (the one fixture.json says made the dump), with Docker,
- * not from the machine: pg_restore refuses a dump of a newer pg_dump than itself, and neither the
- * GitHub runners (PostgreSQL 16) nor a Windows machine are sure to have a 17. The dump goes in by
- * stdin, so no folder of the machine is mounted (paths of Windows, of a remote Docker). The server
- * has to be reached from the container: on Linux the container shares the network of the machine
- * (`--network host`), so `localhost:5433` of the CI is the same there; Docker Desktop (Windows,
- * macOS) has no such network by default, and reaches the machine as host.docker.internal instead.
+ * Runs a tool of PostgreSQL (`pg_restore`, `pg_dump`) on `database`, inside the image `image`, with Docker,
+ * not from the machine: each refuses what is newer than itself, and neither the GitHub runners
+ * (PostgreSQL 16) nor a Windows machine are sure to have a 17. What it reads goes in by stdin and what
+ * it writes comes out by stdout, so no folder of the machine is mounted (paths of Windows, of a
+ * remote Docker). The server has to be reached from the container: on Linux the container shares the
+ * network of the machine (`--network host`), so `localhost:5433` of the CI is the same there; Docker
+ * Desktop (Windows, macOS) has no such network by default, and reaches the machine as
+ * host.docker.internal instead.
  */
-export function pgRestore(dumpFile: string, database: TestDatabase, image: string): CommandRun {
+function pgTool(tool: string[], database: TestDatabase, image: string, input?: Buffer): SpawnSyncReturns<Buffer> {
   const url = new URL(database.url);
   const shareHostNetwork = process.platform === 'linux';
   const host = !shareHostNetwork && LOOPBACK.has(url.hostname) ? 'host.docker.internal' : url.hostname.replace(/^\[(.*)\]$/, '$1');
-  const args = [
-    'run',
-    '--rm',
-    '--interactive',
-    ...(shareHostNetwork ? ['--network', 'host'] : []),
-    // Without a value: Docker takes it from the environment given below, so it is not on the command line.
-    '--env',
-    'PGPASSWORD',
-    image,
-    'pg_restore',
-    '--no-owner',
-    '--no-privileges',
-    '--exit-on-error',
-    '--no-password',
-    '--host',
-    host,
-    '--port',
-    url.port || '5432',
-    '--username',
-    decodeURIComponent(url.username),
-    '--dbname',
-    database.name,
-  ];
-  return finished(
-    spawnSync('docker', args, {
-      input: readFileSync(dumpFile),
-      env: { ...process.env, PGPASSWORD: decodeURIComponent(url.password) },
-      encoding: 'utf8',
-      timeout: COMMAND_TIMEOUT_MS,
-    }),
-  );
+  const network = shareHostNetwork ? ['--network', 'host'] : [];
+  const connection = ['--no-password', '--host', host, '--port', url.port || '5432', '--username', decodeURIComponent(url.username), '--dbname', database.name];
+  // PGPASSWORD without a value: Docker takes it from the environment given below, so it is not on the command line.
+  return spawnSync('docker', ['run', '--rm', '--interactive', ...network, '--env', 'PGPASSWORD', image, ...tool, ...connection], {
+    input,
+    env: { ...process.env, PGPASSWORD: decodeURIComponent(url.password) },
+    timeout: COMMAND_TIMEOUT_MS,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+}
+
+/** A dump of `database` in custom format, as the container `backup` makes it (backup/backup.sh), for `pgRestore`. */
+export function pgDump(database: TestDatabase, image: string): Buffer {
+  const run = pgTool(['pg_dump', '--format=custom', '--no-owner', '--no-privileges'], database, image);
+  if (run.status !== 0) throw new Error(`pg_dump falló (código de salida ${run.status}):\n${run.stderr?.toString()}${run.error?.message ?? ''}`);
+  return run.stdout;
+}
+
+/**
+ * Restores a dump of pg_dump in custom format (the file, or what `pgDump` answered) into `database`, with `pg_restore --no-owner
+ * --no-privileges --exit-on-error`, as the README restores a backup. Without the grants of the dump:
+ * a backup made with them names the role of the app, and restored on a server without that role it
+ * fails; the start of the API gives the grants again (db-roles.ts). `image` is the one that made the
+ * dump: for the fixture, the one fixture.json says.
+ */
+export function pgRestore(dump: string | Buffer, database: TestDatabase, image: string): CommandRun {
+  const input = typeof dump === 'string' ? readFileSync(dump) : dump;
+  return finished(pgTool(['pg_restore', '--no-owner', '--no-privileges', '--exit-on-error'], database, image, input));
 }

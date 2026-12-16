@@ -273,6 +273,13 @@ ponerle una contraseña y pasarla a administrador, y el siguiente arranque la ha
 Mientras un superadministrador pueda ingresar, los demás arranques no cambian a nadie por esto,
 aunque cambies `ADMIN_USERNAME`.
 
+Al actualizar desde una versión sin auditoría, como la v1.0.0, en la aplicación no cambia nada. La
+migración `20261215140000_audit_log` crea la tabla de la [auditoría](#auditoría), que empieza
+vacía: guarda lo que pasa desde ese arranque, y lo de antes sigue solo en el historial de cada caso.
+La migración `20261215160000_row_level_security` activa la seguridad por filas de PostgreSQL (ver
+[Base de datos](#base-de-datos)). Si otro usuario de PostgreSQL lee las tablas, por ejemplo para
+informes, deja de poder leerlas hasta que le des BYPASSRLS, como dice esa sección.
+
 El paso 2 hace un respaldo (ver [Respaldos](#respaldos)) y lo copia, dentro del contenedor, a
 `antes-de-actualizar-AAAA-MM-DD.dump`, con la fecha de hoy, en la misma carpeta de respaldos. La
 copia hace falta porque el respaldo del día, `soporte-AAAA-MM-DD.dump`, se vuelve a escribir cada 6
@@ -395,8 +402,11 @@ archivos de los adjuntos y el logo de cada espacio. También los usuarios: que c
 conserve su rol y su estado, que los dos roles de cada espacio no se puedan cambiar, y lo que hace el
 arranque con el superadministrador y el asistente. Y que el API nunca lea ni escriba los datos de un
 espacio sin saber en cuál trabaja: una fila sin espacio se rechaza, y todo lo de una transacción va
-por su misma conexión y se deshace junto. Necesita un PostgreSQL 17 desechable que pida
-contraseña, y Docker; cómo levantarlo está en [CONTRIBUTING.md](CONTRIBUTING.md#api-api).
+por su misma conexión y se deshace junto. Y lo que la base de datos cuida por sí misma: que la
+seguridad por filas alcance a cada tabla con datos de un espacio, también a una que agregue una
+migración nueva, y que nadie cambie ni borre una fila de la auditoría. Necesita un PostgreSQL 17
+desechable que pida contraseña, y Docker; cómo levantarlo está en
+[CONTRIBUTING.md](CONTRIBUTING.md#api-api).
 
 Las pruebas de extremo a extremo (`e2e/`, con [Playwright](https://playwright.dev/) en Chromium)
 recorren la aplicación como lo haría una persona: ingresar, registrar un caso y crear su empresa,
@@ -406,7 +416,8 @@ comprobando que el navegador no informe ninguna infracción de su política de c
 límites de las subidas: el envío más grande de adjuntos, uno que nginx rechaza, y la hoja más pesada
 que el API lee dentro de la memoria de su contenedor, además de que el API explique en español,
 campo por campo, lo que no acepta de una solicitud, y vigilan la accesibilidad y que cada pantalla quepa
-en un teléfono (ver [Accesibilidad](#accesibilidad)). Corren contra una instalación desechable que se construye con Docker
+en un teléfono (ver [Accesibilidad](#accesibilidad)). Y leen en la base de datos lo que deja cada
+acción en la auditoría. Corren contra una instalación desechable que se construye con Docker
 Compose desde el código del repositorio, con su propio proyecto (`support-e2e`), sus propios
 volúmenes y su propio puerto (4321). No tocan la instalación con Docker de la máquina ni sus
 respaldos: el servicio `backup` de esa pila solo lo corre `npm run stack:backup-check`, mientras
@@ -555,6 +566,8 @@ docker compose run --rm --no-deps api sh docker-entrypoint.sh --migrate-only
 # 2. Datos, leídos con un cliente de la versión de la base de desarrollo (PostgreSQL 18)
 docker run --rm postgres:18-alpine pg_dump "postgresql://support:support@host.docker.internal:5433/support" --data-only --disable-triggers --inserts --on-conflict-do-nothing --exclude-table-data=_prisma_migrations --no-owner > datos.sql
 docker compose exec -T db psql -U support -d support -v ON_ERROR_STOP=1 < datos.sql
+docker compose exec -T db psql -U support -d support -c 'ALTER TABLE "AuditLog" ENABLE ALWAYS TRIGGER "AuditLog_immutable", ENABLE ALWAYS TRIGGER "AuditLog_no_truncate", ENABLE ALWAYS TRIGGER "AuditLog_global_row"'
+docker compose exec -T db psql -U support -d support -c 'ANALYZE'
 
 # 3. El resto de la aplicación, y los adjuntos
 docker compose up -d
@@ -567,15 +580,17 @@ migraciones como el dueño de las tablas (`DIRECT_DATABASE_URL`, o `DATABASE_URL
 `docker-compose.yml` de antes) y termina, sin preparar el usuario del API ni iniciarlo. El CLI de
 Prisma solo no serviría: exige las dos URLs, y el servicio `api` define una. El `psql` del paso 2
 entra como `support`, el superusuario de la base de datos de Docker: los comandos que agrega
-`--disable-triggers` solo los puede ejecutar un superusuario, y con otro usuario la carga falla. Las
-migraciones del paso 1 ya crean el espacio de la instalación («Espacio 1»), que la base de
-desarrollo también tiene: con `--inserts --on-conflict-do-nothing`, cada fila va en un `INSERT` que
-se omite si ya existe, en lugar de detener la carga. Las demás tablas están vacías, así que no se
-omite nada más. El `docker compose up -d` del paso 3 inicia el API, cuyo arranque prepara su
-usuario y le da acceso a lo cargado. Los adjuntos de desarrollo están en `api/uploads/1/`, la
-carpeta del espacio, y el paso 3 los copia a la misma carpeta del volumen. Si alguno sigue suelto en
-`api/uploads/` (de antes de los espacios), la aplicación lo encuentra igual, y el API lo pasa a `1/`
-en su siguiente arranque.
+`--disable-triggers` solo los puede ejecutar un superusuario, y con otro usuario la carga falla. Su
+`ALTER TABLE` deja los triggers que protegen la [auditoría](#auditoría) como los puso su migración:
+la carga los vuelve a encender, pero de una forma que un superusuario puede saltarse en su sesión.
+`ANALYZE` calcula las estadísticas de lo cargado, como al [restaurar](#restaurar) un respaldo. Las
+migraciones del paso 1 ya crean el espacio de la instalación («Espacio 1»), que la base de desarrollo
+también tiene: con `--inserts --on-conflict-do-nothing`, cada fila va en un `INSERT` que se omite si
+ya existe, en lugar de detener la carga. Las demás tablas están vacías, así que no se omite nada más.
+El `docker compose up -d` del paso 3 inicia el API, cuyo arranque prepara su usuario y le da acceso a
+lo cargado. Los adjuntos de desarrollo están en `api/uploads/1/`, la carpeta del espacio, y el paso 3
+los copia a la misma carpeta del volumen. Si alguno sigue suelto en `api/uploads/` (de antes de los
+espacios), la aplicación lo encuentra igual, y el API lo pasa a `1/` en su siguiente arranque.
 
 `datos.sql` lleva las contraseñas cifradas de los usuarios: bórralo al terminar. Usa el mismo `.env`
 en ambos lados; con otro `APP_SECRET`, las API keys de IA guardadas no se pueden leer.
@@ -648,14 +663,17 @@ puede leer y escribir filas. Cada vez que arranca su contenedor (`api/docker-ent
    que esa URL y su pool sirven);
 2. prepara el usuario del API, `support_app` (o el de `APP_DB_USER`): lo crea si falta, sin
    SUPERUSER, BYPASSRLS, REPLICATION, CREATEDB ni CREATEROLE, le pone su contraseña y le da
-   exactamente lo que el API usa (leer, agregar, cambiar y borrar filas de las tablas, y usar sus
-   secuencias). No es dueño de ninguna tabla, no puede vaciar una con TRUNCATE, ni crear tablas en el
+   exactamente lo que el API usa (leer, agregar, cambiar y borrar filas de las tablas, usar sus
+   secuencias y llamar a las funciones que son para él). En la tabla de la auditoría solo puede leer y
+   agregar. No es dueño de ninguna tabla, no puede vaciar una con TRUNCATE, ni crear tablas en el
    esquema de la aplicación ni esquemas en la base de datos, ni leer el historial de las migraciones
    (sí puede crear tablas temporales, como todo usuario de PostgreSQL: son de su conexión y
    desaparecen con ella). Si el usuario ya tenía más permisos, de un arranque anterior o puestos a
    mano, se los quita, también los privilegios por defecto que `support` le hubiera dado para las
-   tablas que cree. Las tablas que creen las migraciones futuras reciben los mismos permisos. Al
-   final, conectado como ese usuario, comprueba que sus permisos son exactamente esos;
+   tablas que cree. También le quita a los demás usuarios del servidor el permiso de llamar a las
+   funciones de la aplicación, que PostgreSQL da por defecto a todos. Las tablas que creen las
+   migraciones futuras reciben los mismos permisos. Al final, conectado como ese usuario, comprueba
+   que sus permisos son exactamente esos;
 3. inicia el API, que se conecta solo como ese usuario.
 
 Como esos pasos se repiten en cada arranque, una restauración o una migración nueva no necesitan
@@ -664,15 +682,15 @@ nada a mano. `docker compose logs api` cuenta lo que hizo el paso 2, sin contras
 ```text
 [db-roles] Rol «support_app»: ya existía, contraseña aplicada (derivada de APP_SECRET).
 [db-roles] Tiempos límite de «support_app» en la base «support»: statement_timeout 30s, idle_in_transaction_session_timeout 60s.
-[db-roles] Permisos aplicados en el esquema «public»: SELECT, INSERT, UPDATE y DELETE en … tablas y USAGE en … secuencias; sin TRUNCATE, REFERENCES ni TRIGGER, y sin acceso a _prisma_migrations.
+[db-roles] Permisos aplicados en el esquema «public»: SELECT, INSERT, UPDATE y DELETE en … tablas, SELECT e INSERT en AuditLog (la auditoría), USAGE en … secuencias y EXECUTE en … funciones; sin TRUNCATE, REFERENCES ni TRIGGER, y sin acceso a _prisma_migrations.
 [db-roles] Verificado: la API se conecta como «support_app», sin SUPERUSER ni BYPASSRLS, sin ser dueño de nada y con exactamente esos permisos.
 ```
 
 Si otro usuario de PostgreSQL tiene permisos sobre esas tablas, el log lo avisa en cada arranque con
 una línea `[db-roles] AVISO: además de «support_app», «…» tiene permisos…`. Ese usuario lee o escribe
-los datos sin pasar por el API. Puede ser a propósito (un usuario para informes), pero si es el que
-la instalación usaba antes (ver **Cambiar de usuario**, abajo) o el de otra instalación, quítale los
-permisos.
+los datos sin pasar por el API. Puede ser a propósito (un usuario para informes; ver **Seguridad por
+filas**, abajo), pero si es el que la instalación usaba antes (ver **Cambiar de usuario**, abajo) o el
+de otra instalación, quítale los permisos.
 
 Y con la primera consulta de `GET /api/health`, que Docker hace desde que el API arranca, el API
 escribe `[HealthService] La API se conecta a la base de datos como «support_app», sin SUPERUSER ni
@@ -686,6 +704,16 @@ o `[arranque] …` si faltan las URLs.
   reiniciar el API (`docker compose up -d api`) basta para cambiarla. A PostgreSQL solo llega un
   verificador SCRAM-SHA-256 que calcula el arranque, así que la contraseña no queda en sus
   sentencias ni en sus logs.
+- **Seguridad por filas.** Las tablas con los datos del equipo, la de los usuarios y la de la
+  auditoría tienen la seguridad por filas (RLS) de PostgreSQL, que ponen las migraciones: la base de
+  datos solo le muestra al API las filas del espacio en el que trabaja cada solicitud, y solo le deja
+  escribir en ese, aunque una consulta del API se equivoque. Tampoco le deja nombrar a un
+  superadministrador: eso solo lo hace el arranque, o quien entra a la base de datos como `support`.
+  `support` es superusuario y ve todo, así que los respaldos y un `psql` son como siempre. Otro
+  usuario de PostgreSQL al que le diste permisos para leer las tablas (para informes, por ejemplo)
+  recibe `permission denied for function app_space_id` hasta que, como `support`, le quites ese
+  límite: `ALTER ROLE informes BYPASSRLS;`, con su nombre. No lo hagas con `support_app`: el arranque
+  del API se detiene.
 - **Tiempos límite.** Una consulta del API que tarda más de 30 segundos se corta, y una transacción
   que queda abierta sin actividad más de 60 segundos se cierra: una solicitud colgada devuelve su
   conexión en vez de retenerla. Una importación de una hoja tiene hasta 120 segundos por consulta,
@@ -709,6 +737,7 @@ o `[arranque] …` si faltan las URLs.
   ```sql
   REVOKE ALL ON ALL TABLES IN SCHEMA public FROM usuario_anterior;
   REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM usuario_anterior;
+  REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM usuario_anterior;
   REVOKE ALL ON SCHEMA public FROM usuario_anterior;
   ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM usuario_anterior;
   ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM usuario_anterior;
@@ -744,8 +773,9 @@ un `docker-compose.override.yml`):
   contraseña de un usuario que ya existe. Si después cambias la contraseña en la URL, el arranque se
   detiene y pide cambiarla también en PostgreSQL (`ALTER ROLE … PASSWORD`).
 - Si `DATABASE_URL` tiene el mismo usuario dueño de las tablas, como en las instalaciones de antes
-  del usuario propio del API, el arranque no prepara nada, el API se conecta como dueño y el log lo
-  avisa en cada arranque. Tampoco cambia su `connection_limit` ni su `pool_timeout`, y si no son un
+  del usuario propio del API, el arranque no prepara ningún usuario, el API se conecta como dueño y el
+  log lo avisa en cada arranque. Solo les quita a los demás usuarios del servidor el permiso de llamar
+  a las funciones de la aplicación, que un respaldo restaurado les devuelve. Tampoco cambia su `connection_limit` ni su `pool_timeout`, y si no son un
   número entero desde 1 pero Prisma los acepta (como `0`), solo lo avisa. Uno que ni siquiera es un
   número entero, como `diez`, con el que el API no podría conectarse, detiene el arranque antes de
   aplicar las migraciones, con una línea `[db-roles] ERROR: …`. Si también está
@@ -771,6 +801,12 @@ un `docker-compose.override.yml`):
   con el nombre de tu base de datos en lugar de `support`, y el del usuario en lugar de
   `support_app`, entre comillas dobles si tiene mayúsculas (`"Soporte_App"`): sin ellas, PostgreSQL
   lo lee en minúsculas y nombra a otro usuario.
+- A un dueño de las tablas que no es superusuario también lo alcanza la seguridad por filas: en un
+  `psql` no ve las filas de los equipos, y `pg_dump` se detiene con `query would be affected by
+  row-level security policy`. Haz los respaldos con un superusuario o con un usuario que tenga
+  BYPASSRLS, que da quien administra el servidor (`ALTER ROLE … BYPASSRLS`). Para cambiar a mano un
+  usuario, como en [Usuarios y roles](#usuarios-y-roles), basta con correr antes, en la misma sesión,
+  `SET app.console = 'on';`. Las migraciones y el arranque no necesitan nada.
 
 </details>
 
@@ -848,6 +884,7 @@ docker compose stop api
 
 # 2. Base de datos (cambia la fecha por la del respaldo que quieres)
 docker compose run --rm backup pg_restore --dbname=support --clean --if-exists --no-owner --no-privileges /backups/soporte-2026-01-31.dump
+docker compose run --rm backup psql -c 'ANALYZE'
 
 # 3. Adjuntos: la carpeta del espacio, con su número
 docker compose cp ./backups/adjuntos/1 api:/data/uploads/
@@ -864,11 +901,18 @@ docker compose logs --since 10m api
 Estos pasos son para un respaldo hecho con la versión de la aplicación que está instalada. Si
 actualizaste después de ese respaldo, sigue los de la sección siguiente.
 
+La [auditoría](#auditoría) también vuelve a ser la del respaldo: se pierde lo que guardó desde ese
+día hasta hoy. Si lo necesitas, [expórtala antes](#auditoría) a un archivo CSV.
+
 El paso 3 copia solo `adjuntos/1/`: ahí están todos los adjuntos, también los de las versiones
 anteriores, enlazados desde las copias sueltas de `adjuntos/` (ver [Respaldos](#respaldos)). Si
 `backups/adjuntos/` todavía no tiene la carpeta `1/` (ningún respaldo se hizo con esta versión),
 copia `./backups/adjuntos/.` en su lugar: el API pasa a `/data/uploads/1/` los adjuntos que
 encuentre sueltos al arrancar.
+
+En el paso 2, `ANALYZE` calcula las estadísticas con las que PostgreSQL decide cómo leer las tablas,
+que un respaldo no trae. Sin ellas, la lista de una instalación con miles de casos puede no responder
+hasta que el servidor las calcule por su cuenta, alrededor de un minuto después.
 
 `--no-privileges` hace que `pg_restore` no intente aplicar los permisos que traiga el respaldo (uno
 hecho a mano con `pg_dump`, sin esa opción, los trae): nombran al usuario del API, que el servidor
@@ -892,8 +936,10 @@ Un respaldo guarda la base de datos con las tablas de la versión que lo escribi
 actualización posterior las cambió, los pasos de arriba no sirven para ese respaldo:
 `pg_restore --clean` solo quita lo que el respaldo conoce, tropieza con las tablas nuevas y deja la
 base de datos a medio restaurar. Para volver a como estaba todo antes de actualizar hay que regresar
-también al código de esa versión, y restaurar sobre una base de datos vacía. En Windows, también
-estos comandos van en PowerShell y no en Git Bash, por lo que dice el párrafo anterior:
+también al código de esa versión, y restaurar sobre una base de datos vacía. El paso 3 borra también
+la auditoría, que la versión de antes puede no tener: [expórtala](#auditoría) a un archivo CSV antes
+de empezar. En Windows, también estos comandos van en PowerShell y no en Git Bash, por lo que dice el
+último párrafo de [Restaurar](#restaurar):
 
 ```bash
 # 1. Detener el API, y los respaldos para que no guarden la base de datos a medio restaurar
@@ -1536,22 +1582,102 @@ docker-compose.yml
 - **Logo** visible sin iniciar sesión, porque lo usa la pantalla de ingreso. El servidor solo acepta
   imágenes PNG, JPG o WebP comprobadas por su contenido; un SVG se convierte en imagen en el navegador
   antes de enviarse.
+- **Auditoría.** El API anota en la tabla `AuditLog` quién hizo qué, cuándo y desde dónde (la
+  dirección IP y el navegador): los ingresos y los fallidos, los bloqueos, los cambios de contraseña,
+  de usuarios, de catálogos y de configuración, las importaciones, las exportaciones y los casos
+  eliminados. No guarda contraseñas, claves de la IA ni el logo, y de un ingreso fallido con un
+  usuario que no existe guarda solo una huella de lo que se escribió, porque puede ser una contraseña
+  puesta en la casilla equivocada. Las filas no se cambian ni se borran: la base de datos lo rechaza,
+  también al dueño de la tabla. Tiene dos límites: quien entra a PostgreSQL como superusuario puede
+  quitar esa protección, y restaurar un respaldo deja la auditoría que traía el respaldo. No se borra
+  sola con el tiempo. Cómo leerla, abajo, en [Auditoría](#auditoría).
 - **Contenedores.** El API corre sin privilegios de administrador y la base de datos no publica su
   puerto fuera de Docker.
 - **Base de datos.** El API se conecta a PostgreSQL con un usuario propio, `support_app`, que no es
-  superusuario ni dueño de ninguna tabla: lee y escribe filas, y nada más (ni TRUNCATE, ni tablas
+  superusuario ni dueño de ninguna tabla: lee y escribe filas (las de la auditoría solo las lee y las
+  agrega), y nada más (ni TRUNCATE, ni tablas
   nuevas en el esquema de la aplicación, ni el historial de las migraciones; las tablas temporales de
   su propia conexión, como todo usuario de PostgreSQL, sí). Cada arranque comprueba, conectado como
   ese usuario, que sus permisos son exactamente esos. Las migraciones las aplica el arranque del contenedor
   como `support`, cuya URL el proceso del API nunca recibe; `docker exec` y `docker inspect` sí la
-  muestran, porque es la configuración del contenedor. Una consulta del API se corta a los 30
+  muestran, porque es la configuración del contenedor. Además, la seguridad por filas de PostgreSQL
+  le deja ver y escribir solo los datos del espacio en el que trabaja cada solicitud, y reserva al
+  arranque la marca de superadministrador. Una consulta del API se corta a los 30
   segundos, y una transacción abierta sin actividad, a los 60. Si la base de datos le niega un
   permiso al API, la respuesta es el mismo 404 de un registro que no existe, que no dice si la fila
   está ahí, y el log del API lo registra como error, con la ruta. Si el API se conectara como
-  superusuario o con BYPASSRLS, su log lo avisa. Ver [Base de datos](#base-de-datos).
+  superusuario o con BYPASSRLS, que se saltan la seguridad por filas, su log lo avisa. Ver [Base de
+  datos](#base-de-datos).
 
 Si encuentras una vulnerabilidad, repórtala en privado con **Security > Report a vulnerability** en
 el repositorio de GitHub, no en un issue público.
+
+### Auditoría
+
+Todavía no hay una pantalla para ver la auditoría. Mientras tanto, la lee en la base de datos quien
+tiene acceso al servidor: `docker compose exec db psql -U support -d support`, y ahí una consulta
+como estas.
+
+```sql
+-- Lo último que pasó
+SELECT "createdAt" AT TIME ZONE 'UTC' AS fecha, "actorUsername", "action", "targetType", "targetId", "details", "ip"
+FROM "AuditLog" ORDER BY "id" DESC LIMIT 50;
+
+-- Lo que hizo una persona, por su nombre de usuario
+SELECT "createdAt" AT TIME ZONE 'UTC' AS fecha, "action", "targetType", "targetId", "details", "ip"
+FROM "AuditLog" WHERE "actorUsername" = 'ana' ORDER BY "id" DESC;
+
+-- Los ingresos fallidos y los bloqueos de los últimos 7 días
+SELECT "createdAt" AT TIME ZONE 'UTC' AS fecha, "action", "details", "ip", "userAgent"
+FROM "AuditLog"
+WHERE "spaceId" IS NULL AND "action" IN ('auth.login_failed', 'auth.login_failed_summary', 'auth.username_locked', 'auth.address_blocked')
+  AND "createdAt" > now() AT TIME ZONE 'UTC' - interval '7 days'
+ORDER BY "id" DESC;
+```
+
+`createdAt` está en UTC; `AT TIME ZONE 'UTC'` la muestra en la hora de la instalación. Cada fila
+guarda el nombre de usuario que tenía quien lo hizo: `system` es el propio API, por ejemplo al
+arrancar, y `anonymous`, quien todavía no ha ingresado. `details` dice lo demás: en una edición, solo
+lo que cambió, antes y después.
+
+| `action` | Qué guarda |
+| --- | --- |
+| `auth.…` | Los ingresos, los fallidos y los cambios de la propia contraseña, y los bloqueos de un usuario o de una dirección. Si hay más de 30 de una misma clase en un minuto, el resto solo se cuenta, en una fila `auth.login_failed_summary`. |
+| `users.…` y `memberships.…` | Un usuario creado, su nombre, otra contraseña (no cuál), su rol, y si se desactivó o se volvió a activar. |
+| `catalog.…` | Lo que se agrega, se edita o se elimina en las empresas, los responsables, los tipos de soporte y los módulos. |
+| `config.…` | Los cambios del SLA, de los recordatorios, del logo y de la IA (de una API key, solo si se puso o se quitó). |
+| `import.completed` y `export.…` | Las hojas importadas, con cuántos casos, y los archivos de casos y del dashboard que alguien descargó, con sus filtros. |
+| `ticket.deleted` | Un caso eliminado, con su código: su historial se va con él. |
+| `seed.…` | Lo que el arranque hizo con los usuarios de `ADMIN_USERNAME` y `MCP_USERNAME`. |
+
+`spaceId` es el espacio donde pasó. Va vacío en lo que es de toda la instalación, como los ingresos;
+un ingreso fallido de un usuario que existe queda dos veces, ahí y en su espacio.
+
+De un caso, aquí solo queda que se eliminó. Los cambios de su estado, sus responsables y sus demás
+datos están en su historial, mientras el caso existe. Eliminar una observación o un adjunto, y cambiar
+la respuesta al cliente o los tiempos, no se anota en ninguno de los dos. Tampoco se anota quién mira
+qué, ni las preferencias de cada uno, ni la vista previa de una importación.
+
+Para guardarla en un archivo CSV, en la carpeta de los respaldos, abre `psql` con el servicio
+`backup`:
+
+```bash
+docker compose run --rm backup psql
+```
+
+y escribe, con la fecha de hoy (se sale con `\q`):
+
+```text
+\copy (SELECT "id", "createdAt", "spaceId", "spaceSlug", "actorUserId", "actorUsername", "asSuperadmin", "action", "targetType", "targetId", "details", regexp_replace("ip", '^[=+@\s-]', '''\&') AS "ip", regexp_replace("userAgent", '^[=+@\s-]', '''\&') AS "userAgent" FROM "AuditLog" ORDER BY "id") TO '/backups/auditoria-2026-01-31.csv' CSV HEADER
+```
+
+Es una sola línea. El navegador (`userAgent`) lo escribe quien hace la solicitud, también quien no ha
+ingresado, y una hoja de cálculo toma por fórmula un texto que empieza por `=`: por eso el comando le
+pone un apóstrofo delante. Aun así, no abras el archivo con doble clic: impórtalo desde la hoja de
+cálculo con todas las columnas como texto (en Excel, **Datos > Desde texto/CSV**).
+
+El servicio de respaldos no borra ese archivo. Hazlo antes de restaurar un respaldo: la restauración
+reemplaza la tabla por la que traía.
 
 ## Contribuir
 

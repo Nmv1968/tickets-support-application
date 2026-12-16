@@ -2,7 +2,7 @@ import { BadRequestException, Logger, ServiceUnavailableException } from '@nestj
 import { Prisma } from '@prisma/client';
 import ExcelJS from 'exceljs';
 import { searchKey } from '../common/labels';
-import { ADMIN_USER, TEST_SPACE, day, fakeTenantPrisma } from '../common/testing';
+import { ADMIN_USER, TEST_SPACE, day, fakeAudit, fakeTenantPrisma } from '../common/testing';
 import { readTransaction, runTenantTransaction } from '../spaces/tenant-prisma';
 import type { ScopedTx, TenantTransactionOptions, TransactionOpener } from '../spaces/tenant-prisma';
 import { IMPORT_READS, IMPORT_STATEMENT_TIMEOUT, IMPORT_TRANSACTION } from './sheet-import';
@@ -513,7 +513,7 @@ describe('spreadsheet import', () => {
 
   // Importing the same file again must stay harmless, and so must importing an exported one.
   it('leaves a case that is already stored alone, whatever else its row says', async () => {
-    const db = database([{ date: day('2023-07-27'), company: { name: 'Acme' }, description: 'no ABRE la facturación' }]);
+    const db = database([{ date: day('2023-07-27'), companyId: 2, description: 'no ABRE la facturación' }]);
     const sheet = csv(HEADERS, '7/27/2023,ACME,No abre la facturación,Pendiente,Alguien que no existe,');
 
     const result = await serviceOn(db).import(sheet, adding, user);
@@ -755,7 +755,7 @@ describe('spreadsheet import', () => {
   });
 
   it('previews without writing: repeats the date above, skips rows already stored and incomplete rows', async () => {
-    const db = database([{ date: day('2023-07-27'), company: { name: 'Acme' }, description: 'no ABRE la facturación' }]);
+    const db = database([{ date: day('2023-07-27'), companyId: 2, description: 'no ABRE la facturación' }]);
     const sheet = csv(
       HEADERS,
       '7/27/2023,ACME,No abre la facturación,Pendiente,Ana,',
@@ -834,6 +834,72 @@ describe('spreadsheet import', () => {
     );
     expect(opened).not.toHaveBeenCalled();
     opened.mockRestore();
+  });
+
+  describe('in the audit', () => {
+    const sheet = {
+      ...csv(
+        'Fecha,Empresa,Descripción,Responsable,Módulo',
+        '7/27/2023,ACME,Uno,Ana,Ventas',
+        '7/27/2023,Beta Sur,Dos,José Pérez,',
+        '7/27/2023,Beta Sur,Dos,José Pérez,',
+        // A module is never created from a sheet.
+        '7/27/2023,ACME,Tres,,Nómina',
+      ),
+      // As multer gives the name of a file with an accent: its bytes read as latin1.
+      originalname: Buffer.from('casos año.csv').toString('latin1'),
+    };
+
+    it('leaves one row for an import, with its numbers and the names it added to the catalogs', async () => {
+      const audit = fakeAudit();
+      const db = database();
+      // Someone else added "Beta Sur" after the import read the catalog: it is not one of its names.
+      db.company.createManyAndReturn = creating(80, ['Beta Sur']);
+      db.company.findMany.mockResolvedValueOnce(companies).mockResolvedValue([...companies, { id: 6, name: 'Beta Sur' }]);
+
+      await serviceOn(db, SPACE, audit).import(sheet, adding, user);
+
+      expect(audit.events).toEqual([
+        {
+          action: 'import.completed',
+          details: { file: 'casos año.csv', rows: 4, created: 2, rejected: 1, duplicates: 1, newNames: { companies: [], assignees: ['José Pérez'], supportTypes: [] } },
+          spaceId: SPACE,
+        },
+      ]);
+    });
+
+    it('leaves none for a preview', async () => {
+      const audit = fakeAudit();
+
+      await serviceOn(database(), SPACE, audit).import(sheet, { ...adding, dryRun: true }, user);
+
+      expect(audit.events).toEqual([]);
+    });
+
+    // Someone did import it, and nothing went in: its numbers say why.
+    it('leaves one, with no case created, for a sheet without anything new', async () => {
+      const audit = fakeAudit();
+      const db = database();
+
+      await serviceOn(db, SPACE, audit).import(csv(HEADERS, '7/27/2023,Beta Sur,Uno,,,'), plain, user);
+
+      expect(audit.events).toMatchObject([
+        { action: 'import.completed', details: { file: 'casos.csv', rows: 1, created: 0, rejected: 1, duplicates: 0, newNames: { companies: [], assignees: [], supportTypes: [] } } },
+      ]);
+      expect(db.ticket.createMany).not.toHaveBeenCalled();
+    });
+
+    it('leaves none when the import fails, and the import fails when its row cannot be written', async () => {
+      const audit = fakeAudit();
+      const db = database();
+      db.ticketAssignee.createMany.mockRejectedValueOnce(new Error('sin conexión'));
+      await expect(serviceOn(db, SPACE, audit).import(sheet, adding, user)).rejects.toThrow('sin conexión');
+
+      audit.record.mockRejectedValueOnce(new Error('sin auditoría'));
+      await expect(serviceOn(database(), SPACE, audit).import(sheet, adding, user)).rejects.toThrow('sin auditoría');
+
+      expect(audit.events).toEqual([]);
+    });
   });
 
   // A failure halfway used to leave part of the sheet in, with the companies it had added; importing

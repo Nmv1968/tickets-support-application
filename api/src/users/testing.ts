@@ -1,8 +1,7 @@
 import type { SystemRole } from '@prisma/client';
-import { TEST_SPACE, fakeTenantPrisma, missingRow, sqlText, systemRole, uniqueViolation } from '../common/testing';
+import { EDIT_LOCK, TEST_SPACE, fakeTenantPrisma, missingRow, sqlText, systemRole, uniqueViolation } from '../common/testing';
 import { EventsService } from '../events/events.service';
 import { spaceContext } from '../spaces/space-context';
-import { runTenantTransaction } from '../spaces/tenant-prisma';
 import { WORKING_SUPERADMIN, workingSpaceAdmin } from './admins';
 
 // What the tests of the users and of the seed share: their accounts and their memberships in memory.
@@ -66,8 +65,8 @@ function written<Row extends object>(row: Row, data: Data): Row {
  * The users of an installation in memory, with their memberships of the space `spaceId`, as a fake
  * TenantPrisma: the calls `UsersService` and `SeedService` make, and no other. As in the database, a
  * username is taken once (P2002), a row that is not there is a P2025, the memberships of other spaces
- * are only seen by the raw SQL that counts them, and a `tenantTransaction` that throws undoes what it
- * wrote. `calls` says what was asked, in order: the lock, each write with its user and whether it ran
+ * are only seen by the function that counts them, who is a superadmin or the assistant changes only with
+ * `{ console: true }`, and a `tenantTransaction` that throws undoes what it wrote. `calls` says what was asked, in order: the lock, each write with its user and whether it ran
  * in a transaction, the counts of administrators.
  */
 export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
@@ -100,8 +99,13 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
   type MemberKey = { userId_spaceId: { userId: number; spaceId: number }; removedAt?: null; active?: true; user?: { active: true } };
   const addMember = (data: Data): void => {
     const row = { active: true, removedAt: null, ...data } as StoredMember;
-    if (memberAt(row)) throw uniqueViolation('Membership', 'userId', 'spaceId');
+    if (memberAt(row)) throw uniqueViolation('Membership');
     members.push(row);
+  };
+  /** The refusal of the trigger of the flags, for a write that takes `before` to `after`. */
+  const checkFlags = (before: Pick<StoredAccount, 'isSuperadmin' | 'isAssistant'>, after: StoredAccount): void => {
+    if (before.isSuperadmin === after.isSuperadmin && before.isAssistant === after.isAssistant) return;
+    if (!spaceContext.getStore()?.console) throw new Error(`The flags of ${after.username} change only from the console`);
   };
   /** Runs `work` a moment later, as a query does. */
   const query = <T>(work: () => T): Promise<T> => Promise.resolve().then(work);
@@ -125,8 +129,10 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
         query(() => {
           for (const row of data) {
             say(`create user ${row.username}`);
-            if (users.some((user) => user.username === row.username)) throw uniqueViolation('User', 'username');
-            users.push({ active: true, passwordHash: null, isSuperadmin: false, isAssistant: false, tokenVersion: 0, ...row } as unknown as StoredAccount);
+            if (users.some((user) => user.username === row.username)) throw uniqueViolation('User');
+            const added = { active: true, passwordHash: null, isSuperadmin: false, isAssistant: false, tokenVersion: 0, ...row } as unknown as StoredAccount;
+            checkFlags({ isSuperadmin: false, isAssistant: false }, added);
+            users.push(added);
           }
           return { count: data.length };
         }),
@@ -137,6 +143,7 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
           if (!user) throw missingRow('User');
           say(`update user ${user.username}`);
           const next = written(user, data);
+          checkFlags(user, next);
           users = users.map((candidate) => (candidate.id === where.id ? next : candidate));
           return { ...next };
         }),
@@ -216,7 +223,8 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
     },
     $executeRaw: jest.fn((sql: TemplateStringsArray, ...values: unknown[]) =>
       query(() => {
-        expect(sqlText(sql)).toBe('SELECT pg_advisory_xact_lock(?::int, ?::int)');
+        const text = sqlText(sql);
+        if (text !== EDIT_LOCK) expect(text).toBe('SELECT pg_advisory_xact_lock(?::int, ?::int)');
         say(`lock ${values.join(' ')}`);
         return 1;
       }),
@@ -225,27 +233,22 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
       query(() => {
         const text = sqlText(sql);
         if (text.startsWith('SELECT nextval(')) return [{ id: ++lastId }];
-        expect(text).toBe('SELECT count(*)::int AS count FROM "Membership" WHERE "userId" = ?::int AND "spaceId" <> ?::int');
+        expect(text).toBe('SELECT app_user_other_spaces(?::int, ?::int) AS count');
         expect(values[1]).toBe(spaceId);
         return [{ count: others.get(values[0] as number) ?? 0 }];
       }),
     ),
   });
-  db.tenantTransaction.mockImplementation((work, options) =>
-    runTenantTransaction(
-      async (_store, run) => {
-        const before = { users: [...users], members: [...members] };
-        try {
-          return await run(db.tx);
-        } catch (error) {
-          ({ users, members } = before);
-          throw error;
-        }
-      },
-      work,
-      options,
-    ),
-  );
+  const transaction = db.tenantTransaction.getMockImplementation()!;
+  db.tenantTransaction.mockImplementation(async (work, options) => {
+    const before = { users: [...users], members: [...members] };
+    try {
+      return await transaction(work, options);
+    } catch (error) {
+      ({ users, members } = before);
+      throw error;
+    }
+  });
 
   const events = new EventsService();
   /** Each user whose open streams of events were told to end, with the version of the sessions stored at that moment. */

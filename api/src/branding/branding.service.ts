@@ -1,9 +1,12 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import type { OnApplicationBootstrap } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import { AuditService } from '../audit/audit.service';
 import { currentSpaceId, defaultSpaceId } from '../spaces/current-space';
+import { lockEdit } from '../spaces/edit-lock';
 import { withSpace } from '../spaces/space-context';
 import { TenantPrisma } from '../spaces/tenant-prisma';
+import type { ScopedTx } from '../spaces/tenant-prisma';
 
 /** The logo is shown small (menu, login, browser tab); the web shrinks it before sending it. */
 export const LOGO_MAX_BYTES = 512 * 1024;
@@ -66,7 +69,10 @@ export class BrandingService implements OnApplicationBootstrap {
    */
   private readonly cached = new Map<number, Logo | null>();
 
-  constructor(private readonly prisma: TenantPrisma) {}
+  constructor(
+    private readonly prisma: TenantPrisma,
+    private readonly audit: AuditService,
+  ) {}
 
   /**
    * The logo of the space `spaceId`, read in that space (`withSpace`) whatever space the caller is
@@ -150,8 +156,11 @@ export class BrandingService implements OnApplicationBootstrap {
     // The logo and its hash on the space, in one transaction: the public address never finds a space
     // by a version it does not have.
     await this.prisma.tenantTransaction(async (tx) => {
+      await lockEdit(tx, 'logo', spaceId);
       await tx.setting.upsert({ where: { spaceId_key: { spaceId, key: KEY } }, create: { spaceId, key: KEY, value }, update: { value } });
-      await tx.space.update({ where: { id: spaceId }, data: { logoHash: logo.version } });
+      const before = await swapHash(tx, spaceId, logo.version);
+      // The same image again is not a change.
+      if (before !== logo.version) await this.audit.record(tx, { action: 'config.branding.logo_changed', details: { before, after: logo.version } });
     });
     this.cached.set(spaceId, logo);
     return logo;
@@ -160,11 +169,21 @@ export class BrandingService implements OnApplicationBootstrap {
   async removeLogo(): Promise<void> {
     const spaceId = currentSpaceId();
     await this.prisma.tenantTransaction(async (tx) => {
+      await lockEdit(tx, 'logo', spaceId);
       await tx.setting.deleteMany({ where: { spaceId, key: KEY } });
-      await tx.space.update({ where: { id: spaceId }, data: { logoHash: null } });
+      const before = await swapHash(tx, spaceId, null);
+      // Without a logo there was nothing to remove.
+      if (before) await this.audit.record(tx, { action: 'config.branding.logo_removed', details: { before } });
     });
     this.cached.set(spaceId, null);
   }
+}
+
+/** Writes `logoHash` on the space and answers the one it had: the version of the logo before this one. Under the lock of the logo (`lockEdit`). */
+async function swapHash(tx: ScopedTx, spaceId: number, logoHash: string | null): Promise<string | null> {
+  const space = await tx.space.findUniqueOrThrow({ where: { id: spaceId }, select: { logoHash: true } });
+  await tx.space.update({ where: { id: spaceId }, data: { logoHash } });
+  return space.logoHash;
 }
 
 /** A stored value that cannot be read counts as no logo: the default icon shows instead of an error. */

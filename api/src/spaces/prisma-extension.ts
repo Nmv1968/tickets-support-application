@@ -13,7 +13,9 @@ import type { ScopedClient, ScopedTx } from './tenant-prisma';
 /**
  * The models of a team's data (docs/multi-tenant.md 2): every row has `spaceId`, and every query of
  * them goes to one space. A new model goes in one of the two lists, or every query of it fails: the
- * spec of the extension checks both against the schema.
+ * spec of the extension checks both against the schema. AuditLog is the one whose `spaceId` may be
+ * null, in the rows of the whole installation: no query in a space finds one of those, and none writes
+ * one either (they enter through a function of the database, `AuditService`).
  */
 export const TENANT_MODELS: ReadonlySet<Prisma.ModelName> = new Set<Prisma.ModelName>([
   'Assignee',
@@ -32,10 +34,19 @@ export const TENANT_MODELS: ReadonlySet<Prisma.ModelName> = new Set<Prisma.Model
   'AiProviderConfig',
   'SpaceRole',
   'Membership',
+  'AuditLog',
 ]);
 
 /**
- * The models of the whole installation: no `spaceId`, no filter but the one of `forUser`. Inside
+ * The models whose rows are written once and stay (docs/multi-tenant.md, 1E): they are read and added
+ * to, nothing else, in any context. The database refuses the rest too, to whatever role: here it fails
+ * before it runs, and says why.
+ */
+export const APPEND_ONLY_MODELS: ReadonlySet<Prisma.ModelName> = new Set<Prisma.ModelName>(['AuditLog']);
+
+/**
+ * The models of the whole installation: no `spaceId`, no filter here but the one of `forUser`; which
+ * users a query sees and changes, the policies of the database say (docs/multi-tenant.md 3.5). Inside
  * `tenantTransaction` they still go to its transaction. A query never follows a relation of theirs
  * into a tenant model (`refuseGlobalToTenant`): `User.created` or `Space.tickets` would reach the rows
  * of every space. The one exception is `User.memberships`, for `JwtGuard` and the login
@@ -302,7 +313,8 @@ function cursorInSpace(cursor: unknown, spaceId: number, what: string): Row {
  *
  * Fails closed, never runs a query of a team's data it is not sure of: without a store, without a
  * space, with a space that is not an id (undefined, NaN, a text: `storedId`), with a model or an
- * operation it does not know, and, for every model, with a write under `allSpaces` or `forUser`, a
+ * operation it does not know, with a change or a delete of a model whose rows stay
+ * (`APPEND_ONLY_MODELS`), and, for every model, with a write under `allSpaces` or `forUser`, a
  * relation followed from a global model into a tenant one or a cursor inside a relation
  * (`refuseGlobalToTenant`). Only a read of User under those two, or of Membership under `forUser`, may
  * follow the relations of `ACCESS_RELATIONS`.
@@ -315,6 +327,9 @@ export function scopedArgs(model: string, operation: string, args: unknown, stor
   const what = `${model}.${operation}`;
   const reads = READS.has(operation);
   const readOnly = readOnlyHelper(store);
+  if (!reads && !CREATES.has(operation) && APPEND_ONLY_MODELS.has(model as Prisma.ModelName)) {
+    throw new Error(`${what} cambiaría filas de ${model}, que solo se agregan y se leen: ni se cambian ni se borran.`);
+  }
   const ownRows = readOnly === 'forUser' && model === 'Membership';
   refuseGlobalToTenant(what, model, args, reads && (ownRows || (readOnly !== null && model === 'User')));
   if (global) {
@@ -348,7 +363,7 @@ export function scopedArgs(model: string, operation: string, args: unknown, stor
 /**
  * The statement that names the context of `store` to PostgreSQL, for the transaction it runs in
  * (`set_config(…, true)`): the space, the user, and the flags of `allSpaces` and `asConsole`, which
- * the defaults of `spaceId` (docs/multi-tenant.md 3.4) and, from phase 1F, the policies read. Every
+ * the defaults of `spaceId` and the policies read (docs/multi-tenant.md 3.4 and 3.5). Every
  * value goes as text: a number of JS is sent as a bigint, and `set_config` refuses it (P2010, S4).
  * What the store does not have goes as '' (the defaults read it with NULLIF). A space or a user that
  * is neither an id nor null throws (`storedId`): String(undefined) would name the space 'undefined'.
@@ -421,10 +436,11 @@ async function inBatch(root: BatchRoot, store: SpaceStore, query: Prisma.PrismaP
  * - a tenant model gets the filter of `scopedArgs` and runs after `set_config`, in a batch of its own;
  * - raw SQL runs after `set_config` too, and needs a context, and one that is neither `allSpaces` nor
  *   `forUser`: SQL written by hand could write, and those two only read;
- * - a global model runs as it came, with or without a context, unless it follows a relation into a
- *   tenant model (`scopedArgs` refuses it, as it does inside the transaction). Only a read of User
- *   under `allSpaces` or `forUser` gets the batch too: it may bring memberships and roles, rows of
- *   spaces, and the database knows the context of every query that reads them.
+ * - a global model gets no filter, and is refused when it follows a relation into a tenant model
+ *   (`scopedArgs`, as inside the transaction). It runs after `set_config` as well: the policies of User
+ *   (docs/multi-tenant.md 3.5) ask who reads and writes it, and from where. It is the one that may run
+ *   without a context, as it came: the default space is read as the API starts, before there is one. With
+ *   none, the database shows the superadmins and no other user.
  * A fluent call (`findUnique(…).notes()`) fails: sent to the transaction it would answer the wrapper
  * `{ notes: […] }` instead of the list (spike S1). Inside the transaction, the hook of its own
  * client (ScopedPrisma's, `scopedOperation`) checks the arguments of the call.
@@ -452,6 +468,5 @@ export async function tenantOperation(root: BatchRoot, params: OperationParams):
   }
   // Throws before anything runs when the context or the arguments do not allow the query.
   const scoped = scopedArgs(model, operation, args, store);
-  if (GLOBAL_MODELS.has(model as Prisma.ModelName) && !(readOnly && model === 'User')) return query(scoped);
-  return inBatch(root, store as SpaceStore, query(scoped));
+  return store ? inBatch(root, store, query(scoped)) : query(scoped);
 }

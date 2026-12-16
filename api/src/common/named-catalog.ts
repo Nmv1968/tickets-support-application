@@ -1,6 +1,11 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import type { CatalogEntry, NamedCatalogEntity } from '../audit/actions';
+import type { AuditService } from '../audit/audit.service';
 import { currentSpaceId } from '../spaces/current-space';
+import { lockEdit } from '../spaces/edit-lock';
 import type { ScopedClient, ScopedTx, TenantPrisma } from '../spaces/tenant-prisma';
+import { changedFields } from './changed-fields';
 import { searchKey } from './labels';
 import { violatesUnique } from './prisma-exception.filter';
 
@@ -139,8 +144,13 @@ export function namedTable<Row extends CountedEntry>(table: ScopedClient['compan
  */
 export const RENAME_TRANSACTION_TIMEOUT = 30_000;
 
+/** The columns `data` writes: Prisma leaves out the undefined ones. */
+const sentOf = (data: object): object => Object.fromEntries(Object.entries(data).filter(([, value]) => value !== undefined));
+
 /** What makes each catalog of names what it is. */
 export interface NamedCatalogRules<Row extends CountedEntry, Dto, Input extends NamedInput> {
+  /** Its model, as Prisma names it in an error. */
+  model: Prisma.ModelName;
   /** Its table, in TenantPrisma or in the `tx` of a transaction. */
   table: (db: ScopedClient) => NamedTable<Row>;
   /** Its column with the key of the name. `newEntry` and `edit` write it next to every name. */
@@ -161,9 +171,11 @@ export interface NamedCatalogRules<Row extends CountedEntry, Dto, Input extends 
   reserved?: ReservedName;
   /**
    * Writes that a rename owes to the cases of the entry `entry`, done with `tx`: the transaction of
-   * the rename, right after the entry took its new name.
+   * the rename, right after the entry took its new name. Answers how many cases it wrote.
    */
-  renameWrites?: (tx: ScopedTx, entry: EntryOfSpace, name: string) => Promise<void>;
+  renameWrites?: (tx: ScopedTx, entry: EntryOfSpace, name: string) => Promise<number>;
+  /** How the audit names its entries, and what it says of one besides the name and the state. */
+  audit: { entity: NamedCatalogEntity; own?: (row: Row) => Omit<CatalogEntry, 'name' | 'active'> };
   messages: {
     /** The 404 of a delete of an entry that is not there. */
     missing: string;
@@ -183,11 +195,13 @@ export interface NamedCatalogRules<Row extends CountedEntry, Dto, Input extends 
  * A catalog of names: what its routes do, for any of them. Two entries cannot differ only in case,
  * accents or spaces (`searchKey`): the import and the assistants find them by name. The database
  * keeps them apart, with a unique index on the key of the name, and this turns its refusal into
- * the 409 of the catalog. A catalog's service is this one, given its rules.
+ * the 409 of the catalog. Each write goes in one transaction with its row of the audit, and the edits of
+ * one entry go one after the other (`lockEdit`). A catalog's service is this one, given its rules.
  */
 export class NamedCatalogService<Row extends CountedEntry, Dto, Input extends NamedInput> {
   constructor(
     private readonly prisma: TenantPrisma,
+    private readonly audit: AuditService,
     private readonly rules: NamedCatalogRules<Row, Dto, Input>,
   ) {}
 
@@ -201,10 +215,18 @@ export class NamedCatalogService<Row extends CountedEntry, Dto, Input extends Na
     const spaceId = currentSpaceId();
     const name = requiredName(input.name, this.rules.reserved);
     const data = { ...this.rules.newEntry(name, input), spaceId };
+    const { entity } = this.rules.audit;
     // "Crear empresa «X»" and the like are one click on the screens that register a case, so two
     // people with a case of the same new client send the same name at once. The index lets the
     // first one in, and the other is told the name is taken.
-    return this.rules.toDto(await this.unlessTaken(spaceId, name, () => this.rules.table(this.prisma).create({ data, include: WITH_CASES })));
+    const row = await this.unlessTaken(spaceId, name, () =>
+      this.prisma.tenantTransaction(async (tx) => {
+        const created = await this.rules.table(tx).create({ data, include: WITH_CASES });
+        await this.audit.record(tx, { action: `catalog.${entity}.created`, target: { type: entity, id: created.id }, details: this.audited(created) });
+        return created;
+      }),
+    );
+    return this.rules.toDto(row);
   }
 
   async update(id: number, input: Input): Promise<Dto> {
@@ -212,34 +234,53 @@ export class NamedCatalogService<Row extends CountedEntry, Dto, Input extends Na
     const name = usableName(input.name, this.rules.reserved);
     // `@IsOptional()` lets a null through, and none of these columns can be empty: null means "not sent".
     const data = { name: name ?? undefined, ...this.rules.edit(name, input), active: input.active ?? undefined };
-    const { renameWrites } = this.rules;
-    const write = { where: entry, data, include: WITH_CASES };
-    const row = await this.unlessTaken(entry.spaceId, name, () => {
-      if (!renameWrites || name === null) return this.rules.table(this.prisma).update(write);
-      // One transaction: the entry never has its new name while its cases still carry the old one. A
-      // name the index refuses rolls it back before the cases are touched, and the 409 is worked out
-      // after it, outside: the refusal ended the transaction.
-      return this.prisma.tenantTransaction(
+    const { entity } = this.rules.audit;
+    const renameWrites = name === null ? undefined : this.rules.renameWrites;
+    // One transaction: the entry never has its new name while its cases still carry the old one. A
+    // name the index refuses rolls it back before the cases are touched, and the 409 is worked out
+    // after it, outside: the refusal ended the transaction.
+    const row = await this.unlessTaken(entry.spaceId, name, () =>
+      this.prisma.tenantTransaction(
         async (tx) => {
-          const updated = await this.rules.table(tx).update(write);
-          await renameWrites(tx, entry, name);
+          const table = this.rules.table(tx);
+          await lockEdit(tx, entity, entry.spaceId, id);
+          const before = await table.findUnique({ where: entry, include: WITH_CASES });
+          // An entry that is not there is the P2025 of this update, the 404.
+          const updated = await table.update({ where: entry, data, include: WITH_CASES });
+          const reindexedCases = name === null ? undefined : await renameWrites?.(tx, entry, name);
+          // What this edit writes, and not `updated`, which has what another one stored meanwhile too.
+          const changed = before && changedFields(this.audited(before), this.audited({ ...before, ...sentOf(data) }));
+          if (changed) {
+            const details = { ...changed, reindexedCases: changed.after.name === undefined ? undefined : reindexedCases };
+            await this.audit.record(tx, { action: `catalog.${entity}.updated`, target: { type: entity, id }, details });
+          }
           return updated;
         },
-        { timeout: RENAME_TRANSACTION_TIMEOUT },
-      );
-    });
+        renameWrites && { timeout: RENAME_TRANSACTION_TIMEOUT },
+      ),
+    );
     return this.rules.toDto(row);
   }
 
   /** Only an entry no case has: deleting it would leave those cases without it, and the history without the name. */
   async remove(id: number): Promise<void> {
     const entry: EntryOfSpace = { id, spaceId: currentSpaceId() };
-    const table = this.rules.table(this.prisma);
-    const row = await table.findUnique({ where: entry, include: WITH_CASES });
-    if (!row) throw new NotFoundException(this.rules.messages.missing);
-    const cases = row._count.tickets;
-    if (cases > 0) throw new ConflictException(this.rules.messages.inUse(row.name, cases));
-    await table.delete({ where: entry });
+    const { entity } = this.rules.audit;
+    await this.prisma.tenantTransaction(async (tx) => {
+      const table = this.rules.table(tx);
+      await lockEdit(tx, entity, entry.spaceId, id);
+      const row = await table.findUnique({ where: entry, include: WITH_CASES });
+      if (!row) throw new NotFoundException(this.rules.messages.missing);
+      const cases = row._count.tickets;
+      if (cases > 0) throw new ConflictException(this.rules.messages.inUse(row.name, cases));
+      await table.delete({ where: entry });
+      await this.audit.record(tx, { action: `catalog.${entity}.deleted`, target: { type: entity, id }, details: this.audited(row) });
+    });
+  }
+
+  /** What the audit says an entry is. */
+  private audited(row: Row): CatalogEntry {
+    return { name: row.name, active: row.active, ...this.rules.audit.own?.(row) };
   }
 
   /**
@@ -253,7 +294,7 @@ export class NamedCatalogService<Row extends CountedEntry, Dto, Input extends Na
     try {
       return await write();
     } catch (error) {
-      if (name === null || !violatesUnique(error, this.rules.key)) throw error;
+      if (name === null || !violatesUnique(error, this.rules.model, this.rules.key)) throw error;
       const where: NameOfSpace = { spaceId, [this.rules.key]: searchKey(name) };
       const taken = await this.rules.table(this.prisma).findFirst({ where, select: { active: true } });
       throw new ConflictException(taken?.active === false ? this.rules.messages.takenInactive : this.rules.messages.taken);

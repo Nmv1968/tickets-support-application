@@ -41,6 +41,9 @@ export const APP_ROLE_TIMEOUTS = { statementTimeout: '30s', idleInTransactionSes
  */
 const DB_ROLES_LOCK = 7311;
 
+/** The limits of a transaction that takes it. The lock may wait for other starts; each takes a fraction of a second. */
+const LOCK_WAIT = { maxWait: 10_000, timeout: 60_000 } as const;
+
 /** What the password of the role is derived from, with APP_SECRET as the key, when APP_DB_PASSWORD is empty (docs/multi-tenant.md, Q15). */
 const PASSWORD_LABEL = 'support-tickets-db-app-password';
 
@@ -57,9 +60,20 @@ const ROLE_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 /** The history of the migrations of Prisma: only the owner of the tables reads it. */
 const MIGRATIONS_TABLE = '_prisma_migrations';
 
-/** What the role of the app may do: exactly this on every table but the history of the migrations, and on every sequence (nextval, no setval). */
+/** The audit (docs/multi-tenant.md, 1E): its rows are written once. A trigger refuses to change them to any role; the role of the app does not even have the privilege. */
+const AUDIT_TABLE = 'AuditLog';
+
+/** What the role of the app may do: exactly this on every table but the history of the migrations and the audit, and on every sequence (nextval, no setval). */
 const APP_TABLE_PRIVILEGES = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'];
+const APP_AUDIT_PRIVILEGES = ['SELECT', 'INSERT'];
 const APP_SEQUENCE_PRIVILEGES = ['USAGE', 'SELECT'];
+
+/**
+ * The functions the role of the app may call, by their name: the ones the policies of row-level
+ * security are made of (`app_…`, 1F) and the only way in of an audit row without a space. The rest are
+ * the ones of the triggers, which nobody calls: PostgreSQL asks for no privilege to fire them.
+ */
+const APP_FUNCTIONS = '^(app_|audit_insert_global$)';
 
 /**
  * The parameters of the pool of Prisma in a URL (docs/multi-tenant.md, 1A), with the variable of
@@ -284,7 +298,7 @@ function checkPasswordSource(variable: 'APP_SECRET' | 'APP_DB_PASSWORD', value: 
 
 /** Which role the API connects as, and what to do with it. */
 export type AppRole =
-  /** DATABASE_URL names the owner of the tables: nothing is prepared, and row-level security does not hold the API. */
+  /** DATABASE_URL names the owner of the tables: no role is prepared, and row-level security does not hold the API. */
   | { mode: 'owner'; url: string }
   /** DATABASE_URL names a role of its own: its grants are applied; its password, only when it is created (it is the operator's). */
   | { mode: 'explicit'; url: string; role: string; password: string | null }
@@ -404,8 +418,11 @@ interface Prepared {
   /** applied: set now; kept: not touched (the operator's); denied: the owner may not change it. */
   password: 'applied' | 'kept' | 'denied';
   timeouts: 'applied' | 'denied';
+  /** The tables with every grant: not the history of the migrations nor the audit. */
   tables: number;
   sequences: number;
+  /** The functions the role of the app may call. */
+  functions: number;
   /** Other roles with grants on the tables or sequences of the schema, or default privileges for the next ones (PUBLIC included). */
   others: string[];
 }
@@ -568,6 +585,7 @@ async function prepareRole(owner: PrismaClient, schema: string, app: Exclude<App
       await tx.$executeRaw`
         SELECT set_config('db_roles.role', ${app.role}, true),
                set_config('db_roles.schema', ${schema}, true),
+               set_config('db_roles.functions', ${APP_FUNCTIONS}, true),
                set_config('db_roles.verifier', ${verifier}, true),
                set_config('db_roles.password_when', ${passwordWhen}, true),
                set_config('db_roles.statement_timeout', ${APP_ROLE_TIMEOUTS.statementTimeout}, true),
@@ -582,6 +600,8 @@ async function prepareRole(owner: PrismaClient, schema: string, app: Exclude<App
           created boolean := false;
           password_state text := 'kept';
           timeouts_state text := 'applied';
+          routine regprocedure;
+          callable boolean;
         BEGIN
           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = app_role) THEN
             BEGIN
@@ -626,6 +646,28 @@ async function prepareRole(owner: PrismaClient, schema: string, app: Exclude<App
           IF to_regclass(format('%I.%I', app_schema, '_prisma_migrations')) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON %I.%I FROM %I', app_schema, '_prisma_migrations', app_role);
           END IF;
+          -- The audit is only read and added to.
+          IF to_regclass(format('%I.%I', app_schema, 'AuditLog')) IS NOT NULL THEN
+            EXECUTE format('REVOKE UPDATE, DELETE, TRUNCATE ON %I.%I FROM %I', app_schema, 'AuditLog', app_role);
+          END IF;
+          -- The functions: only its own (closeFunctions takes them away from every other role). Those of
+          -- an extension someone installed in this schema are not of this application.
+          FOR routine, callable IN
+            SELECT p.oid::regprocedure, p.proname ~ current_setting('db_roles.functions')
+            FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = app_schema
+              AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+          LOOP
+            BEGIN
+              EXECUTE format('REVOKE ALL ON ROUTINE %s FROM %I', routine, app_role);
+              IF callable THEN
+                EXECUTE format('GRANT EXECUTE ON ROUTINE %s TO %I', routine, app_role);
+              END IF;
+            EXCEPTION WHEN insufficient_privilege THEN
+              -- A function of another user: checkAppRole says what is missing or is more.
+              NULL;
+            END;
+          END LOOP;
           -- The database, no CREATE: with it the role would make schemas of its own, and in them
           -- tables and functions. CONNECT and TEMPORARY stay, as PUBLIC has them. A user of
           -- DIRECT_DATABASE_URL that does not own the database revokes only what it gave: for the rest
@@ -644,6 +686,9 @@ async function prepareRole(owner: PrismaClient, schema: string, app: Exclude<App
           EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I REVOKE ALL ON SEQUENCES FROM %I', app_schema, app_role);
           EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', app_schema, app_role);
           EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT USAGE, SELECT ON SEQUENCES TO %I', app_schema, app_role);
+          -- The functions they make, for nobody: the next start gives the role of the app its own.
+          EXECUTE format('ALTER DEFAULT PRIVILEGES REVOKE ALL ON FUNCTIONS FROM %I', app_role);
+          EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I REVOKE ALL ON FUNCTIONS FROM %I', app_schema, app_role);
 
           PERFORM set_config('db_roles.status',
                              json_build_object('created', created, 'password', password_state, 'timeouts', timeouts_state)::text, true);
@@ -651,11 +696,15 @@ async function prepareRole(owner: PrismaClient, schema: string, app: Exclude<App
         $$`;
       const [{ status }] = await tx.$queryRaw<{ status: string }[]>`SELECT current_setting('db_roles.status') AS status`;
       const done = JSON.parse(status) as Pick<Prepared, 'createDenied' | 'created' | 'password' | 'timeouts'>;
-      if (done.createDenied) return { ...done, tables: 0, sequences: 0, others: [] };
-      const [counts] = await tx.$queryRaw<{ tables: number; sequences: number }[]>`
-        SELECT count(*) FILTER (WHERE c.relkind IN ('r', 'p'))::int AS tables, count(*) FILTER (WHERE c.relkind = 'S')::int AS sequences
+      if (done.createDenied) return { ...done, tables: 0, sequences: 0, functions: 0, others: [] };
+      // What it could not take away stops the start later (checkAppRole).
+      await closeFunctions(tx, schema);
+      const [counts] = await tx.$queryRaw<{ tables: number; sequences: number; functions: number }[]>`
+        SELECT count(*) FILTER (WHERE c.relkind IN ('r', 'p'))::int AS tables, count(*) FILTER (WHERE c.relkind = 'S')::int AS sequences,
+               (SELECT count(*) FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace
+                WHERE s.nspname = ${schema} AND p.proname ~ ${APP_FUNCTIONS})::int AS functions
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = ${schema} AND c.relname <> ${MIGRATIONS_TABLE}`;
+        WHERE n.nspname = ${schema} AND c.relname NOT IN (${MIGRATIONS_TABLE}, ${AUDIT_TABLE})`;
       // Whoever else may read or write these tables: the REVOKEs above are for the role of the app
       // only. The role this installation used before (another APP_DB_USER, or the one of a
       // DATABASE_URL) keeps its grants and its default privileges until someone takes them away,
@@ -675,9 +724,56 @@ async function prepareRole(owner: PrismaClient, schema: string, app: Exclude<App
         FROM grants g WHERE g.grantee NOT IN (SELECT oid FROM app) ORDER BY 1`;
       return { ...done, ...counts, others: others.map((row) => row.grantee) };
     },
-    // The lock may wait for other starts; each takes a fraction of a second.
-    { maxWait: 10_000, timeout: 60_000 },
+    LOCK_WAIT,
   );
+}
+
+/**
+ * Takes the functions of the schema away from every role of the server (PUBLIC), in the transaction
+ * `tx`, which has DB_ROLES_LOCK. Answers the names of the ones it could not: those of another user.
+ *
+ * PostgreSQL lets every role call a new function, and a backup made with --no-privileges gives that
+ * back when it is restored, whatever the migrations revoked: another role could then write rows of the
+ * audit through audit_insert_global, which runs as the owner. The functions of an extension someone
+ * installed in this schema are left as they are: they are not of this application, and their operators
+ * stop working without EXECUTE.
+ */
+async function closeFunctions(tx: Pick<PrismaClient, '$queryRaw' | '$executeRaw'>, schema: string): Promise<string[]> {
+  await tx.$executeRaw`SELECT set_config('db_roles.schema', ${schema}, true)`;
+  await tx.$executeRaw`
+    DO $$
+    DECLARE
+      app_schema text := current_setting('db_roles.schema');
+      routine regprocedure;
+    BEGIN
+      FOR routine IN
+        SELECT p.oid::regprocedure
+        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = app_schema AND has_function_privilege('public', p.oid, 'EXECUTE')
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+      LOOP
+        BEGIN
+          EXECUTE format('REVOKE ALL ON ROUTINE %s FROM PUBLIC', routine);
+        EXCEPTION WHEN insufficient_privilege THEN
+          -- Of another user, as when PostgreSQL only warns: it is among the ones answered below.
+          NULL;
+        END;
+      END LOOP;
+      -- The ones the owner makes later. That every role may call a new function is a default of
+      -- PostgreSQL for every schema, which only the form without IN SCHEMA takes away (a REVOKE … IN
+      -- SCHEMA takes away only a default given in that schema). It holds for an extension the owner
+      -- installs later too: a migration that adds one has to GRANT EXECUTE on its functions.
+      ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+      EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I REVOKE ALL ON FUNCTIONS FROM PUBLIC', app_schema);
+    END
+    $$`;
+  const open = await tx.$queryRaw<{ name: string }[]>`
+    SELECT DISTINCT p.proname::text AS name
+    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = ${schema} AND has_function_privilege('public', p.oid, 'EXECUTE')
+      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+    ORDER BY 1`;
+  return open.map(({ name }) => name);
 }
 
 /**
@@ -698,25 +794,42 @@ export interface RelationPrivileges {
   granted: string[];
 }
 
+/** Who may call a function of the schema: the role of the app, as has_function_privilege says, and every role of the server (PUBLIC). `wanted`: it is one of APP_FUNCTIONS. */
+export interface FunctionPrivileges {
+  name: string;
+  wanted: boolean;
+  granted: boolean;
+  everyone: boolean;
+}
+
 /**
  * What the role of the app lacks and has beyond its grants, each as «privileges en «relation»»: on
- * every table but the history of the migrations, exactly SELECT, INSERT, UPDATE and DELETE; on that
- * history, nothing; on every sequence, USAGE and SELECT; on the schema, USAGE and not CREATE; on the
- * database, not CREATE (CONNECT and TEMPORARY, which PUBLIC has, are not looked at).
+ * every table but the history of the migrations and the audit, exactly SELECT, INSERT, UPDATE and
+ * DELETE; on that history, nothing; on the audit, SELECT and INSERT; on every sequence, USAGE and
+ * SELECT; on the functions, EXECUTE on its own ones, and on none for every role of the server; on the
+ * schema, USAGE and not CREATE; on the database, not CREATE (CONNECT and TEMPORARY, which PUBLIC has,
+ * are not looked at).
  */
 export function privilegeProblems(
   relations: RelationPrivileges[],
   schema: { usage: boolean; create: boolean },
   database: { create: boolean },
+  functions: FunctionPrivileges[] = [],
 ): { missing: string[]; extra: string[] } {
   const missing = schema.usage ? [] : ['USAGE en el esquema'];
   const extra = [...(database.create ? ['CREATE en la base de datos'] : []), ...(schema.create ? ['CREATE en el esquema'] : [])];
   for (const { name, sequence, granted } of relations) {
-    const wanted = sequence ? APP_SEQUENCE_PRIVILEGES : name === MIGRATIONS_TABLE ? [] : APP_TABLE_PRIVILEGES;
+    const wanted = sequence ? APP_SEQUENCE_PRIVILEGES : name === MIGRATIONS_TABLE ? [] : name === AUDIT_TABLE ? APP_AUDIT_PRIVILEGES : APP_TABLE_PRIVILEGES;
     const lacking = wanted.filter((privilege) => !granted.includes(privilege));
     const beyond = granted.filter((privilege) => !wanted.includes(privilege));
     if (lacking.length) missing.push(`${lacking.join(', ')} en «${name}»`);
     if (beyond.length) extra.push(`${beyond.join(', ')} en «${name}»`);
+  }
+  for (const { name, wanted, granted, everyone } of functions) {
+    if (wanted && !granted) missing.push(`EXECUTE en la función «${name}»`);
+    // Even where the app may call it: PUBLIC is any other role of the server too.
+    if (everyone) extra.push(`EXECUTE para PUBLIC en la función «${name}»`);
+    else if (granted && !wanted) extra.push(`EXECUTE en la función «${name}»`);
   }
   return { missing, extra };
 }
@@ -765,7 +878,15 @@ async function checkAppRole(app: Exclude<AppRole, { mode: 'owner' }>, schema: st
       SELECT has_schema_privilege(n.oid, 'USAGE') AS usage, has_schema_privilege(n.oid, 'CREATE') AS create FROM pg_namespace n WHERE n.nspname = ${schema}`;
     const [onDatabase] = await client.$queryRaw<{ create: boolean; name: string }[]>`
       SELECT has_database_privilege(current_database()::text, 'CREATE') AS create, quote_ident(current_database())::text AS name`;
-    const { missing, extra } = privilegeProblems(relations, onSchema ?? { usage: false, create: false }, onDatabase);
+    // The functions of an extension are not of this application (prepareRole).
+    const functions = await client.$queryRaw<FunctionPrivileges[]>`
+      SELECT p.proname::text AS name, p.proname ~ ${APP_FUNCTIONS} AS wanted, has_function_privilege(p.oid, 'EXECUTE') AS granted,
+             has_function_privilege('public', p.oid, 'EXECUTE') AS everyone
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = ${schema}
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+      ORDER BY p.proname`;
+    const { missing, extra } = privilegeProblems(relations, onSchema ?? { usage: false, create: false }, onDatabase, functions);
     if (missing.length || extra.length) {
       throw new DbRolesError(
         [
@@ -796,7 +917,8 @@ async function checkAppRole(app: Exclude<AppRole, { mode: 'owner' }>, schema: st
  * 3.6). `env` gives the connections and the role:
  *   - DIRECT_DATABASE_URL: the owner of the tables (DATABASE_URL when it is missing);
  *   - DATABASE_URL, when set: the role of the app and its password come from it. If its user is the
- *     owner, nothing is prepared and the log warns that row-level security does not hold the API;
+ *     owner, no role is prepared and the log warns that row-level security does not hold the API; the
+ *     functions are still taken away from every other role of the server (closeFunctions);
  *   - otherwise APP_DB_USER (default support_app), with APP_DB_PASSWORD or, when empty, a password
  *     derived from APP_SECRET. The URL is the owner's with that role and password, and only the
  *     parameters of APP_URL_PARAMETERS.
@@ -819,6 +941,16 @@ export async function ensureDbRoles(env: NodeJS.ProcessEnv = process.env, log: (
         `AVISO: DATABASE_URL usa el usuario dueño de las tablas («${user}»): la API se conecta como él y la seguridad por filas (RLS) no la protege. ` +
           'No se prepara ningún rol. Para que la API use un rol propio, quita DATABASE_URL y deja DIRECT_DATABASE_URL: el arranque crea uno.',
       );
+      const open = await owner.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${DB_ROLES_LOCK}::bigint)`;
+        return closeFunctions(tx, schema);
+      }, LOCK_WAIT);
+      if (open.length) {
+        log(
+          `AVISO: «${user}» no pudo quitarles a los demás usuarios del servidor el permiso de llamar a estas funciones en el esquema «${schema}»: ` +
+            `${someOf(open.map((name) => `«${name}»`))}. Son de otro usuario: quítalo como su dueño o como superusuario, con REVOKE EXECUTE ON FUNCTION … FROM PUBLIC.`,
+        );
+      }
       return app.url;
     }
 
@@ -852,7 +984,8 @@ export async function ensureDbRoles(env: NodeJS.ProcessEnv = process.env, log: (
       );
     }
     log(
-      `Permisos aplicados en el esquema «${schema}»: SELECT, INSERT, UPDATE y DELETE en ${prepared.tables} tablas y USAGE en ${prepared.sequences} secuencias; ` +
+      `Permisos aplicados en el esquema «${schema}»: SELECT, INSERT, UPDATE y DELETE en ${prepared.tables} tablas, SELECT e INSERT en AuditLog (la auditoría), ` +
+        `USAGE en ${prepared.sequences} secuencias y EXECUTE en ${prepared.functions} ${prepared.functions === 1 ? 'función' : 'funciones'}; ` +
         'sin TRUNCATE, REFERENCES ni TRIGGER, y sin acceso a _prisma_migrations.',
     );
     if (prepared.others.length) {

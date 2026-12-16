@@ -2,6 +2,8 @@ import { BadRequestException, Logger, ServiceUnavailableException } from '@nestj
 import { Prisma } from '@prisma/client';
 import type { Priority, TicketStatus } from '@prisma/client';
 import { ASSIGNEES, ASSIGNEE_NAME_MAX, meansNobody } from '../assignees/assignees.service';
+import type { AuditEventOf } from '../audit/actions';
+import type { AuditService } from '../audit/audit.service';
 import type { AuthUser } from '../common/auth';
 import { PRIORITIES, PRIORITY_LABEL, formatDateOnly, noteSearchKey, parseDateOnly, searchKey, ticketSearchKey, todayDateOnly } from '../common/labels';
 import { tidyName } from '../common/named-catalog';
@@ -14,6 +16,7 @@ import type { ScopedTx, TenantPrisma, TenantTransactionOptions } from '../spaces
 import { allocateTicketNumbers } from '../spaces/ticket-numbers';
 import type { TicketSlot } from '../spaces/ticket-numbers';
 import { SUPPORT_TYPES, SUPPORT_TYPE_NAME_MAX, meansNoType } from '../support-types/support-types.service';
+import { originalName } from '../tickets/attachment-files';
 import { MAX_ASSIGNEES, MAX_SUPPORT_TYPES, TEXT_MAX } from '../tickets/ticket-input';
 import { activityStamp, slaDueAt } from '../tickets/ticket-update';
 import { ModuleCatalog, NameCatalog, moduleKey } from './name-catalogs';
@@ -295,9 +298,16 @@ async function reserveCaseIds(tx: ScopedTx, count: number): Promise<number[]> {
  * and the answer says which row it is and why. `createMissing` adds to the catalogs the
  * companies, responsibles and support types they lack instead of rejecting those rows; a module,
  * a priority or a status is never created from a sheet. `dryRun` writes nothing: it reports what
- * would happen. Everything goes in the space of the context, the one of the request.
+ * would happen. Everything goes in the space of the context, the one of the request. A real import
+ * leaves a row in the audit, with its cases; a preview leaves none.
  */
-export async function importSheet(prisma: TenantPrisma, file: SheetFile, options: ImportOptions, user: AuthUser): Promise<ImportResult> {
+export async function importSheet(
+  prisma: TenantPrisma,
+  audit: AuditService,
+  file: SheetFile,
+  options: ImportOptions,
+  user: AuthUser,
+): Promise<ImportResult> {
   const table = await readTable(file);
 
   const headerIndex = table.findIndex((row) => {
@@ -323,7 +333,8 @@ export async function importSheet(prisma: TenantPrisma, file: SheetFile, options
   const [existing, companyRows, personRows, typeRows, moduleRows] = await prisma.tenantTransaction(
     (tx) =>
       Promise.all([
-        tx.ticket.findMany({ select: { date: true, company: { select: { name: true } }, description: true } }),
+        // The name of the company comes from the catalog below: Prisma would look them up one by one (see `everyCase`).
+        tx.ticket.findMany({ select: { date: true, companyId: true, description: true } }),
         tx.company.findMany(named),
         tx.assignee.findMany(named),
         tx.supportType.findMany(named),
@@ -335,7 +346,8 @@ export async function importSheet(prisma: TenantPrisma, file: SheetFile, options
       ]),
     IMPORT_READS,
   );
-  const seen = new Set(existing.map((t) => `${formatDateOnly(t.date)}|${searchKey(t.company.name)}|${searchKey(t.description)}`));
+  const companyKeys = new Map(companyRows.map(({ id, name }) => [id, searchKey(name)]));
+  const seen = new Set(existing.map((t) => `${formatDateOnly(t.date)}|${companyKeys.get(t.companyId)}|${searchKey(t.description)}`));
   const companies = new NameCatalog(companyRows);
   const people = new NameCatalog(personRows);
   const types = new NameCatalog(typeRows);
@@ -482,8 +494,19 @@ export async function importSheet(prisma: TenantPrisma, file: SheetFile, options
     created: { companies: companies.toCreate, assignees: people.toCreate, supportTypes: types.toCreate },
     sample: rows.slice(0, 5),
   };
+  if (options.dryRun) return result;
+
+  /** The row of this import in the audit, with the names it really added to the catalogs. */
+  const completed = (newNames: ImportResult['created']): AuditEventOf<'import.completed'> => ({
+    action: 'import.completed',
+    details: { file: originalName(file), rows: result.totalRows, created: rows.length, rejected, duplicates, newNames },
+  });
   // A real import without a case to store has nothing to add either: only rows to import add names.
-  if (options.dryRun || !rows.length) return result;
+  // With no change to go with, its row is written apart.
+  if (!rows.length) {
+    audit.recordDetached(completed(result.created));
+    return result;
+  }
 
   // Everything the import writes goes in the current space, and so do the numbers of its cases.
   const spaceId = currentSpaceId();
@@ -537,6 +560,7 @@ export async function importSheet(prisma: TenantPrisma, file: SheetFile, options
         module: (fullName) => modules.id(fullName),
         slaHours: (priority) => slaHours.get(priority) ?? null,
       });
+      await audit.record(tx, completed(created));
       return created;
     }, IMPORT_TRANSACTION);
   } catch (error) {

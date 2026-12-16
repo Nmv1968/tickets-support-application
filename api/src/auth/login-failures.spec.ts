@@ -22,6 +22,15 @@ describe('LoginFailures', () => {
       expect(failures.isLocked('luis', T0)).toBe(false);
     });
 
+    // For the audit: `auth.username_locked`, once per lock.
+    it('answers locked at the failure that locks it, and at no other', () => {
+      const failures = new LoginFailures();
+      const answers = (now: number) => Array.from({ length: MAX_FAILURES + 2 }, () => failures.fail('ana', now));
+
+      expect(answers(T0)).toEqual([undefined, undefined, undefined, undefined, 'locked', undefined, undefined]);
+      expect(answers(T0 + LOCK_MS)).toEqual([undefined, undefined, undefined, undefined, 'locked', undefined, undefined]);
+    });
+
     it('keeps the lock for a minute, and then counts five failures again', () => {
       const failures = new LoginFailures();
       failTimes(failures, 'ana', MAX_FAILURES);

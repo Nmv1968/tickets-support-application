@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { TEST_SPACE, catalogTable, fakeTenantPrisma, inSpace } from '../common/testing';
+import { TEST_SPACE, catalogTable, fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
 import { SupportTypesController } from './support-types.controller';
 import { SupportTypeInput, SupportTypesService } from './support-types.service';
 
@@ -26,7 +26,8 @@ describe('support types catalog', () => {
    */
   const setup = (rows: Row[] = [other, failure, training]) => {
     const db = fakeTenantPrisma({ supportType: catalogTable('SupportType', 'nameKey', rows) });
-    return { db, controller: new SupportTypesController(new SupportTypesService(db.client)) };
+    const audit = fakeAudit();
+    return { db, audit, controller: new SupportTypesController(new SupportTypesService(db.client, audit.service)) };
   };
 
   it('lists every type with its colour and the cases that carry it: the active first, then by name', () => inSpace(TEST_SPACE, async () => {
@@ -194,9 +195,9 @@ describe('support types catalog', () => {
 
       expect(await controller.update(1, { color: '#AABBCC' })).toMatchObject({ id: 1, name: 'Capacitación', color: '#aabbcc' });
       expect(db.supportType.update.mock.calls[0][0].data).toEqual({ name: undefined, nameKey: undefined, color: '#aabbcc', active: undefined });
-      // Nothing to compare the name with: the other rows are not read.
+      // Nothing to compare the name with: the other rows are not read, only its own, for the audit.
       expect(db.supportType.findMany).not.toHaveBeenCalled();
-      expect(db.supportType.findUnique).not.toHaveBeenCalled();
+      expect(db.supportType.findUnique.mock.calls.map(([{ where }]) => where)).toEqual([{ id: 1, spaceId: 1 }]);
     }));
 
     it('deactivates and reactivates without touching the name or the colour', () => inSpace(TEST_SPACE, async () => {
@@ -250,6 +251,44 @@ describe('support types catalog', () => {
       expect(refused).toBeInstanceOf(NotFoundException);
       expect(refused).toHaveProperty('message', 'El tipo de soporte no existe');
       expect(db.supportType.delete).not.toHaveBeenCalled();
+    }));
+  });
+
+  describe('the audit', () => {
+    const of = (id: number) => ({ target: { type: 'supportType', id }, spaceId: TEST_SPACE });
+
+    it('has a row for each type added, edited and deleted, with its colour', () => inSpace(TEST_SPACE, async () => {
+      const { audit, controller } = setup();
+
+      await controller.create({ name: 'Error de usuario', color: '#1A2B3C' });
+      await controller.update(1, { color: '#AABBCC' });
+      await controller.update(3, { name: 'Otros', color: '#64748B', active: true });
+      await controller.remove(2);
+
+      expect(audit.events).toEqual([
+        { action: 'catalog.supportType.created', ...of(9), details: { name: 'Error de usuario', color: '#1a2b3c', active: true } },
+        { action: 'catalog.supportType.updated', ...of(1), details: { before: { color: '#0c7beb' }, after: { color: '#aabbcc' } } },
+        // Only what changed: the colour sent is the one it had, written in capitals.
+        { action: 'catalog.supportType.updated', ...of(3), details: { before: { name: 'Otro', active: false }, after: { name: 'Otros', active: true } } },
+        { action: 'catalog.supportType.deleted', ...of(2), details: { name: 'Falla del sistema', color: '#e5484d', active: true } },
+      ]);
+    }));
+
+    it('has none for what is refused, nor for an edit that leaves the type as it was', () => inSpace(TEST_SPACE, async () => {
+      const { audit, controller } = setup();
+
+      const refused = await Promise.allSettled([
+        controller.create({ name: 'Otro', color: '#1a2b3c' }),
+        controller.create({ name: 'Error de usuario' }),
+        controller.update(2, { name: 'Capacitación' }),
+        controller.update(99, { color: '#1a2b3c' }),
+        controller.remove(1),
+        controller.remove(99),
+      ]);
+      expect(refused.map(({ status }) => status)).toEqual(Array.from({ length: 6 }, () => 'rejected'));
+      await controller.update(1, { name: 'Capacitación', color: '#0C7BEB', active: true });
+
+      expect(audit.events).toEqual([]);
     }));
   });
 

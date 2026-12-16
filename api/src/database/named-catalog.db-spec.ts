@@ -2,8 +2,10 @@ import { ConflictException } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import type { Prisma } from '@prisma/client';
 import { AssigneesService } from '../assignees/assignees.service';
+import { AuditService } from '../audit/audit.service';
+import { ModulesService } from '../catalog/modules.service';
+import { inSpace } from '../common/testing';
 import { CompaniesService } from '../companies/companies.service';
-import { withSpace } from '../spaces/space-context';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { allocateTicketNumbers } from '../spaces/ticket-numbers';
@@ -16,8 +18,9 @@ import type { TestDatabase } from './testing';
 // name another entry of the space has, however it is written, is refused by the index, and the API
 // answers it with the 409 of its catalog, never a 500 (src/common/named-catalog.ts). The unit tests
 // fake the error of the index; here PostgreSQL gives it, also from inside the transaction that renames
-// a company with cases (a tenantTransaction, which the refusal rolls back). The services run as the
-// API runs them, over TenantPrisma, each call in the space of a request (withSpace). Run with
+// a company with cases (a tenantTransaction, which the refusal rolls back). So with the modules, and
+// with the row of the audit each change leaves in its transaction (docs/multi-tenant.md 5). The services
+// run as the API runs them, over TenantPrisma, each call in the space of a request. Run with
 // `npm run test:db` (see database/testing.ts).
 
 /** Creating the database and applying every migration can take a while. */
@@ -36,7 +39,9 @@ async function conflictOf(work: Promise<unknown>): Promise<string> {
 /** What the test of one catalog needs: its service, how a new entry is sent, its two messages, and a case of an entry. */
 interface Catalog {
   name: string;
-  service: (db: TenantPrisma) => CompaniesService | AssigneesService | SupportTypesService;
+  /** How the audit calls an entry. */
+  entity: string;
+  service: (db: TenantPrisma, audit: AuditService) => CompaniesService | AssigneesService | SupportTypesService;
   /** What a create sends with `name`: a support type needs its colour. */
   input: (name: string) => { name: string; color?: string };
   taken: string;
@@ -50,7 +55,8 @@ interface Catalog {
 const CATALOGS: Catalog[] = [
   {
     name: 'a company',
-    service: (db) => new CompaniesService(db),
+    entity: 'company',
+    service: (db, audit) => new CompaniesService(db, audit),
     input: (name) => ({ name }),
     taken: 'Ya existe una empresa con ese nombre',
     takenInactive: 'Ya existe una empresa con ese nombre, pero está inactiva. Actívala en Configuración > Empresas.',
@@ -59,7 +65,8 @@ const CATALOGS: Catalog[] = [
   },
   {
     name: 'a responsible',
-    service: (db) => new AssigneesService(db),
+    entity: 'assignee',
+    service: (db, audit) => new AssigneesService(db, audit),
     input: (name) => ({ name }),
     taken: 'Ya existe un responsable con ese nombre',
     takenInactive: 'Ya existe un responsable con ese nombre, pero está inactivo. Actívalo en Configuración > Responsables.',
@@ -68,7 +75,8 @@ const CATALOGS: Catalog[] = [
   },
   {
     name: 'a support type',
-    service: (db) => new SupportTypesService(db),
+    entity: 'supportType',
+    service: (db, audit) => new SupportTypesService(db, audit),
     input: (name) => ({ name, color: '#336699' }),
     taken: 'Ya existe un tipo de soporte con ese nombre',
     takenInactive: 'Ya existe un tipo de soporte con ese nombre, pero está inactivo. Actívalo en Configuración > Tipos de soporte.',
@@ -79,9 +87,15 @@ const CATALOGS: Catalog[] = [
 
 describeDatabase(__filename, 'the names of the catalogs on a real database', () => {
   let db: TestDatabase | undefined;
+  /** The owner of the tables: prepares the data, and looks at what was written past any policy. */
   let client: PrismaClient;
-  /** TenantPrisma over `client`, as PrismaModule makes it: the client of the services. */
+  /** The API: its role of the database, which the policies hold. */
+  let api: PrismaClient;
+  /** TenantPrisma over `api`, as PrismaModule makes it: the client of the services. */
   let prisma: TenantPrisma;
+  let audit: AuditService;
+  /** One that writes nothing, and says so. */
+  const brokenAudit = { record: () => Promise.reject(new Error('sin auditoría')) } as unknown as AuditService;
   /** The company of the cases of the responsibles and the support types. */
   let caseCompany: number;
 
@@ -90,7 +104,9 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
     const deployed = prismaCli(['migrate', 'deploy', '--schema', SCHEMA], db.url);
     if (deployed.status !== 0) throw new Error(`prisma migrate deploy falló (código de salida ${deployed.status}):\n${deployed.output}`);
     client = new PrismaClient({ datasourceUrl: db.url });
-    prisma = createTenantPrisma(client, createScopedPrisma(client));
+    api = new PrismaClient({ datasourceUrl: await db.apiUrl() });
+    prisma = createTenantPrisma(api, createScopedPrisma(api));
+    audit = new AuditService(prisma);
     // A second space, whose names are its own.
     await client.space.create({ data: { id: 2, slug: 'espacio-2', name: 'Espacio 2', lastTicketNumber: 0 } });
     await client.$executeRaw`SELECT setval(pg_get_serial_sequence('"Space"', 'id'), 2)`;
@@ -98,14 +114,26 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
   }, SLOW_MS);
 
   afterAll(async () => {
-    await client?.$disconnect();
+    await Promise.all([client, api].map((each) => each?.$disconnect()));
     await db?.drop();
   }, SLOW_MS);
 
+  /** Runs `work` as a request of Ana in the space `spaceId`. */
+  const request = <T>(spaceId: number, work: () => Promise<T>): Promise<T> =>
+    inSpace(spaceId, work, { userId: 2, actor: { id: 2, username: 'ana', asSuperadmin: false } });
   // The requests of these tests work in space 1, the default one, unless one says otherwise.
-  const inSpace1 = <T>(work: () => Promise<T>): Promise<T> => withSpace(1, work);
+  const inSpace1 = <T>(work: () => Promise<T>): Promise<T> => request(1, work);
 
-  describe.each(CATALOGS)('$name', ({ service: make, input, taken, takenInactive, caseOf, searched }) => {
+  /** The rows the audit got while `work` ran: what each one says was done, to what, and how. */
+  async function auditOf(work: () => Promise<unknown>): Promise<unknown[]> {
+    const last = await client.auditLog.findFirst({ orderBy: { id: 'desc' } });
+    await work();
+    const rows = await client.auditLog.findMany({ where: { id: { gt: last?.id ?? 0n } }, orderBy: { id: 'asc' } });
+    for (const row of rows) expect(row).toMatchObject({ spaceId: 1, spaceSlug: 'espacio-1', actorUserId: 2, actorUsername: 'ana' });
+    return rows.map(({ action, targetType, targetId, details }) => ({ action, target: `${targetType} ${targetId}`, details }));
+  }
+
+  describe.each(CATALOGS)('$name', ({ entity, service: make, input, taken, takenInactive, caseOf, searched }) => {
     let service: ReturnType<Catalog['service']>;
     /** An active entry, an inactive one, and one with a case, which the tests try to rename. */
     let renamed: number;
@@ -113,7 +141,7 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
     let caseId: number;
 
     beforeAll(async () => {
-      service = make(prisma);
+      service = make(prisma, audit);
       await inSpace1(async () => {
         await service.create(input('Alfa Norte'));
         const inactive = await service.create(input('Beta Sur'));
@@ -165,15 +193,101 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
 
     // The index is per space: the names of space 1 are free in space 2.
     it('lets another space have the same names', async () => {
-      const created = await withSpace(2, () => service.create(input('Alfa Norte')));
+      const created = await request(2, () => service.create(input('Alfa Norte')));
       expect(created).toMatchObject({ name: 'Alfa Norte', active: true });
-      expect(await conflictOf(withSpace(2, () => service.create(input('alfa norte'))))).toBe(taken);
+      expect(await conflictOf(request(2, () => service.create(input('alfa norte'))))).toBe(taken);
     });
 
     // The search key of a case starts with the name of its company: the rename rewrites it, in its transaction.
     it('renames, and a company gives its cases the search key of the new name', async () => {
       expect(await inSpace1(() => service.update(renamed, { name: 'Gamma  Oeste' }))).toMatchObject({ id: renamed, name: 'Gamma Oeste', tickets: 1 });
       expect(await searchTextOfCase()).toBe(searched ? 'gamma oeste caso de prueba' : 'caso de prueba');
+    });
+
+    it('leaves a row of the audit for each change, and none for what was refused or changed nothing', async () => {
+      const own = input('').color === undefined ? {} : { color: '#336699' };
+      let id = 0;
+
+      const rows = await auditOf(async () => {
+        id = (await inSpace1(() => service.create(input('Delta Uno')))).id;
+        expect(await conflictOf(inSpace1(() => service.create(input('DELTA uno'))))).toBe(taken);
+        expect(await conflictOf(inSpace1(() => service.update(id, { name: 'Alfa Norte', active: false })))).toBe(taken);
+        await inSpace1(() => service.update(id, { name: 'Delta Dos', active: false }));
+        await inSpace1(() => service.update(id, { name: 'Delta Dos', active: false }));
+        expect(await conflictOf(inSpace1(() => service.remove(renamed)))).toContain('1 caso');
+        // Two people at once: one deletes it, the other is told it is not there.
+        const deleted = await Promise.allSettled([inSpace1(() => service.remove(id)), inSpace1(() => service.remove(id))]);
+        expect(deleted.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected']);
+      });
+
+      expect(rows).toEqual([
+        { action: `catalog.${entity}.created`, target: `${entity} ${id}`, details: { name: 'Delta Uno', active: true, ...own } },
+        {
+          action: `catalog.${entity}.updated`,
+          target: `${entity} ${id}`,
+          details: { before: { name: 'Delta Uno', active: true }, after: { name: 'Delta Dos', active: false }, ...(searched ? { reindexedCases: 0 } : {}) },
+        },
+        { action: `catalog.${entity}.deleted`, target: `${entity} ${id}`, details: { name: 'Delta Dos', active: false, ...own } },
+      ]);
+    });
+
+    it('is changed together with its row of the audit, or not at all', async () => {
+      const broken = make(prisma, brokenAudit);
+      const before = [await inSpace1(() => service.list()), await searchTextOfCase()];
+      const unused = (await inSpace1(() => service.list())).find((entry) => entry.tickets === 0)!;
+
+      for (const change of [() => broken.create(input('Epsilon')), () => broken.update(renamed, { name: 'Epsilon' }), () => broken.remove(unused.id)]) {
+        await expect(inSpace1<unknown>(change)).rejects.toThrow('sin auditoría');
+      }
+
+      expect([await inSpace1(() => service.list()), await searchTextOfCase()]).toEqual(before);
+      const [{ details }] = (await auditOf(() => inSpace1(() => service.update(renamed, { name: 'Epsilon' })))) as { details: unknown }[];
+      expect(details).toEqual({ before: { name: expect.any(String) as string }, after: { name: 'Epsilon' }, ...(searched ? { reindexedCases: 1 } : {}) });
+    });
+  });
+
+  // The other module with the name is read after the refusal has ended the transaction of the write.
+  describe('a module', () => {
+    it('answers a repeated name with its 409, new, renamed or moved, and leaves a row of the audit only for what it changed', async () => {
+      const modules = new ModulesService(prisma, audit);
+      const create = async (name: string, parentId?: number) => (await inSpace1(() => modules.create({ name, parentId }))).id;
+      let ids: number[] = [];
+
+      const rows = await auditOf(async () => {
+        const [alfa, beta] = [await create('Alfa'), await create('Beta')];
+        const child = await create('Reportes', alfa);
+        ids = [alfa, beta, child];
+        expect(await conflictOf(create('reportes', alfa))).toBe('Ya existe un módulo con ese nombre en Alfa');
+        expect(await conflictOf(inSpace1(() => modules.update(beta, { name: 'ALFA' })))).toBe('Ya existe un módulo principal con ese nombre');
+        await inSpace1(() => modules.update(child, { parentId: beta }));
+        const other = await create('Reportes', alfa);
+        expect(await conflictOf(inSpace1(() => modules.update(other, { parentId: beta, active: false })))).toBe('Ya existe un módulo con ese nombre en Beta');
+        await expect(inSpace1(() => modules.update(2_000_000_000, { name: 'Nadie' }))).rejects.toMatchObject({ code: 'P2025' });
+        await inSpace1(() => modules.update(other, { name: 'Reportes', parentId: alfa, active: true }));
+        ids.push(other);
+      });
+
+      const [alfa, beta, child, other] = ids;
+      const made = (id: number, name: string, parent: object | null) => ({ action: 'catalog.module.created', target: `module ${id}`, details: { name, active: true, parent } });
+      expect(rows).toEqual([
+        made(alfa, 'Alfa', null),
+        made(beta, 'Beta', null),
+        made(child, 'Reportes', { id: alfa, name: 'Alfa' }),
+        {
+          action: 'catalog.module.updated',
+          target: `module ${child}`,
+          details: { before: { parent: { id: alfa, name: 'Alfa' } }, after: { parent: { id: beta, name: 'Beta' } } },
+        },
+        made(other, 'Reportes', { id: alfa, name: 'Alfa' }),
+      ]);
+
+      const broken = new ModulesService(prisma, brokenAudit);
+      const count = () => client.systemModule.count();
+      const before = await count();
+      await expect(inSpace1(() => broken.create({ name: 'Gamma' }))).rejects.toThrow('sin auditoría');
+      await expect(inSpace1(() => broken.update(other, { active: false }))).rejects.toThrow('sin auditoría');
+      expect(await count()).toBe(before);
+      expect(await client.systemModule.findUniqueOrThrow({ where: { id: other } })).toMatchObject({ active: true });
     });
   });
 });

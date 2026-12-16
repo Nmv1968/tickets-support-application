@@ -1,6 +1,9 @@
 import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { SystemRole } from '@prisma/client';
 import { compare } from 'bcryptjs';
+import { SYSTEM_ACTOR } from './audit/actions';
+import type { AuditDetails } from './audit/actions';
+import { AuditService } from './audit/audit.service';
 import { END_SESSIONS } from './common/session-token';
 import { EventsService } from './events/events.service';
 import { readDefaultSpaceId } from './spaces/default-space';
@@ -32,12 +35,13 @@ export class SeedService implements OnApplicationBootstrap {
     private readonly prisma: TenantPrisma,
     private readonly events: EventsService,
     private readonly spaces: SpaceProvisioner,
+    private readonly audit: AuditService,
   ) {}
 
   /**
    * Runs outside any request, so it names its context (docs/multi-tenant.md 3.1 and 3.5): the spaces
    * and whether there are users, which are global, as the console (`asConsole`); what it gives a space,
-   * the two users and their memberships included, in that space (`withSpace`).
+   * in that space (`withSpace`); the two users, with their flags and their memberships, as both (`step`).
    */
   async onApplicationBootstrap(): Promise<void> {
     await asConsole(async () => {
@@ -75,21 +79,25 @@ export class SeedService implements OnApplicationBootstrap {
 
   /**
    * Runs `work`, a step on the users of the default space `spaceId`, in one transaction of that space:
-   * the user and their membership are written together or not at all. Under the lock of its
+   * the user and their membership are written together or not at all. As the console too: only it sees
+   * a user who is not in the space yet, and marks the superadmin and the assistant. Under the lock of its
    * administrators, so that an edit made through another API still running, or another start at the same
    * time, waits for it. `work` answers the id of the user whose sessions it ended, or null. A failure
    * never stops the start: it is logged, and the team goes on with the installation as it was.
    */
   private async step(what: string, spaceId: number, work: (tx: ScopedTx) => Promise<number | null>): Promise<void> {
     try {
-      const ended = await withSpace(spaceId, () =>
-        this.prisma.tenantTransaction(
-          async (tx) => {
-            await lockAdmins(tx, spaceId);
-            return work(tx);
-          },
-          { timeout: STEP_TIMEOUT_MS },
-        ),
+      const ended = await withSpace(
+        spaceId,
+        () =>
+          this.prisma.tenantTransaction(
+            async (tx) => {
+              await lockAdmins(tx, spaceId);
+              return work(tx);
+            },
+            { timeout: STEP_TIMEOUT_MS },
+          ),
+        { console: true },
       );
       if (ended !== null) this.events.sessionsEnded(ended);
     } catch (error) {
@@ -106,7 +114,7 @@ export class SeedService implements OnApplicationBootstrap {
    * the environment on every start, and so does its role in the default space: an agent, whatever
    * someone made it in the app, and never a superadmin. Name and active state stay as edited in the
    * app. When the password or the role had to be put back, the sessions open with the user end, as with
-   * any change of password or role. A user with that name who is also in another space belongs to
+   * any change of password or role, and the audit keeps it. A user with that name who is also in another space belongs to
    * another team: it is left alone, unless it already was the assistant. Any other user of the team is
    * adopted, and the log warns of what was theirs and is not any more: MCP_USERNAME may name the
    * account of a person by mistake. With another MCP_USERNAME, whoever was the assistant before is an
@@ -146,6 +154,14 @@ export class SeedService implements OnApplicationBootstrap {
       const data = { isAssistant: true, isSuperadmin: false, passwordHash: samePassword ? undefined : await hashPassword(password), ...(ends ? END_SESSIONS : {}) };
       await tx.user.update({ where: { id: user.id }, data });
     }
+    if (ends) {
+      await this.audit.record(tx, {
+        action: 'seed.assistant_reset',
+        actor: SYSTEM_ACTOR,
+        target: { type: 'user', id: user.id },
+        details: { username, passwordReset: !samePassword, madeAgent: demoted, adopted: !user.isAssistant },
+      });
+    }
     // The assistant of v1 is adopted too, on the first start after the update: nothing of it changes.
     if (ends && !user.isAssistant) {
       this.logger.warn(
@@ -183,7 +199,7 @@ export class SeedService implements OnApplicationBootstrap {
    *  - anything else and nobody is left who administers: as v1 did, makes it an active administrator
    *    again, with the password it has or else the one of ADMIN_PASSWORD, and its sessions end.
    * A user who is also in another space is never made superadmin here: whoever manages that space could
-   * have made it with that name, and knows its password.
+   * have made it with that name, and knows its password. Each superadmin made here stays in the audit.
    */
   private async seedSuperadmin(tx: ScopedTx, spaceId: number): Promise<number | null> {
     if ((await tx.user.count({ where: WORKING_SUPERADMIN })) > 0) return null;
@@ -204,6 +220,7 @@ export class SeedService implements OnApplicationBootstrap {
 
     if (user && administrators.some(({ userId }) => userId === user.id)) {
       await tx.user.update({ where: { id: user.id }, data: { isSuperadmin: true, isAssistant: false } });
+      await this.recordSuperadmin(tx, user.id, { username, how: 'marked' });
       this.logger.log(`El usuario "${username}" de ADMIN_USERNAME es ahora superadministrador.`);
       return null;
     }
@@ -220,7 +237,8 @@ export class SeedService implements OnApplicationBootstrap {
     // What ADMIN_PASSWORD gives: only to who has no password yet.
     const fromEnv = password && !user?.passwordHash ? { name: process.env.ADMIN_NAME ?? 'Administrador', passwordHash: await hashPassword(password) } : null;
     if (!user && fromEnv) {
-      await createAccount(tx, spaceId, { username, ...fromEnv, isSuperadmin: true }, administrator);
+      const id = await createAccount(tx, spaceId, { username, ...fromEnv, isSuperadmin: true }, administrator);
+      await this.recordSuperadmin(tx, id, { username, how: 'created' });
       this.logger.log(`Usuario inicial "${username}" creado como superadministrador, con la contraseña de ADMIN_PASSWORD.`);
       return null;
     }
@@ -242,11 +260,16 @@ export class SeedService implements OnApplicationBootstrap {
     });
     const data = { isSuperadmin: true, isAssistant: false, active: true, ...fromEnv, ...END_SESSIONS };
     await tx.user.update({ where: { id: user.id }, data });
+    await this.recordSuperadmin(tx, user.id, { username, how: 'restored' });
     this.logger.log(
       `No quedaba ningún administrador: el usuario "${username}" vuelve a serlo, como superadministrador y con ` +
         (fromEnv ? 'la contraseña de ADMIN_PASSWORD.' : 'su contraseña de siempre.'),
     );
     return user.id;
+  }
+
+  private recordSuperadmin(tx: ScopedTx, id: number, details: AuditDetails['seed.superadmin_restored']): Promise<void> {
+    return this.audit.record(tx, { action: 'seed.superadmin_restored', actor: SYSTEM_ACTOR, target: { type: 'user', id }, details });
   }
 
   /** The id of a system role of the space. `provisionAll` gave it the ones it lacked. */

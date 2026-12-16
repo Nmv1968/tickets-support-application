@@ -1,7 +1,9 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import type { Attachment } from '@prisma/client';
+import { AuditService } from '../audit/audit.service';
 import type { AuthUser } from '../common/auth';
-import { noteSearchKey, parseDateOnly, parseTicketCode, ticketSearchKey, todayDateOnly } from '../common/labels';
+import { noteSearchKey, parseDateOnly, parseTicketCode, ticketCode, ticketSearchKey, todayDateOnly } from '../common/labels';
 import { SettingsService } from '../settings/settings.service';
 import { currentSpaceId } from '../spaces/current-space';
 import { TenantPrisma, readTransaction } from '../spaces/tenant-prisma';
@@ -12,7 +14,7 @@ import type { TicketFilters } from './ticket-filters';
 import { EMPTY_NOTE, MISSING_ENTRY } from './ticket-input';
 import type { TicketInput } from './ticket-input';
 import { baseInclude, detailDto, detailInclude, listDto, listInclude, moduleName } from './ticket-mappers';
-import type { TicketDetailDto, TicketListDto } from './ticket-mappers';
+import type { CaseCounts, TicketDetailDto, TicketListDto } from './ticket-mappers';
 import { activityStamp, assertReportDate, cleanReply, elapsedMinutes, planTicketUpdate, slaDueAt } from './ticket-update';
 import type { TicketUpdateContext } from './ticket-update';
 import { removeStoredFiles } from './upload-dir';
@@ -30,11 +32,31 @@ import { removeStoredFiles } from './upload-dir';
 /** The 404 of a case that is not there. */
 export const TICKET_NOT_FOUND = 'El caso no existe';
 
+/**
+ * How many observations and files each case of `cases` has, by its id. Counted for those cases alone,
+ * and not with a `_count` in `listInclude`: for that one Prisma groups the observations of the whole space
+ * and joins the groups to the cases, and while PostgreSQL has no statistics of those tables, as right
+ * after the first large import, it works every group out again for each case (more than 30 s with
+ * 20 000 cases, a 503).
+ */
+async function countsOf(tx: ScopedTx, cases: { id: number }[]): Promise<(id: number) => CaseCounts> {
+  const where = { ticketId: { in: [...new Set(cases.map(({ id }) => id))] } };
+  const [notes, attachments] = cases.length
+    ? await Promise.all([
+        tx.ticketNote.groupBy({ by: ['ticketId'], where, _count: true }),
+        tx.attachment.groupBy({ by: ['ticketId'], where, _count: true }),
+      ])
+    : [[], []];
+  const [notesOf, attachmentsOf] = [notes, attachments].map((groups) => new Map(groups.map(({ ticketId, _count }) => [ticketId, _count])));
+  return (id) => ({ notes: notesOf.get(id) ?? 0, attachments: attachmentsOf.get(id) ?? 0 });
+}
+
 @Injectable()
 export class TicketsService {
   constructor(
     private readonly prisma: TenantPrisma,
     private readonly settings: SettingsService,
+    private readonly audit: AuditService,
   ) {}
 
   async list(filters: TicketFilters): Promise<{ items: TicketListDto[]; total: number; page: number; pageSize: number }> {
@@ -43,8 +65,8 @@ export class TicketsService {
     const pageSize = filters.pageSize ?? DEFAULT_PAGE_SIZE;
     const page = filters.page ?? 1;
 
-    const [rows, total] = await this.prisma.tenantTransaction((tx) =>
-      Promise.all([
+    const { rows, total, counts } = await this.prisma.tenantTransaction(async (tx) => {
+      const [rows, total] = await Promise.all([
         tx.ticket.findMany({
           where,
           include: listInclude,
@@ -53,10 +75,10 @@ export class TicketsService {
           take: pageSize,
         }),
         tx.ticket.count({ where }),
-      ]),
-      readTransaction(2),
-    );
-    return { items: rows.map((row) => listDto(row, rules)), total, page, pageSize };
+      ]);
+      return { rows, total, counts: await countsOf(tx, rows) };
+    }, readTransaction(4));
+    return { items: rows.map((row) => listDto(row, rules, counts(row.id))), total, page, pageSize };
   }
 
   /**
@@ -75,8 +97,8 @@ export class TicketsService {
   }> {
     const staleHours = await this.settings.staleHours();
     const rules = await this.settings.reminderRules();
-    const [promises, stale, overdue] = await this.prisma.tenantTransaction((tx) =>
-      Promise.all([
+    const { lists, counts } = await this.prisma.tenantTransaction(async (tx) => {
+      const lists = await Promise.all([
         tx.ticket.findMany({
           where: spaceWhere({ promise: 'due' }, rules),
           include: listInclude,
@@ -97,16 +119,11 @@ export class TicketsService {
           orderBy: { dueAt: 'asc' },
           take: 100,
         }),
-      ]),
-      readTransaction(3),
-    );
-    return {
-      staleHours,
-      promiseSoonDays: rules.promiseSoonDays,
-      promises: promises.map((row) => listDto(row, rules)),
-      stale: stale.map((row) => listDto(row, rules)),
-      overdue: overdue.map((row) => listDto(row, rules)),
-    };
+      ]);
+      return { lists, counts: await countsOf(tx, lists.flat()) };
+    }, readTransaction(5));
+    const [promises, stale, overdue] = lists.map((rows) => rows.map((row) => listDto(row, rules, counts(row.id))));
+    return { staleHours, promiseSoonDays: rules.promiseSoonDays, promises, stale, overdue };
   }
 
   async get(id: number): Promise<TicketDetailDto> {
@@ -202,10 +219,16 @@ export class TicketsService {
     return this.get(id);
   }
 
+  /** Deletes a case for good, with its history: the audit keeps its code. Its files go once the database let it go. */
   async remove(id: number): Promise<void> {
-    const attachments = await this.prisma.attachment.findMany({ where: { ticketId: id } });
+    let attachments: Attachment[];
     try {
-      await this.prisma.ticket.delete({ where: { id } });
+      attachments = await this.prisma.tenantTransaction(async (tx) => {
+        const rows = await tx.attachment.findMany({ where: { ticketId: id } });
+        const { number } = await tx.ticket.delete({ where: { id }, select: { number: true } });
+        await this.audit.record(tx, { action: 'ticket.deleted', target: { type: 'ticket', id }, details: { code: ticketCode(number) } });
+        return rows;
+      });
     } catch (error) {
       // P2025 is Prisma's "the row to delete does not exist". Any other failure is not a 404.
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {

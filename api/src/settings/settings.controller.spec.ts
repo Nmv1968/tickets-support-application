@@ -1,4 +1,4 @@
-import { fakeTenantPrisma, inSpace } from '../common/testing';
+import { fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
 import { SettingsController } from './settings.controller';
 import { SettingsService } from './settings.service';
 
@@ -7,8 +7,9 @@ describe('reminder settings', () => {
 
   /** The controller and the real service over a fake database without stored settings. */
   const setup = () => {
-    const db = { setting: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn().mockResolvedValue({}) } };
-    return { db, controller: new SettingsController(new SettingsService(fakeTenantPrisma(db).client)) };
+    const db = fakeTenantPrisma({ setting: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn().mockResolvedValue({}) } });
+    const audit = fakeAudit();
+    return { db, audit, controller: new SettingsController(new SettingsService(db.client, audit.service)) };
   };
 
   // The checks of the request body let a null through. Stored, it turned the reminder off until the API restarted.
@@ -64,7 +65,7 @@ describe('reminder settings', () => {
         }),
       },
     };
-    const controller = new SettingsController(new SettingsService(fakeTenantPrisma(db).client));
+    const controller = new SettingsController(new SettingsService(fakeTenantPrisma(db).client, fakeAudit().service));
 
     await inSpace(1, async () => {
       expect(await controller.reminders()).toEqual({ staleHours: 48, promiseSoonDays: 0 });
@@ -75,5 +76,55 @@ describe('reminder settings', () => {
 
     expect(await inSpace(1, () => controller.reminders())).toEqual({ staleHours: 48, promiseSoonDays: 5 });
     expect([...rows.keys()].sort()).toEqual(['1/reminders.promiseSoonDays', '2/reminders.staleHours']);
+  });
+
+  // Saved apart, a failure between the two left one reminder of the form changed and the other not.
+  it('stores both in one transaction, and keeps what there was when a write fails, also in memory', () =>
+    inSpace(1, async () => {
+      const { db, audit, controller } = setup();
+      db.setting.upsert.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('sin conexión'));
+
+      await expect(controller.saveReminders({ staleHours: 12, promiseSoonDays: 3 })).rejects.toThrow('sin conexión');
+
+      expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
+      expect(audit.events).toEqual([]);
+      expect(await controller.reminders()).toEqual({ staleHours: 48, promiseSoonDays: 0 });
+    }));
+
+  describe('in the audit', () => {
+    it('leaves one row for a save, with the reminders that changed', () =>
+      inSpace(1, async () => {
+        const { audit, controller } = setup();
+
+        await controller.saveReminders({ staleHours: 12, promiseSoonDays: 3 });
+        // The form sends both. Nothing is stored in this fake, so 0 is what the notice already is.
+        await controller.saveReminders({ staleHours: 24, promiseSoonDays: 0 });
+
+        expect(audit.events).toEqual([
+          { action: 'config.reminders.updated', details: { before: { staleHours: 48, promiseSoonDays: 0 }, after: { staleHours: 12, promiseSoonDays: 3 } }, spaceId: 1 },
+          { action: 'config.reminders.updated', details: { before: { staleHours: 48 }, after: { staleHours: 24 } }, spaceId: 1 },
+        ]);
+      }));
+
+    it('leaves none for a save that changes nothing', () =>
+      inSpace(1, async () => {
+        const { audit, controller } = setup();
+
+        await controller.saveReminders({ staleHours: 48, promiseSoonDays: 0 });
+        await controller.saveReminders({});
+
+        expect(audit.events).toEqual([]);
+      }));
+
+    // A change nobody could answer for does not go in.
+    it('fails with its row: the reminders stay as they were', () =>
+      inSpace(1, async () => {
+        const { audit, controller } = setup();
+        audit.record.mockRejectedValueOnce(new Error('sin auditoría'));
+
+        await expect(controller.saveReminders({ staleHours: 12 })).rejects.toThrow('sin auditoría');
+
+        expect(await controller.reminders()).toEqual({ staleHours: 48, promiseSoonDays: 0 });
+      }));
   });
 });

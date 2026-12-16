@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
+import { AuditService } from '../audit/audit.service';
 import { searchKey, ticketSearchKey } from '../common/labels';
 import { NamedCatalogService, entryDto, namedTable } from '../common/named-catalog';
 import type { CountedEntry, NamedCatalogRules, NamedEntryDto } from '../common/named-catalog';
@@ -24,6 +25,7 @@ export type CompanyDto = NamedEntryDto;
 
 /** The client companies that report cases. A catalog of names: every case points at one of them. */
 export const COMPANIES = {
+  model: 'Company',
   table: (db) => namedTable(db.company),
   // The key the list of cases orders the companies by, and the one that keeps two of them from
   // having the same name. It goes with the name, or a renamed company would keep the place of its
@@ -43,14 +45,15 @@ export const COMPANIES = {
    */
   renameWrites: async (tx, { id, spaceId }, name) => {
     const cases = await tx.ticket.findMany({ where: { spaceId, companyId: id }, select: { id: true, description: true } });
-    if (!cases.length) return;
+    if (!cases.length) return 0;
     const ids = cases.map((ticket) => ticket.id);
     const keys = cases.map((ticket) => ticketSearchKey(name, ticket.description));
-    await tx.$executeRaw`
+    return tx.$executeRaw`
       UPDATE "Ticket" SET "searchText" = renamed."searchText", "updatedAt" = now() AT TIME ZONE 'UTC'
       FROM unnest(${ids}::integer[], ${keys}::text[]) AS renamed("id", "searchText")
       WHERE "Ticket"."id" = renamed."id" AND "Ticket"."spaceId" = ${spaceId} AND "Ticket"."companyId" = ${id}`;
   },
+  audit: { entity: 'company' },
   messages: {
     missing: 'La empresa no existe',
     taken: 'Ya existe una empresa con ese nombre',
@@ -64,7 +67,7 @@ export const COMPANIES = {
 
 @Injectable()
 export class CompaniesService extends NamedCatalogService<CountedEntry, CompanyDto, CompanyInput> {
-  constructor(prisma: TenantPrisma) {
-    super(prisma, COMPANIES);
+  constructor(prisma: TenantPrisma, audit: AuditService) {
+    super(prisma, audit, COMPANIES);
   }
 }

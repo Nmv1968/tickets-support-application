@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { IsBoolean, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { AuditService } from '../audit/audit.service';
 import { NO_SUPPORT_TYPE, searchKey } from '../common/labels';
 import { NamedCatalogService, entryDto, labelOfNone, namedTable } from '../common/named-catalog';
 import type { CountedEntry, NamedCatalogRules, NamedEntryDto } from '../common/named-catalog';
@@ -42,6 +43,7 @@ export interface SupportTypeDto extends NamedEntryDto {
  * label is shown in. A case has zero or more.
  */
 export const SUPPORT_TYPES = {
+  model: 'SupportType',
   table: (db) => namedTable(db.supportType),
   key: 'nameKey',
   // The label of a type is drawn in its colour, and there is no default one to fall back on.
@@ -57,6 +59,7 @@ export const SUPPORT_TYPES = {
   }),
   toDto: (row: CountedEntry & { color: string }): SupportTypeDto => entryDto(row, { color: row.color }),
   reserved: NO_TYPE,
+  audit: { entity: 'supportType', own: ({ color }: { color: string }) => ({ color }) },
   messages: {
     missing: 'El tipo de soporte no existe',
     taken: 'Ya existe un tipo de soporte con ese nombre',
@@ -70,7 +73,7 @@ export const SUPPORT_TYPES = {
 
 @Injectable()
 export class SupportTypesService extends NamedCatalogService<CountedEntry & { color: string }, SupportTypeDto, SupportTypeInput> {
-  constructor(prisma: TenantPrisma) {
-    super(prisma, SUPPORT_TYPES);
+  constructor(prisma: TenantPrisma, audit: AuditService) {
+    super(prisma, audit, SUPPORT_TYPES);
   }
 }

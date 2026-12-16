@@ -11,8 +11,8 @@ import type { TestDatabase } from './testing';
 // 1B and 3.7), on a real PostgreSQL with two spaces: what `prisma migrate diff` does not compare (the
 // trigger that keeps a row in its space, NULLS NOT DISTINCT, the actions of the foreign keys of two
 // columns), the keys that became unique per space, and the numbering of the cases
-// (src/spaces/ticket-numbers.ts). Connected as the owner of the tables: no row-level security yet
-// (phase 1F), and foreign keys and triggers hold for any role. The roles and the memberships of
+// (src/spaces/ticket-numbers.ts). Connected as the owner of the tables, whom no policy holds
+// (rls.db-spec.ts): foreign keys and triggers are the same for any role. The roles and the memberships of
 // 20261215120000_roles_memberships are tables of a space too; what only they have is in
 // memberships.db-spec.ts. The migration over the backup of a v1 installation is in
 // migrations.db-spec.ts. Run with `npm run test:db` (see database/testing.ts).

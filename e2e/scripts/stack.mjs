@@ -1027,7 +1027,8 @@ function backupCheck() {
     const list = inBackup(['pg_restore', '--list', `/backups/${dumps[0]}`]);
     if (list.status !== 0) fail(`pg_restore --list no lee ${dumps[0]}:\n${list.stderr.trim()}`);
     // The memberships and their roles with the users: without them, nobody logs in to what it restores.
-    const tables = ['Ticket', 'Attachment', 'User', 'Membership', 'SpaceRole', '_prisma_migrations'];
+    // With the audit too, whose rows are nowhere else.
+    const tables = ['Ticket', 'Attachment', 'User', 'Membership', 'SpaceRole', 'AuditLog', '_prisma_migrations'];
     const withoutData = tables.filter((table) => !new RegExp(`TABLE DATA public "?${table}"?(\\s|$)`, 'm').test(list.stdout));
     if (withoutData.length) fail(`${dumps[0]} no tiene los datos de: ${withoutData.join(', ')}.`);
     // Without grants (pg_dump --no-privileges): they name the role of the API, and a dump with them

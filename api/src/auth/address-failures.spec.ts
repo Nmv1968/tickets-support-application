@@ -39,7 +39,7 @@ describe('AddressFailures', () => {
     // when it turns out right and is taken back. The failures after it fall in that same minute.
     it('starts the minute with the first login attempt of the address, one whose password was right included', () => {
       const failures = new AddressFailures(2);
-      failures.fail('10.0.0.5', T0)();
+      failures.fail('10.0.0.5', T0).takeBack();
 
       failTimes(failures, '10.0.0.5', 2, T0 + 50_000);
 
@@ -51,11 +51,11 @@ describe('AddressFailures', () => {
     it('takes a failure back, once, and leaves the others', () => {
       const failures = new AddressFailures(3);
       failTimes(failures, '10.0.0.5', 2);
-      const takeBack = failures.fail('10.0.0.5', T0);
+      const attempt = failures.fail('10.0.0.5', T0);
       expect(failures.blockedFor('10.0.0.5', T0)).toBeGreaterThan(0);
 
-      takeBack();
-      takeBack();
+      attempt.takeBack();
+      attempt.takeBack();
 
       expect(failures.blockedFor('10.0.0.5', T0)).toBe(0);
       failures.fail('10.0.0.5', T0);
@@ -65,13 +65,49 @@ describe('AddressFailures', () => {
     // The window it was counted in is over: taking it back must not take one of the new window.
     it('takes nothing back from a window that started after the failure', () => {
       const failures = new AddressFailures(2);
-      const takeBack = failures.fail('10.0.0.5', T0);
+      const attempt = failures.fail('10.0.0.5', T0);
       const later = T0 + RATE_WINDOW_MS;
       failTimes(failures, '10.0.0.5', 2, later);
 
-      takeBack();
+      attempt.takeBack();
 
       expect(failures.blockedFor('10.0.0.5', later)).toBe(RATE_WINDOW_MS);
+    });
+  });
+
+  // For the audit: `auth.address_blocked`, once per window.
+  describe('the failure that blocks an address', () => {
+    it('is the one that makes the limit, once, and again in the next window', () => {
+      const failures = new AddressFailures(3);
+      const failedAt = (now: number) => failures.fail('10.0.0.5', now).failed();
+
+      expect([failedAt(T0), failedAt(T0), failedAt(T0)]).toEqual([undefined, undefined, 'blocked']);
+      // One more that passed the check before the limit was reached.
+      expect(failedAt(T0)).toBeUndefined();
+      const later = T0 + RATE_WINDOW_MS;
+      expect([failedAt(later), failedAt(later), failedAt(later)]).toEqual([undefined, undefined, 'blocked']);
+    });
+
+    // While several are compared at once the limit refuses the rest, but only failures block the address.
+    it('is none while one of those counted turned out right, or is not known yet', () => {
+      const failures = new AddressFailures(2);
+      const [right, wrong] = [failures.fail('10.0.0.5', T0), failures.fail('10.0.0.5', T0)];
+
+      expect(wrong.failed()).toBeUndefined();
+      right.takeBack();
+      // Already known: neither says anything new.
+      expect(right.failed()).toBeUndefined();
+      expect(wrong.failed()).toBeUndefined();
+
+      expect(failures.fail('10.0.0.5', T0).failed()).toBe('blocked');
+    });
+
+    it('does not count in a window that started after it', () => {
+      const failures = new AddressFailures(1);
+      const attempt = failures.fail('10.0.0.5', T0);
+      failures.fail('10.0.0.5', T0 + RATE_WINDOW_MS);
+
+      expect(attempt.failed()).toBeUndefined();
     });
   });
 

@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { searchKey } from '../common/labels';
-import { fakeTenantPrisma, inSpace, uniqueViolation } from '../common/testing';
+import { fakeAudit, fakeTenantPrisma, inSpace, missingRow, uniqueViolation } from '../common/testing';
 import { spaceContext } from '../spaces/space-context';
 import { CatalogController } from './catalog.controller';
 import { ModuleInput, ModulesService } from './modules.service';
@@ -10,11 +10,14 @@ import { SlaService } from './sla.service';
 
 // The requests of these tests run in space 1 (`inSpace`), as if JwtGuard had given it to them.
 
-/** The controller over the fake tables `db`, the client of the database of its two services. */
-function controllerOver(db: object): CatalogController {
+/** The controller over the fake tables `db`, the client of the database of its two services, which tell `audit` what they change. */
+function controllerOver(db: object, audit = fakeAudit()): CatalogController {
   const { client } = fakeTenantPrisma(db);
-  return new CatalogController(new ModulesService(client), new SlaService(client));
+  return new CatalogController(new ModulesService(client, audit.service), new SlaService(client, audit.service));
 }
+
+/** A module as an edit reads it before it writes, for the audit. */
+const asItWas = { name: 'Compras', active: true, parent: null };
 
 describe('module input', () => {
   /** What the person would read for this request body: the messages of the 400, none when it is accepted. */
@@ -36,7 +39,13 @@ describe('module input', () => {
 describe('module name', () => {
   /** The controller over a fake database that records what is written to the modules. */
   const setup = () => {
-    const db = { systemModule: { create: jest.fn().mockResolvedValue({ id: 9 }), update: jest.fn().mockResolvedValue({}) } };
+    const db = {
+      systemModule: {
+        create: jest.fn().mockResolvedValue({ id: 9, active: true }),
+        findUniqueOrThrow: jest.fn().mockResolvedValue(asItWas),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
     return { db, controller: controllerOver(db) };
   };
   const refusal = (name: string): string => `"${name}" no puede ser el nombre de un módulo: en los reportes ya significa que el caso no tiene ninguno`;
@@ -79,7 +88,7 @@ describe('module name', () => {
 describe('module edit', () => {
   /** The controller over a fake database that records what is written to module 3. */
   const setup = () => {
-    const db = { systemModule: { update: jest.fn().mockResolvedValue({}) } };
+    const db = { systemModule: { findUniqueOrThrow: jest.fn().mockResolvedValue(asItWas), update: jest.fn().mockResolvedValue({}) } };
     return { db, controller: controllerOver(db) };
   };
 
@@ -124,11 +133,18 @@ describe('modules with the same name', () => {
     });
     const refusal = (wanted: Pick<ModuleRow, 'parentId' | 'nameKey'>, selfId: number | null): Error | null =>
       rows.some((other) => other.id !== selfId && other.parentId === wanted.parentId && other.nameKey === wanted.nameKey)
-        ? uniqueViolation('SystemModule', 'spaceId', 'parentId', 'nameKey')
+        ? uniqueViolation('SystemModule')
         : null;
     const withParent = (found: ModuleRow | undefined) => found && { ...found, parent: rows.find((other) => other.id === found.parentId) ?? null };
     const systemModule = {
       findUnique: jest.fn(({ where }: { where: { id: number } }) => Promise.resolve(rows.find((each) => each.id === where.id) ?? null)),
+      // What an edit reads of the module before it writes, for the audit.
+      findUniqueOrThrow: jest.fn(({ where }: { where: { id: number } }) => {
+        const found = withParent(rows.find((each) => each.id === where.id));
+        if (!found) return Promise.reject(missingRow('SystemModule'));
+        const { name, active, parent } = found;
+        return Promise.resolve({ name, active, parent: parent && { id: parent.id, name: parent.name } });
+      }),
       findFirst: jest.fn(({ where }: { where: { parentId: number | null; nameKey: string; id?: { not: number } } }) =>
         Promise.resolve(withParent(rows.find((each) => each.parentId === where.parentId && each.nameKey === where.nameKey && each.id !== where.id?.not)) ?? null),
       ),
@@ -148,8 +164,8 @@ describe('modules with the same name', () => {
         return Promise.resolve(own);
       }),
     };
-    const db = { systemModule };
-    return { rows, systemModule, controller: controllerOver(db) };
+    const audit = fakeAudit();
+    return { rows, systemModule, audit, controller: controllerOver({ systemModule }, audit) };
   };
   const refused = (promise: Promise<unknown>): Promise<unknown> => promise.then(() => undefined).catch((error: unknown) => error);
 
@@ -220,6 +236,62 @@ describe('modules with the same name', () => {
     expect(await refused(controller.createModule({ name: 'Bodega' }))).toBe(other);
     expect(systemModule.findFirst).not.toHaveBeenCalled();
   }));
+
+  describe('in the audit', () => {
+    const of = (id: number) => ({ target: { type: 'module', id }, spaceId: 1 });
+
+    it('have a row when they are added and edited, with the module they are inside of', () => inSpace(1, async () => {
+      const { audit, controller } = setup();
+
+      await controller.createModule({ name: ' Bodega ' });
+      await controller.createModule({ name: 'Pagos', parentId: 2 });
+      await controller.updateModule(3, { name: 'Factura', active: false });
+      await controller.updateModule(4, { parentId: 2, active: true });
+      await controller.updateModule(5, { parentId: null });
+
+      expect(audit.events).toEqual([
+        { action: 'catalog.module.created', ...of(7), details: { name: 'Bodega', active: true, parent: null } },
+        { action: 'catalog.module.created', ...of(8), details: { name: 'Pagos', active: true, parent: { id: 2, name: 'Compras' } } },
+        { action: 'catalog.module.updated', ...of(3), details: { before: { name: 'Facturas', active: true }, after: { name: 'Factura', active: false } } },
+        {
+          action: 'catalog.module.updated',
+          ...of(4),
+          details: { before: { active: false, parent: { id: 1, name: 'Ventas' } }, after: { active: true, parent: { id: 2, name: 'Compras' } } },
+        },
+        { action: 'catalog.module.updated', ...of(5), details: { before: { parent: { id: 2, name: 'Compras' } }, after: { parent: null } } },
+      ]);
+    }));
+
+    it('have none for what is refused, nor for an edit that leaves the module as it was', () => inSpace(1, async () => {
+      const { audit, controller } = setup();
+
+      for (const work of [
+        () => controller.createModule({ name: 'VENTAS' }),
+        () => controller.createModule({ name: 'Pagos', parentId: 99 }),
+        () => controller.createModule({ name: 'Pagos', parentId: 3 }),
+        () => controller.updateModule(2, { name: 'ventas' }),
+        () => controller.updateModule(1, { parentId: 2 }),
+        () => controller.updateModule(5, { parentId: 1 }),
+        () => controller.updateModule(99, { name: 'Pagos' }),
+      ]) {
+        expect(await refused(work())).toBeInstanceOf(Error);
+      }
+      for (const same of [{}, { name: ' Facturas ', parentId: 1, active: true }, { name: null, active: null }]) await controller.updateModule(3, same as ModuleInput);
+      await controller.updateModule(1, { parentId: null });
+
+      expect(audit.events).toEqual([]);
+    }));
+
+    it('are not added nor edited when their row cannot be written', () => inSpace(1, async () => {
+      const { audit, controller } = setup();
+      const failure = new Error('sin auditoría');
+
+      for (const work of [() => controller.createModule({ name: 'Bodega' }), () => controller.updateModule(3, { active: false })]) {
+        audit.record.mockRejectedValueOnce(failure);
+        expect(await refused(work())).toBe(failure);
+      }
+    }));
+  });
 });
 
 // Each space has its catalog of modules. With one space, the only one of 1B, these are what keep
@@ -252,7 +324,7 @@ describe('modules of another space', () => {
       // The unique index is per space: "Ventas" is taken in space 1.
       create: jest.fn(({ data }: { data: SpacedRow }) =>
         ofSpace(data).some((each) => each.parentId === data.parentId && each.nameKey === data.nameKey)
-          ? Promise.reject(uniqueViolation('SystemModule', 'spaceId', 'parentId', 'nameKey'))
+          ? Promise.reject(uniqueViolation('SystemModule'))
           : Promise.resolve({ ...data, id: 9 }),
       ),
     };
@@ -302,7 +374,8 @@ describe('SLA of a space', () => {
       }),
     };
     const db = fakeTenantPrisma({ slaPolicy });
-    return { db, slaPolicy, writes, controller: new CatalogController(new ModulesService(db.client), new SlaService(db.client)) };
+    const audit = fakeAudit();
+    return { db, slaPolicy, audit, writes, controller: new CatalogController(new ModulesService(db.client, audit.service), new SlaService(db.client, audit.service)) };
   };
 
   it('reads the hours of the space of the request, 0 for a priority it gives none', () => inSpace(1, async () => {

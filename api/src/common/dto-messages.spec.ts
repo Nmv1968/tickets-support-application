@@ -63,7 +63,7 @@ const BREAKERS: Record<string, (rule: Rule) => unknown[]> = {
   min: (rule) => [Number(rule.constraints[0]) - 1],
   max: (rule) => [Number(rule.constraints[0]) + 1],
   arrayMaxSize: (rule) => [Array.from({ length: Number(rule.constraints[0]) + 1 }, () => 1)],
-  matches: () => ['¡no!'],
+  matches: () => ['¡no!', 'no\0'],
   nestedValidation: () => ['x', ['x'], [{}], [{ campoQueNoSeAdmite: 1 }]],
   isDateOnly: () => ['2026-02-30'],
   isTimeOnly: () => ['24:00'],

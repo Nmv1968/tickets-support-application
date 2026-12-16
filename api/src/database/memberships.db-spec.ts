@@ -1,12 +1,11 @@
 import { PrismaClient, SystemRole } from '@prisma/client';
 import { SYSTEM_PERMISSIONS, rolePermissions } from '../common/permissions';
-import { ensureDbRoles } from '../db-roles';
 import { SESSION_USER, spaceAccess } from '../spaces/access';
 import { allSpaces, forUser, withSpace } from '../spaces/space-context';
 import { SpaceProvisioner } from '../spaces/space-provisioner';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
-import { SCHEMA, createTestDatabase, describeDatabase, dropTestRoles, expectTriggerRefusal, failureOf, prismaCli, testName } from './testing';
+import { SCHEMA, createTestDatabase, describeDatabase, expectTriggerRefusal, failureOf, prismaCli, urlWithContext } from './testing';
 import type { TestDatabase } from './testing';
 
 // The roles and the memberships (docs/multi-tenant.md 2 and phase 1D) on a real PostgreSQL: the
@@ -20,9 +19,6 @@ import type { TestDatabase } from './testing';
 /** Creating the database and applying every migration can take a while. */
 const SLOW_MS = 300_000;
 
-/** A secret as an installation has one, only for these tests. */
-const APP_SECRET = 'secreto-de-prueba-de-membresias-'.padEnd(48, 'x');
-
 describeDatabase(__filename, 'the roles and the memberships', () => {
   let db: TestDatabase | undefined;
   /** The owner of the tables: prepares the data, and reads past any filter. */
@@ -30,8 +26,14 @@ describeDatabase(__filename, 'the roles and the memberships', () => {
   /** The API: its role of the database, and TenantPrisma over it. */
   let root: PrismaClient;
   let prisma: TenantPrisma;
-  /** The name of the role of the API, made by these tests: the roles belong to the whole server. */
-  let appRole: string | undefined;
+  let appUrl: string;
+  /** Clients of the role of the API without TenantPrisma, in a space each: what the database lets through by itself. */
+  const inSpaces = new Map<number, PrismaClient>();
+  const apiIn = (spaceId: number): PrismaClient => {
+    const made = inSpaces.get(spaceId) ?? new PrismaClient({ datasourceUrl: urlWithContext(appUrl, { spaceId }) });
+    inSpaces.set(spaceId, made);
+    return made;
+  };
 
   let ana: number;
   let beto: number;
@@ -46,8 +48,7 @@ describeDatabase(__filename, 'the roles and the memberships', () => {
     const run = prismaCli(['migrate', 'deploy', '--schema', SCHEMA], db.url);
     if (run.status !== 0) throw new Error(run.output);
 
-    appRole = testName('membershipsapp');
-    const appUrl = await ensureDbRoles({ DIRECT_DATABASE_URL: db.url, APP_DB_USER: appRole, APP_SECRET });
+    appUrl = await db.apiUrl();
     owner = new PrismaClient({ datasourceUrl: db.url });
     root = new PrismaClient({ datasourceUrl: appUrl });
     prisma = createTenantPrisma(root, createScopedPrisma(root));
@@ -69,23 +70,22 @@ describeDatabase(__filename, 'the roles and the memberships', () => {
     });
   }, SLOW_MS);
 
-  // The roles of the server go last: one with grants in a database cannot be dropped while it exists.
   afterAll(async () => {
-    await Promise.all([owner, root].map((client) => client?.$disconnect()));
+    await Promise.all([owner, root, ...inSpaces.values()].map((client) => client?.$disconnect()));
     await db?.drop();
-    if (appRole) await dropTestRoles([appRole]);
   }, SLOW_MS);
 
   describe('the system roles', () => {
     const EVERY = ['the owner of the tables', 'the role of the API'] as const;
-    const clientOf = (who: (typeof EVERY)[number]): PrismaClient => (who === 'the role of the API' ? root : owner);
+    const clientOf = (who: (typeof EVERY)[number], spaceId = 2): PrismaClient => (who === 'the role of the API' ? apiIn(spaceId) : owner);
     const changed = (id: number, name: string, space: number): string => `Un rol de sistema no se puede cambiar (rol ${id} "${name}", del espacio ${space}).`;
     const deleted = (id: number, name: string, space: number): string => `Un rol de sistema solo se borra con su espacio (rol ${id} "${name}", del espacio ${space}).`;
 
     it('are tried as two different roles of the database', async () => {
       const who = (client: PrismaClient) => client.$queryRaw<{ name: string }[]>`SELECT current_user::text AS name`.then(([row]) => row.name);
-      expect(await who(root)).toBe(appRole);
-      expect(await who(owner)).not.toBe(appRole);
+      const role = new URL(appUrl).username;
+      expect(await who(clientOf('the role of the API'))).toBe(role);
+      expect(await who(owner)).not.toBe(role);
     });
 
     it.each(EVERY)('refuse any change, made by %s', async (who) => {
@@ -122,8 +122,8 @@ describeDatabase(__filename, 'the roles and the memberships', () => {
     });
 
     it.each(EVERY)('go with a space marked as deleted, by %s', async (who) => {
-      const client = clientOf(who);
       const { id } = await owner.space.create({ data: { slug: 'espacio-borrado', name: 'Espacio Borrado', lastTicketNumber: 0 } });
+      const client = clientOf(who, id);
       await new SpaceProvisioner(prisma).provision(id);
       await owner.space.update({ where: { id }, data: { deletedAt: new Date() } });
 

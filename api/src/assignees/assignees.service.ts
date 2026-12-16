@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
+import { AuditService } from '../audit/audit.service';
 import { searchKey } from '../common/labels';
 import { NamedCatalogService, entryDto, namedTable } from '../common/named-catalog';
 import type { CountedEntry, NamedCatalogRules, NamedEntryDto } from '../common/named-catalog';
@@ -39,6 +40,7 @@ export function meansNobody(name: string): boolean {
  * for the teams that leave cases in the hands of the client.
  */
 export const ASSIGNEES = {
+  model: 'Assignee',
   table: (db) => namedTable(db.assignee),
   key: 'nameKey',
   // A name is all a responsible has, with its key.
@@ -46,6 +48,7 @@ export const ASSIGNEES = {
   edit: (name: string | null): Prisma.AssigneeUpdateInput => ({ nameKey: name === null ? undefined : searchKey(name) }),
   toDto: (row: CountedEntry): AssigneeDto => entryDto(row),
   reserved: { means: meansNobody, refusal: (name: string) => `"${name}" no puede ser el nombre de un responsable: en un caso ya significa otra cosa` },
+  audit: { entity: 'assignee' },
   messages: {
     missing: 'El responsable no existe',
     taken: 'Ya existe un responsable con ese nombre',
@@ -58,7 +61,7 @@ export const ASSIGNEES = {
 
 @Injectable()
 export class AssigneesService extends NamedCatalogService<CountedEntry, AssigneeDto, AssigneeInput> {
-  constructor(prisma: TenantPrisma) {
-    super(prisma, ASSIGNEES);
+  constructor(prisma: TenantPrisma, audit: AuditService) {
+    super(prisma, audit, ASSIGNEES);
   }
 }

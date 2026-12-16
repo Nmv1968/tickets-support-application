@@ -1,12 +1,20 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Ip, Post, UseFilters } from '@nestjs/common';
-import { IsString, MaxLength, MinLength } from 'class-validator';
+import { IsString, Matches, MaxLength, MinLength } from 'class-validator';
 import { CurrentUser, NoSpace, Public } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { RetryAfterFilter } from '../common/retry-after';
 import { AuthService } from './auth.service';
 
+/** A text PostgreSQL can hold: without the NUL character nor half of a surrogate pair, with which the query of the user fails. */
+const STORABLE = /^[^\0\p{Cs}]*$/u;
+
 class LoginDto {
-  @IsString() @MinLength(1) @MaxLength(60) username!: string;
+  @IsString()
+  @MinLength(1)
+  @MaxLength(60)
+  @Matches(STORABLE, { message: 'El usuario tiene caracteres que no se admiten' })
+  username!: string;
+
   @IsString() @MinLength(1) @MaxLength(200) password!: string;
 }
 

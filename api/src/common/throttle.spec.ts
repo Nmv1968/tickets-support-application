@@ -7,13 +7,14 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { hashSync } from 'bcryptjs';
 import request from 'supertest';
 import type { App } from 'supertest/types';
+import { AuditService } from '../audit/audit.service';
 import { AuthController } from '../auth/auth.controller';
 import { AuthService } from '../auth/auth.service';
 import { EventsService } from '../events/events.service';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import { retryAfterSeconds } from './retry-after';
 import { tokenPayload } from './session-token';
-import { fakeTenantPrisma, startedApp, storedUser } from './testing';
+import { fakeAudit, fakeTenantPrisma, startedApp, storedUser } from './testing';
 import { RATE_WINDOW_MS, THROTTLE_ENV, clientAddress, failedLoginLimit, requestTracker, throttleEnvValue, throttlerOptions, trustedProxyHops } from './throttle';
 
 @Controller('ping')
@@ -66,6 +67,7 @@ async function startApp(env: NodeJS.ProcessEnv): Promise<INestApplication<App>> 
         }).client,
       },
       { provide: JwtService, useValue: jwt },
+      { provide: AuditService, useValue: fakeAudit().service },
       AuthService,
       EventsService,
       { provide: APP_GUARD, useClass: ThrottlerGuard },
