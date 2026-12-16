@@ -1,13 +1,14 @@
 import { Prisma, PrismaClient } from '@prisma/client';
+import type { Request, Response } from 'express';
 import { WITH_CASES } from '../common/named-catalog';
 import { inSpace, sqlText, testStore } from '../common/testing';
 import { APP_ROLE_TIMEOUTS } from '../db-roles';
 import { transactionMaxWait } from '../prisma.service';
 import { detailInclude, listInclude } from '../tickets/ticket-mappers';
-import { GLOBAL_MODELS, SAME_MODEL_KEYS, TENANT_MODELS, scopedArgs } from './prisma-extension';
+import { APPEND_ONLY_MODELS, GLOBAL_MODELS, SAME_MODEL_KEYS, TENANT_MODELS, scopedArgs } from './prisma-extension';
 import type { BatchRoot } from './prisma-extension';
-import { STORE, allSpaces, asConsole, fillRequestStore, forUser, spaceContext, withSpace } from './space-context';
-import type { RequestSpace, RequestWithStore, SpaceStore } from './space-context';
+import { STORE, allSpaces, asConsole, detached, fillRequestStore, forUser, spaceContext, spaceContextMiddleware, withSpace } from './space-context';
+import type { RequestActor, RequestSpace, RequestWithStore, SpaceStore } from './space-context';
 import {
   DEFAULT_TRANSACTION_TIMEOUT,
   NO_TRANSACTION_MESSAGE,
@@ -139,10 +140,13 @@ describe('the models of the spaces', () => {
     expect([...named].sort()).toEqual(models.map((model) => model.name).sort());
   });
 
+  // AuditLog is the exception: its rows of the whole installation have no space.
   it('of a space have a spaceId that cannot be empty, and the global ones have none', () => {
     for (const model of models) {
       const spaceId = model.fields.find((field) => field.name === 'spaceId');
-      if (TENANT_MODELS.has(model.name as Prisma.ModelName)) expect({ model: model.name, required: spaceId?.isRequired }).toEqual({ model: model.name, required: true });
+      if (model.name === 'AuditLog') expect({ model: model.name, required: spaceId?.isRequired }).toEqual({ model: 'AuditLog', required: false });
+      else if (TENANT_MODELS.has(model.name as Prisma.ModelName))
+        expect({ model: model.name, required: spaceId?.isRequired }).toEqual({ model: model.name, required: true });
       else expect({ model: model.name, spaceId }).toEqual({ model: model.name, spaceId: undefined });
     }
   });
@@ -316,6 +320,27 @@ describe('scopedArgs, the filter of the space', () => {
       data: { active: false },
     });
     expect(scopedArgs('Membership', 'create', { data: { userId: 2, roleId: 7 } }, store)).toEqual({ data: { userId: 2, roleId: 7, spaceId: 4 } });
+  });
+
+  // docs/multi-tenant.md, 1E. The rows of no space are not in any: a read in one never finds them.
+  it('reads and adds to the audit of a space, and never changes nor deletes a row of it, whatever the context', () => {
+    expect([...APPEND_ONLY_MODELS]).toEqual(['AuditLog']);
+    expect(scopedArgs('AuditLog', 'findMany', { orderBy: { id: 'desc' } }, store)).toEqual({ orderBy: { id: 'desc' }, where: { spaceId: 4 } });
+    expect(scopedArgs('AuditLog', 'createMany', { data: [{ action: 'x', actorUsername: 'ana' }] }, store)).toEqual({
+      data: [{ action: 'x', actorUsername: 'ana', spaceId: 4 }],
+    });
+    expect(() => scopedArgs('AuditLog', 'createMany', { data: [{ action: 'x', actorUsername: 'ana', spaceId: null }] }, store)).toThrow(
+      'Una fila nueva de AuditLog nombra el espacio null desde el espacio 4',
+    );
+    expect(scopedArgs('AuditLog', 'findMany', undefined, testStore(null, { allSpaces: true }))).toBeUndefined();
+
+    for (const context of [store, testStore(null, { allSpaces: true }), testStore(null, { console: true }), testStore(null, { userId: 2, ownUser: true })]) {
+      for (const operation of ['update', 'updateMany', 'updateManyAndReturn', 'upsert', 'delete', 'deleteMany']) {
+        expect(() => scopedArgs('AuditLog', operation, { where: { id: 1 } }, context)).toThrow(
+          `AuditLog.${operation} cambiaría filas de AuditLog, que solo se agregan y se leen`,
+        );
+      }
+    }
   });
 });
 
@@ -677,16 +702,39 @@ describe('TenantPrisma, outside a transaction', () => {
     expect($transaction).not.toHaveBeenCalled();
   });
 
-  it('runs a global model as it came, without a batch, with or without a context', async () => {
-    const { client, reached, $transaction } = tenantClient();
+  it('runs a global model as it came, after set_config of the context: the policies of User ask for it', async () => {
+    const { client, reached, statements, batches } = tenantClient();
 
-    await client.user.findUnique({ where: { id: 2 } });
+    await inSpace(1, () => client.user.update({ where: { id: 9 }, data: { name: 'Ana' } }), { userId: 9 });
     await inSpace(1, () => client.instanceSetting.findMany());
+    await asConsole(() => client.user.count());
+    await asConsole(() => client.space.create({ data: { slug: 'ventas', name: 'Ventas' } }));
+    await withSpace(3, () => client.user.findMany(), { console: true });
 
     expect(reached).toEqual([
-      { model: 'User', operation: 'findUnique', args: { where: { id: 2 } } },
+      { model: 'User', operation: 'update', args: { where: { id: 9 }, data: { name: 'Ana' } } },
       { model: 'InstanceSetting', operation: 'findMany', args: {} },
+      { model: 'User', operation: 'count', args: {} },
+      { model: 'Space', operation: 'create', args: { data: { slug: 'ventas', name: 'Ventas' } } },
+      { model: 'User', operation: 'findMany', args: {} },
     ]);
+    expect(batches).toEqual([2, 2, 2, 2, 2]);
+    expect(statements.map((statement) => statement.values)).toEqual([
+      ['1', '9', '', ''],
+      ['1', '', '', ''],
+      ['', '', '', 'on'],
+      ['', '', '', 'on'],
+      ['3', '', '', 'on'],
+    ]);
+  });
+
+  // The default space, read as the API starts (`DefaultSpaceLoader`).
+  it('runs a global model without a batch when there is no context', async () => {
+    const { client, reached, $transaction } = tenantClient();
+
+    await client.instanceSetting.findUnique({ where: { key: 'defaultSpaceId' } });
+
+    expect(reached).toEqual([{ model: 'InstanceSetting', operation: 'findUnique', args: { where: { key: 'defaultSpaceId' } } }]);
     expect($transaction).not.toHaveBeenCalled();
   });
 
@@ -881,15 +929,41 @@ describe('TenantPrisma, inside tenantTransaction', () => {
 });
 
 describe('the helpers of the context', () => {
+  const ANA: RequestActor = { id: 3, username: 'ana', asSuperadmin: false };
+
   it('give each its own store, and never the space of the default one', async () => {
     await expect(withSpace(3, () => spaceContext.getStore())).resolves.toEqual(testStore(3));
     await expect(allSpaces(() => spaceContext.getStore())).resolves.toEqual(testStore(null, { allSpaces: true }));
     await expect(forUser(7, () => spaceContext.getStore())).resolves.toEqual(testStore(null, { userId: 7, ownUser: true }));
     await expect(asConsole(() => spaceContext.getStore())).resolves.toEqual(testStore(null, { console: true }));
+    // A write that needs both, in one transaction: the seed.
+    await expect(withSpace(3, () => spaceContext.getStore(), { console: true })).resolves.toEqual(testStore(3, { console: true }));
   });
 
-  it('keep the address of the request they run in', async () => {
-    await expect(spaceContext.run(testStore(null, { ip: '10.1.1.1' }), () => withSpace(1, () => spaceContext.getStore()?.ip))).resolves.toBe('10.1.1.1');
+  it('keep where the request they run in comes from and who makes it, whatever space they go to', async () => {
+    const origin = { ip: '10.1.1.1', userAgent: 'Navegador/1.0', actor: ANA };
+
+    await expect(spaceContext.run(testStore(null, origin), () => withSpace(1, () => spaceContext.getStore()))).resolves.toEqual(testStore(1, origin));
+  });
+
+  // What AuditService writes after the answer: the request, or its transaction, may be over by then.
+  it('detached starts apart from the request and from its transaction, and refuses an id that is not one', async () => {
+    const within = testStore(5, { userId: 3, ip: '10.1.1.1', userAgent: 'Navegador/1.0', actor: ANA, tx: {} as ScopedTx });
+
+    await expect(spaceContext.run(within, () => detached(2, () => spaceContext.getStore()))).resolves.toEqual(testStore(2));
+    await expect(spaceContext.run(within, () => detached(null, () => spaceContext.getStore()))).resolves.toEqual(testStore(null));
+    expect(() => detached(0, () => undefined)).toThrow('detached recibió un id que no es válido');
+  });
+
+  it('spaceContextMiddleware starts a request with its address and its User-Agent, and nobody yet', () => {
+    const started = (headers: Record<string, string>): SpaceStore | undefined => {
+      let store: SpaceStore | undefined;
+      spaceContextMiddleware({ ip: '10.2.2.2', headers } as unknown as Request, {} as Response, () => (store = spaceContext.getStore()));
+      return store;
+    };
+
+    expect(started({ 'user-agent': 'Navegador/1.0' })).toEqual(testStore(null, { ip: '10.2.2.2', userAgent: 'Navegador/1.0' }));
+    expect(started({})).toEqual(testStore(null, { ip: '10.2.2.2' }));
   });
 
   it('refuse an id that is not one', () => {
@@ -902,7 +976,14 @@ describe('the helpers of the context', () => {
   // The way in of phase 2, which will take the space from a header: the types do not check that.
   it.each(NOT_IDS)('fillRequestStore refuses a space or a user that is not an id, before the store changes: %s', (_case, value, shown) => {
     const req = {} as RequestWithStore;
-    const space = (field: 'spaceId' | 'userId'): RequestSpace => ({ spaceId: 1, userId: 2, superadmin: false, permissions: [], [field]: value as number });
+    const space = (field: 'spaceId' | 'userId'): RequestSpace => ({
+      spaceId: 1,
+      userId: 2,
+      superadmin: false,
+      permissions: [],
+      actor: null,
+      [field]: value as number,
+    });
 
     const store = spaceContext.run(testStore(null), () => {
       expect(() => fillRequestStore(req, space('spaceId'))).toThrow(`fillRequestStore: el spaceId del contexto no es un id ni null (${shown})`);
@@ -914,16 +995,17 @@ describe('the helpers of the context', () => {
     expect(req[STORE]).toBeUndefined();
   });
 
-  it('fillRequestStore takes the four fields of the guard and nothing else', () => {
+  it('fillRequestStore takes the five fields of the guard and nothing else', () => {
     const req = {} as RequestWithStore;
-    const given = { spaceId: 2, userId: 3, superadmin: false, permissions: ['casos.ver'], allSpaces: true, console: true } as RequestSpace;
+    const given = { spaceId: 2, userId: 3, superadmin: false, permissions: ['casos.ver'], actor: ANA, allSpaces: true, console: true } as RequestSpace;
 
     const store = spaceContext.run(testStore(null, { ip: '10.0.0.9' }), () => fillRequestStore(req, given));
 
-    expect(store).toEqual(testStore(2, { userId: 3, permissions: ['casos.ver'], ip: '10.0.0.9' }));
+    expect(store).toEqual(testStore(2, { userId: 3, permissions: ['casos.ver'], ip: '10.0.0.9', actor: ANA }));
     expect(req[STORE]).toBe(store);
     // A null space and a null user are the ones of a store without them, as JwtGuard gives without a default space.
-    expect(spaceContext.run(testStore(null), () => fillRequestStore(req, { spaceId: null, userId: null, superadmin: false, permissions: [] }))).toEqual(testStore(null));
+    const nobody: RequestSpace = { spaceId: null, userId: null, superadmin: false, permissions: [], actor: null };
+    expect(spaceContext.run(testStore(null), () => fillRequestStore(req, nobody))).toEqual(testStore(null));
   });
 
   // A query of Prisma reads the context when it is awaited: returned as it is, it still runs inside.

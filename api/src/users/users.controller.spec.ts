@@ -6,7 +6,7 @@ import { validate } from 'class-validator';
 import type { ClassConstructor } from 'class-transformer';
 import type { AuthUser } from '../common/auth';
 import { SYSTEM_PERMISSIONS } from '../common/permissions';
-import { ADMIN_USER, AGENT_USER, TEST_SPACE, inRequests, testUser, uniqueViolation } from '../common/testing';
+import { ADMIN_USER, AGENT_USER, TEST_SPACE, fakeAudit, inRequests, testUser, uniqueViolation } from '../common/testing';
 import { ADMINS_LOCK, WORKING_SUPERADMIN, workingSpaceAdmin } from './admins';
 import { CUSTOM_ROLE, fakeAccounts } from './testing';
 import type { AccountRow } from './testing';
@@ -29,7 +29,8 @@ const people = (ana: Partial<AccountRow> = {}): AccountRow[] => [
 /** The controller and its service over the accounts `rows`, each call as a request of TEST_SPACE. */
 const setup = (rows: AccountRow[] = people()) => {
   const accounts = fakeAccounts(rows);
-  return { ...accounts, controller: inRequests(new UsersController(new UsersService(accounts.db.client, accounts.events))) };
+  const audit = fakeAudit();
+  return { ...accounts, audit, controller: inRequests(new UsersController(new UsersService(accounts.db.client, accounts.events, audit.service))) };
 };
 
 /** What `work` was refused with. */
@@ -56,7 +57,7 @@ describe('user edit', () => {
 
     await controller.update(5, { name: null, active: null, password: null, role: null, roleId: null } as unknown as UserChanges, me);
 
-    expect(calls).toEqual([]);
+    expect(calls).toEqual(['lock 7313 user:5']);
     expect(stored()).toEqual(before);
   });
 
@@ -147,7 +148,7 @@ describe('a new user', () => {
     expect(compareSync('secreto1', user('luis')!.passwordHash!)).toBe(true);
   });
 
-  // With the policies of phase 1F no space sees a user without a membership, and an INSERT that
+  // With the policies of the database no space sees a user without a membership, and an INSERT that
   // answers the row (the `create` of Prisma) fails: the id goes first, and nothing is read back.
   it('is written with its membership in one transaction, with an id taken from the sequence first', async () => {
     const { db, calls, controller } = setup();
@@ -172,7 +173,7 @@ describe('a new user', () => {
   it('gets the same answer when somebody takes the username in the meantime', async () => {
     const { db, stored, controller } = setup();
     const before = stored();
-    db.user.createMany.mockRejectedValueOnce(uniqueViolation('User', 'username'));
+    db.user.createMany.mockRejectedValueOnce(uniqueViolation('User'));
 
     await expect(controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' })).rejects.toThrow('Ya existe un usuario con ese nombre de usuario');
     expect(stored()).toEqual(before);
@@ -428,8 +429,9 @@ describe('the accounts an administrator of the space does not edit', () => {
     await controller.update(5, { active: true }, me);
 
     expect(member('ana')).toMatchObject({ role: 'Administrador', active: true });
-    expect(user('ana')?.active).toBe(true);
-    expect(ended).toEqual(['ana 1', 'ana 2']);
+    // Their sessions are of every space they are in, and go on: only the streams of events end.
+    expect(user('ana')).toMatchObject({ active: true, tokenVersion: 0 });
+    expect(ended).toEqual(['ana 0', 'ana 0']);
   });
 
   it('are open to a superadmin', async () => {
@@ -501,7 +503,7 @@ describe('the sessions a user has open', () => {
     await controller.update(5, { role: 'AGENT' }, me);
 
     expect(user('ana')?.tokenVersion).toBe(1);
-    expect(calls).toEqual([`lock ${ADMINS_LOCK} ${TEST_SPACE}`, 'update membership of ana', 'update user ana', 'count administrators']);
+    expect(calls).toEqual([`lock ${ADMINS_LOCK} ${TEST_SPACE}`, 'lock 7313 user:5', 'update membership of ana', 'update user ana', 'count administrators']);
   });
 
   it.each([
@@ -536,6 +538,123 @@ describe('the sessions a user has open', () => {
       expect(refused).toHaveProperty('message', 'Tu propia contraseña se cambia en Configuración > Mi cuenta, con la contraseña actual.');
     }
     expect(calls).toEqual([]);
+  });
+});
+
+describe('the audit of the users', () => {
+  const ana = { target: { type: 'user', id: 5 }, spaceId: TEST_SPACE };
+  const AGENT = { id: 2, name: 'Agente' };
+  const ADMIN = { id: 1, name: 'Administrador' };
+
+  it('has a row for a new user, with their role and nothing of their password', async () => {
+    const { audit, controller } = setup();
+
+    await controller.create({ username: 'Luis', name: ' Luis ', password: 'secreto1' });
+    await controller.create({ username: 'marta', name: 'Marta', password: 'secreto1', roleId: CUSTOM_ROLE.id });
+
+    expect(audit.events).toEqual([
+      { action: 'users.created', target: { type: 'user', id: 6 }, details: { username: 'luis', name: 'Luis', role: AGENT }, spaceId: TEST_SPACE },
+      { action: 'users.created', target: { type: 'user', id: 7 }, details: { username: 'marta', name: 'Marta', role: { id: 7, name: 'Consulta' } }, spaceId: TEST_SPACE },
+    ]);
+  });
+
+  it.each([
+    ['a new name', { name: ' Ana María ' }, [{ action: 'users.updated', details: { username: 'ana', before: { name: 'Ana' }, after: { name: 'Ana María' } } }]],
+    ['a new password, without it', { password: 'secreto2' }, [{ action: 'users.updated', details: { username: 'ana', before: {}, after: {}, passwordReset: true } }]],
+    ['another role', { role: 'ADMIN' }, [{ action: 'memberships.role_changed', details: { username: 'ana', before: AGENT, after: ADMIN } }]],
+    ['a deactivation', { active: false }, [{ action: 'memberships.deactivated', details: { username: 'ana' } }]],
+    [
+      'several changes at once, one for each',
+      { name: 'Anita', password: 'secreto2', roleId: 1, active: false },
+      [
+        { action: 'users.updated', details: { username: 'ana', before: { name: 'Ana' }, after: { name: 'Anita' }, passwordReset: true } },
+        { action: 'memberships.role_changed', details: { username: 'ana', before: AGENT, after: ADMIN } },
+        { action: 'memberships.deactivated', details: { username: 'ana' } },
+      ],
+    ],
+  ] as [string, UserChanges, object[]][])('has a row for %s', async (_case, changes, rows) => {
+    const { audit, controller } = setup();
+
+    await controller.update(5, changes, me);
+
+    expect(audit.events).toEqual(rows.map((row) => ({ ...row, ...ana })));
+    // Neither what was typed nor what is stored of it.
+    expect(JSON.stringify(audit.record.mock.calls.map(([, event]) => event))).not.toMatch(/secreto|hash|\$2/i);
+  });
+
+  it('says of an activation whether it opened the whole account too', async () => {
+    const here = setup(people({ member: { active: false } }));
+    await here.controller.update(5, { active: true }, me);
+    expect(here.audit.events).toEqual([{ action: 'memberships.reactivated', details: { username: 'ana' }, ...ana }]);
+
+    for (const member of [{ active: false }, { active: true }]) {
+      const everywhere = setup(people({ active: false, member }));
+      await everywhere.controller.update(5, { active: true }, me);
+      expect(everywhere.audit.events).toEqual([{ action: 'memberships.reactivated', details: { username: 'ana', accountActivated: true }, ...ana }]);
+    }
+  });
+
+  // What the screen sends with something else, or twice.
+  it('has none for what was already so', async () => {
+    const { audit, controller } = setup();
+    const same: UserChanges[] = [{}, { name: 'Ana' }, { name: ' Ana ' }, { role: 'AGENT' }, { roleId: 2 }, { active: true }, { name: 'Ana', roleId: 2, active: true }];
+    for (const changes of same) await controller.update(5, changes, me);
+    expect(audit.events).toEqual([]);
+
+    const inactive = setup(people({ member: { active: false } }));
+    await inactive.controller.update(5, { active: false }, me);
+    expect(inactive.audit.events).toEqual([]);
+  });
+
+  it('has none for what is refused', async () => {
+    const { audit, db, controller } = setup([...people(), { id: 8, username: 'jefa', role: 'ADMIN', isSuperadmin: true }, { id: 9, username: 'claude', isAssistant: true }]);
+    db.user.createMany.mockRejectedValueOnce(uniqueViolation('User'));
+
+    for (const work of [
+      // Taken in the meantime, and taken before.
+      () => controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' }),
+      () => controller.create({ username: 'ana', name: 'Ana', password: 'secreto1' }),
+      () => controller.create({ username: 'luis', name: 'Luis', password: 'secreto1', roleId: 99 }),
+      () => controller.update(99, { name: 'Nadie' }, me),
+      () => controller.update(5, { name: 'Otra', roleId: 99 }, me),
+      () => controller.update(1, { role: 'AGENT' }, me),
+      () => controller.update(1, { active: false }, me),
+      () => controller.update(8, { name: 'Otra' }, me),
+      () => controller.update(9, { role: 'ADMIN' }, me),
+      () => controller.update(5, { active: false }, AGENT_USER),
+    ]) {
+      expect(await refusalOf(work())).toBeInstanceOf(Error);
+    }
+
+    expect(audit.events).toEqual([]);
+  });
+
+  it('has none of an edit that would leave no administrator', async () => {
+    const { audit, controller } = setup([{ id: 5, username: 'ana', passwordHash: 'x', role: 'ADMIN' }]);
+    const visitor = testUser({ superadmin: true, viaSuperadmin: true, spaceRole: null });
+
+    for (const changes of [{ name: 'Otra', role: 'AGENT' }, { active: false }] as UserChanges[]) {
+      expect(await refusalOf(controller.update(5, changes, visitor))).toBeInstanceOf(BadRequestException);
+    }
+
+    expect(audit.events).toEqual([]);
+  });
+
+  // Both or neither: no user is made or changed behind its back, and the sessions go on.
+  it('undoes the change when its row cannot be written', async () => {
+    const { audit, ended, stored, controller } = setup();
+    const before = stored();
+    const failure = new Error('sin auditoría');
+
+    audit.record.mockRejectedValueOnce(failure);
+    expect(await refusalOf(controller.create({ username: 'luis', name: 'Luis', password: 'secreto1' }))).toBe(failure);
+    // The second row of the two: the first one goes too.
+    audit.record.mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+    expect(await refusalOf(controller.update(5, { password: 'secreto2', active: false }, me))).toBe(failure);
+
+    expect(stored()).toEqual(before);
+    expect(audit.events).toEqual([]);
+    expect(ended).toEqual([]);
   });
 });
 
@@ -662,12 +781,13 @@ describe('the last administrator', () => {
   it.each([
     ['a new name', { name: 'Ana María' }],
     ['a new password', { password: 'secreto2' }],
-  ] as [string, UserChanges][])('is not looked for, nor the lock taken, to write %s', async (_case, changes) => {
-    const { calls, controller } = setup();
+  ] as [string, UserChanges][])('is not looked for, nor the lock taken, to write %s: only the one of the edits of the user, before they are read', async (_case, changes) => {
+    const { db, calls, controller } = setup();
 
     await controller.update(5, changes, me);
 
-    expect(calls).toEqual(['update user ana']);
+    expect(calls).toEqual(['lock 7313 user:5', 'update user ana']);
+    expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.membership.findUniqueOrThrow.mock.invocationCallOrder[0]);
   });
 
   it('counts only the active administrators who can log in', () => {

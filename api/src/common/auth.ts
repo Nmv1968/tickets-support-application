@@ -6,7 +6,7 @@ import type { Request } from 'express';
 import { SESSION_USER, spaceAccess } from '../spaces/access';
 import type { SpaceAccess } from '../spaces/access';
 import { fillRequestStore, forUser } from '../spaces/space-context';
-import type { RequestWithStore } from '../spaces/space-context';
+import type { RequestSpace, RequestWithStore } from '../spaces/space-context';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import type { PermissionKey } from './permissions';
 import { sessionStands, verifiedPayload } from './session-token';
@@ -121,6 +121,15 @@ export const CurrentUser = createParamDecorator((_data: unknown, ctx: ExecutionC
   return user;
 });
 
+/** What the context of a request of `user` says (`fillRequestStore`): where they work, what they may do there, and who they are for the audit. */
+export const requestSpace = (user: AuthUser): RequestSpace => ({
+  spaceId: user.space?.id ?? null,
+  userId: user.id,
+  superadmin: user.superadmin,
+  permissions: user.permissions,
+  actor: { id: user.id, username: user.username, asSuperadmin: user.viaSuperadmin },
+});
+
 /**
  * Global guard: every route needs a valid token from an active user with a space to work in, except
  * @Public() ones. The token must also carry the `tokenVersion` the user has now: one signed before the
@@ -149,7 +158,7 @@ export class JwtGuard implements CanActivate {
     if (!user) throw sessionOver();
 
     req.user = user;
-    fillRequestStore(req, { spaceId: user.space?.id ?? null, userId: user.id, superadmin: user.superadmin, permissions: user.permissions });
+    fillRequestStore(req, requestSpace(user));
     return true;
   }
 }

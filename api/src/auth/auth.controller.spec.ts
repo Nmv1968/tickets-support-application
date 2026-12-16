@@ -3,7 +3,7 @@ import { HTTP_CODE_METADATA } from '@nestjs/common/constants';
 import { compare, compareSync, getRounds, hashSync } from 'bcryptjs';
 import type { JwtService } from '@nestjs/jwt';
 import { TooManyAttemptsException } from '../common/retry-after';
-import { ADMIN_USER, AGENT_USER, storedMembership, storedUser, testUser } from '../common/testing';
+import { ADMIN_USER, AGENT_USER, fakeAudit, fakeTenantPrisma, inRequests, storedMembership, storedUser, testUser } from '../common/testing';
 import { THROTTLE_ENV } from '../common/throttle';
 import { EventsService } from '../events/events.service';
 import { SESSION_USER } from '../spaces/access';
@@ -11,7 +11,6 @@ import type { SessionUser } from '../spaces/access';
 import { setDefaultSpaceId } from '../spaces/current-space';
 import { spaceContext } from '../spaces/space-context';
 import type { SpaceStore } from '../spaces/space-context';
-import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { hashPassword } from '../users/credentials';
 import { MAX_ADDRESSES } from './address-failures';
 import { AuthController } from './auth.controller';
@@ -60,7 +59,7 @@ describe('login', () => {
   const setup = () => {
     /** The context each read of a login ran in. */
     const contexts: (SpaceStore | undefined)[] = [];
-    const db = {
+    const db = fakeTenantPrisma({
       space: { findFirst: jest.fn().mockResolvedValue({ id: 1, slug: 'espacio-1', name: 'Espacio 1' }) },
       user: {
         // By the name, and then by the id of who it was.
@@ -71,9 +70,17 @@ describe('login', () => {
         findUniqueOrThrow: jest.fn(({ where }: { where: { id: number } }) => Promise.resolve(byId(where.id))),
         update: jest.fn(({ where }: { where: { id: number } }) => Promise.resolve({ ...byId(where.id), tokenVersion: 9 })),
       },
-    };
+      membership: {
+        findMany: jest.fn<Promise<{ spaceId: number }[]>, [object]>(() => {
+          contexts.push(spaceContext.getStore());
+          return Promise.resolve([{ spaceId: 1 }, { spaceId: 4 }]);
+        }),
+      },
+    });
     const jwt = { signAsync: jest.fn().mockResolvedValue('token-firmado') };
-    return { db, jwt, contexts, controller: new AuthController(new AuthService(db as unknown as TenantPrisma, jwt as unknown as JwtService, new EventsService())) };
+    const audit = fakeAudit();
+    const service = new AuthService(db.client, jwt as unknown as JwtService, new EventsService(), audit.service);
+    return { db, jwt, audit, contexts, service, controller: inRequests(new AuthController(service)) };
   };
 
   // The limit of failed logins per address is read when the service is created: the one of the
@@ -170,7 +177,7 @@ describe('login', () => {
 
   // The user of the session as the login check read it from the database for this request.
   it('answers /auth/me with the user of the session, role and permissions included', () => {
-    const { controller } = setup();
+    const controller = new AuthController(setup().service);
 
     expect(controller.me(ADMIN_USER)).toEqual(ADMIN_USER);
   });
@@ -242,17 +249,19 @@ describe('login', () => {
   // Whoever knew the old password, or kept a token signed with it, is out; this session goes on.
   describe('change of the own password', () => {
     const passwordSetup = () => {
-      const db = {
+      const db = fakeTenantPrisma({
         user: {
           findUniqueOrThrow: jest.fn().mockResolvedValue(users.ana),
           update: jest.fn(({ data }: { data: { passwordHash: string } }) => Promise.resolve({ ...users.ana, passwordHash: data.passwordHash, tokenVersion: 1 })),
         },
-      };
+      });
       const jwt = { signAsync: jest.fn().mockResolvedValue('token-nuevo') };
       const events = new EventsService();
       const ended: number[] = [];
       events.sessionsEnded$.subscribe((userId) => ended.push(userId));
-      return { db, jwt, events, ended, controller: new AuthController(new AuthService(db as unknown as TenantPrisma, jwt as unknown as JwtService, events)) };
+      const audit = fakeAudit();
+      const controller = inRequests(new AuthController(new AuthService(db.client, jwt as unknown as JwtService, events, audit.service)));
+      return { db, jwt, events, ended, audit, controller };
     };
 
     it('stores the new password and ends every session the user had, this one too', async () => {
@@ -290,13 +299,31 @@ describe('login', () => {
     });
 
     it('ends no stream when nothing was stored', async () => {
-      const { db, ended, controller } = passwordSetup();
+      const { db, ended, audit, controller } = passwordSetup();
       db.user.update.mockRejectedValueOnce(new Error('la base de datos no responde'));
 
       await refusal(controller.changePassword(ana, { current: 'otra', next: 'secreto9' }));
       await expect(controller.changePassword(ana, { current: 'secreto1', next: 'secreto9' })).rejects.toThrow('la base de datos no responde');
 
       expect(ended).toEqual([]);
+      // The audit says only what happened: the wrong one.
+      expect(audit.events.map(({ action }) => action)).toEqual(['auth.password_change_failed']);
+    });
+
+    // Both are there or neither is: whoever took the session of somebody cannot change the password without a trace.
+    it('leaves its row in the transaction that stores the password, and stores nothing when the row fails', async () => {
+      const { db, ended, jwt, audit, controller } = passwordSetup();
+
+      await controller.changePassword(ana, { current: 'secreto1', next: 'secreto9' });
+
+      expect(audit.events).toEqual([{ action: 'auth.password_changed', spaceId: null }]);
+      expect(audit.record.mock.calls[0][0]).toBe(db.tx);
+
+      jwt.signAsync.mockClear();
+      audit.record.mockRejectedValueOnce(new Error('la auditoría no responde'));
+      await expect(controller.changePassword(ana, { current: 'secreto1', next: 'secreto9' })).rejects.toThrow('la auditoría no responde');
+      expect(ended).toEqual([5]);
+      expect(jwt.signAsync).not.toHaveBeenCalled();
     });
 
     // The web keeps it in place of the one it sent, which is refused from now on.
@@ -334,6 +361,145 @@ describe('login', () => {
       expect(refused.message).toBe('La contraseña actual no es correcta');
       expect(db.user.update).not.toHaveBeenCalled();
       expect(jwt.signAsync).not.toHaveBeenCalled();
+    });
+  });
+
+  // What each login leaves in the audit (`login-audit.spec.ts` has the limits of a minute). It is told once
+  // the answer is known, and nothing of it is waited for: `takes the same work for every username`.
+  describe('what the audit keeps of a login', () => {
+    const wrong = (controller: AuthController, username: string, password = 'mal') => refusal(controller.login({ username, password }, IP));
+
+    it('is who logged in, with their own name, and as what', async () => {
+      const { audit, controller } = setup();
+      setDefaultSpaceId(1);
+      try {
+        await controller.login({ username: ' ANA ', password: 'secreto1' }, IP);
+        await controller.login({ username: 'raiz', password: 'secreto1' }, IP);
+      } finally {
+        setDefaultSpaceId(undefined);
+      }
+
+      expect(audit.events).toEqual([
+        { action: 'auth.login_succeeded', actor: { id: 5, username: 'ana', asSuperadmin: false }, spaceId: null, detached: true },
+        { action: 'auth.login_succeeded', actor: { id: 13, username: 'raiz', asSuperadmin: true }, spaceId: null, detached: true },
+      ]);
+    });
+
+    it.each([
+      ['ana', 'mal', 5, 'wrong_password'],
+      ['inactiva', 'secreto1', 6, 'inactive'],
+      ['nueva', 'secreto1', 7, 'no_password'],
+      ['sin-acceso', 'secreto1', 9, 'no_space'],
+      ['suelta', 'secreto1', 12, 'no_space'],
+      ['suelta', 'mal', 12, 'wrong_password'],
+    ])('is why a login of %s with the password %s failed, though its answer never says it', async (username, password, id, reason) => {
+      const { audit, controller } = setup();
+
+      await wrong(controller, username, password);
+
+      expect(audit.events).toEqual([
+        {
+          action: 'auth.login_failed',
+          // Whoever it was, it is not known to be that user.
+          actor: { id: null, username: 'anonymous' },
+          target: { type: 'user', id },
+          details: { username, reason },
+          spaceId: null,
+          detached: true,
+        },
+      ]);
+    });
+
+    it('is never the text of a name nobody has, which may be a password typed in the wrong box', async () => {
+      const { audit, controller } = setup();
+
+      await wrong(controller, 'Mi-Clave-Secreta');
+
+      expect(audit.events).toEqual([
+        {
+          action: 'auth.login_failed',
+          actor: { id: null, username: 'anonymous' },
+          details: { usernameHash: expect.stringMatching(/^[0-9a-f]{64}$/) as string, usernameLength: 16, reason: 'unknown_user' },
+          spaceId: null,
+          detached: true,
+        },
+      ]);
+      expect(JSON.stringify(audit.events)).not.toMatch(/clave/i);
+    });
+
+    // docs/multi-tenant.md, Q4. Read after the answer: `AuditService` calls it, the login does not.
+    it('goes to each space the user is in too, which are read apart from the login', async () => {
+      const { db, audit, contexts, controller } = setup();
+      await wrong(controller, 'ana');
+      await wrong(controller, 'nadie');
+      expect(db.membership.findMany).not.toHaveBeenCalled();
+      const [known, unknown] = audit.recordDetached.mock.calls.map(([, copies]) => copies);
+
+      expect(unknown).toBeUndefined();
+      contexts.length = 0;
+      await expect(known!()).resolves.toEqual([1, 4]);
+      expect(db.membership.findMany.mock.calls).toEqual([[{ where: { removedAt: null }, select: { spaceId: true } }]]);
+      expect(contexts).toEqual([expect.objectContaining({ ownUser: true, userId: 5, spaceId: null })]);
+    });
+
+    it('says once that a username was locked, the login and the change of the own password counted together', async () => {
+      const { audit, controller } = setup();
+      for (let i = 0; i < MAX_FAILURES - 1; i++) await wrong(controller, 'ana');
+      await refusal(controller.changePassword(ana, { current: 'mal', next: 'secreto9' }));
+      // Refused before any password is compared: no row of its own.
+      await wrong(controller, 'ana');
+      await refusal(controller.changePassword(ana, { current: 'secreto1', next: 'secreto9' }));
+      for (let i = 0; i < MAX_FAILURES + 1; i++) await wrong(controller, 'nadie');
+
+      expect(audit.events.map(({ action }) => action)).toEqual([
+        ...Array<string>(MAX_FAILURES - 1).fill('auth.login_failed'),
+        'auth.password_change_failed',
+        'auth.username_locked',
+        ...Array<string>(MAX_FAILURES).fill('auth.login_failed'),
+        'auth.username_locked',
+      ]);
+      expect(audit.events[MAX_FAILURES]).toMatchObject({ target: { type: 'user', id: 5 }, details: { username: 'ana', failures: 5 } });
+      expect(audit.events.at(-1)).toMatchObject({ details: { usernameLength: 5, failures: 5 } });
+    });
+
+    // Counted as the fifth failure before it is compared, like every one: a right password is not one.
+    it('says nothing of a lock that a right password opened at once', async () => {
+      const { audit, controller } = setup();
+      for (let i = 0; i < MAX_FAILURES - 1; i++) await wrong(controller, 'ana');
+      await controller.login({ username: 'ana', password: 'secreto1' }, IP);
+
+      expect(audit.events.map(({ action }) => action)).not.toContain('auth.username_locked');
+    });
+
+    it('says once a minute that an address was blocked', async () => {
+      const { audit, controller } = setup();
+      for (let i = 0; i < ADDRESS_LIMIT + 3; i++) await wrong(controller, `nadie-${i}`);
+
+      expect(audit.events.filter(({ action }) => action !== 'auth.login_failed')).toEqual([
+        { action: 'auth.address_blocked', actor: { id: null, username: 'anonymous' }, details: { failures: ADDRESS_LIMIT }, spaceId: null, detached: true },
+      ]);
+      now += 60_000;
+    });
+
+    // Counted as failed before the database is asked, as any other: the limits hold, and the audit says so.
+    it('says that a limit was reached also when the login that reached it ended in an error', async () => {
+      const { db, audit, controller } = setup();
+      const broken = new Error('la base de datos no responde');
+      const fails = async (username: string) => {
+        db.user.findUnique.mockRejectedValueOnce(broken);
+        await expect(controller.login({ username, password: 'secreto1' }, IP)).rejects.toBe(broken);
+      };
+
+      for (let i = 0; i < MAX_FAILURES; i++) await fails('ana');
+      // Whose the name is, nobody knows: its text is in no row.
+      const locked = { usernameHash: expect.stringMatching(/^[0-9a-f]{64}$/) as string, usernameLength: 3, failures: MAX_FAILURES };
+      const anonymous = { actor: { id: null, username: 'anonymous' }, spaceId: null, detached: true };
+      expect(audit.events).toEqual([{ action: 'auth.username_locked', details: locked, ...anonymous }]);
+
+      for (let i = MAX_FAILURES; i < ADDRESS_LIMIT; i++) await fails(`otra-${i}`);
+      expect(audit.events.slice(1)).toEqual([{ action: 'auth.address_blocked', details: { failures: ADDRESS_LIMIT }, ...anonymous }]);
+      expect((await refusal(controller.login({ username: 'jefa', password: 'secreto1' }, IP))).message).toBe(ADDRESS_LIMIT_MESSAGE);
+      now += 60_000;
     });
   });
 

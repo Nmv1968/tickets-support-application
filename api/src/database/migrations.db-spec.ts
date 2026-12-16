@@ -252,6 +252,18 @@ describeDatabase(__filename, 'the migrations', () => {
       expect(sequence).toEqual({ last: 1n, called: true });
     });
 
+    // The last lines of 20261215160000_row_level_security: without them, the first list of a large
+    // installation waits for autovacuum. `last_analyze` is only the one somebody asked for.
+    it('leave the statistics of the tables that the policies read', async () => {
+      const missing = await client!.$queryRaw<{ table: string }[]>`
+        SELECT s.relname AS "table" FROM pg_stat_user_tables s JOIN pg_class c ON c.oid = s.relid
+        WHERE s.schemaname = 'public' AND c.relrowsecurity AND s.last_analyze IS NULL`;
+      expect(missing).toEqual([]);
+      const [known] = await client!.$queryRaw<{ columns: bigint }[]>`
+        SELECT count(*) AS columns FROM pg_stats WHERE schemaname = 'public' AND attname = 'spaceId' AND tablename IN ('Ticket', 'TicketNote')`;
+      expect(known.columns).toBe(2n);
+    });
+
     // The migration 20261215120000_roles_memberships (docs/multi-tenant.md 6.1, step 3): the role of
     // each user becomes a membership of space 1, with no session ended and nobody a superadmin yet
     // (the API marks the admin of the .env as it starts).

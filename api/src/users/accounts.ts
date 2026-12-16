@@ -19,8 +19,9 @@ export interface NewAccount {
 /**
  * Makes a user and their membership of the space `spaceId` with the role `roleId`, and answers the id.
  * The id is taken from the sequence first, and the user goes in without being read back
- * (`createMany`): until the membership exists, the policies of phase 1F show a new user to no space,
- * and an INSERT … RETURNING of a row one may not see fails (docs/multi-tenant.md 3.5).
+ * (`createMany`): until the membership exists, the policies of the database show a new user to no space,
+ * and an INSERT … RETURNING of a row one may not see fails (docs/multi-tenant.md 3.5). The flags
+ * `isSuperadmin` and `isAssistant` need the console (`withSpace` with `{ console: true }`).
  */
 export async function createAccount(tx: ScopedTx, spaceId: number, account: NewAccount, roleId: number): Promise<number> {
   const [{ id }] = await tx.$queryRaw<{ id: number }[]>`SELECT nextval(pg_get_serial_sequence('"User"', 'id'))::int AS id`;
@@ -31,14 +32,13 @@ export async function createAccount(tx: ScopedTx, spaceId: number, account: NewA
 
 /**
  * How many spaces other than `spaceId` the user `userId` has a membership in, in any state: where they
- * were deactivated or taken out, their name still shows as an author, and they may come back. Raw SQL
- * with no filter of the space, on purpose: the models only answer about the space of the context. Only
- * a number comes out of it. Phase 1F replaces it with the function app_user_other_spaces (SECURITY
- * DEFINER, docs/multi-tenant.md 3.5), because its policies hide those rows from a space.
+ * were deactivated or taken out, their name still shows as an author, and they may come back. A function
+ * of the database counts them (docs/multi-tenant.md 3.5), and only the number comes out of it: neither the
+ * models nor SQL written here see a membership of another space. The policy that lets an administrator
+ * change the account of a user asks it too.
  */
 export async function otherSpacesOf(tx: ScopedTx, userId: number, spaceId: number): Promise<number> {
-  const [{ count }] = await tx.$queryRaw<{ count: number }[]>`
-    SELECT count(*)::int AS count FROM "Membership" WHERE "userId" = ${userId}::int AND "spaceId" <> ${spaceId}::int`;
+  const [{ count }] = await tx.$queryRaw<{ count: number }[]>`SELECT app_user_other_spaces(${userId}::int, ${spaceId}::int) AS count`;
   return count;
 }
 

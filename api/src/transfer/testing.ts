@@ -1,4 +1,5 @@
-import { TEST_SPACE, day, fakeTenantPrisma, inSpace } from '../common/testing';
+import { TEST_SPACE, day, fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
+import type { FakeAudit } from '../common/testing';
 import type { SettingsService } from '../settings/settings.service';
 import { spaceContext } from '../spaces/space-context';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
@@ -17,14 +18,15 @@ export type TransferCalls = Pick<TransferService, 'import' | 'template' | 'xlsx'
  * A TransferService over a fake database: an object with only the Prisma calls the test expects,
  * made a fake TenantPrisma (`fakeTenantPrisma`) unless it already is one, as a test that keeps its
  * own transactions gives it. Each call runs as a request of the space `spaceId` runs, inside its
- * context (`inSpace`). The filters go through the real `spaceWhere`, with both reminders off.
+ * context (`inSpace`). The filters go through the real `spaceWhere`, with both reminders off. A test
+ * of what a transfer leaves in the audit gives its own `audit`.
  */
-export function serviceOn(db: object, spaceId: number = TEST_SPACE): TransferCalls {
+export function serviceOn(db: object, spaceId: number = TEST_SPACE, audit: FakeAudit = fakeAudit()): TransferCalls {
   const settings: Pick<SettingsService, 'reminderRules'> = {
     reminderRules: () => Promise.resolve({ staleBefore: null, promiseSoonDays: 0 }),
   };
   const client = 'tenantTransaction' in db ? (db as TenantPrisma) : fakeTenantPrisma(db).client;
-  const service = new TransferService(client, settings as SettingsService);
+  const service = new TransferService(client, settings as SettingsService, audit.service);
   return {
     import: (file, options, user) => inSpace(spaceId, () => service.import(file, options, user)),
     template: () => inSpace(spaceId, () => service.template()),

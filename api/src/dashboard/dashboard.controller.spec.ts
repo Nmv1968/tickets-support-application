@@ -2,8 +2,9 @@ import { BadRequestException, StreamableFile } from '@nestjs/common';
 import ExcelJS from 'exceljs';
 import type { Response } from 'express';
 import { formatDateOnly, todayDateOnly } from '../common/labels';
-import { TEST_SPACE, day, fakeTenantPrisma, inSpace } from '../common/testing';
+import { TEST_SPACE, day, fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
+import { CASE_PAGE } from '../tickets/every-case';
 import { DashboardController } from './dashboard.controller';
 import { DashboardService } from './dashboard.service';
 
@@ -39,13 +40,14 @@ describe('dashboard', () => {
    */
   const setup = (tickets: Record<string, unknown>[] = [], total = tickets.length) => {
     const db = fakeTenantPrisma({ ticket: { findMany: jest.fn().mockResolvedValue(tickets), count: jest.fn().mockResolvedValue(total) } });
-    const real = new DashboardController(new DashboardService(db.client));
+    const audit = fakeAudit();
+    const real = new DashboardController(new DashboardService(db.client, audit.service));
     const controller: Pick<DashboardController, 'get' | 'xlsx' | 'pdf'> = {
       get: (...query) => inSpace(TEST_SPACE, () => real.get(...query)),
       xlsx: (...query) => inSpace(TEST_SPACE, () => real.xlsx(...query)),
       pdf: (...query) => inSpace(TEST_SPACE, () => real.pdf(...query)),
     };
-    return { db, real, controller, res: { set: jest.fn() } };
+    return { db, audit, real, controller, res: { set: jest.fn() } };
   };
   interface CaseQuery {
     where: unknown;
@@ -237,6 +239,30 @@ describe('dashboard', () => {
       expect(res.set).not.toHaveBeenCalled();
     });
 
+    it.each(formats)('%s: leaves one row in the audit, with its period and how many cases it counts', async (format) => {
+      const { audit, controller, res } = setup(sample);
+
+      await controller[format](res as unknown as Response, '2026-11-01', undefined, 'exclude');
+      await controller[format](res as unknown as Response);
+      // The screen is no file: looking at it leaves nothing.
+      await controller.get();
+
+      const common = { action: 'export.dashboard_report', spaceId: TEST_SPACE, detached: true };
+      expect(audit.events).toEqual([
+        { ...common, details: { format, period: { from: '2026-11-01', to: null }, archived: 'exclude', count: 2 } },
+        { ...common, details: { format, period: { from: null, to: null }, archived: 'include', count: 2 } },
+      ]);
+    });
+
+    it.each(formats)('%s: leaves none for a report that could not be made', async (format) => {
+      const { db, audit, controller, res } = setup(sample);
+      db.ticket.findMany.mockRejectedValue(new Error('sin conexión'));
+
+      await expect(controller[format](res as unknown as Response)).rejects.toThrow('sin conexión');
+
+      expect(audit.events).toEqual([]);
+    });
+
     it('xlsx: is the workbook of the report, with every case of the period in its data sheet by case number', async () => {
       const { db, controller, res } = setup(sample);
 
@@ -261,7 +287,8 @@ describe('dashboard', () => {
       // By the number of the case in its space, the one of its code, which the query loads instead of the id.
       expect(asked(db).orderBy).toEqual({ number: 'asc' });
       expect(asked(db).select).toMatchObject({ number: true, description: true, archivedAt: true, createdBy: { select: { name: true } } });
-      expect(asked(db)).not.toHaveProperty('take');
+      // Page after page, until the last (`everyCase`): never a part of them.
+      expect(asked(db)).toMatchObject({ skip: 0, take: CASE_PAGE });
     });
 
     // Never cut short: a report with part of the cases and nothing that says so reads as the whole.

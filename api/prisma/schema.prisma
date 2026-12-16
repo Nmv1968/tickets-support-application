@@ -28,6 +28,7 @@ datasource db {
 //    the pair (id, spaceId), `spaceId` included in `fields`. Writes give the ids as scalars
 //    (`companyId`), never `connect`: with these relations `connect` copies the `spaceId` of the row
 //    it connects (docs/multi-tenant.md 3.2).
+// AuditLog is apart: its `spaceId` may be empty, has no default, and points at no table.
 
 enum TicketStatus {
   UNRESOLVED
@@ -473,4 +474,34 @@ model AiProviderConfig {
   updatedAt DateTime @updatedAt
 
   @@id([spaceId, provider])
+}
+
+/// The audit: what was done, by whom and from where (docs/multi-tenant.md 2 and 5). Written by
+/// AuditService (src/audit/) and never changed nor deleted: triggers of 20261215140000_audit_log refuse
+/// it to any role, and the extension of Prisma before them. No relations: a row outlives its space and
+/// its user, so it has the slug and the username as they were.
+model AuditLog {
+  id            BigInt   @id @default(autoincrement())
+  createdAt     DateTime @default(now())
+  /// Null: something of the whole installation (a login, the start-up). Such a row enters only through
+  /// the function audit_insert_global of the database.
+  spaceId       Int?
+  spaceSlug     String?
+  /// Null: nobody who had logged in. `actorUsername` is then "system" (the start-up) or "anonymous".
+  actorUserId   Int?
+  actorUsername String
+  /// They did it as a superadmin, not with a role of the space.
+  asSuperadmin  Boolean  @default(false)
+  /// What was done: a key of `AuditDetails` (src/audit/actions.ts), which says what `details` holds.
+  action        String
+  targetType    String?
+  targetId      String?
+  details       Json?
+  ip            String?
+  userAgent     String?
+  /// For an event that must be written once, however many times it is told.
+  dedupeKey     String?  @unique
+
+  @@index([spaceId, createdAt])
+  @@index([createdAt])
 }

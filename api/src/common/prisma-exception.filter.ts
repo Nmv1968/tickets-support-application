@@ -57,13 +57,20 @@ function toHttpException(error: Prisma.PrismaClientKnownRequestError): HttpExcep
 }
 
 /**
- * True for the error of a write that the unique index on `fields` refused (P2002): another row
- * already has those values. Prisma names the columns of the index in `meta.target`. Code that
- * knows what the index means answers its own 409 with it; this filter can only say the generic one.
+ * True for the error of a write that the unique index of `model` on `fields` refused (P2002): another
+ * row already has those values. Code that knows what the index means answers its own 409 with it; this
+ * filter can only say the generic one.
+ *
+ * Prisma reads the columns of the index (`meta.target`) from the detail of the error, and PostgreSQL
+ * leaves the detail out for a role that row-level security holds, as the one of the API: the row may be
+ * one it cannot see. Then the refusal is taken for the one of `fields` in any write of that model. So this
+ * is for a table whose other unique indexes cannot refuse a write: the ones on its `id`, which comes from
+ * a sequence.
  */
-export function violatesUnique(error: unknown, ...fields: string[]): boolean {
-  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') return false;
-  const target: unknown = error.meta?.target;
+export function violatesUnique(error: unknown, model: Prisma.ModelName, ...fields: string[]): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002' || error.meta?.modelName !== model) return false;
+  const target: unknown = error.meta.target;
+  if (target === undefined || target === null) return true;
   return (Array.isArray(target) || typeof target === 'string') && fields.every((field) => target.includes(field));
 }
 
@@ -91,6 +98,19 @@ function sqlState(error: PrismaRequestError): string | null {
     return error.code === 'P2010' && typeof code === 'string' ? code : null;
   }
   return /PostgresError \{ code: "([0-9A-Z]{5})"/.exec(error.message)?.[1] ?? null;
+}
+
+/**
+ * What PostgreSQL said of a failure that `sqlState` knows, as it wrote it: 'new row violates row-level
+ * security policy for table "Ticket"'. From the same two places, and '' where neither has it.
+ */
+function postgresMessage(error: PrismaRequestError): string {
+  if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    const said: unknown = error.meta?.message;
+    return typeof said === 'string' ? said.replace(/^ERROR: /, '') : '';
+  }
+  const quoted = /PostgresError \{ code: "[0-9A-Z]{5}", message: "((?:[^"\\]|\\.)*)"/.exec(error.message)?.[1] ?? '';
+  return quoted.replace(/\\(.)/g, '$1');
 }
 
 /**
@@ -141,13 +161,15 @@ const LATE_WORK = /cannot be executed on a (committed transaction|transaction th
  * record that is not there. It is how PostgreSQL refuses a statement on a table the role was
  * granted nothing on and, under row-level security, a write that would leave a row where the role
  * may not see it: the answer must not tell that such a row exists. Either way it is a fault of the
- * installation, not something the request could fix, so it is logged as an error with the
- * statement Prisma names, for whoever runs the installation.
+ * installation or of the code, not something the request could fix, so it is logged as an error with
+ * what PostgreSQL said, the table or its policy, and the statement Prisma names, for whoever runs the
+ * installation.
  *
  * A write that left a column that cannot be empty without a value (P2011) is logged as an error too,
  * with the column, and answered with the same 500 as any other failure. With the default of
  * `spaceId` (docs/multi-tenant.md 3.4) it is what a write of a team's data made without the context
- * of a space ends in: the bug is in the code, and the log has to say so.
+ * of a space ends in where no policy holds the API (it connects as a superuser); where one does, the
+ * policy refuses it first (42501). The bug is in the code, and the log has to say so.
  *
  * A request the database could not take in time (`busyCode`) is answered with a 503, and logged as a
  * warning with its code and what Prisma said, so that a pool that runs out leaves a trace: Nest logs
@@ -163,7 +185,7 @@ export class PrismaExceptionFilter extends BaseExceptionFilter {
     if (sqlState(error) === INSUFFICIENT_PRIVILEGE) {
       // The path without its query string, which may carry what someone searched for.
       const { method, path } = host.switchToHttp().getRequest<Request>();
-      this.logger.error(`La base de datos le negó un permiso a la API en ${method} ${path} (SQLSTATE 42501); se respondió 404.`, error.stack);
+      this.logger.error(`La base de datos le negó un permiso a la API en ${method} ${path} (SQLSTATE 42501): ${postgresMessage(error)}; se respondió 404.`, error.stack);
       super.catch(new NotFoundException(NO_RECORD_MESSAGE), host);
       return;
     }

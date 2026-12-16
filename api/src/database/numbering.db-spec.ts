@@ -1,7 +1,8 @@
 import { PrismaClient } from '@prisma/client';
+import { AuditService } from '../audit/audit.service';
 import type { AuthUser } from '../common/auth';
 import { ticketCode } from '../common/labels';
-import { ADMIN_USER, inSpace } from '../common/testing';
+import { ADMIN_USER, inSpace as inSpaceAs } from '../common/testing';
 import type { SettingsService } from '../settings/settings.service';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
@@ -17,12 +18,17 @@ import type { TestDatabase } from './testing';
 // ones an import stores (importSheet), at the same time, in a space that numbers by id and in one
 // that numbers by its counter; and the case a code finds, in the search box and by the route of a
 // case by its code. In space 2, also that the history and the observations of a case, and the SLA an
-// import reads, are the ones of its space, not of space 1. allocateTicketNumbers by itself is tested
+// import reads, are the ones of its space, not of space 1, and so are the rows that an import and the
+// deletion of a case leave in the audit. allocateTicketNumbers by itself is tested
 // in spaces.db-spec.ts. Connected as the owner of the tables, as the other db-specs. Run with
 // `npm run test:db` (see database/testing.ts).
 
 /** Creating the database and applying every migration can take a while. */
 const SLOW_MS = 300_000;
+
+/** A request of the space `spaceId`, of someone the audit can name: an import and a deletion leave a row there. */
+const inSpace = <T>(spaceId: number, work: () => T | Promise<T>): Promise<T> =>
+  inSpaceAs(spaceId, work, { actor: { id: 1, username: 'usuario-numeracion', asSuperadmin: false } });
 
 /** How long the registrations made while an import is stopped may take: they must not wait for it. */
 const NO_WAIT_MS = 20_000;
@@ -52,9 +58,13 @@ async function within<T>(ms: number, what: string, work: Promise<T>): Promise<T>
 
 describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9)', () => {
   let db: TestDatabase | undefined;
+  /** The owner of the tables: prepares the data, and looks at what was written past any policy. */
   let client: PrismaClient;
-  /** The client of the API over `client`: every query in the space of the context of the test. */
+  /** The API: its role of the database, which the policies hold. */
+  let api: PrismaClient;
+  /** The client of the services over `api`: every query in the space of the context of the test. */
   let prisma: TenantPrisma;
+  let audit: AuditService;
   let user: AuthUser;
   let tickets: TicketsService;
 
@@ -67,7 +77,7 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
 
   /** Imports `sheet` as a person does, in the current space. */
   const importing = (file: { buffer: Buffer; originalname: string }): Promise<ImportResult> =>
-    importSheet(prisma, file, { dryRun: false, dateOrder: 'mdy', createMissing: false }, user);
+    importSheet(prisma, audit, file, { dryRun: false, dateOrder: 'mdy', createMissing: false }, user);
 
   /** The cases of the company `companyId`: id and number, by number. */
   const casesOf = (companyId: number): Promise<{ id: number; number: number }[]> =>
@@ -150,11 +160,16 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
     const deployed = prismaCli(['migrate', 'deploy', '--schema', SCHEMA], db.url);
     if (deployed.status !== 0) throw new Error(`prisma migrate deploy falló (código de salida ${deployed.status}):\n${deployed.output}`);
     // Enough connections for an import, the row it waits for and the registrations made meanwhile.
-    const url = new URL(db.url);
-    url.searchParams.set('connection_limit', '30');
-    url.searchParams.set('pool_timeout', '60');
-    client = new PrismaClient({ datasourceUrl: url.href });
-    prisma = createTenantPrisma(client, createScopedPrisma(client));
+    const pooled = (href: string): string => {
+      const url = new URL(href);
+      url.searchParams.set('connection_limit', '30');
+      url.searchParams.set('pool_timeout', '60');
+      return url.href;
+    };
+    client = new PrismaClient({ datasourceUrl: pooled(db.url) });
+    api = new PrismaClient({ datasourceUrl: pooled(await db.apiUrl()) });
+    prisma = createTenantPrisma(api, createScopedPrisma(api));
+    audit = new AuditService(prisma);
 
     const stored = await client.user.create({ data: { username: 'usuario-numeracion', name: 'Usuario Numeración' } });
     user = { ...ADMIN_USER, id: stored.id, username: stored.username, name: stored.name };
@@ -163,11 +178,11 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
       staleHours: () => Promise.resolve(0),
       reminderRules: () => Promise.resolve({ staleBefore: null, promiseSoonDays: 0 }),
     };
-    tickets = new TicketsService(prisma, settings as SettingsService);
+    tickets = new TicketsService(prisma, settings as SettingsService, audit);
   }, SLOW_MS);
 
   afterAll(async () => {
-    await client?.$disconnect();
+    await Promise.all([client, api].map((each) => each?.$disconnect()));
     await db?.drop();
   }, SLOW_MS);
 
@@ -250,6 +265,14 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
       // The ids come from the sequence of every space: the number is not the id.
       for (const ticket of [...importedCases, ...registeredCases]) expect(ticket.id).not.toBe(ticket.number);
       expect(await client.space.findUniqueOrThrow({ where: { id: 2 }, select: { lastTicketNumber: true } })).toEqual({ lastTicketNumber: 38 });
+      // One row for the import, in its space.
+      expect(await client.auditLog.findMany({ where: { spaceId: 2 }, select: { action: true, actorUsername: true, details: true } })).toEqual([
+        {
+          action: 'import.completed',
+          actorUsername: 'usuario-numeracion',
+          details: { file: 'casos.csv', rows: 30, created: 30, rejected: 0, duplicates: 0, newNames: { companies: [], assignees: [], supportTypes: [] } },
+        },
+      ]);
     }));
 
     it('gives the cases registered at the same time numbers that follow each other, never twice', () => inSpace(2, async () => {
@@ -264,6 +287,10 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
     it('never gives again the number of the last case after it is deleted', () => inSpace(2, async () => {
       const last = await register(registered, 'Caso del espacio 2 que se borra');
       await tickets.remove(last.id);
+      // What is left of it: its code, the one people knew it by.
+      expect(await client.auditLog.findMany({ where: { targetType: 'ticket', targetId: String(last.id) }, select: { spaceId: true, action: true, details: true } })).toEqual([
+        { spaceId: 2, action: 'ticket.deleted', details: { code: last.code } },
+      ]);
 
       const next = await register(registered, 'Caso del espacio 2 después del borrado');
 
@@ -299,6 +326,7 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
       await expect(tickets.update(ofOne.id, { status: 'RESOLVED' }, user)).rejects.toThrow('El caso no existe');
       await expect(tickets.addNote(ofOne.id, 'Observación desde otro espacio', user)).rejects.toThrow('El caso no existe');
       await expect(tickets.remove(ofOne.id)).rejects.toThrow('El caso no existe');
+      expect(await client.auditLog.count({ where: { targetType: 'ticket', targetId: String(ofOne.id) } })).toBe(0);
       const { items, total } = await tickets.list({ archived: 'all', pageSize: 200 });
       expect(total).toBe(await client.ticket.count({ where: { spaceId: 2 } }));
       expect(items.map((item) => item.id)).not.toContain(ofOne.id);

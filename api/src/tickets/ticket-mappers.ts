@@ -11,10 +11,10 @@ export const baseInclude = {
   assignees: { select: { assignee: { select: { id: true, name: true } } } },
 } satisfies Prisma.TicketInclude;
 
+/** What a list loads of each case. How many observations and files it has comes apart (`CaseCounts`). */
 export const listInclude = {
   ...baseInclude,
   notes: { orderBy: { createdAt: 'desc' }, take: 1, select: { text: true } },
-  _count: { select: { notes: true, attachments: true } },
 } satisfies Prisma.TicketInclude;
 
 export const detailInclude = {
@@ -92,12 +92,18 @@ function baseDto(t: StoredTicket, rules: ReminderRules) {
   };
 }
 
-export function listDto(t: ListRow, rules: ReminderRules) {
+/** How many observations and files a case has. */
+export interface CaseCounts {
+  notes: number;
+  attachments: number;
+}
+
+export function listDto(t: ListRow, rules: ReminderRules, counts: CaseCounts) {
   return {
     ...baseDto(t, rules),
     lastNote: t.notes[0]?.text ?? null,
-    notesCount: t._count.notes,
-    attachmentsCount: t._count.attachments,
+    notesCount: counts.notes,
+    attachmentsCount: counts.attachments,
   };
 }
 

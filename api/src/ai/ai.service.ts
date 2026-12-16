@@ -3,6 +3,9 @@ import { Priority } from '@prisma/client';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
+import type { AiSettings } from '../audit/actions';
+import { AuditService } from '../audit/audit.service';
+import { changedFields } from '../common/changed-fields';
 import { decryptSecret, encryptSecret } from '../common/crypto';
 import {
   PRIORITIES,
@@ -17,6 +20,7 @@ import {
   todayDateOnly,
 } from '../common/labels';
 import { currentSpaceId } from '../spaces/current-space';
+import { lockEdit } from '../spaces/edit-lock';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import { TEXT_MAX } from '../tickets/ticket-input';
 import { TICKET_NOT_FOUND, TicketsService } from '../tickets/tickets.service';
@@ -90,6 +94,7 @@ export class AiService {
   constructor(
     private readonly prisma: TenantPrisma,
     private readonly tickets: TicketsService,
+    private readonly audit: AuditService,
   ) {}
 
   async config(): Promise<ProviderConfigDto[]> {
@@ -126,7 +131,10 @@ export class AiService {
     const apiKey = input.apiKey?.trim();
     const where = { spaceId_provider: { spaceId, provider } };
     await this.prisma.tenantTransaction(async (tx) => {
-      const storedUrl = storedBaseUrl(info, await tx.aiProviderConfig.findUnique({ where }));
+      // One lock for every provider of the space: turning one on turns the others off.
+      await lockEdit(tx, 'ai', spaceId);
+      const row = await tx.aiProviderConfig.findUnique({ where });
+      const storedUrl = storedBaseUrl(info, row);
       // Undefined keeps the stored URL. The providers with a fixed address never store one.
       const baseUrl = info.needsBaseUrl && input.baseUrl !== undefined ? cleanBaseUrl(input.baseUrl) : storedUrl;
       // An empty string removes the stored key and undefined keeps it, except when the URL changes:
@@ -136,24 +144,39 @@ export class AiService {
       const data = {
         apiKeyEnc,
         // A URL is written only by a statement that also writes the key column, and a key is never
-        // written without its URL. The read above takes no lock, so another save can store a key
-        // between that read and this write: a statement that set the URL alone would then leave that
-        // key under a URL it was not saved for. This way a key in the row always arrived in the same
-        // statement as the row's URL, in whatever order two saves run.
+        // written without its URL: a key in the row always arrived in the same statement as the row's
+        // URL. The lock above already keeps two saves apart, and this does not depend on it: a URL set
+        // alone over a key stored since the read above would leave that key under a URL it was not
+        // saved for.
         // A provider with a fixed address never reads its URL column: null clears what an older
         // version stored there.
         baseUrl: !info.needsBaseUrl ? null : apiKeyEnc === undefined ? undefined : baseUrl,
         model: input.model === undefined ? undefined : input.model?.trim() || null,
       };
+      // What the audit keeps of the edit: of the key, only whether there is a new one or it went away.
+      const before: AiSettings = { model: row?.model ?? null, baseUrl: storedUrl, active: row?.active ?? false };
+      const after: AiSettings = { model: data.model === undefined ? before.model : data.model, baseUrl, active: input.active ?? before.active };
+      const changed = changedFields(before, after);
+      const keyChange = apiKeyEnc ? 'set' : apiKeyEnc === null && row?.apiKeyEnc ? 'removed' : 'unchanged';
       // Only one provider of the space is active at a time. The ones of other spaces stay as they are:
       // the space is in the `where` itself, not left to the filter of the client alone, since the
       // database has no index that keeps one active provider per space (docs/multi-tenant.md 2).
-      if (input.active === true) await tx.aiProviderConfig.updateMany({ where: { spaceId }, data: { active: false } });
+      let replaced: { provider: string } | null = null;
+      if (input.active === true) {
+        replaced = await tx.aiProviderConfig.findFirst({ where: { spaceId, active: true, provider: { not: provider } }, select: { provider: true } });
+        await tx.aiProviderConfig.updateMany({ where: { spaceId }, data: { active: false } });
+      }
       await tx.aiProviderConfig.upsert({
         where,
         create: { spaceId, provider, ...data, active: input.active ?? false },
         // A null is read as "not sent": the column takes no null.
         update: { ...data, active: input.active ?? undefined },
+      });
+      if (!changed && keyChange === 'unchanged') return;
+      await this.audit.record(tx, {
+        action: 'config.ai.updated',
+        target: { type: 'aiProvider', id: provider },
+        details: { provider, ...(changed ?? { before: {}, after: {} }), keyChange, deactivatedProvider: replaced?.provider ?? null },
       });
     });
   }

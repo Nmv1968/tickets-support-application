@@ -2,8 +2,8 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ADMIN_USER, day, fakeTenantPrisma, inSpace } from '../common/testing';
-import type { FakeTenantPrisma } from '../common/testing';
+import { ADMIN_USER, day, fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
+import type { FakeAudit, FakeTenantPrisma } from '../common/testing';
 import type { SettingsService } from '../settings/settings.service';
 import { spaceContext } from '../spaces/space-context';
 import type { SpaceStore } from '../spaces/space-context';
@@ -29,15 +29,16 @@ describe('TicketsService', () => {
    * A TicketsService over a fake database (`fakeTenantPrisma`): an object with only the Prisma calls
    * the test expects. Each call of the service runs as a request of the space `spaceId` runs once
    * JwtGuard filled its context (docs/multi-tenant.md 3.1). `staleHours` is the forgotten-case
-   * reminder; 0 turns it off. Advance notice of promises: 3 days.
+   * reminder; 0 turns it off. Advance notice of promises: 3 days. Only the deletion of a case goes to
+   * the audit: its tests give their own `audit`.
    */
-  function serviceOn(db: object, staleHours = 48, spaceId = SPACE): TicketsService {
+  function serviceOn(db: object, staleHours = 48, spaceId = SPACE, audit: FakeAudit = fakeAudit()): TicketsService {
     const settings: Pick<SettingsService, 'staleHours' | 'reminderRules'> = {
       staleHours: () => Promise.resolve(staleHours),
       reminderRules: () => Promise.resolve({ staleBefore: staleHours ? new Date(NOW.getTime() - staleHours * 3_600_000) : null, promiseSoonDays: 3 }),
     };
     const prisma = 'tenantTransaction' in db ? (db as FakeTenantPrisma).client : fakeTenantPrisma(db).client;
-    const service = new TicketsService(prisma, settings as SettingsService);
+    const service = new TicketsService(prisma, settings as SettingsService, audit.service);
     return new Proxy(service, {
       get: (target, key): unknown => {
         const value: unknown = Reflect.get(target, key);
@@ -71,7 +72,6 @@ describe('TicketsService', () => {
     notes: [],
     attachments: [],
     history: [],
-    _count: { notes: 0, attachments: 0 },
   });
 
   /** Where the next case goes: `id`, the next id of the sequence of the cases; `counter`, the counter of a space that has one. */
@@ -122,9 +122,18 @@ describe('TicketsService', () => {
       slaPolicy: { findUnique: jest.fn().mockResolvedValue({ hours: 8 }) },
     });
 
+  /** How many observations and files the cases have, as the database groups them: `{ 7: 2 }` is two of the case 7, and a case that is not there has none. */
+  const countsDb = (notes: Record<number, number> = {}, attachments: Record<number, number> = {}) => {
+    const grouped = (counts: Record<number, number>) =>
+      jest.fn(({ where }: { where: { ticketId: { in: number[] } } }) =>
+        Promise.resolve(where.ticketId.in.filter((id) => id in counts).map((ticketId) => ({ ticketId, _count: counts[ticketId] }))),
+      );
+    return { ticketNote: { groupBy: grouped(notes) }, attachment: { groupBy: grouped(attachments) } };
+  };
+
   /** A fake database whose list of cases is `rows`. */
-  const listDb = (rows: Record<string, unknown>[], total = rows.length) =>
-    fakeTenantPrisma({ ticket: { findMany: jest.fn().mockResolvedValue(rows), count: jest.fn().mockResolvedValue(total) } });
+  const listDb = (rows: Record<string, unknown>[], total = rows.length, counts = countsDb()) =>
+    fakeTenantPrisma({ ticket: { findMany: jest.fn().mockResolvedValue(rows), count: jest.fn().mockResolvedValue(total) }, ...counts });
 
   beforeAll(() => jest.useFakeTimers({ now: NOW }));
   afterAll(() => jest.useRealTimers());
@@ -142,18 +151,42 @@ describe('TicketsService', () => {
     });
 
     // One connection for the request, and the space named to the database once (docs/multi-tenant.md 3.3).
-    it('asks for the page and the count in one transaction of the space of the request', async () => {
-      const db = listDb([], 120);
-      const pages = contextsOf(db.ticket.findMany);
-      const counts = contextsOf(db.ticket.count);
+    it('asks for the page, the count and what its cases have in one transaction of the space of the request', async () => {
+      const db = listDb([row()], 120);
+      const reads = [db.ticket.findMany, db.ticket.count, db.ticketNote.groupBy, db.attachment.groupBy].map(contextsOf);
 
       await serviceOn(db).list({});
 
       expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
-      // The 30 s each read had on its own, for each of the two: a slow search loads slowly instead of answering a 503.
-      expect(db.tenantTransaction.mock.calls[0][1]).toEqual(readTransaction(2));
-      expect([pages.length, counts.length]).toEqual([1, 1]);
-      expect(inOneTransaction([...pages, ...counts])).toBe(true);
+      // 30 s for each of the four reads: a slow search loads slowly instead of answering a 503.
+      expect(db.tenantTransaction.mock.calls[0][1]).toEqual(readTransaction(4));
+      expect(reads.map((contexts) => contexts.length)).toEqual([1, 1, 1, 1]);
+      expect(inOneTransaction(reads.flat())).toBe(true);
+    });
+
+    // Of those cases alone, however many the space has: see `countsOf` and database/large-import.db-spec.ts.
+    it('says how many observations and files each case of the page has, and asks only for those cases', async () => {
+      const db = listDb([row({ id: 31 }), row({ id: 12 }), row({ id: 40 })], 900, countsDb({ 31: 2, 40: 1 }, { 12: 3 }));
+
+      const { items } = await serviceOn(db).list({});
+
+      expect(items.map(({ id, notesCount, attachmentsCount }) => [id, notesCount, attachmentsCount])).toEqual([
+        [31, 2, 0],
+        [12, 0, 3],
+        [40, 1, 0],
+      ]);
+      const asked = { by: ['ticketId'], where: { ticketId: { in: [31, 12, 40] } }, _count: true };
+      expect([db.ticketNote.groupBy.mock.calls, db.attachment.groupBy.mock.calls]).toEqual([[[asked]], [[asked]]]);
+      const [{ include }] = db.ticket.findMany.mock.calls[0] as [{ include: object }];
+      expect(include).not.toHaveProperty('_count');
+    });
+
+    it('counts nothing for a page without cases', async () => {
+      const db = listDb([]);
+
+      await serviceOn(db).list({});
+
+      expect([db.ticketNote.groupBy, db.attachment.groupBy].map((read) => read.mock.calls.length)).toEqual([0, 0]);
     });
 
     // The database compares text by code point: by the name itself, "Óptica" and "acme" would go
@@ -246,16 +279,19 @@ describe('TicketsService', () => {
             .fn()
             .mockResolvedValueOnce([row({ id: 1 })])
             .mockResolvedValueOnce([row({ id: 2 })])
-            .mockResolvedValueOnce([row({ id: 3 })]),
+            .mockResolvedValueOnce([row({ id: 3 }), row({ id: 1 })]),
         },
+        ...countsDb({ 1: 4 }, { 2: 1 }),
       });
 
       const result = await serviceOn(db).reminders();
 
-      // The three lists in one transaction: one connection for the bell (docs/multi-tenant.md 3.3),
-      // with the 30 s each list had on its own.
+      // The three lists in one transaction, and what their cases have, asked once for them all: one
+      // connection for the bell (docs/multi-tenant.md 3.3), with 30 s for each of the five reads.
       expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
-      expect(db.tenantTransaction.mock.calls[0][1]).toEqual(readTransaction(3));
+      expect(db.tenantTransaction.mock.calls[0][1]).toEqual(readTransaction(5));
+      const asked = { by: ['ticketId'], where: { ticketId: { in: [1, 2, 3] } }, _count: true };
+      expect([db.ticketNote.groupBy.mock.calls, db.attachment.groupBy.mock.calls]).toEqual([[[asked]], [[asked]]]);
       const [promises, forgotten, overdue] = db.ticket.findMany.mock.calls.map(([query]) => query as Record<string, unknown>);
       // "Due" is overdue, today or within the 3 days of advance notice: up to 14/11/2026.
       expect(promises).toMatchObject({
@@ -267,9 +303,9 @@ describe('TicketsService', () => {
       expect(result).toMatchObject({
         staleHours: 48,
         promiseSoonDays: 3,
-        promises: [{ code: 'SOP-00001' }],
-        stale: [{ code: 'SOP-00002' }],
-        overdue: [{ code: 'SOP-00003' }],
+        promises: [{ code: 'SOP-00001', notesCount: 4, attachmentsCount: 0 }],
+        stale: [{ code: 'SOP-00002', notesCount: 0, attachmentsCount: 1 }],
+        overdue: [{ code: 'SOP-00003', notesCount: 0, attachmentsCount: 0 }, { code: 'SOP-00001', notesCount: 4, attachmentsCount: 0 }],
       });
     });
 
@@ -448,6 +484,38 @@ describe('TicketsService', () => {
       await serviceOn(db).stopTimer(7);
 
       expect(db.current).toMatchObject({ timerStartedAt: null, spentMinutes: 75 });
+    });
+  });
+
+  describe('the deletion of a case', () => {
+    const deleteDb = () => ({
+      attachment: { findMany: jest.fn().mockResolvedValue([]) },
+      ticket: { delete: jest.fn().mockResolvedValue({ number: 12 }) },
+    });
+
+    it('leaves in the audit the code of the case, in the transaction that deletes it', async () => {
+      const db = deleteDb();
+      const deletions = contextsOf(db.ticket.delete);
+      const audit = fakeAudit();
+
+      await serviceOn(db, 48, SPACE, audit).remove(31);
+
+      expect(db.ticket.delete).toHaveBeenCalledWith({ where: { id: 31 }, select: { number: true } });
+      expect(inOneTransaction(deletions)).toBe(true);
+      // By the number of the case in its space, not by its id: the code people knew it by.
+      expect(audit.events).toEqual([{ action: 'ticket.deleted', target: { type: 'ticket', id: 31 }, details: { code: 'SOP-00012' }, spaceId: SPACE }]);
+    });
+
+    it('leaves none when the delete fails, and fails when its row cannot be written', async () => {
+      const audit = fakeAudit();
+      const failing = deleteDb();
+      failing.ticket.delete.mockRejectedValue(new Error('connection lost'));
+      await expect(serviceOn(failing, 48, SPACE, audit).remove(31)).rejects.toThrow('connection lost');
+
+      audit.record.mockRejectedValueOnce(new Error('sin auditoría'));
+      await expect(serviceOn(deleteDb(), 48, SPACE, audit).remove(31)).rejects.toThrow('sin auditoría');
+
+      expect(audit.events).toEqual([]);
     });
   });
 

@@ -10,6 +10,8 @@ import request from 'supertest';
 import { AppModule } from './app.module';
 import { configureApp } from './app.setup';
 import { AssigneesService } from './assignees/assignees.service';
+import { AuditModule } from './audit/audit.module';
+import { AuditService } from './audit/audit.service';
 import { CatalogsModule } from './catalogs.module';
 import { JwtGuard, PermissionsGuard } from './common/auth';
 import { NamedCatalogService } from './common/named-catalog';
@@ -127,6 +129,15 @@ describe('AppModule', () => {
     // Only the factory of TenantPrisma uses ScopedPrisma: a service given it would open transactions
     // without set_config, and the calls of TenantPrisma inside would go to another connection.
     expect(declared(PrismaModule, 'exports')).not.toContain(ScopedPrisma);
+  });
+
+  // Nest stops the global modules in the opposite order of their imports: the audit has to write its
+  // last rows before the connections to the database close (app.http.spec.ts sees it happen).
+  it('provides the audit once, in a global module right after the one of the database', () => {
+    expect(apiModules().filter((module) => declared(module, 'providers').includes(AuditService))).toEqual([AuditModule]);
+    expect(Reflect.getMetadata(GLOBAL_MODULE_METADATA, AuditModule)).toBe(true);
+    const imports = Reflect.getMetadata('imports', AppModule) as unknown[];
+    expect(imports.indexOf(AuditModule)).toBe(imports.indexOf(PrismaModule) + 1);
   });
 
   // The rules of each part of the API live in its services, which the tests reach without HTTP. A

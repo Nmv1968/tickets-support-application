@@ -1,7 +1,9 @@
 import ExcelJS from 'exceljs';
-import { ADMIN_USER, fakeTenantPrisma } from '../common/testing';
+import { ADMIN_USER, TEST_SPACE, fakeAudit, fakeTenantPrisma } from '../common/testing';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
 import type { SettingsService } from '../settings/settings.service';
+import { CASE_PAGE } from '../tickets/every-case';
+import { parseTicketFilters } from '../tickets/ticket-filters';
 import { PDF_EXPORT_LIMIT } from './pdf-export';
 import { exportRow, serviceOn } from './testing';
 import { TransferService } from './transfer.service';
@@ -14,7 +16,7 @@ describe('export', () => {
   it.each(['xlsx', 'pdf'] as const)('%s: reads nothing without the context of a space', async (format) => {
     const db = fakeTenantPrisma({ ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow()]) } });
     const settings = { reminderRules: () => Promise.resolve({ staleBefore: null, promiseSoonDays: 0 }) };
-    const service = new TransferService(db.client, settings as unknown as SettingsService);
+    const service = new TransferService(db.client, settings as unknown as SettingsService, fakeAudit().service);
 
     await expect(service[format]({})).rejects.toThrow('currentSpaceId() necesita el contexto de un espacio');
 
@@ -22,17 +24,53 @@ describe('export', () => {
     expect(db.ticket.findMany).not.toHaveBeenCalled();
   });
 
-  // The count has just checked the selection against the limit. A `take` on top of it would cut
+  // The count has just checked the selection against the limit. A limit on the read too would cut
   // the file, without notice, when a case is registered between the count and the read.
-  it.each(['xlsx', 'pdf'] as const)('%s: loads the whole selection when it is at the limit, without a cut', async (format) => {
+  it.each(['xlsx', 'pdf'] as const)('%s: loads the whole selection when it is at the limit, page after page, without a cut', async (format) => {
     const limit = { xlsx: XLSX_EXPORT_LIMIT, pdf: PDF_EXPORT_LIMIT }[format];
-    const db = { ticket: { count: jest.fn().mockResolvedValue(limit), findMany: jest.fn().mockResolvedValue([exportRow()]) } };
+    const audit = fakeAudit();
+    const findMany = jest.fn().mockResolvedValueOnce(Array.from({ length: CASE_PAGE }, () => exportRow())).mockResolvedValueOnce([exportRow()]);
+    const db = { ticket: { count: jest.fn().mockResolvedValue(limit), findMany } };
 
-    await expect(serviceOn(db)[format]({})).resolves.toBeInstanceOf(Buffer);
+    await expect(serviceOn(db, TEST_SPACE, audit)[format]({})).resolves.toBeInstanceOf(Buffer);
 
-    expect(db.ticket.findMany).toHaveBeenCalledTimes(1);
-    const [query] = db.ticket.findMany.mock.calls[0] as [object];
-    expect(query).not.toHaveProperty('take');
+    expect(findMany.mock.calls.map(([query]: [{ skip: number; take: number }]) => [query.skip, query.take])).toEqual([
+      [0, CASE_PAGE],
+      [CASE_PAGE, CASE_PAGE],
+    ]);
+    expect(audit.events).toMatchObject([{ action: 'export.cases', details: { format, count: CASE_PAGE + 1 } }]);
+  });
+
+  describe('in the audit', () => {
+    it.each(['xlsx', 'pdf'] as const)('%s: leaves one row with the filters and how many cases the file has', async (format) => {
+      const audit = fakeAudit();
+      const db = { ticket: { count: jest.fn().mockResolvedValue(2), findMany: jest.fn().mockResolvedValue([exportRow(), exportRow({ id: 8 })]) } };
+      // The page of the list is no part of the file, which has every page.
+      const filters = parseTicketFilters({ status: ['PENDING'], from: '2026-11-01', archived: 'all', page: '3', pageSize: '50' });
+
+      await serviceOn(db, TEST_SPACE, audit)[format](filters);
+
+      expect(audit.events).toEqual([
+        {
+          action: 'export.cases',
+          details: { format, filters: { status: ['PENDING'], from: '2026-11-01', archived: 'all' }, count: 2 },
+          spaceId: TEST_SPACE,
+          detached: true,
+        },
+      ]);
+    });
+
+    it.each(['xlsx', 'pdf'] as const)('%s: leaves none for a file that was refused or could not be made', async (format) => {
+      const audit = fakeAudit();
+      const limit = { xlsx: XLSX_EXPORT_LIMIT, pdf: PDF_EXPORT_LIMIT }[format];
+      const refused = { ticket: { count: jest.fn().mockResolvedValue(limit + 1), findMany: jest.fn() } };
+      const failing = { ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockRejectedValue(new Error('sin conexión')) } };
+
+      await expect(serviceOn(refused, TEST_SPACE, audit)[format]({})).rejects.toThrow('admite hasta');
+      await expect(serviceOn(failing, TEST_SPACE, audit)[format]({})).rejects.toThrow('sin conexión');
+
+      expect(audit.events).toEqual([]);
+    });
   });
 
   // People export, look at the file, and import it again, there or in another installation.
@@ -51,9 +89,13 @@ describe('export', () => {
       // Archived: its row says so in a column the import does not read.
       exportRow({ id: 2, description: 'Pide un reporte', status: 'RESOLVED', assignees: [], priority: null, module: null, archivedAt: new Date(2026, 10, 5, 9, 0) }),
     ];
-    /** A system with the catalogs the cases above use, and the cases given. */
+    /** A system with the catalogs the cases above use, and the cases given: the export reads the name of their company, the import its id. */
     const database = (storedCases: Record<string, unknown>[]) => ({
-      ticket: { count: jest.fn().mockResolvedValue(storedCases.length), findMany: jest.fn().mockResolvedValue(storedCases), createMany: jest.fn() },
+      ticket: {
+        count: jest.fn().mockResolvedValue(storedCases.length),
+        findMany: jest.fn().mockResolvedValue(storedCases.map((row) => ({ ...row, companyId: 2 }))),
+        createMany: jest.fn(),
+      },
       company: { findMany: jest.fn().mockResolvedValue([{ id: 2, name: 'ACME' }]), createManyAndReturn: jest.fn() },
       assignee: {
         findMany: jest.fn().mockResolvedValue([

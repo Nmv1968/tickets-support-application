@@ -79,12 +79,17 @@ function fakeDatabase() {
         const user = find({ id: where.userId_spaceId.userId });
         return user ? Promise.resolve({ ...user.memberships[0], user: { ...user, isAssistant: false } }) : Promise.reject(notFound());
       }),
+      // The spaces of who failed a login, for the copies of it in the audit.
+      findMany: jest.fn(() => Promise.resolve([{ spaceId: 1 }])),
     },
+    // The audit: the rows of a space, and the ones of the whole installation, which go through a function.
+    auditLog: { createMany: jest.fn<Promise<{ count: number }>, [{ data: Record<string, unknown>[] }]>().mockResolvedValue({ count: 1 }) },
+    $executeRaw: jest.fn<Promise<number>, [sql: TemplateStringsArray, ...values: unknown[]]>().mockResolvedValue(1),
     // The default space, which the API reads as it starts (DefaultSpaceLoader): space 1.
     instanceSetting: { findUnique: jest.fn().mockResolvedValue({ key: 'defaultSpaceId', value: 1 }) },
-    space: { findFirst: jest.fn().mockResolvedValue({ id: 1 }) },
+    space: { findFirst: jest.fn().mockResolvedValue({ id: 1 }), findUnique: jest.fn().mockResolvedValue({ slug: 'espacio-1' }) },
     setting: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn().mockResolvedValue({}) },
-    company: { findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), update: jest.fn(() => Promise.reject(notFound())) },
+    company: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn().mockResolvedValue(null), create: jest.fn(), update: jest.fn(() => Promise.reject(notFound())) },
     ticket: { findMany: jest.fn().mockResolvedValue([]) },
     // The query of the health check, which only looks at whether there is an answer, and the count of
     // the other spaces of a user, which are none.
@@ -551,6 +556,28 @@ describe('the limits, as AppModule registers them', () => {
     expect((await http().get('/api/tickets')).status).toBe(429);
   });
 
+  // PostgreSQL cannot hold them, and the query of the user failed: a 500, with the login counted and never told to the audit.
+  it.each([
+    ['a NUL character', 'ana\0'],
+    ['half of a surrogate pair', 'ana\ud800'],
+  ])('refuses a username with %s before it counts as a failed login', async (_what, username) => {
+    const db = fakeDatabase();
+    app = await start(db, { LOGIN_RATE_LIMIT: '2' });
+    const login = (body: object) => request(app!.getHttpServer()).post('/api/auth/login').send(body);
+
+    for (let i = 0; i < 3; i++) {
+      const refused = await login({ username, password: 'clave-ana' });
+      expect(refused.status).toBe(400);
+      expect((refused.body as { message: string[] }).message).toEqual(['El usuario tiene caracteres que no se admiten']);
+    }
+
+    expect(db.user.findUnique).not.toHaveBeenCalled();
+    expect(db.$executeRaw).not.toHaveBeenCalled();
+    // Any other text goes on: a name with an emoji is one that nobody has, and one pasted with a tab is the same name.
+    expect((await login({ username: 'ana😀', password: 'clave-ana' })).status).toBe(401);
+    expect((await login({ username: 'ana\t', password: 'clave-ana' })).status).toBe(200);
+  });
+
   // Before, a session left open could try current passwords with no end, each wrong one a 400.
   it('locks the username after five wrong current passwords in a row, for the change and for the login, with Retry-After', async () => {
     const db = fakeDatabase();
@@ -576,6 +603,64 @@ describe('the limits, as AppModule registers them', () => {
     expect(db.user.update).not.toHaveBeenCalled();
     // Another user logs in from the same address as before.
     expect((await http().post('/api/auth/login').send({ username: 'admin', password: 'clave-admin' })).status).toBe(200);
+  });
+});
+
+// The audit writes after the answer (`AuditService.recordDetached`): what it takes of the request, and
+// that a stop of the API does not lose it.
+describe('the audit, as AppModule wires it', () => {
+  const login = (app: INestApplication<App>, password: string) =>
+    request(app.getHttpServer()).post('/api/auth/login').set('User-Agent', 'Navegador/1.0').send({ username: 'ana', password });
+
+  it('says who, from where and with what of each login, and writes them before the connections to the database close', async () => {
+    const db = fakeDatabase();
+    /** What reached the database, in order: each row as its action and where it came from, and the end of the connections. */
+    const reached: unknown[] = [];
+    db.$executeRaw.mockImplementation(async (_sql, ...values) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const [actorId, actor, , action, , , , ip, userAgent] = values;
+      reached.push({ actorId, actor, action, ip, userAgent });
+      return 1;
+    });
+    db.auditLog.createMany.mockImplementation(({ data: [{ action, spaceId, ip, userAgent }] }) => {
+      reached.push({ action, spaceId, ip, userAgent });
+      return Promise.resolve({ count: 1 });
+    });
+    const app = await start(Object.assign(db, { onApplicationShutdown: () => void reached.push('closed') }));
+
+    expect((await login(app, 'clave-ana')).status).toBe(200);
+    expect((await login(app, 'clave-mala')).status).toBe(401);
+    await app.close();
+
+    const from = { ip: expect.stringContaining('127.0.0.1') as string, userAgent: 'Navegador/1.0' };
+    expect(reached.filter((what) => what !== 'closed')).toEqual([
+      { actorId: 2, actor: 'ana', action: 'auth.login_succeeded', ...from },
+      { actorId: null, actor: 'anonymous', action: 'auth.login_failed', ...from },
+      { action: 'auth.login_failed', spaceId: 1, ...from },
+    ]);
+    expect(reached.indexOf('closed')).toBe(3);
+  });
+
+  // The limits of a minute are counted in memory: the rest of that minute is written as the API stops.
+  it('writes the summary of the failed logins it only counted, too', async () => {
+    const db = fakeDatabase();
+    const app = await start(db, { LOGIN_RATE_LIMIT: '1000' });
+
+    for (let i = 0; i < 32; i++) {
+      expect(
+        (
+          await request(app.getHttpServer())
+            .post('/api/auth/login')
+            .send({ username: `nadie-${i}`, password: 'x' })
+        ).status,
+      ).toBe(401);
+    }
+    await app.close();
+
+    const rows = db.$executeRaw.mock.calls.map((call) => call[4]);
+    expect(rows.filter((action) => action === 'auth.login_failed')).toHaveLength(30);
+    expect(rows.at(-1)).toBe('auth.login_failed_summary');
+    expect(JSON.parse(db.$executeRaw.mock.calls.at(-1)![7] as string)).toMatchObject({ unknownUsers: 2, knownUsers: 0 });
   });
 });
 

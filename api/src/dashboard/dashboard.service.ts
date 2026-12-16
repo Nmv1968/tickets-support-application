@@ -1,13 +1,15 @@
 import { Injectable } from '@nestjs/common';
 import type { Priority, Prisma } from '@prisma/client';
+import { AuditService } from '../audit/audit.service';
 import { datedFileName, refuseOverLimit } from '../common/exports';
-import type { FileName } from '../common/exports';
+import type { FileKind, FileName } from '../common/exports';
 import { renderPdf } from '../common/pdf';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
 import { TenantPrisma } from '../spaces/tenant-prisma';
+import { everyCase } from '../tickets/every-case';
 import { parseTicketFilters, spaceWhere } from '../tickets/ticket-filters';
 import { buildReportWorkbook, reportPdf, reportSelect, summarize, summarySelect } from './dashboard.report';
-import type { ReportOptions, StatusCount } from './dashboard.report';
+import type { ReportOptions, StatusCount, SummaryRow } from './dashboard.report';
 
 export interface DashboardDto {
   totals: { total: number; unresolved: number; pending: number; resolved: number; overdue: number };
@@ -52,11 +54,14 @@ export interface ReportFile {
  */
 @Injectable()
 export class DashboardService {
-  constructor(private readonly prisma: TenantPrisma) {}
+  constructor(
+    private readonly prisma: TenantPrisma,
+    private readonly audit: AuditService,
+  ) {}
 
   async summary(query: DashboardQuery): Promise<DashboardDto> {
     const { where, options } = selection(query);
-    const summary = summarize(await this.prisma.ticket.findMany({ where, select: summarySelect }), options.now);
+    const summary = summarize(await this.summaryRows(where), options.now);
     return {
       totals: summary.totals,
       avgResolutionHours: summary.avgResolutionHours,
@@ -86,17 +91,32 @@ export class DashboardService {
         'Acota el periodo con las fechas "Desde" y "Hasta" y descarga el reporte por partes.',
     );
     // By case number: the order the sheet of data has when nobody has sorted it yet.
-    const rows = await this.prisma.ticket.findMany({ where, select: reportSelect, orderBy: { number: 'asc' } });
+    const rows = await everyCase(this.prisma, (tx, page) => tx.ticket.findMany({ where, select: reportSelect, orderBy: { number: 'asc' }, ...page }));
     const file = Buffer.from(await buildReportWorkbook(rows, options).xlsx.writeBuffer());
-    return { file, filename: datedFileName(REPORT_FILE, 'xlsx', options.now) };
+    return this.recorded('xlsx', file, options, rows.length);
   }
 
   /** The report as a document to read or print: the indicators, and each breakdown with its bars. */
   async pdf(query: DashboardQuery): Promise<ReportFile> {
     const { where, options } = selection(query);
     // No limit here: the document holds the numbers, not the cases, and the screen loads as many.
-    const summary = summarize(await this.prisma.ticket.findMany({ where, select: summarySelect }), options.now);
-    return { file: await renderPdf(reportPdf(summary, options)), filename: datedFileName(REPORT_FILE, 'pdf', options.now) };
+    const summary = summarize(await this.summaryRows(where), options.now);
+    return this.recorded('pdf', await renderPdf(reportPdf(summary, options)), options, summary.totals.total);
+  }
+
+  /** The cases of `where`, with what the summaries count. */
+  private summaryRows(where: Prisma.TicketWhereInput): Promise<SummaryRow[]> {
+    return everyCase(this.prisma, (tx, page) => tx.ticket.findMany({ where, select: summarySelect, orderBy: { number: 'asc' }, ...page }));
+  }
+
+  /**
+   * A file of the report, once the audit was told of it. Detached, as the exports of the list: the
+   * file is made by then, and a person does not lose it because its row could not be written.
+   */
+  private recorded(format: FileKind, file: Buffer, { from, to, includeArchived, now }: ReportOptions, count: number): ReportFile {
+    const details = { format, period: { from: from ?? null, to: to ?? null }, archived: includeArchived ? 'include' : 'exclude', count } as const;
+    this.audit.recordDetached({ action: 'export.dashboard_report', details });
+    return { file, filename: datedFileName(REPORT_FILE, format, now) };
   }
 }
 

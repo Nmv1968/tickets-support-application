@@ -386,6 +386,28 @@ describe('the privileges the role of the app ends up with', () => {
     ).toEqual({ missing: [], extra: [] });
   });
 
+  it('leave the audit without UPDATE, DELETE nor TRUNCATE, and the functions of the app to it alone', () => {
+    const schema = { usage: true, create: false };
+    const call = (name: string, wanted: boolean, granted: boolean, everyone = false) => ({ name, wanted, granted, everyone });
+
+    expect(
+      privilegeProblems([table('AuditLog', 'SELECT', 'INSERT')], schema, { create: false }, [
+        call('audit_insert_global', true, true),
+        call('audit_log_immutable', false, false),
+      ]),
+    ).toEqual({ missing: [], extra: [] });
+    expect(
+      privilegeProblems([table('AuditLog', 'SELECT', 'INSERT', 'UPDATE', 'DELETE')], schema, { create: false }, [
+        call('audit_insert_global', true, false),
+        call('app_space_id', true, true, true),
+        call('audit_log_immutable', false, true),
+      ]),
+    ).toEqual({
+      missing: ['EXECUTE en la función «audit_insert_global»'],
+      extra: ['UPDATE, DELETE en «AuditLog»', 'EXECUTE para PUBLIC en la función «app_space_id»', 'EXECUTE en la función «audit_log_immutable»'],
+    });
+  });
+
   it('say what is missing and what is more, relation by relation, the schema and the database included', () => {
     expect(
       privilegeProblems(

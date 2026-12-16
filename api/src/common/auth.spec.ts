@@ -36,7 +36,7 @@ import {
 } from './auth';
 import type { AuthUser } from './auth';
 import { PERMISSION_KEYS } from './permissions';
-import { ADMIN_USER, AGENT_USER, fakeTenantPrisma, inRequest, startedApp, storedMembership, storedUser, testUser } from './testing';
+import { ADMIN_USER, AGENT_USER, fakeTenantPrisma, inRequest, startedApp, storedMembership, storedUser, testStore, testUser } from './testing';
 
 // @nestjs/config is published as ES modules only, which Jest does not load here, and the real one
 // would read the .env files of whoever runs the tests (see app.module.spec.ts). The tokens of these
@@ -601,7 +601,7 @@ describe('an agent and an administrator, through HTTP', () => {
             user: { findUnique: ({ where }: { where: { id: number } }) => Promise.resolve(Object.values(people).find((person) => person.id === where.id)) },
           }).client,
         },
-        { provide: SettingsService, useValue: { setStaleHours: () => Promise.resolve(), setPromiseSoonDays: () => Promise.resolve() } },
+        { provide: SettingsService, useValue: { saveReminders: () => Promise.resolve() } },
         // What the routes do past the guards is not what this is about.
         { provide: UsersService, useValue: { list: () => Promise.resolve([updated]), update: () => Promise.resolve(updated) } },
         { provide: APP_GUARD, useClass: JwtGuard },
@@ -671,7 +671,9 @@ describe('JwtGuard and the context of the request', () => {
     }, '10.0.0.7');
 
     expect(seen.space).toBe(4);
-    expect(seen.store).toEqual({ spaceId: 4, userId: 2, superadmin: false, permissions: agent.permissions, ip: '10.0.0.7', allSpaces: false, console: false });
+    // With who they are, for the audit.
+    const actor = { id: 2, username: 'ana', asSuperadmin: false };
+    expect(seen.store).toEqual(testStore(4, { userId: 2, permissions: agent.permissions, ip: '10.0.0.7', actor }));
     // The very store of the context: SpaceContextInterceptor enters it again from there.
     expect(context.request[STORE]).toBe(seen.store);
   });
