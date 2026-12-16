@@ -7,7 +7,11 @@ import type { TicketsService } from '../tickets/tickets.service';
 import { AiService, draftFromAnswer } from './ai.service';
 import type { SaveConfigInput } from './ai.service';
 import { AiError } from './types';
-import type { ProviderId } from './types';
+import type { ProviderId, Send } from './types';
+
+// These tests are about what goes to which URL: every request goes to their `fetch`. Which addresses
+// the API calls at all is of guarded-fetch.spec.ts and ai.http.spec.ts.
+jest.mock('./guarded-fetch', () => ({ guardedFetch: (): Send => (url, init) => fetch(url, init) }));
 
 // The key that encrypts the stored API keys. A value for these tests only.
 process.env.APP_SECRET = 'solo-para-las-pruebas';
@@ -615,7 +619,7 @@ describe('what a failed call tells the user', () => {
     const { service } = setup();
     answer = () => new Response('<html>panel interno: clave 1234</html>', { status: 500 });
 
-    const error = await failure(service.models('compatible', { baseUrl: 'http://10.0.0.5:8080' }));
+    const error = await failure(service.models('compatible', { baseUrl: HOME }));
 
     expect(error.message).toBe('El proveedor de IA respondió HTTP 500.');
   });

@@ -2,8 +2,6 @@ import { formatDateTime, todayIso } from '../../core/ui';
 import { ticket } from '../../testing/fixtures';
 import { caseRow } from './case-row';
 
-const USERS = new Map([[2, 'Luis']]);
-
 /** The day `days` from today, `YYYY-MM-DD`. */
 function dayFromToday(days: number): string {
   const day = new Date(`${todayIso()}T12:00:00`);
@@ -30,9 +28,9 @@ describe('caseRow', () => {
         spentMinutes: 30,
         lastNote: 'Se llamó al cliente',
         createdById: 2,
+        createdByName: 'Luis',
         lastActivityAt: '2026-11-07T08:00:00.000Z',
       }),
-      USERS,
     );
 
     expect(row.day).toBe('05/11/2026');
@@ -57,7 +55,7 @@ describe('caseRow', () => {
   });
 
   it('leaves empty what a case does not have', () => {
-    const row = caseRow(ticket({ time: null, priority: null, moduleName: null, dueAt: null, estimatedMinutes: null, spentMinutes: 0, lastNote: null, createdById: null }), USERS);
+    const row = caseRow(ticket({ time: null, priority: null, moduleName: null, dueAt: null, estimatedMinutes: null, spentMinutes: 0, lastNote: null, createdById: null, createdByName: null }));
 
     expect(row.dayAndTime).toBe(row.day);
     expect(row.archived).toBe('');
@@ -67,19 +65,20 @@ describe('caseRow', () => {
     }
   });
 
-  it('says who registered the case only when that user is known, and an estimate of zero as such', () => {
-    expect(caseRow(ticket({ createdById: 9 }), USERS).text.createdBy).toBe('');
-    expect(caseRow(ticket({ estimatedMinutes: 0 }), USERS).text.estimatedMinutes).toBe('0 min');
+  // The name comes with the case: whoever registered it may not be a user of the space any more.
+  it('says who registered the case by the name it brings, and an estimate of zero as such', () => {
+    expect(caseRow(ticket({ createdById: 9, createdByName: 'Marta' })).text.createdBy).toBe('Marta');
+    expect(caseRow(ticket({ estimatedMinutes: 0 })).text.estimatedMinutes).toBe('0 min');
   });
 
   it('says when an archived case was archived', () => {
-    expect(caseRow(ticket({ archivedAt: '2026-11-08T09:00:00.000Z' }), USERS).archived).toBe('Archivado el ' + formatDateTime('2026-11-08T09:00:00.000Z'));
+    expect(caseRow(ticket({ archivedAt: '2026-11-08T09:00:00.000Z' })).archived).toBe('Archivado el ' + formatDateTime('2026-11-08T09:00:00.000Z'));
   });
 
   describe('the delivery promise', () => {
     it('of an open case: its day, how far it is, in the colour of its state', () => {
       const promised = dayFromToday(3);
-      const row = caseRow(ticket({ promisedDate: promised, promiseState: 'soon' }), USERS);
+      const row = caseRow(ticket({ promisedDate: promised, promiseState: 'soon' }));
       const day = promised.split('-').reverse().join('/');
 
       expect(row.promiseDay).toBe(day);
@@ -89,7 +88,7 @@ describe('caseRow', () => {
     });
 
     it('of a resolved case, which has no state against it: only its day, in grey', () => {
-      const row = caseRow(ticket({ status: 'RESOLVED', promisedDate: '2026-12-24', promiseState: null }), USERS);
+      const row = caseRow(ticket({ status: 'RESOLVED', promisedDate: '2026-12-24', promiseState: null }));
 
       expect(row.promiseDay).toBe('24/12/2026');
       expect(row.promiseDue).toBe('');

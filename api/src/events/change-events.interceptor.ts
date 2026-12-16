@@ -45,12 +45,11 @@ export class ChangeEventsInterceptor implements NestInterceptor {
         const idInPath = /^\/api\/tickets\/(\d+)/.exec(req.path);
         const sentClientId = req.headers['x-client-id'];
         const clientId = typeof sentClientId === 'string' ? sentClientId : null;
-        this.events.emit({
-          spaceId,
+        const emit = (event: Omit<ChangeEvent, 'clientId'>): void => this.events.emit({ spaceId, event: { ...event, clientId } });
+        emit({
           scope,
           ticketId: ticket?.id ?? (idInPath ? Number(idInPath[1]) : null),
           created: ticket && req.method === 'POST' && req.path === '/api/tickets' ? { code: ticket.code, by: req.user?.name ?? '' } : null,
-          clientId,
         });
         // The import is the one write that can also change the catalogs: asked to, it adds the
         // companies, responsibles and support types of the sheet that did not exist yet (`created`
@@ -58,14 +57,14 @@ export class ChangeEventsInterceptor implements NestInterceptor {
         // too, or the new cases show there without their company, responsible or types.
         const added = body && typeof body === 'object' && 'created' in body ? body.created : null;
         const addedAny = !!added && typeof added === 'object' && Object.values(added).some((names) => Array.isArray(names) && names.length > 0);
-        if (addedAny) this.events.emit({ spaceId, scope: 'catalogs', ticketId: null, created: null, clientId });
+        if (addedAny) emit({ scope: 'catalogs', ticketId: null, created: null });
         // And the other way round: an edit of a company, a support type, a responsible or a module
         // can rename it, or give a type another colour. Each case carries the name and the colour
         // as they were when it was read, so the lists, the board and the bell of the other browsers
         // have to read their cases again, or they keep showing the old ones next to selects that
         // already offer the new.
         if (req.method === 'PATCH' && ENTRY_SHOWN_ON_CASES.test(req.path)) {
-          this.events.emit({ spaceId, scope: 'tickets', ticketId: null, created: null, clientId });
+          emit({ scope: 'tickets', ticketId: null, created: null });
         }
       }),
     );

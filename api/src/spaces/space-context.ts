@@ -21,8 +21,8 @@ export interface RequestActor {
 export interface SpaceStore {
   /**
    * The space of the work, the `spaceId` of every row of a tenant model it reads or writes. Null
-   * when it has none: a public route (JwtGuard leaves before giving one), `forUser`, `asConsole`,
-   * `allSpaces`, an installation without a default space. Then a tenant model refuses to run.
+   * when it has none: a public route (JwtGuard leaves before giving one), a route that is of no space,
+   * `forUser`, `asConsole`, `allSpaces`. Then a tenant model refuses to run.
    */
   spaceId: number | null;
   /** The user who asks, null for a public route and for work no user started. */
@@ -119,13 +119,14 @@ export function storedId(store: Pick<SpaceStore, 'spaceId' | 'userId'>, field: '
 export type RequestSpace = Pick<SpaceStore, 'spaceId' | 'userId' | 'superadmin' | 'permissions' | 'actor'>;
 
 /**
- * Fills the store of the request with `space` and keeps it on `req` (`req[STORE]`). For `JwtGuard`,
- * after it checked the session, and for the stand-ins of the guard in the tests. Throws when there is
- * no store: the request did not go through `spaceContextMiddleware`, and nothing it does could be
- * given a space. Throws too for a space or a user that is neither an id nor null (`storedId`), before
- * the store changes, and takes the five fields of `space` and nothing else.
+ * Fills the store of the request in progress with `space`: `JwtGuard`, through `fillRequestStore`, and
+ * the routes that only know who asks, or where they work, once they have done their part (the login,
+ * the choice of a space), so that what they do next runs as any other request of that user. Throws when
+ * there is no store: the request did not go through `spaceContextMiddleware`, and nothing it does could
+ * be given a space. Throws too for a space or a user that is neither an id nor null (`storedId`),
+ * before the store changes, and takes the five fields of `space` and nothing else.
  */
-export function fillRequestStore(req: RequestWithStore, space: RequestSpace): SpaceStore {
+export function fillStore(space: RequestSpace): SpaceStore {
   const store = spaceContext.getStore();
   if (!store) {
     throw new Error(
@@ -133,9 +134,14 @@ export function fillRequestStore(req: RequestWithStore, space: RequestSpace): Sp
     );
   }
   if (store.tx) throw new Error('No se puede cambiar el espacio de una petición dentro de tenantTransaction.');
-  const spaceId = storedId(space, 'spaceId', 'fillRequestStore');
-  const userId = storedId(space, 'userId', 'fillRequestStore');
-  Object.assign(store, { spaceId, userId, superadmin: space.superadmin, permissions: space.permissions, actor: space.actor });
+  const spaceId = storedId(space, 'spaceId', 'fillStore');
+  const userId = storedId(space, 'userId', 'fillStore');
+  return Object.assign(store, { spaceId, userId, superadmin: space.superadmin, permissions: space.permissions, actor: space.actor });
+}
+
+/** The same, kept on `req` too (`req[STORE]`). For `JwtGuard`, after it checked the session, and for the stand-ins of the guard in the tests. */
+export function fillRequestStore(req: RequestWithStore, space: RequestSpace): SpaceStore {
+  const store = fillStore(space);
   req[STORE] = store;
   return store;
 }

@@ -1,6 +1,7 @@
 import { BadRequestException, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import type { ArgumentMetadata, PipeTransform, Type } from '@nestjs/common';
 import { ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
+import { TEST_SPACE, inSpace } from '../common/testing';
 import type { TicketsService } from '../tickets/tickets.service';
 import { AiController } from './ai.controller';
 import type { AiService } from './ai.service';
@@ -38,7 +39,7 @@ describe('AI endpoints', () => {
       const analyze = jest.fn().mockResolvedValue({ description: 'No abre' });
       const controller = setup({ analyze });
 
-      await expect(controller.analyze(undefined, '  No abre el sistema \n')).resolves.toEqual({ description: 'No abre' });
+      await expect(inSpace(TEST_SPACE, () => controller.analyze(undefined, '  No abre el sistema \n'))).resolves.toEqual({ description: 'No abre' });
 
       expect(analyze).toHaveBeenCalledWith('No abre el sistema', []);
     });
@@ -79,13 +80,13 @@ describe('AI endpoints', () => {
       const reply = jest.fn().mockResolvedValue(undefined);
       const get = jest.fn().mockResolvedValue({ id: 7, customerReply: 'Buen día.' });
 
-      await expect(setup({ reply }, { get }).reply(7)).resolves.toEqual({ id: 7, customerReply: 'Buen día.' });
+      await expect(inSpace(TEST_SPACE, () => setup({ reply }, { get }).reply(7))).resolves.toEqual({ id: 7, customerReply: 'Buen día.' });
 
       expect(reply).toHaveBeenCalledWith(7);
       expect(get).toHaveBeenCalledWith(7);
     });
 
-    it('passes on the 404 of a case that does not exist, and turns a provider problem into a 422', async () => {
+    it('passes on the 404 of a case that does not exist, and turns a provider problem into a 422', () => inSpace(TEST_SPACE, async () => {
       const get = jest.fn();
       const missing = new NotFoundException('El caso no existe');
 
@@ -97,6 +98,6 @@ describe('AI endpoints', () => {
       expect(refused).toBeInstanceOf(UnprocessableEntityException);
       expect((refused as UnprocessableEntityException).message).toBe('Falta elegir el modelo en Configuración > IA.');
       expect(get).not.toHaveBeenCalled();
-    });
+    }));
   });
 });

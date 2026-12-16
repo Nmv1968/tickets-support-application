@@ -66,10 +66,12 @@ export class AuditService implements OnApplicationShutdown {
   /**
    * Writes the row of a change in its transaction: `tx` is the one `tenantTransaction` gave. Call it
    * after the writes of the change, which may still fail. An event of a space goes to the space of the
-   * context; one of the whole installation (`AUDIT_SCOPES`) to none.
+   * context; one of the whole installation (`AUDIT_SCOPES`) to none, and one of both to each.
    */
   async record(tx: ScopedTx, event: AuditEvent): Promise<void> {
-    await this.write(tx, this.rowOf(event));
+    const row = this.rowOf(event);
+    await this.write(tx, row);
+    if (AUDIT_SCOPES[event.action] === 'both') await this.write(tx, { ...row, spaceId: currentSpaceId() });
   }
 
   /**
@@ -79,23 +81,26 @@ export class AuditService implements OnApplicationShutdown {
    *
    * `copies` answers the spaces that get a copy of the row, for an event of the whole installation that
    * the administrators of a space should see too. It runs after the answer as well, in a context of its
-   * own, so it takes none of the time of the request.
+   * own, so it takes none of the time of the request. `lost` is called if the row itself does not get
+   * written, for who can record it again later.
    */
-  recordDetached(event: AuditEvent, copies?: () => Promise<readonly number[]>): void {
+  recordDetached(event: AuditEvent, copies?: () => Promise<readonly number[]>, lost?: () => void): void {
     let row: AuditRow;
     try {
       // Now, with the context of the request: by the time it is written, there is none.
       row = this.rowOf(event);
     } catch (error) {
       this.failed(event.action, error);
+      lost?.();
       return;
     }
     if (this.waiting >= MAX_WAITING) {
       this.failed(event.action, new Error(`ya hay ${MAX_WAITING} eventos esperando`));
+      lost?.();
       return;
     }
     this.waiting++;
-    this.last = this.last.then(() => this.writeDetached(row, copies)).finally(() => this.waiting--);
+    this.last = this.last.then(() => this.writeDetached(row, copies, lost)).finally(() => this.waiting--);
   }
 
   /**
@@ -113,10 +118,10 @@ export class AuditService implements OnApplicationShutdown {
   }
 
   /** One row and its copies, each in a short transaction of its own. Never fails. */
-  private async writeDetached(row: AuditRow, copies?: () => Promise<readonly number[]>): Promise<void> {
+  private async writeDetached(row: AuditRow, copies?: () => Promise<readonly number[]>, lost?: () => void): Promise<void> {
     // The request goes on first: its answer does not wait for what comes next.
     await new Promise((resolve) => setImmediate(resolve));
-    await this.writeAlone(row);
+    if (!(await this.writeAlone(row))) lost?.();
     if (!copies) return;
     try {
       for (const spaceId of await detached(null, copies)) await this.writeAlone({ ...row, spaceId });
@@ -125,11 +130,14 @@ export class AuditService implements OnApplicationShutdown {
     }
   }
 
-  private async writeAlone(row: AuditRow): Promise<void> {
+  /** Whether the row was written. */
+  private async writeAlone(row: AuditRow): Promise<boolean> {
     try {
       await detached(row.spaceId, () => this.prisma.tenantTransaction((tx) => this.write(tx, row)));
+      return true;
     } catch (error) {
       this.failed(row.action, error);
+      return false;
     }
   }
 

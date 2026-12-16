@@ -35,6 +35,11 @@ describe('the events of the audit', () => {
     const global = Object.entries(AUDIT_SCOPES).filter(([, scope]) => scope === 'global');
 
     expect(global.map(([action]) => action.split('.')[0]).filter((area) => area !== 'auth' && area !== 'seed')).toEqual([]);
-    expect(Object.keys(AUDIT_SCOPES).filter((action) => /^(auth|seed)\./.test(action))).toHaveLength(global.length);
+    // Who goes in a space is for the administrators of that space to see.
+    const ofASpace = Object.keys(AUDIT_SCOPES).filter((action) => /^(auth|seed)\./.test(action) && AUDIT_SCOPES[action as keyof typeof AUDIT_SCOPES] === 'space');
+    expect(ofASpace).toEqual(['auth.space_entered']);
+    // What is done to a space from the console is of the installation, and its administrators see it too.
+    const both = Object.entries(AUDIT_SCOPES).filter(([, scope]) => scope === 'both');
+    expect(both.map(([action]) => action)).toEqual(['space.created', 'space.suspended', 'space.reactivated']);
   });
 });

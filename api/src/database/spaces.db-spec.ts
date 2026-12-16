@@ -1,5 +1,4 @@
 import { Prisma, PrismaClient } from '@prisma/client';
-import { DefaultSpaceLoader, defaultSpaceId, setDefaultSpaceId } from '../spaces/current-space';
 import { readDefaultSpaceId } from '../spaces/default-space';
 import { allocateTicketNumbers } from '../spaces/ticket-numbers';
 import type { TicketSlot } from '../spaces/ticket-numbers';
@@ -302,15 +301,9 @@ describeDatabase(__filename, 'the spaces (migration 20261209120000_spaces)', () 
       await expect(readDefaultSpaceId(client)).resolves.toBe(1);
     });
 
-    // The space of each request comes from it (JwtGuard). TenantPrisma reads it with no context: both
-    // models are global.
-    it('gives defaultSpaceId() the default space once the API starts', async () => {
-      try {
-        await new DefaultSpaceLoader(createTenantPrisma(client, createScopedPrisma(client))).onModuleInit();
-        expect(defaultSpaceId()).toBe(1);
-      } finally {
-        setDefaultSpaceId(undefined);
-      }
+    // As the seed reads it: through TenantPrisma, with no space. Both models are global.
+    it('gives the API its default space with no context', async () => {
+      await expect(readDefaultSpaceId(createTenantPrisma(client, createScopedPrisma(client)))).resolves.toBe(1);
     });
 
     // A row given no space takes the one its transaction names (app.space_id), and without one it is

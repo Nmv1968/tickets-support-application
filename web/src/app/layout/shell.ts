@@ -1,5 +1,5 @@
 import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, effect, inject, signal, untracked, viewChild } from '@angular/core';
-import { RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
+import { Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { AppLogo } from '../core/app-logo';
 import { Auth } from '../core/auth';
 import { Branding } from '../core/branding';
@@ -11,8 +11,17 @@ import type { IconName } from '../core/icons';
 import { Live } from '../core/live';
 import { Reminders } from '../core/reminders';
 import { RemindersPanel } from './reminders-panel';
+import { SPACES_URL, SpaceSession } from '../core/space';
 import { Theme } from '../core/theme';
 import { Toast } from '../core/toast';
+
+/** The screens of a space, by their address in an installation with a single one. */
+const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
+  { path: '/casos', label: 'Casos', icon: 'format-list-bulleted' },
+  { path: '/tablero', label: 'Tablero', icon: 'view-column-outline' },
+  { path: '/dashboard', label: 'Dashboard', icon: 'chart-box-outline' },
+  { path: '/configuracion', label: 'Configuración', icon: 'cog-outline' },
+];
 
 @Component({
   selector: 'app-shell',
@@ -39,13 +48,14 @@ import { Toast } from '../core/toast';
           <app-logo />
           <div>
             <div class="leading-tight font-semibold">Soporte</div>
-            <div class="text-xs text-muted">Casos técnicos</div>
+            <!-- Whose cases they are, where there is more than one space. -->
+            <div class="text-xs text-muted" data-space>{{ space.slug() ? space.active()?.name : 'Casos técnicos' }}</div>
           </div>
         </div>
 
         <!-- The link of the screen on says so to who hears the menu (aria-current), not only in its colours. -->
         <nav class="flex-1 space-y-1 px-2" aria-label="Principal">
-          @for (link of links; track link.path) {
+          @for (link of links(); track link.label) {
             <a class="nav-link" [routerLink]="link.path" routerLinkActive="active" ariaCurrentWhenActive="page">
               <app-icon [name]="link.icon" class="text-lg leading-none" />
               {{ link.label }}
@@ -74,6 +84,12 @@ import { Toast } from '../core/toast';
             </span>
             <app-hint class="-ml-1" textId="shell-live-hint" [about]="live.connected() ? 'En vivo' : 'Reconectando'" [text]="liveHint()" />
           </div>
+          @if (space.canSwitch()) {
+            <a class="nav-link" [routerLink]="spacesUrl">
+              <app-icon name="swap-horizontal" class="text-lg leading-none" />
+              Cambiar de espacio
+            </a>
+          }
           <button type="button" class="nav-link w-full" (click)="theme.toggle()">
             <app-icon [name]="theme.dark() ? 'white-balance-sunny' : 'weather-night'" class="text-lg leading-none" />
             {{ theme.dark() ? 'Tema claro' : 'Tema oscuro' }}
@@ -130,7 +146,7 @@ import { Toast } from '../core/toast';
           [hidden]="!menuOpen()"
           aria-label="Principal"
         >
-          @for (link of links; track link.path) {
+          @for (link of links(); track link.label) {
             <a
               class="tab-link"
               [routerLink]="link.path"
@@ -145,13 +161,44 @@ import { Toast } from '../core/toast';
           }
         </nav>
 
+        <!--
+          Whose cases these are, where there is more than one space. A superadmin has it on every
+          screen: they may be working in a space that is not theirs. A member, only where there is no
+          menu at the side to say it. On a short screen it goes with the header.
+        -->
+        @if (space.asSuperadmin()) {
+          <!-- The tint goes over the surface, as in the panels: over the grey of the page it was brown. -->
+          <section class="border-b border-line bg-surface" aria-label="Espacio">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 bg-warning/10 px-4 py-1.5">
+              <p class="flex min-w-0 items-center gap-2">
+                <app-icon name="shield-account-outline" class="text-lg leading-none text-warning" />
+                <span>Estás en <strong class="font-semibold">{{ space.active()?.name }}</strong> como superadmin</span>
+              </p>
+              <a class="btn btn-soft ml-auto py-1.5" [routerLink]="spacesUrl">Salir del espacio</a>
+            </div>
+          </section>
+        } @else if (space.slug()) {
+          <section class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-surface px-3 py-1.5 md:hidden" aria-label="Espacio">
+            <p class="flex min-w-0 items-center gap-2 text-muted">
+              <app-icon name="domain" class="text-lg leading-none" />
+              <span>{{ space.active()?.name }}</span>
+            </p>
+            @if (space.canSwitch()) {
+              <a class="btn btn-soft ml-auto py-1.5" [routerLink]="spacesUrl">
+                <app-icon name="swap-horizontal" />
+                Cambiar de espacio
+              </a>
+            }
+          </section>
+        }
+
         <main #main id="contenido" tabindex="-1" class="min-h-0 flex-1 overflow-auto outline-none short:flex-auto short:overflow-visible">
           <router-outlet />
         </main>
 
         <!-- Not on a short screen, where it would be after everything else: the menu of the header stands for it. -->
         <nav class="flex border-t border-line bg-surface md:hidden short:hidden" aria-label="Principal">
-          @for (link of links; track link.path) {
+          @for (link of links(); track link.label) {
             <a class="tab-link" [routerLink]="link.path" routerLinkActive="active" ariaCurrentWhenActive="page">
               <app-icon [name]="link.icon" class="text-xl leading-none" />
               {{ link.label }}
@@ -170,6 +217,7 @@ import { Toast } from '../core/toast';
 })
 export class Shell {
   protected readonly auth = inject(Auth);
+  protected readonly space = inject(SpaceSession);
   protected readonly theme = inject(Theme);
   protected readonly reminders = inject(Reminders);
   protected readonly live = inject(Live);
@@ -180,22 +228,18 @@ export class Shell {
   private readonly catalogs = inject(Catalogs);
   private readonly toast = inject(Toast);
   private readonly branding = inject(Branding);
+  private readonly router = inject(Router);
   private readonly main = viewChild.required<ElementRef<HTMLElement>>('main');
   private readonly menuButton = viewChild.required<ElementRef<HTMLButtonElement>>('menuButton');
   /** The four screens, behind the button of the header on a short screen. */
   protected readonly menuOpen = signal(false);
 
-  protected readonly links: { path: string; label: string; icon: IconName }[] = [
-    { path: '/casos', label: 'Casos', icon: 'format-list-bulleted' },
-    { path: '/tablero', label: 'Tablero', icon: 'view-column-outline' },
-    { path: '/dashboard', label: 'Dashboard', icon: 'chart-box-outline' },
-    { path: '/configuracion', label: 'Configuración', icon: 'cog-outline' },
-  ];
+  /** The screens, at their addresses in the space of this tab. */
+  protected readonly links = computed(() => SCREENS.map((screen) => ({ ...screen, path: this.space.link(screen.path) })));
+  protected readonly spacesUrl = SPACES_URL;
 
   constructor() {
-    // A session may be older than the last change to its user (or than the roles themselves).
-    // A rejected session already goes back to the login on its own (authInterceptor).
-    this.auth.refresh().catch(() => undefined);
+    void this.readUser();
     this.catalogs.ensure().catch((error: unknown) => this.toast.error(error));
     this.reminders.start();
     this.live.start();
@@ -217,6 +261,21 @@ export class Shell {
     effect(() => {
       if (this.live.catalogs()) untracked(() => this.catalogs.reload().catch(() => undefined));
     });
+  }
+
+  /**
+   * A session may be older than the last change to its user (or than the roles themselves), and than
+   * the second space of the installation: the address then goes on as the ones of a space do.
+   */
+  private async readUser(): Promise<void> {
+    try {
+      await this.space.refresh();
+    } catch {
+      // A rejected session already goes back to the login on its own (authInterceptor).
+      return;
+    }
+    const url = this.router.url;
+    if (this.space.slug() && SCREENS.some(({ path }) => url.startsWith(path))) await this.router.navigateByUrl(this.space.link(url), { replaceUrl: true });
   }
 
   /**

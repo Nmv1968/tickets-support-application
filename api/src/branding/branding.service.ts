@@ -1,8 +1,9 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import type { OnApplicationBootstrap } from '@nestjs/common';
+import { SpaceStatus } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { AuditService } from '../audit/audit.service';
-import { currentSpaceId, defaultSpaceId } from '../spaces/current-space';
+import { currentSpaceId } from '../spaces/current-space';
 import { lockEdit } from '../spaces/edit-lock';
 import { withSpace } from '../spaces/space-context';
 import { TenantPrisma } from '../spaces/tenant-prisma';
@@ -56,8 +57,9 @@ interface StoredLogo {
  * Its version is kept on the space too (`Space.logoHash`), for the public address of the logo to find
  * the space without knowing it (docs/multi-tenant.md 3.1 and 3.8).
  *
- * The routes that read it are public: they have no session, and so no space of their own. Each read
- * names the space it is of (`withSpace`): the default one, or the one the version of the logo finds.
+ * The routes of the login page that read it are public: they have no session, and so no space of their
+ * own. Each read names the space it is of (`withSpace`): the only one in use, or the one the version of
+ * the logo finds.
  */
 @Injectable()
 export class BrandingService implements OnApplicationBootstrap {
@@ -88,20 +90,20 @@ export class BrandingService implements OnApplicationBootstrap {
   }
 
   /**
-   * The logo of the default space: what the login page shows before anyone has a session, and so a
-   * space (`GET /branding`). The rules of phase 2 and of Q13 take over once there is more than one
-   * space (docs/multi-tenant.md 3.1).
+   * The logo for who has no space yet: what the login page shows before anyone has a session
+   * (`GET /branding`). The one of the space while a single one is in use; with more, none, and the web
+   * shows the icon of the product: no team is the owner of the login page they all share
+   * (docs/multi-tenant.md, Q13).
    */
   async defaultLogo(): Promise<Logo | null> {
-    // Async, so an installation without a default space answers a rejected promise, never a throw.
-    return await this.logo(defaultSpaceId());
+    const inUse = await this.prisma.space.findMany({ where: { status: SpaceStatus.ACTIVE, deletedAt: null }, select: { id: true }, take: 2 });
+    return inUse.length === 1 ? await this.logo(inUse[0].id) : null;
   }
 
   /**
    * The logo whose version is `hash` (`?v=` of its public address), of whichever space has it
    * (`Space.logoHash`, a global table: found without a space). Without one, or for a hash no space
-   * has (an address from before a change of the logo), the logo of the default space, the one the
-   * address served before there was more than one space.
+   * has (an address from before a change of the logo), the one of the login page (`defaultLogo`).
    */
   async logoByHash(hash: unknown): Promise<Logo | null> {
     if (typeof hash === 'string' && LOGO_VERSION.test(hash)) {
@@ -116,8 +118,8 @@ export class BrandingService implements OnApplicationBootstrap {
   /**
    * Fills in `Space.logoHash` as the API starts, from the logo each space has: the migration
    * 20261209120000_spaces leaves it empty (docs/multi-tenant.md 6.1), and a hand edit of the settings
-   * table could leave it behind. A failure is logged and the start goes on: the public address of the
-   * logo still finds the logo of the default space.
+   * table could leave it behind. A failure is logged and the start goes on: with a single space, the
+   * public address of the logo still finds its logo.
    */
   async onApplicationBootstrap(): Promise<void> {
     try {

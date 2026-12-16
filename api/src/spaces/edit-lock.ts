@@ -6,8 +6,8 @@ import type { ScopedTx } from './tenant-prisma';
  */
 export const EDITS_LOCK = 7313;
 
-/** What can be edited twice at once: an entry of a catalog, the settings of a space of one kind, a user. */
-export type EditedKind = 'company' | 'assignee' | 'supportType' | 'module' | 'reminders' | 'sla' | 'ai' | 'logo' | 'user';
+/** What can be edited twice at once: an entry of a catalog, the settings of a space of one kind, a user, a space. */
+export type EditedKind = 'company' | 'assignee' | 'supportType' | 'module' | 'reminders' | 'sla' | 'ai' | 'logo' | 'user' | 'space';
 
 /**
  * Takes the lock of the edits of one thing until `tx` ends: `lockEdit(tx, 'company', spaceId, id)`, or

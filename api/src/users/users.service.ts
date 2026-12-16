@@ -9,19 +9,22 @@ import { changedFields } from '../common/changed-fields';
 import { MAX_ID } from '../common/id.pipe';
 import { rolePermissions } from '../common/permissions';
 import { violatesUnique } from '../common/prisma-exception.filter';
+import { TooManyAttemptsException } from '../common/retry-after';
 import { END_SESSIONS } from '../common/session-token';
 import { EventsService } from '../events/events.service';
 import { currentSpaceId } from '../spaces/current-space';
 import { lockEdit } from '../spaces/edit-lock';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import type { ScopedTx } from '../spaces/tenant-prisma';
-import { createAccount, otherSpacesOf, refuseProtectedAccount } from './accounts';
+import { createAccount, refuseAssistantRole, refuseProtectedAccount } from './accounts';
 import { lockAdmins, workingSpaceAdmin } from './admins';
+import { CreateConflicts } from './create-conflicts';
 import { hashPassword, loginName, seededUsernames } from './credentials';
+import { MIN_PASSWORD_LENGTH, SHORT_PASSWORD, refuseWeakPassword } from './passwords';
 
 const ROLE = { message: 'El rol debe ser ADMIN (administrador) o AGENT (agente)' };
 /** The 400 of a role the space does not have, or that no role can be. */
-const NO_ROLE = { message: 'El rol no existe' };
+export const NO_ROLE = { message: 'El rol no existe' };
 
 export class CreateUserDto {
   @IsString()
@@ -29,7 +32,7 @@ export class CreateUserDto {
   username!: string;
 
   @IsString() @MinLength(1) @MaxLength(80) name!: string;
-  @IsString() @MinLength(6) @MaxLength(200) password!: string;
+  @IsString() @MinLength(MIN_PASSWORD_LENGTH, SHORT_PASSWORD) @MaxLength(200) password!: string;
   /** A role of the space (`GET /roles`). Left out, and `role` too, the new user is an agent. */
   @IsOptional() @IsInt() @Min(1, NO_ROLE) @Max(MAX_ID, NO_ROLE) roleId?: number;
   /** One of the two system roles, as v1 named them, for the clients that still send it. `roleId` wins over it. */
@@ -39,7 +42,7 @@ export class CreateUserDto {
 export class UpdateUserDto {
   @IsOptional() @IsString() @MinLength(1) @MaxLength(80) name?: string;
   @IsOptional() @IsBoolean() active?: boolean;
-  @IsOptional() @IsString() @MinLength(6) @MaxLength(200) password?: string;
+  @IsOptional() @IsString() @MinLength(MIN_PASSWORD_LENGTH, SHORT_PASSWORD) @MaxLength(200) password?: string;
   /** A role of the space (`GET /roles`). */
   @IsOptional() @IsInt() @Min(1, NO_ROLE) @Max(MAX_ID, NO_ROLE) roleId?: number;
   /** As in `CreateUserDto`. */
@@ -77,12 +80,12 @@ const MEMBER = {
   user: { select: { id: true, username: true, name: true, active: true, passwordHash: true, isSuperadmin: true, isAssistant: true } },
 } satisfies Prisma.MembershipSelect;
 
-type Member = Prisma.MembershipGetPayload<{ select: typeof MEMBER }>;
+export type Member = Prisma.MembershipGetPayload<{ select: typeof MEMBER }>;
 type MemberRole = Member['role'];
 
 const isActive = ({ active, user }: Member): boolean => active && user.active;
 
-function toDto(member: Member): UserDto {
+export function toDto(member: Member): UserDto {
   const { user, role } = member;
   return {
     id: user.id,
@@ -100,9 +103,9 @@ function toDto(member: Member): UserDto {
 /** Whether `member` is one of the administrators `workingSpaceAdmin` counts. */
 const administers = (member: Member): boolean => member.role.systemKey === SystemRole.ADMIN && isActive(member) && !!member.user.passwordHash;
 
-const auditTarget = (id: number): AuditTarget => ({ type: 'user', id });
+export const auditTarget = (id: number): AuditTarget => ({ type: 'user', id });
 
-const auditRole = ({ id, name }: MemberRole): AuditRole => ({ id, name });
+export const auditRole = ({ id, name }: MemberRole): AuditRole => ({ id, name });
 
 /** What an edit of a user writes, as `UsersService.update` works it out. Undefined or null: nothing of it. */
 interface UserEdit {
@@ -134,7 +137,8 @@ function editEvents({ active, role, user }: Member, edit: UserEdit): AuditEvent[
   return events;
 }
 
-const usernameTaken = (): ConflictException => new ConflictException('Ya existe un usuario con ese nombre de usuario');
+/** The 429 of `CreateConflicts`. */
+export const TOO_MANY_CONFLICTS_MESSAGE = 'Intentaste crear demasiados usuarios con nombres que ya existen. Espera 15 minutos y vuelve a intentarlo.';
 
 /**
  * The people who log in, as the members of the space of the request (docs/multi-tenant.md 2): the
@@ -144,6 +148,8 @@ const usernameTaken = (): ConflictException => new ConflictException('Ya existe 
  */
 @Injectable()
 export class UsersService {
+  private readonly conflicts = new CreateConflicts();
+
   constructor(
     private readonly prisma: TenantPrisma,
     private readonly events: EventsService,
@@ -160,13 +166,15 @@ export class UsersService {
     return me.permissions.includes('usuarios.gestionar') ? users : users.map(({ id, name }) => ({ id, name }));
   }
 
-  async create(dto: CreateUserDto): Promise<UserDto> {
+  async create(dto: CreateUserDto, me: AuthUser): Promise<UserDto> {
     const spaceId = currentSpaceId();
     const username = loginName(dto.username);
+    refuseWeakPassword(dto.password, username);
+    this.refuseManyConflicts(me);
     // The users of the .env are of the start-up (`SeedService`), whether it has made them yet or not:
     // made from a space, its administrators would know the password of the next superadmin.
-    if (Object.values(seededUsernames(process.env)).includes(username)) throw usernameTaken();
-    if (await this.prisma.user.findUnique({ where: { username }, select: { id: true } })) throw usernameTaken();
+    if (Object.values(seededUsernames(process.env)).includes(username)) throw this.usernameTaken(username, me);
+    if (await this.prisma.user.findUnique({ where: { username }, select: { id: true } })) throw this.usernameTaken(username, me);
     const account = { username, name: dto.name.trim(), passwordHash: await hashPassword(dto.password) };
     try {
       return await this.prisma.tenantTransaction(async (tx) => {
@@ -178,8 +186,22 @@ export class UsersService {
     } catch (error) {
       // Somebody took it between the look above and this write, or has it in another space: the look above
       // does not see the users of the others.
-      throw violatesUnique(error, 'User', 'username') ? usernameTaken() : error;
+      throw violatesUnique(error, 'User', 'username') ? this.usernameTaken(username, me) : error;
     }
+  }
+
+  /** The 409 of a username somebody has, in this space or in another one: counted for `me` (`CreateConflicts`) and told to the audit. */
+  private usernameTaken(username: string, me: AuthUser): ConflictException {
+    // Asked again: of many requests at once, only as many as the limit are told that the name is taken.
+    this.refuseManyConflicts(me);
+    this.conflicts.add(me.id);
+    this.audit.recordDetached({ action: 'users.create_conflict', details: { username } });
+    return new ConflictException('Ya existe un usuario con ese nombre de usuario');
+  }
+
+  private refuseManyConflicts(me: AuthUser): void {
+    const blocked = this.conflicts.blockedFor(me.id);
+    if (blocked > 0) throw new TooManyAttemptsException(TOO_MANY_CONFLICTS_MESSAGE, blocked);
   }
 
   /**
@@ -196,6 +218,7 @@ export class UsersService {
     if (dto.password && id === me.id) {
       throw new BadRequestException('Tu propia contraseña se cambia en Configuración > Mi cuenta, con la contraseña actual.');
     }
+    if (dto.password) refuseWeakPassword(dto.password);
     const spaceId = currentSpaceId();
     // `@IsOptional()` lets a null through, and these columns cannot be empty: null means "not sent".
     const name = dto.name?.trim();
@@ -203,7 +226,7 @@ export class UsersService {
     // Before the transaction, which would hold its connection meanwhile.
     const passwordHash = dto.password ? await hashPassword(dto.password) : undefined;
 
-    const { ends, user } = await this.prisma.tenantTransaction(async (tx) => {
+    const { member: before, newRole, user } = await this.prisma.tenantTransaction(async (tx) => {
       const asksRole = dto.roleId != null || dto.role != null;
       if (asksRole || active !== undefined) await lockAdmins(tx, spaceId);
       // The account is one for every space: so is the lock of its edits. Always after the other one.
@@ -218,21 +241,17 @@ export class UsersService {
       const unblocks = active === true && !member.user.active;
       const edit = { account: name !== undefined || passwordHash !== undefined || unblocks, membership: asksRole || active !== undefined };
       await refuseProtectedAccount(tx, spaceId, member.user, edit, me);
-      if (role && member.user.isAssistant && role.systemKey !== SystemRole.AGENT) {
-        throw new ConflictException('El usuario del asistente siempre tiene el rol Agente.');
-      }
+      if (dto.password) refuseWeakPassword(dto.password, member.user.username);
+      if (role) refuseAssistantRole(member.user, role);
 
-      // A new password, another role or the user deactivated: the sessions the user has open end.
-      // Whoever had the old password, or an administrator demoted, does not go on with them. The role and
-      // the state in this space of somebody who works in others too leave their sessions alone, which are
-      // of all of them: each request reads the membership again, so it is not let in here with the old one.
-      const ends = passwordHash !== undefined || active === false || newRole !== null;
-      const endsSessions = passwordHash !== undefined || (ends && (await otherSpacesOf(tx, id, spaceId)) === 0);
       if (active !== undefined || newRole) {
         await tx.membership.update({ where: { userId_spaceId: { userId: id, spaceId } }, data: { active, roleId: newRole?.id } });
       }
-      if (edit.account || endsSessions) {
-        await tx.user.update({ where: { id }, data: { name, passwordHash, active: unblocks ? true : undefined, ...(endsSessions ? END_SESSIONS : {}) } });
+      if (edit.account) {
+        // A new password ends the sessions the user has open: whoever had the old one does not go on with
+        // them. The role and the state in this space leave them alone (docs/multi-tenant.md, phase 2): each
+        // request reads the membership again, and the streams of events hear of it below.
+        await tx.user.update({ where: { id }, data: { name, passwordHash, active: unblocks ? true : undefined, ...(passwordHash === undefined ? {} : END_SESSIONS) } });
       }
 
       const after = await membershipOf(tx, spaceId, id);
@@ -241,16 +260,21 @@ export class UsersService {
         throw new BadRequestException('Debe quedar al menos un administrador activo. Haz administrador a otra persona antes.');
       }
       for (const event of editEvents(member, { name, passwordReset: passwordHash !== undefined, newRole, active })) await this.audit.record(tx, event);
-      return { ends, user: toDto(after) };
+      return { member, newRole, user: toDto(after) };
     });
-    // Once the edit is committed: the streams of events the user has open end too. Where their session goes on, the app opens another.
-    if (ends) this.events.sessionsEnded(id);
+    // Once the edit is committed: the streams of events the user has open hear what changed for them.
+    if (passwordHash !== undefined) this.events.sessionsEnded(id);
+    if (active === false) {
+      if (before.active) this.events.membershipEnded({ userId: id, spaceId });
+    } else if (newRole || (active === true && !isActive(before))) {
+      this.events.membershipChanged({ userId: id, spaceId });
+    }
     return user;
   }
 }
 
 /** The membership of user `id` in the space, with its user and its role; 404 for who is not in it, or was taken out. */
-function membershipOf(tx: ScopedTx, spaceId: number, id: number): Promise<Member> {
+export function membershipOf(tx: ScopedTx, spaceId: number, id: number): Promise<Member> {
   return tx.membership.findUniqueOrThrow({ where: { userId_spaceId: { userId: id, spaceId }, removedAt: null }, select: MEMBER });
 }
 
@@ -271,7 +295,12 @@ async function refuseFormerManager(tx: ScopedTx, spaceId: number, me: AuthUser):
 /** The role of the space the request names, by its id or by the name v1 gave it; null when it names none. */
 async function askedRole(tx: ScopedTx, spaceId: number, { roleId, role }: Pick<UpdateUserDto, 'roleId' | 'role'>): Promise<MemberRole | null> {
   if (roleId == null) return role == null ? null : systemRole(tx, spaceId, role);
-  const found = await tx.spaceRole.findUnique({ where: { id: roleId }, select: ROLE_FIELDS });
+  return roleOf(tx, roleId);
+}
+
+/** The role `id` of the space in progress; 400 for one it does not have. */
+export async function roleOf(tx: ScopedTx, id: number): Promise<MemberRole> {
+  const found = await tx.spaceRole.findUnique({ where: { id }, select: ROLE_FIELDS });
   if (!found) throw new BadRequestException(NO_ROLE.message);
   return found;
 }

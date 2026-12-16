@@ -439,8 +439,8 @@ async function inBatch(root: BatchRoot, store: SpaceStore, query: Prisma.PrismaP
  * - a global model gets no filter, and is refused when it follows a relation into a tenant model
  *   (`scopedArgs`, as inside the transaction). It runs after `set_config` as well: the policies of User
  *   (docs/multi-tenant.md 3.5) ask who reads and writes it, and from where. It is the one that may run
- *   without a context, as it came: the default space is read as the API starts, before there is one. With
- *   none, the database shows the superadmins and no other user.
+ *   without a context, as it came: the spaces and the default one are read as the API starts, before there
+ *   is one. With none, the database shows the superadmins and no other user.
  * A fluent call (`findUnique(…).notes()`) fails: sent to the transaction it would answer the wrapper
  * `{ notes: […] }` instead of the list (spike S1). Inside the transaction, the hook of its own
  * client (ScopedPrisma's, `scopedOperation`) checks the arguments of the call.

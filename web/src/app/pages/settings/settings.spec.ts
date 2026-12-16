@@ -2,7 +2,7 @@ import type { HttpTestingController } from '@angular/common/http/testing';
 import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import type { AuthUser, Permission } from '../../core/api';
+import type { Permission, SessionUser } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { answerCatalogs } from '../../testing/catalogs';
 import { httpTestBed } from '../../testing/http';
@@ -19,7 +19,7 @@ describe('SettingsPage, the tabs of Configuración', () => {
   let el: HTMLElement;
 
   /** The page, for a session of this user. */
-  function open(user: AuthUser): void {
+  function open(user: SessionUser): void {
     TestBed.inject(Auth).user.set(user);
     fixture = TestBed.createComponent(SettingsPage);
     el = fixture.nativeElement as HTMLElement;
@@ -149,12 +149,11 @@ describe('SettingsPage, the tabs of Configuración', () => {
     expect(el.querySelector('app-named-catalog-tab')).toBeNull();
   }));
 
-  // The API ends every session of the person, this one too, and answers the token it goes on with.
+  // The API ends every session of the person, and renews the cookie of this one.
   describe('"Mi cuenta"', () => {
-    afterEach(() => localStorage.removeItem('st.token'));
+    afterEach(() => localStorage.removeItem('st.session'));
 
     function changePassword(current: string, next: string): void {
-      localStorage.setItem('st.token', 'token-viejo');
       open(admin);
       openTab('Mi cuenta');
       for (const [id, value] of [
@@ -170,16 +169,23 @@ describe('SettingsPage, the tabs of Configuración', () => {
       fixture.detectChanges();
     }
 
-    it('changes the password, and the session goes on with the token the API answers', fakeAsync(() => {
-      changePassword('secreto1', 'secreto9');
+    it('says how long a new password has to be, and does not send a shorter one', fakeAsync(() => {
+      changePassword('secreto1', 'nueve-let');
+
+      expect(el.querySelector('label[for="pw-next"]')!.textContent).toBe('Contraseña nueva (mínimo 10 caracteres)');
+      expect(buttonIn(el, 'Cambiar contraseña').getAttribute('aria-disabled')).toBe('true');
+      http.expectNone('/api/auth/password');
+    }));
+
+    it('changes the password, and the session goes on', fakeAsync(() => {
+      changePassword('secreto1', 'secreto-nuevo');
 
       const sent = http.expectOne({ method: 'POST', url: '/api/auth/password' });
-      expect(sent.request.body).toEqual({ current: 'secreto1', next: 'secreto9' });
-      sent.flush({ token: 'token-nuevo' });
+      expect(sent.request.body).toEqual({ current: 'secreto1', next: 'secreto-nuevo' });
+      sent.flush({});
       tick();
       fixture.detectChanges();
 
-      expect(localStorage.getItem('st.token')).toBe('token-nuevo');
       expect(TestBed.inject(Auth).user()).toEqual(admin);
       expect(toasts()).toEqual(['Contraseña cambiada. Si tenías la sesión abierta en otro navegador o equipo, allí se cerró.']);
       expect([...el.querySelectorAll<HTMLInputElement>('input[type=password]')].map((input) => input.value)).toEqual(['', '']);
@@ -187,13 +193,13 @@ describe('SettingsPage, the tabs of Configuración', () => {
     }));
 
     it('keeps the session and the fields as they were when the current password is wrong', fakeAsync(() => {
-      changePassword('otra', 'secreto9');
+      changePassword('otra', 'secreto-nuevo');
 
       http.expectOne('/api/auth/password').flush({ message: 'La contraseña actual no es correcta' }, { status: 400, statusText: 'Bad Request' });
       tick();
       fixture.detectChanges();
 
-      expect(localStorage.getItem('st.token')).toBe('token-viejo');
+      expect(TestBed.inject(Auth).user()).toEqual(admin);
       expect(toasts()).toEqual(['La contraseña actual no es correcta']);
       expect(el.querySelector<HTMLInputElement>('#pw-current')!.value).toBe('otra');
       tick(6000);
@@ -233,7 +239,7 @@ describe('SettingsPage, the tabs of Configuración', () => {
 
   // Each tab is there for whoever the API lets do what is in it.
   describe('for a role of the space alone', () => {
-    const withOnly = (...permissions: Permission[]): AuthUser => sessionUser({ role: null, spaceRole: { id: 50, name: 'Supervisor', systemKey: null }, permissions });
+    const withOnly = (...permissions: Permission[]): SessionUser => sessionUser({ role: null, spaceRole: { id: 50, name: 'Supervisor', systemKey: null }, permissions });
 
     it('are the ones its permissions open, and their own account', () => {
       const opens: [Permission, string[]][] = [

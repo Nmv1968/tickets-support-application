@@ -22,8 +22,8 @@ export class UsersController {
 
   @Permission('usuarios.gestionar')
   @Post()
-  create(@Body() dto: CreateUserDto): Promise<UserDto> {
-    return this.users.create(dto);
+  create(@Body() dto: CreateUserDto, @CurrentUser() me: AuthUser): Promise<UserDto> {
+    return this.users.create(dto, me);
   }
 
   @Permission('usuarios.gestionar')

@@ -3,7 +3,10 @@ import { ChangeDetectionStrategy, Component } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { httpTestBed } from '../testing/http';
 import { nextTask } from '../testing/screen';
+import { memberOf, sessionUser } from '../testing/users';
+import type { SessionUser } from './api';
 import { AppLogo } from './app-logo';
+import { Auth } from './auth';
 import { Branding } from './branding';
 
 @Component({ imports: [AppLogo], changeDetection: ChangeDetectionStrategy.OnPush, template: `<app-logo size="lg" />` })
@@ -73,6 +76,43 @@ describe('Branding, the company logo', () => {
     await nextTask();
 
     expect(branding.logoUrl()).toBe('/api/branding/logo?v=abc123');
+  });
+
+  // The login page, and a team alone in its installation, have the logo anyone can read. Where there
+  // are several spaces each one has its own.
+  describe('in a space', () => {
+    const signIn = (user: SessionUser): void => TestBed.inject(Auth).user.set(user);
+
+    it('is the one of the space of the tab where there are several', async () => {
+      signIn(memberOf('norte'));
+      const loading = branding.load();
+      http.expectOne({ method: 'GET', url: '/api/branding/space' }).flush({ logoVersion: 'norte1' });
+      await loading;
+
+      expect(branding.logoUrl()).toBe('/api/branding/logo?v=norte1');
+    });
+
+    it('is asked for as always in the only one', async () => {
+      signIn(sessionUser());
+      const loading = branding.load();
+      http.expectOne('/api/branding').flush({ logoVersion: null });
+      await loading;
+      http.expectNone('/api/branding/space');
+    });
+
+    // The load of the start was still on its way when the space was known.
+    it('is not changed by a late answer about the one before', async () => {
+      const before = branding.load();
+      const late = http.expectOne('/api/branding');
+      signIn(memberOf('norte'));
+      const now = branding.load();
+      http.expectOne('/api/branding/space').flush({ logoVersion: 'norte1' });
+      await now;
+      late.flush({ logoVersion: 'general' });
+      await before;
+
+      expect(branding.logoUrl()).toBe('/api/branding/logo?v=norte1');
+    });
   });
 
   describe('AppLogo', () => {

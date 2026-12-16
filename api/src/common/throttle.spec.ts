@@ -13,9 +13,21 @@ import { AuthService } from '../auth/auth.service';
 import { EventsService } from '../events/events.service';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import { retryAfterSeconds } from './retry-after';
+import { sessionCookieName } from './session-cookie';
 import { tokenPayload } from './session-token';
-import { fakeAudit, fakeTenantPrisma, startedApp, storedUser } from './testing';
+import { fakeAudit, fakeTenantPrisma, spaceTable, startedApp, storedSpace, storedUser } from './testing';
 import { RATE_WINDOW_MS, THROTTLE_ENV, clientAddress, failedLoginLimit, requestTracker, throttleEnvValue, throttlerOptions, trustedProxyHops } from './throttle';
+
+// At the cost of the passwords of now, bcrypt takes a quarter of a second each time. Here it takes the
+// least it can, with the same answers: its work is for auth.controller.spec.ts and credentials.spec.ts.
+jest.mock('bcryptjs', () => {
+  const actual = jest.requireActual<typeof import('bcryptjs')>('bcryptjs');
+  return {
+    ...actual,
+    hash: (password: string) => actual.hash(password, 4),
+    compare: (password: string, stored: string) => actual.compare(password, stored.replace(/^\$2b\$\d\d/, '$2b$$04')),
+  };
+});
 
 @Controller('ping')
 class PingController {
@@ -63,7 +75,10 @@ async function startApp(env: NodeJS.ProcessEnv): Promise<INestApplication<App>> 
           user: {
             findUnique: ({ where }: { where: { username?: string; id?: number } }) =>
               Promise.resolve(USERS.find((user) => user.username === where.username || user.id === where.id) ?? null),
+            // Their passwords are stored with a low cost: the login makes them again.
+            updateMany: () => Promise.resolve({ count: 0 }),
           },
+          space: spaceTable(storedSpace()),
         }).client,
       },
       { provide: JwtService, useValue: jwt },
@@ -164,11 +179,12 @@ describe('the limits', () => {
     });
   });
 
-  it('answers the 429 of a locked username with Retry-After, from any address', async () => {
+  it('answers the 429 of a locked username with Retry-After to the address it was locked for, and lets it in from another', async () => {
     app = await startApp({});
-    for (let i = 0; i < 5; i++) expect((await login(`10.0.1.${i}`, `10.0.1.${i}`, { username: 'ana', password: 'mal' })).status).toBe(401);
+    for (let i = 0; i < 5; i++) expect((await loginAs('10.0.1.1', 'ana', 'mal')).status).toBe(401);
 
-    const locked = await loginAs('10.0.2.1', 'ana', 'clave-ana');
+    expect((await loginAs('10.0.2.1', 'ana', 'clave-ana')).status).toBe(200);
+    const locked = await loginAs('10.0.1.1', 'ana', 'clave-ana');
 
     expect(locked.status).toBe(429);
     expect(locked.body).toEqual({ statusCode: 429, message: LOCKED_MESSAGE });
@@ -295,12 +311,25 @@ describe('the limits', () => {
 });
 
 describe('whose budget a request spends', () => {
-  const req = (authorization?: string, ip = '10.0.0.5') => ({ headers: { authorization }, ip }) as unknown as Parameters<typeof requestTracker>[0];
+  const COOKIE = sessionCookieName({ JWT_SECRET: SECRET });
+  const req = (authorization?: string, cookie?: string) => ({ headers: { authorization, cookie }, ip: '10.0.0.5' }) as unknown as Parameters<typeof requestTracker>[0];
+  const tracked = (authorization?: string, cookie?: string) => requestTracker(req(authorization, cookie), jwt, COOKIE);
 
   // Only the signature and the expiry: whether the user is still active is for JwtGuard, after it.
   it('is its user and the version of the sessions of the token, with a valid session token, without reading any database', async () => {
-    expect(await requestTracker(req(await bearer(USERS[1])), jwt)).toBe('user:2:0');
-    expect(await requestTracker(req(await bearer({ ...USERS[1], tokenVersion: 4 })), jwt)).toBe('user:2:4');
+    expect(await tracked(await bearer(USERS[1]))).toBe('user:2:0');
+    expect(await tracked(await bearer({ ...USERS[1], tokenVersion: 4 }))).toBe('user:2:4');
+  });
+
+  // Or everybody behind one address would share its budget as soon as the web keeps the session in the cookie.
+  it('is the same with the session in the cookie of the web, and the one of the header when there are both', async () => {
+    const cookie = async (user: (typeof USERS)[number]) => `otra=1; ${COOKIE}=${await jwt.signAsync(tokenPayload(user))}`;
+
+    expect(await tracked(undefined, await cookie(USERS[1]))).toBe('user:2:0');
+    expect(await tracked(await bearer(USERS[0]), await cookie(USERS[1]))).toBe('user:1:0');
+    // As JwtGuard, which refuses that request.
+    expect(await tracked('Bearer basura', await cookie(USERS[1]))).toBe('ip:10.0.0.5');
+    expect(await tracked(undefined, (await cookie(USERS[1])).replace(COOKIE, 'st_session_00000000'))).toBe('ip:10.0.0.5');
   });
 
   it.each([
@@ -308,7 +337,7 @@ describe('whose budget a request spends', () => {
     ['a token sent another way', 'Basic abc'],
     ['a token that is not one', 'Bearer basura'],
   ])('is its address with %s', async (_case, authorization) => {
-    expect(await requestTracker(req(authorization), jwt)).toBe('ip:10.0.0.5');
+    expect(await tracked(authorization)).toBe('ip:10.0.0.5');
   });
 });
 

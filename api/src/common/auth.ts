@@ -3,18 +3,24 @@ import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
 import { SystemRole } from '@prisma/client';
 import type { Request } from 'express';
-import { SESSION_USER, spaceAccess } from '../spaces/access';
-import type { SpaceAccess } from '../spaces/access';
+import type { AuditEventOf } from '../audit/actions';
+import { AuditService } from '../audit/audit.service';
+import { SESSION_USER, spaceAccess, spaceSummaries } from '../spaces/access';
+import type { SpaceAccess, SpaceSummary } from '../spaces/access';
 import { fillRequestStore, forUser } from '../spaces/space-context';
 import type { RequestSpace, RequestWithStore } from '../spaces/space-context';
+import { SpaceRequiredException } from '../spaces/space-errors';
 import { TenantPrisma } from '../spaces/tenant-prisma';
+import { changesSomething, requireOwnSite } from './own-site';
 import type { PermissionKey } from './permissions';
+import { credentialOf, sessionCookieName } from './session-cookie';
 import { sessionStands, verifiedPayload } from './session-token';
-import type { TokenPayload } from './session-token';
+import type { RequestSession, TokenPayload } from './session-token';
+import { trustedProxyHops } from './throttle';
 
 /**
  * Who is logged in, as the routes and the web know it: the user, the space they work in and what they
- * may do there (`SpaceAccess`).
+ * may do there (`SpaceAccess`). Without a space, only who they are: they have to choose one.
  */
 export interface AuthUser extends SpaceAccess {
   id: number;
@@ -34,22 +40,36 @@ export function authUser(user: { id: number; username: string; name: string; isS
  * Who the session of `token` is for, as stored now, or null when the session is over: the user is gone
  * or inactive, their sessions ended since the token was signed (`sessionStands`), or they have no space
  * left to work in (`spaceAccess`). `JwtGuard` asks it of every request, an open stream of events at
- * each heartbeat, and the login of the session it is about to open. Nothing but the id and the version comes from the token: the role and the
- * permissions are the ones of this moment.
+ * each heartbeat, and the login of the session it is about to open. Nothing but the id and the version
+ * comes from the token: the role and the permissions are the ones of this moment.
+ *
+ * They work in the space called `slug`, or throws the 404 of a space that is not there for them
+ * (`SpaceNotFoundException`); without one, in the only space they need not choose, or in none.
  */
-export function sessionUser(prisma: TenantPrisma, token: TokenPayload): Promise<AuthUser | null> {
+export function sessionUser(prisma: TenantPrisma, token: TokenPayload, slug?: string): Promise<AuthUser | null> {
   return forUser(token.sub, async () => {
     const user = await prisma.user.findUnique({ where: { id: token.sub }, select: SESSION_USER });
     if (!sessionStands(user, token)) return null;
-    const access = await spaceAccess(prisma, user);
+    const access = await spaceAccess(prisma, user, slug);
     return access && authUser(user, access);
   });
 }
 
-type AuthedRequest = Request & RequestWithStore & { user?: AuthUser };
+/** The spaces the user `userId` may choose from (`spaceSummaries`). */
+export function userSpaces(prisma: TenantPrisma, userId: number): Promise<SpaceSummary[]> {
+  return forUser(userId, async () => {
+    const user = await prisma.user.findUnique({ where: { id: userId }, select: SESSION_USER });
+    return user ? spaceSummaries(prisma, user) : [];
+  });
+}
+
+type AuthedRequest = Request & RequestWithStore & { user?: AuthUser; session?: RequestSession };
 
 /** What somebody without the permission of a route reads. The same text as v1: the MCP guide and the tests quote it. */
 export const ADMIN_ONLY_MESSAGE = 'Solo un administrador puede hacer esto.';
+
+/** The same, on a route of the console: the administrator of a space is told who may, not that they are not one. */
+export const SUPERADMIN_ONLY_MESSAGE = 'Solo un superadministrador puede hacer esto.';
 
 /**
  * The 401 of a request without a session that stands: no token, one this API did not sign, one
@@ -86,7 +106,7 @@ function access(requirement: RouteAccess): MethodDecorator & ClassDecorator {
 /** A route that does not need a login token. It gets no space either: one that reads a team's data names it (`withSpace`). */
 export const Public = () => access({ for: 'public' });
 
-/** A route for anybody logged in, about the user and not about a space. */
+/** A route for anybody logged in, about the user and not about a space: also while they have not chosen one. */
 export const NoSpace = () => access({ for: 'noSpace' });
 
 /** A route for everybody who works in the space, whatever their role. */
@@ -104,7 +124,7 @@ export const AnyPermission = (...permissions: [PermissionKey, ...PermissionKey[]
  */
 export const SpaceAdmin = () => access({ for: 'spaceAdmin' });
 
-/** A route for the superadmins: the console. */
+/** A route for the superadmins: the console. In a space or in none. */
 export const Superadmin = () => access({ for: 'superadmin' });
 
 /** What the route of `ctx` says of who may use it, on itself or on its controller; undefined when neither says anything. */
@@ -121,6 +141,13 @@ export const CurrentUser = createParamDecorator((_data: unknown, ctx: ExecutionC
   return user;
 });
 
+/** The session of the request: what its token says, and the token. As `JwtGuard` read it, from the header or from the cookie. */
+export const CurrentSession = createParamDecorator((_data: unknown, ctx: ExecutionContext): RequestSession => {
+  const session = ctx.switchToHttp().getRequest<AuthedRequest>().session;
+  if (!session) throw sessionOver();
+  return session;
+});
+
 /** What the context of a request of `user` says (`fillRequestStore`): where they work, what they may do there, and who they are for the audit. */
 export const requestSpace = (user: AuthUser): RequestSpace => ({
   spaceId: user.space?.id ?? null,
@@ -131,35 +158,99 @@ export const requestSpace = (user: AuthUser): RequestSpace => ({
 });
 
 /**
+ * The row of the audit that says that `user` went in their space, with the session `session`: for who
+ * logs in to it or chooses it, and for a superadmin the first time a session asks for something of it.
+ * The one of a superadmin is written once for each session and space, however many times it is
+ * recorded: its `dedupeKey` is the one of the first.
+ */
+export function spaceEntered(user: AuthUser & { space: object }, { iat }: TokenPayload): AuditEventOf<'auth.space_entered'> {
+  const details = { viaSuperadmin: user.viaSuperadmin };
+  return { action: 'auth.space_entered', details, dedupeKey: user.superadmin ? `${user.id}:${user.space.id}:${iat ?? 0}` : undefined };
+}
+
+/** Whether `user` is in a space. */
+export const inASpace = (user: AuthUser): user is AuthUser & { space: NonNullable<AuthUser['space']> } => user.space !== null;
+
+/** The routes that work without a space: the ones about the user and the ones of the console. One that says nothing is for nobody, and `PermissionsGuard` says so. */
+const worksWithoutSpace = (required: RouteAccess | undefined): boolean => !required || required.for === 'noSpace' || required.for === 'superadmin';
+
+/** The space a request names in `X-Space`, undefined without the header. An empty one names none that exists. */
+function namedSpace(req: Request): string | undefined {
+  const named = req.headers['x-space'];
+  return Array.isArray(named) ? named.join(', ') : named;
+}
+
+/** The entries of superadmins to a space that a process remembers to have recorded (`JwtGuard`). The oldest ones go first: the audit still writes no second row of one. */
+export const MAX_ENTRIES = 5000;
+
+/**
  * Global guard: every route needs a valid token from an active user with a space to work in, except
- * @Public() ones. The token must also carry the `tokenVersion` the user has now: one signed before the
- * last change of their password, role or active state is refused, and so is one signed before there
- * were versions.
+ * @Public() ones. The token comes in `Authorization: Bearer …` or, from a browser, in the cookie of the
+ * session (`credentialOf`); one that comes in the cookie lets change something only to the web of this
+ * API (`requireOwnSite`). It must also carry the `tokenVersion` the user has now: one signed before the
+ * last change of their password is refused, and so is one signed before there were versions. Their
+ * role, and whether they are active in the space, are read on each request: changing them ends nothing.
  *
  * Then it fills the context of the request (docs/multi-tenant.md 3.1) with the user, the space they
- * work in and what they may do there (`sessionUser`). It keeps that store on the request
- * (`req[STORE]`), for `SpaceContextInterceptor`. A public route leaves before, with no space and no
- * store.
+ * work in and what they may do there (`sessionUser`). The space is the one `X-Space` names, and nothing
+ * else of the request chooses it, or the one that needs no choice; with neither, a route of a space
+ * answers 409 (`SpaceRequiredException`). It keeps that store on the request (`req[STORE]`), for
+ * `SpaceContextInterceptor`. A public route leaves before, with no space and no store.
+ *
+ * The first request of each session of a superadmin to each space leaves a row in the audit, however
+ * they got there (`spaceEntered`).
  */
 @Injectable()
 export class JwtGuard implements CanActivate {
+  // Read once ConfigModule has loaded the .env files, which it does before any provider is created.
+  private readonly cookie = sessionCookieName(process.env);
+  private readonly proxies = trustedProxyHops(process.env);
+
+  /** The `dedupeKey` of the entries already recorded, or on their way, the oldest first. */
+  private readonly entries = new Set<string>();
+
   constructor(
     private readonly jwt: JwtService,
     private readonly reflector: Reflector,
     private readonly prisma: TenantPrisma,
+    private readonly audit: AuditService,
   ) {}
 
   async canActivate(ctx: ExecutionContext): Promise<boolean> {
-    if (isPublicRoute(this.reflector, ctx)) return true;
+    const required = routeAccess(this.reflector, ctx);
+    if (required?.for === 'public') return true;
 
     const req = ctx.switchToHttp().getRequest<AuthedRequest>();
-    const token = await verifiedPayload(this.jwt, req.headers.authorization);
-    const user = token && (await sessionUser(this.prisma, token));
+    const credential = credentialOf(req, this.cookie);
+    if (!credential) throw sessionOver();
+    if (credential.from === 'cookie' && changesSomething(req.method)) requireOwnSite(req, this.proxies);
+    const token = await verifiedPayload(this.jwt, credential.token);
+    const user = token && (await sessionUser(this.prisma, token, namedSpace(req)));
     if (!user) throw sessionOver();
+    if (!inASpace(user) && !worksWithoutSpace(required)) throw new SpaceRequiredException();
 
     req.user = user;
+    req.session = { ...token, token: credential.token };
     fillRequestStore(req, requestSpace(user));
+    if (user.superadmin) this.recordEntry(user, token);
     return true;
+  }
+
+  /**
+   * Records that a superadmin is in a space, the first time this session is. After the context is filled:
+   * the row is of that space. One that could not be written is recorded by the next request.
+   */
+  private recordEntry(user: AuthUser, token: TokenPayload): void {
+    if (!inASpace(user)) return;
+    const entry = spaceEntered(user, token);
+    const key = entry.dedupeKey!;
+    if (this.entries.has(key)) return;
+    if (this.entries.size >= MAX_ENTRIES) {
+      const [oldest] = this.entries;
+      this.entries.delete(oldest);
+    }
+    this.entries.add(key);
+    this.audit.recordDetached(entry, undefined, () => this.entries.delete(key));
   }
 }
 
@@ -170,15 +261,13 @@ function allowed(required: RouteAccess, user: AuthUser): boolean {
     case 'noSpace':
       return true;
     case 'member':
-      // A superadmin without a space is one of an installation that has no default one: what the
-      // route needs of it fails by itself, and the log says why (`currentSpaceId`).
-      return user.space !== null || user.superadmin;
+      return inASpace(user);
     case 'all':
       return required.permissions.every((key) => user.permissions.includes(key));
     case 'any':
       return required.permissions.some((key) => user.permissions.includes(key));
     case 'spaceAdmin':
-      return user.superadmin || user.role === SystemRole.ADMIN;
+      return inASpace(user) && (user.superadmin || user.role === SystemRole.ADMIN);
     case 'superadmin':
       return user.superadmin;
   }
@@ -206,7 +295,7 @@ export class PermissionsGuard implements CanActivate {
         `${ctx.getClass().name}.${ctx.getHandler().name} no dice quién puede usarla, y se rechaza a todos: le falta un decorador de acceso (common/auth.ts).`,
       );
     }
-    if (!required || !allowed(required, user)) throw new ForbiddenException(ADMIN_ONLY_MESSAGE);
+    if (!required || !allowed(required, user)) throw new ForbiddenException(required?.for === 'superadmin' ? SUPERADMIN_ONLY_MESSAGE : ADMIN_ONLY_MESSAGE);
     return true;
   }
 }

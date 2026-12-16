@@ -13,6 +13,7 @@ import {
   locateStoredFile,
   relocateFlatFiles,
   removeStoredFiles,
+  spaceFolders,
   spaceUploadDir,
   storedFilePath,
   storedNameSpaces,
@@ -109,6 +110,25 @@ describe('locateStoredFile and removeStoredFiles', () => {
     expect(await namesIn(root)).toEqual(['2']);
     expect(await namesIn(spaceUploadDir(2))).toEqual([]);
     expect(await readFile(join(outside, NAME), 'utf8')).toBe('fuera');
+  });
+});
+
+describe('the spaces that have files', () => {
+  it('are the folders named as the id of one with something inside, in order', async () => {
+    for (const folder of ['10', '2', '0', '03', '-1', 'copia', '.incoming']) {
+      await mkdir(join(root, folder));
+      await writeFile(join(root, folder, `${UUID}.png`), 'x');
+    }
+    await mkdir(join(root, '7'));
+    await writeFile(join(root, '8'), 'un archivo, no una carpeta');
+
+    expect(await spaceFolders()).toEqual([2, 10]);
+  });
+
+  it('are none before the folder of the attachments is there', async () => {
+    process.env.UPLOAD_DIR = join(outside, 'todavía no');
+
+    expect(await spaceFolders()).toEqual([]);
   });
 });
 

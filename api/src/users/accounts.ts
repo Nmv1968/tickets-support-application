@@ -1,4 +1,5 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ConflictException, ForbiddenException } from '@nestjs/common';
+import { SystemRole } from '@prisma/client';
 import type { AuthUser } from '../common/auth';
 import type { ScopedTx } from '../spaces/tenant-prisma';
 
@@ -40,6 +41,11 @@ export async function createAccount(tx: ScopedTx, spaceId: number, account: NewA
 export async function otherSpacesOf(tx: ScopedTx, userId: number, spaceId: number): Promise<number> {
   const [{ count }] = await tx.$queryRaw<{ count: number }[]>`SELECT app_user_other_spaces(${userId}::int, ${spaceId}::int) AS count`;
   return count;
+}
+
+/** The 409 of another role than Agente for the user of the MCP server, from the space and from the console alike. */
+export function refuseAssistantRole(user: { isAssistant: boolean }, role: { systemKey: SystemRole | null }): void {
+  if (user.isAssistant && role.systemKey !== SystemRole.AGENT) throw new ConflictException('El usuario del asistente siempre tiene el rol Agente.');
 }
 
 /** The 403 of an edit that only a superadmin may do. */

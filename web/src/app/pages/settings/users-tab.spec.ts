@@ -204,11 +204,13 @@ describe('UsersTab, the users in Configuración', () => {
     ]);
   }));
 
-  // The API ends them: a token signed before is refused, and that person is back at the login screen.
-  it('says that a new password, another role or a deactivation ends the sessions of that person', fakeAsync(() => {
+  // For a computer somebody lost: deactivated and activated again, its session goes on.
+  it('says that only a new password ends the sessions of a person', fakeAsync(() => {
     open();
 
-    expect(textOf(el)).toContain('Una contraseña nueva, otro rol o desactivar a alguien cierra las sesiones que tenga abiertas.');
+    expect(textOf(el)).toContain(
+      'Una contraseña nueva cierra las sesiones que tenga abiertas. Otro rol, o desactivar a alguien, vale al momento, pero no las cierra: si lo vuelves a activar, siguen sirviendo.',
+    );
   }));
 
   describe('the role of a user', () => {
@@ -288,10 +290,10 @@ describe('UsersTab, the users in Configuración', () => {
 
     // The button was disabled until all three were right, with nothing to say which one was not:
     // it could not even be reached with Tab. The user name never said how long it had to be.
-    it('needs a name, a user name of three characters and a password of six: pressed without them, it says which, by its field', fakeAsync(() => {
+    it('needs a name, a user name of three characters and a password of ten: pressed without them, it says which, by its field', fakeAsync(() => {
       open();
       expect(textOf(el.querySelector('label[for="user-username"]'))).toBe('Usuario (mínimo 3)');
-      expect(textOf(el.querySelector('label[for="user-password"]'))).toBe('Contraseña (mínimo 6)');
+      expect(textOf(el.querySelector('label[for="user-password"]'))).toBe('Contraseña (mínimo 10)');
       expect(isDisabled(submit())).toBeFalse();
       // Nothing is said before it is pressed.
       expect(['user-name', 'user-username', 'user-password'].map(problemOf)).toEqual([null, null, null]);
@@ -303,7 +305,7 @@ describe('UsersTab, the users in Configuración', () => {
 
       expect(problemOf('user-name')).toBe('Escribe el nombre.');
       expect(problemOf('user-username')).toBe('El usuario necesita al menos 3 caracteres.');
-      expect(problemOf('user-password')).toBe('La contraseña necesita al menos 6 caracteres.');
+      expect(problemOf('user-password')).toBe('La contraseña necesita al menos 10 caracteres.');
       // To the first one, which says what it needs.
       expect(document.activeElement?.id).toBe('user-name');
 
@@ -344,13 +346,13 @@ describe('UsersTab, the users in Configuración', () => {
       expect(selectedTexts(ngSelect(el, 'user-role'))).toEqual(['Agente']);
       fill('user-name', ' Luis ');
       fill('user-username', ' luis ');
-      fill('user-password', 'secreto1');
+      fill('user-password', 'secreto-de-luis');
       submit().click();
       render();
       rolesRead();
 
       const save = http.expectOne({ method: 'POST', url: '/api/users' });
-      expect(save.request.body).toEqual({ name: 'Luis', username: 'luis', password: 'secreto1', roleId: 42 });
+      expect(save.request.body).toEqual({ name: 'Luis', username: 'luis', password: 'secreto-de-luis', roleId: 42 });
       save.flush(created);
       catalogsRead([ana, bot, zoe, created]);
 
@@ -372,13 +374,13 @@ describe('UsersTab, the users in Configuración', () => {
       render();
       fill('user-name', 'Marta');
       fill('user-username', 'marta');
-      fill('user-password', 'secreto1');
+      fill('user-password', 'secreto-de-luis');
       submit().click();
       render();
       rolesRead();
 
       const save = http.expectOne({ method: 'POST', url: '/api/users' });
-      expect(save.request.body).toEqual({ name: 'Marta', username: 'marta', password: 'secreto1', roleId: 41 });
+      expect(save.request.body).toEqual({ name: 'Marta', username: 'marta', password: 'secreto-de-luis', roleId: 41 });
       save.flush(listedUser({ id: 9, username: 'marta', name: 'Marta', role: 'ADMIN' }));
       catalogsRead([ana, bot, zoe]);
 
@@ -390,7 +392,7 @@ describe('UsersTab, the users in Configuración', () => {
       open();
       fill('user-name', 'Ana');
       fill('user-username', 'ana');
-      fill('user-password', 'secreto1');
+      fill('user-password', 'secreto-de-luis');
       submit().click();
       render();
       rolesRead();

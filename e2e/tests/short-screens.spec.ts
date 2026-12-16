@@ -1,6 +1,9 @@
 import type { Locator, Page } from '@playwright/test';
 import { expect, test } from '../support/fixtures';
+import { FIRST_SPACE } from '../support/accounts';
 import { OPEN_LIST, closeSelect, makeShowcase, openFullCase, settled, watchShowcase } from '../support/screens';
+import { SHORT_SCREENS, ZOOMED_400, expectShortMenu } from '../support/short-menu';
+import { enterSpace, selectorTitle, spaceEntry, spaceStrip } from '../support/spaces';
 import { selectBox } from '../support/ui';
 
 /**
@@ -8,14 +11,12 @@ import { selectBox } from '../support/ui';
  * on a laptop (320 × 200 CSS px). The bars of the app scroll away with the page there.
  *
  * - The four screens are behind "Menú", in the header: after the content, the bar of tabs was
- *   thousands of pixels down a list of cases.
+ *   thousands of pixels down a list of cases. Whoever is in several spaces has the way to another
+ *   one right after it, and nothing before.
  * - The list of every select of the case panel is whole on the screen, wherever the select is: a
  *   select of several lines (the support types of a case) left room for it on neither side, and
  *   it went past the top.
  */
-
-const PHONE_ON_ITS_SIDE = { width: 740, height: 360 };
-const ZOOMED_400 = { width: 320, height: 200 };
 
 /** The selects of the case panel, by their label. */
 const PANEL_SELECTS = ['Empresa', 'Estado', 'Responsables', 'Prioridad', 'Módulo', 'Tipos de soporte'];
@@ -23,45 +24,36 @@ const PANEL_SELECTS = ['Empresa', 'Estado', 'Responsables', 'Prioridad', 'Módul
 test.describe('en una pantalla baja', () => {
   test.use({ reducedMotion: 'reduce' });
 
-  for (const size of [PHONE_ON_ITS_SIDE, ZOOMED_400]) {
+  for (const size of SHORT_SCREENS) {
     test(`a ${size.width} × ${size.height}, "Menú" en el encabezado lleva a las cuatro pantallas`, async ({ newUser, pageAs }) => {
       const page = await pageAs(await newUser(), { viewport: size });
-      await page.goto('/casos');
-      await expect(page.getByRole('heading', { name: 'Casos de soporte' })).toBeVisible();
+      await expectShortMenu(page, size);
+    });
+
+    test(`a ${size.width} × ${size.height}, quien está en varios espacios tiene el mismo "Menú", y después el cambio de espacio`, async ({ api, newUser, newSpace, pageAs }) => {
+      const space = await newSpace();
+      const user = await newUser();
+      await api.addMember(space, user);
+      const page = await pageAs(user, { viewport: size, space: space.slug });
+      await expectShortMenu(page, size);
+
+      // The strip that says which space it is goes away with the page, and its link is the next stop after "Menú".
+      const change = spaceStrip(page).getByRole('link', { name: 'Cambiar de espacio' });
+      await expect(spaceStrip(page)).toContainText(space.name);
+      await expect(change).toBeVisible();
       const menu = page.getByRole('banner').getByRole('button', { name: 'Menú' });
-      const nav = page.getByRole('navigation', { name: 'Principal' });
-
-      // No bar of tabs after the screen: the menu stands for it.
-      await expect(menu).toBeVisible();
-      await expect(menu).toHaveAttribute('aria-expanded', 'false');
-      await expect(nav).toHaveCount(0);
-
-      // From the top of the page with the keyboard: the skip link, the bell, the theme, "Salir", "Menú".
-      await page.keyboard.press('Tab');
-      for (let stop = 0; stop < 4; stop++) await page.keyboard.press('Tab');
-      await expect(menu).toBeFocused();
+      await menu.focus();
+      await menu.press('Tab');
+      await expect(change).toBeFocused();
       await page.keyboard.press('Enter');
-      await expect(menu).toHaveAttribute('aria-expanded', 'true');
-      await expect(nav.getByRole('link')).toHaveText(['Casos', 'Tablero', 'Dashboard', 'Configuración']);
-      await expect(nav.getByRole('link', { name: 'Casos' })).toHaveAttribute('aria-current', 'page');
-      // Under the header, in sight without scrolling.
-      const box = (await nav.boundingBox())!;
-      expect(box.y + box.height).toBeLessThanOrEqual(size.height);
+      await expect(selectorTitle(page)).toBeFocused();
 
-      // Escape closes it and leaves the focus on its button.
-      await page.keyboard.press('Tab');
-      await expect(nav.getByRole('link', { name: 'Casos' })).toBeFocused();
-      await page.keyboard.press('Escape');
-      await expect(nav).toHaveCount(0);
-      await expect(menu).toBeFocused();
-
-      // A link pressed in it goes to its screen, and the menu closes.
-      await menu.click();
-      await nav.getByRole('link', { name: 'Tablero' }).click();
-      await expect(page).toHaveURL(/\/tablero$/);
-      await expect(page.getByRole('heading', { name: 'Tablero' })).toBeVisible();
-      await expect(nav).toHaveCount(0);
-      await expect(menu).toHaveAttribute('aria-expanded', 'false');
+      // Every space of the selector can be brought into the screen, and the way out.
+      for (const control of [spaceEntry(page, FIRST_SPACE).getByRole('button'), page.getByRole('button', { name: 'Salir' })]) {
+        await control.focus();
+        await expect(control).toBeInViewport({ ratio: 0.9 });
+      }
+      await enterSpace(page, FIRST_SPACE);
     });
   }
 

@@ -16,5 +16,9 @@ FROM nginx:1.30-alpine
 RUN apk upgrade --no-cache
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY security-headers.conf /etc/nginx/snippets/security-headers.conf
+# The entrypoint of the image runs it before nginx, if it may be executed: a checkout on Windows does
+# not say so, and can give it CRLF line ends, which sh does not accept.
+COPY limits.sh /docker-entrypoint.d/40-limits.sh
+RUN sed -i 's/\r$//' /docker-entrypoint.d/40-limits.sh && chmod +x /docker-entrypoint.d/40-limits.sh
 COPY --from=build /app/dist/web/browser /usr/share/nginx/html
 EXPOSE 80

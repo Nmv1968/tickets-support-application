@@ -10,16 +10,21 @@ import {
   Put,
   UnprocessableEntityException,
   UploadedFiles,
+  UseFilters,
 } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
 import { AnyPermission, Member, Permission } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
+import { RetryAfterFilter, TooManyAttemptsException } from '../common/retry-after';
+import { Slots } from '../common/slots';
 import { FEW_FIELDS, MB, Uploads } from '../common/uploads';
+import { currentSpaceId } from '../spaces/current-space';
 import { TicketsService } from '../tickets/tickets.service';
 import type { TicketDetailDto } from '../tickets/ticket-mappers';
 import { AiService } from './ai.service';
 import type { ProviderConfigDto, TicketDraft } from './ai.service';
+import { RefusedAddressError } from './guarded-fetch';
 import { AiError, isProviderId } from './types';
 import type { AiModelInfo, ProviderId } from './types';
 
@@ -47,22 +52,46 @@ function providerId(value: string): ProviderId {
   return value;
 }
 
-/** Provider problems reach the user as HTTP 422 with a readable message. */
-async function run<T>(action: () => Promise<T>): Promise<T> {
-  try {
-    return await action();
-  } catch (error) {
-    if (error instanceof AiError) throw new UnprocessableEntityException(error.message);
-    throw error;
-  }
-}
+/**
+ * Calls to the AI a space may have in progress at once. Whoever configures its AI may own the server,
+ * which decides how long each call lasts and how much memory its answer takes (`MAX_ANSWER_BYTES`), and
+ * the memory of the API is the one of every space. Each space has its own, so that none can leave the
+ * others without AI.
+ */
+export const MAX_CALLS = 10;
+
+/** What the 429 of a call too many says to wait. */
+const RETRY_MS = 10_000;
 
 @Controller('ai')
+@UseFilters(RetryAfterFilter)
 export class AiController {
+  private readonly calls = new Slots(MAX_CALLS);
+
   constructor(
     private readonly ai: AiService,
     private readonly tickets: TicketsService,
   ) {}
+
+  /**
+   * Asks the provider for something. Its problems reach the user as HTTP 422 with a readable message, an
+   * address the API does not call, as a 400, and a call too many of the space, as a 429.
+   */
+  private async run<T>(action: () => Promise<T>): Promise<T> {
+    const release = this.calls.claim(currentSpaceId());
+    if (!release) {
+      throw new TooManyAttemptsException(`El equipo ya tiene ${MAX_CALLS} solicitudes a la IA en curso. Espera a que termine alguna e intenta de nuevo.`, RETRY_MS);
+    }
+    try {
+      return await action();
+    } catch (error) {
+      if (error instanceof RefusedAddressError) throw new BadRequestException(error.message);
+      if (error instanceof AiError) throw new UnprocessableEntityException(error.message);
+      throw error;
+    } finally {
+      release();
+    }
+  }
 
   /**
    * Whether the AI can be asked for something now: an active provider with a model chosen. For
@@ -92,14 +121,14 @@ export class AiController {
   @Post('models')
   @HttpCode(HttpStatus.OK)
   models(@Body() dto: ModelsDto): Promise<AiModelInfo[]> {
-    return run(() => this.ai.models(providerId(dto.provider), { apiKey: dto.apiKey, baseUrl: dto.baseUrl }));
+    return this.run(() => this.ai.models(providerId(dto.provider), { apiKey: dto.apiKey, baseUrl: dto.baseUrl }));
   }
 
   @Permission('config.ia')
   @Post('test/:provider')
   @HttpCode(HttpStatus.OK)
   test(@Param('provider') provider: string): Promise<{ ok: boolean; message: string; ms: number }> {
-    return run(() => this.ai.test(providerId(provider)));
+    return this.run(() => this.ai.test(providerId(provider)));
   }
 
   /** Drafts the message for the client of one case and returns the updated case. Who only closes cases writes it too. */
@@ -107,7 +136,7 @@ export class AiController {
   @Post('reply/:ticketId')
   @HttpCode(HttpStatus.OK)
   async reply(@Param('ticketId', IdPipe) ticketId: number): Promise<TicketDetailDto> {
-    await run(() => this.ai.reply(ticketId));
+    await this.run(() => this.ai.reply(ticketId));
     return this.tickets.get(ticketId);
   }
 
@@ -125,7 +154,7 @@ export class AiController {
     if (images.some((file) => !IMAGE_TYPES.includes(file.mimetype))) {
       throw new BadRequestException('Solo se aceptan imágenes JPG, PNG, WEBP o GIF');
     }
-    return run(() =>
+    return this.run(() =>
       this.ai.analyze(
         cleanText,
         images.map((file) => ({ mime: file.mimetype, base64: file.buffer.toString('base64') })),

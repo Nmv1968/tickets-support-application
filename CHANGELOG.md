@@ -41,11 +41,11 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   arranque; la integración continua lo corre en la suite `fresh`. `npm run stack:up` y
   `npm run stack:upgrade` comprueban además el usuario con el que se conecta el API, y
   `npm run stack:backup-check`, que el respaldo no traiga permisos.
-- Espacios, la base para que una instalación tenga más adelante varios equipos separados
+- Espacios, la base para que una instalación tenga varios equipos separados
   ([docs/multi-tenant.md](docs/multi-tenant.md), fase 1B): cada caso, catálogo, configuración y
   preferencia guarda su espacio (`spaceId`), en la tabla nueva `Space`, y lo que es de toda la
-  instalación va en `InstanceSetting`. Por ahora hay un solo espacio, «Espacio 1», con todos los
-  datos, y nada cambia para quien usa la aplicación.
+  instalación va en `InstanceSetting`. Después de actualizar hay un solo espacio, «Espacio 1», con
+  todos los datos, y nada cambia para quien usa la aplicación.
 - `GET /api/tickets/by-code/:code` responde un caso por su código (`SOP-00012`, `sop-12`, `12`…),
   igual que `GET /api/tickets/:id`, o el 404 "El caso no existe". Cada caso que responde el API trae
   además su `number`.
@@ -57,8 +57,8 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   variantes del fixture y lo que agrega cada una.
 - El API sabe en qué espacio trabaja cada solicitud, y lee y escribe los datos de un equipo solo en
   ese espacio ([docs/multi-tenant.md](docs/multi-tenant.md), fase 1C); lo que corre fuera de una
-  solicitud (el arranque, el aviso en vivo, el logo de la pantalla de ingreso) nombra el suyo. Sigue
-  habiendo un solo espacio, y nada cambia para quien usa la aplicación.
+  solicitud (el arranque, el aviso en vivo, el logo de la pantalla de ingreso) nombra el suyo. Nada
+  cambia para quien usa la aplicación.
 - `npm run test:db` prueba también ese contexto contra PostgreSQL (`tenant-context` y
   `guc-defaults`), y una prueba e2e nueva, `tests/uploads-space.spec.ts`, comprueba que los archivos
   que se suben, también los que llegan lentos y en trozos, quedan en el espacio de la solicitud.
@@ -98,6 +98,39 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   comprueba además que el respaldo traiga la auditoría.
 - `npm run stack:upgrade` acepta `--admin-username <usuario>`, el `ADMIN_USERNAME` de la instalación
   de la que sale la copia.
+- Sesión en varios espacios, en el API ([docs/multi-tenant.md](docs/multi-tenant.md), fase 2): quien
+  está en varios elige uno al ingresar, y cada petición dice el suyo en `X-Space`. Sin esa cabecera,
+  el API trabaja en el único espacio del usuario, como hasta ahora, y responde 409 `SPACE_REQUIRED` a
+  quien tiene varios. Rutas nuevas: `GET /api/auth/spaces`, `POST /api/auth/space`,
+  `POST /api/auth/session` y `POST /api/auth/logout`. El ingreso acepta `space` y responde además
+  `space`, `spaces` (solo si hay que elegir) y `multiSpace`, que está también en
+  `GET /api/auth/me`. La auditoría anota cada entrada a un espacio (`auth.space_entered`).
+- Varios espacios, en la web: quien está en varios elige uno al ingresar y pasa a otro con «Cambiar
+  de espacio»; el menú dice en cuál está, y a un superadministrador, además, un aviso con «Salir del
+  espacio». Desde el segundo espacio, las direcciones llevan el suyo (`/o/equipo-norte/casos`), así
+  que dos pestañas pueden estar en dos, y las de antes (`/casos`…) siguen sirviendo. Con un solo
+  espacio nada de eso aparece: las direcciones, los textos y las pantallas son los de siempre.
+- El enlace a un caso puede llevar su código, `/casos?caso=SOP-00012`, y así son los de la campana.
+  Uno guardado con el id sigue sirviendo.
+- `GET /api/branding/space`, el logo del espacio de quien lo pide. `GET /api/branding`, sin sesión,
+  da el del equipo mientras haya un solo espacio en uso, y ninguno si hay más: la pantalla de
+  ingreso es de todos.
+- Variables opcionales `EVENTS_MAX_STREAMS`, `NGINX_API_RATE_LIMIT`, `NGINX_LOGIN_RATE_LIMIT`,
+  `NGINX_MAX_CONNECTIONS` y `AI_ALLOWED_HOSTS` (ver **Seguridad**, y **Configuración** en el README).
+- Crear y administrar espacios, con el API y solo para un superadministrador: `GET` y
+  `POST /api/admin/spaces`, `PATCH /api/admin/spaces/:id` para suspender uno o volver a abrirlo, y
+  `PUT` y `DELETE /api/admin/spaces/:id/members/:userId` para sus miembros. Todo queda en la
+  auditoría. Un espacio nuevo empieza sus casos en `SOP-00001`, y los que ya había siguen su
+  numeración sin repetir ni reordenar ningún código. Antes de crear el segundo, lee **Varios
+  espacios** en el README.
+- Cada caso de `GET /api/tickets` trae `createdByName`, el nombre de quien lo registró, también si ya no
+  está en el equipo.
+- `npm run test:db` prueba también los espacios como los maneja un superadministrador (`admin-spaces`),
+  con casos que se registran justo mientras se crea el segundo.
+- Pruebas e2e nuevas: `spaces-isolation` (nada de un espacio se ve, se encuentra ni se cambia desde
+  otro), `space-selector`, `session-cookie`, `limits` y `mcp-version`; y `single-space`, en las
+  suites `fresh` y `upgrade`, que una instalación con un solo espacio muestra lo mismo que la v1. La
+  suite principal corre ahora con un segundo espacio, que crea el proyecto `setup`.
 
 ### Cambiado
 
@@ -244,6 +277,39 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   log que le puso la contraseña de `MCP_PASSWORD` y el rol Agente. Al cambiar `MCP_USERNAME`, el
   asistente de antes pasa a ser un agente como los demás, al que se le puede dar otro rol.
 - `GET /api/users` responde a un agente solo el `id` y el nombre de cada usuario.
+- **Una contraseña nueva tiene al menos 10 caracteres** (antes, 6), no es de las más usadas ni igual
+  al nombre de usuario. Las que ya existen siguen sirviendo para ingresar. Si `ADMIN_PASSWORD` o
+  `MCP_PASSWORD` no cumplen eso, el API inicia igual y lo avisa en el log.
+- Cinco ingresos fallidos seguidos bloquean al usuario un minuto solo para quien llega desde esa
+  dirección, no ya para todos: así nadie deja fuera a otro desde su equipo. Cien en 15 minutos, vengan
+  de donde vengan, lo bloquean un minuto en todas partes, menos en las direcciones desde las que ya
+  ingresó (las últimas 20, hasta que el API se reinicia).
+- **Otro rol, o desactivar y volver a activar a un usuario, ya no cierra sus sesiones**: el cambio
+  vale desde su siguiente solicitud, sin ingresar de nuevo, la pantalla que tenga abierta se pone al
+  día sola, y a quien se desactiva el API deja de atenderlo en ese momento. Una contraseña nueva las
+  sigue cerrando todas.
+- Al volver a ingresar después de que la sesión termina sola, cada uno sigue en la pantalla donde
+  estaba, y quien abre un enlace sin haber ingresado llega a él después de ingresar; antes, los dos
+  iban siempre a la lista de casos. **Salir** la cierra ahora en el API: si no responde, la sesión
+  sigue abierta y un aviso lo dice; antes, la web salía igual.
+- Desde que una instalación tiene dos espacios, el API responde 409 al usuario asistente si su servidor
+  MCP es de la versión 1 y pide un caso o un adjunto por su id: leía el id del código, y con varios
+  espacios sería el de otro caso. Hay que actualizarlo antes de crear el segundo espacio; con uno solo,
+  sigue funcionando igual.
+- El API no arranca si la carpeta de adjuntos tiene archivos de un espacio que no está en la base de
+  datos (un respaldo restaurado de antes de crearlo), ni si hay más de un espacio y se conecta como un
+  superusuario o con BYPASSRLS. Con un solo espacio, lo segundo sigue siendo un aviso en el log.
+- El nginx de la web pasa al API el `Host` con su puerto, y un proxy propio delante de la web tiene que
+  pasarlo también, o decirlo en `X-Forwarded-Host` (README, **Acceso desde otras máquinas**).
+- **La IA de un servidor compatible de la red interna necesita `AI_ALLOWED_HOSTS`**: el API ya no
+  llama a una dirección de la propia máquina, de los demás contenedores ni de la red si no está ahí.
+  Sin la variable, Docker Compose deja pasar un Ollama de la misma máquina
+  (`host.docker.internal:11434`). Cualquier otro servidor propio deja de funcionar al actualizar
+  hasta que se agregue. Los proveedores de internet siguen igual.
+- El nginx de la web acepta hasta 1 MB por solicitud, salvo en las rutas que reciben archivos (151
+  MB para adjuntos e importación, 34 MB para la IA y el logo); antes, 151 MB en todas.
+- Lo que cada persona elige en su navegador (las columnas, los filtros a la vista) se guarda por
+  espacio.
 - En `api/`, cada ruta declara quién puede usarla con un decorador de `src/common/auth.ts` (`@Member`,
   `@Permission`…), en lugar de `@AdminOnly` solo en algunas; en `web/`, `Auth.can('<permiso>')`
   reemplaza a `Auth.isAdmin()`. Ver CONTRIBUTING.
@@ -306,6 +372,30 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   y una fila que nombra otro espacio no se escribe. Una consulta de los usuarios o de los espacios
   no llega por sus relaciones a los datos de un equipo, con o sin espacio. Las rutas que reciben
   archivos vuelven a entrar al contexto de la solicitud después de leerlos.
+- El navegador guarda la sesión en una cookie que ningún script puede leer (`HttpOnly`,
+  `SameSite=Strict`, y `Secure` con HTTPS), no ya en `localStorage`, y el API acepta con ella un cambio
+  solo si viene de la propia web. Los demás clientes, como el servidor MCP, siguen con su token en
+  `Authorization: Bearer`. Los tokens se firman y se comprueban solo con HS256.
+- El navegador no guarda las respuestas del API (`Cache-Control: no-store`), salvo el logo: con
+  **Atrás** mostraba las del último espacio bajo la dirección de otro.
+- Un proveedor de IA compatible no puede ser una dirección de la red interna: el API resuelve el
+  nombre, revisa cada dirección (la propia máquina, la red privada, los demás contenedores, los
+  metadatos de una nube), se conecta a la que revisó y no sigue redirecciones. `AI_ALLOWED_HOSTS`
+  nombra los permitidos. De su respuesta lee hasta 5 MB, y cada espacio tiene como máximo 10
+  solicitudes a la IA en curso (429 a la que pasa): muchas a la vez, o una respuesta muy grande,
+  agotaban la memoria del API.
+- El nginx de la web limita las solicitudes, los ingresos y las conexiones de cada dirección, y
+  cierra la que no termina de enviar lo suyo. Los valores dejan sitio a unas 30 personas detrás de
+  una misma dirección. La web no arranca con un límite que no es un número, y su log lo dice.
+- Un usuario tiene como máximo 10 flujos de la actualización en vivo abiertos a la vez
+  (`EVENTS_MAX_STREAMS`); el que pasa recibe 429, y los que ya tenía siguen.
+- El id de algo de otro espacio responde lo mismo que uno que no existe, y un espacio ajeno, lo
+  mismo que uno que no existe.
+- Crear un usuario con un nombre que ya existe queda en la auditoría (`users.create_conflict`), y quien
+  lo hace 10 veces en 15 minutos espera a que pasen (429): así nadie averigua a fuerza de intentos quién
+  está en los otros espacios.
+- Las contraseñas se guardan con bcrypt de costo 12 (antes, 10), y la de cada usuario se vuelve a
+  guardar con él cuando ingresa, sin cerrar sus sesiones.
 - Una ruta del API que no dice quién puede usarla se rechaza a todos, y `npm test` falla si alguna
   no lo dice. El token de una sesión ya no lleva el rol: el API lo lee de la base de datos en cada
   solicitud, como antes, y los tokens ya emitidos siguen sirviendo.

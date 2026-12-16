@@ -178,7 +178,11 @@ describe('parameters and bodies', () => {
       const declared = fields(block(read(...file.split('/')), start, '\n}\n'));
       for (const name of names) assert.ok(declared.includes(name), `${start} has no "${name}"`);
     }
-    assert.match(read('api', 'src', 'auth', 'auth.controller.ts'), /Promise<\{ token: string/);
+    // The login answers with the token who does not say it is the web (`X-Soporte-Client: web`), as server.mjs does not.
+    assert.match(read('api', 'src', 'auth', 'auth.controller.ts'), /async login\(.*\): Promise<SessionAnswer> \{/);
+    assert.ok(fields(block(read('api', 'src', 'auth', 'session.dto.ts'), 'export interface SessionAnswer {', '\n}\n')).includes('token'));
+    assert.match(read('api', 'src', 'common', 'own-site.ts'), /WEB_CLIENT = 'web'/);
+    assert.match(SERVER, /^const CLIENT = 'mcp\/2';/m);
     assert.match(read('api', 'src', 'tickets', 'attachments.controller.ts'), /FilesInterceptor\('files'/);
     assert.match(SERVER, /form\.append\('files'/);
   });

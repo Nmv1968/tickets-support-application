@@ -728,7 +728,7 @@ describe('TenantPrisma, outside a transaction', () => {
     ]);
   });
 
-  // The default space, read as the API starts (`DefaultSpaceLoader`).
+  // The default space, which the mover of the attachments reads as the API starts.
   it('runs a global model without a batch when there is no context', async () => {
     const { client, reached, $transaction } = tenantClient();
 
@@ -986,8 +986,8 @@ describe('the helpers of the context', () => {
     });
 
     const store = spaceContext.run(testStore(null), () => {
-      expect(() => fillRequestStore(req, space('spaceId'))).toThrow(`fillRequestStore: el spaceId del contexto no es un id ni null (${shown})`);
-      expect(() => fillRequestStore(req, space('userId'))).toThrow(`fillRequestStore: el userId del contexto no es un id ni null (${shown})`);
+      expect(() => fillRequestStore(req, space('spaceId'))).toThrow(`fillStore: el spaceId del contexto no es un id ni null (${shown})`);
+      expect(() => fillRequestStore(req, space('userId'))).toThrow(`fillStore: el userId del contexto no es un id ni null (${shown})`);
       return spaceContext.getStore();
     });
 
@@ -1003,7 +1003,7 @@ describe('the helpers of the context', () => {
 
     expect(store).toEqual(testStore(2, { userId: 3, permissions: ['casos.ver'], ip: '10.0.0.9', actor: ANA }));
     expect(req[STORE]).toBe(store);
-    // A null space and a null user are the ones of a store without them, as JwtGuard gives without a default space.
+    // A null space and a null user are the ones of a store without them.
     const nobody: RequestSpace = { spaceId: null, userId: null, superadmin: false, permissions: [], actor: null };
     expect(spaceContext.run(testStore(null), () => fillRequestStore(req, nobody))).toEqual(testStore(null));
   });

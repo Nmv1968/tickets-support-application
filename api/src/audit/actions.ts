@@ -20,8 +20,8 @@ export interface Edited<Fields> {
 export type AttemptedName = { username: string } | { usernameHash: string; usernameLength: number };
 
 /**
- * Why a login failed. `no_space`: the password was right, and they are in no space they can work in (or
- * somebody ended their sessions at that very moment).
+ * Why a login failed. `no_space`: the password was right, and they are in no space they can work in, or
+ * the login named one that is not there for them (or somebody ended their sessions at that very moment).
  */
 export type LoginFailureReason = 'unknown_user' | 'inactive' | 'no_password' | 'wrong_password' | 'no_space';
 
@@ -78,14 +78,26 @@ export interface AuditDetails extends NamedCatalogDetails {
   'auth.password_changed': null;
   /** The current password was not the right one. */
   'auth.password_change_failed': null;
+  /** In the space they went in to: at a login that leads to it or when they choose it, and for a superadmin at the first request of each session there. */
+  'auth.space_entered': { viaSuperadmin: boolean };
 
   // The users of the space. `passwordReset`: an administrator gave them another password, which is nowhere here.
   'users.created': { username: string; name: string; role: AuditRole };
   'users.updated': Edited<{ name: string }> & { username: string; passwordReset?: true };
+  /** An administrator asked for a new user with a name somebody has already, maybe in another space: the 409 tells them so. */
+  'users.create_conflict': { username: string };
+  // From the console of the superadmin: who is put in the space and who is taken out of it.
+  'memberships.added': { username: string; role: AuditRole };
+  'memberships.removed': { username: string; role: AuditRole };
   'memberships.role_changed': { username: string; before: AuditRole; after: AuditRole };
   'memberships.deactivated': { username: string };
   /** `accountActivated`: their account was closed for the whole installation, and it opened it too. */
   'memberships.reactivated': { username: string; accountActivated?: true };
+
+  // The spaces of the installation. Nothing of another space goes in the details: the space has a copy.
+  'space.created': { slug: string; name: string };
+  'space.suspended': { slug: string; name: string };
+  'space.reactivated': { slug: string; name: string };
 
   // The catalogs: the ones of names, above, and the modules, which are never deleted.
   'catalog.module.created': ModuleEntry;
@@ -127,9 +139,10 @@ export type AuditAction = keyof AuditDetails;
 
 /**
  * Where the row of an action goes: `space`, the space of the work in progress, whose administrators see
- * it; `global`, no space, the whole installation.
+ * it; `global`, no space, the whole installation; `both`, one of each, for what is done to a space from
+ * outside of it.
  */
-export const AUDIT_SCOPES: Readonly<Record<AuditAction, 'space' | 'global'>> = {
+export const AUDIT_SCOPES: Readonly<Record<AuditAction, 'space' | 'global' | 'both'>> = {
   'auth.login_succeeded': 'global',
   'auth.login_failed': 'global',
   'auth.login_failed_summary': 'global',
@@ -137,11 +150,18 @@ export const AUDIT_SCOPES: Readonly<Record<AuditAction, 'space' | 'global'>> = {
   'auth.address_blocked': 'global',
   'auth.password_changed': 'global',
   'auth.password_change_failed': 'global',
+  'auth.space_entered': 'space',
   'users.created': 'space',
   'users.updated': 'space',
+  'users.create_conflict': 'space',
+  'memberships.added': 'space',
+  'memberships.removed': 'space',
   'memberships.role_changed': 'space',
   'memberships.deactivated': 'space',
   'memberships.reactivated': 'space',
+  'space.created': 'both',
+  'space.suspended': 'both',
+  'space.reactivated': 'both',
   'catalog.company.created': 'space',
   'catalog.company.updated': 'space',
   'catalog.company.deleted': 'space',
@@ -168,7 +188,7 @@ export const AUDIT_SCOPES: Readonly<Record<AuditAction, 'space' | 'global'>> = {
 
 /** What an action was done to: the kind of thing and its id (the code of a provider of AI, for one). */
 export interface AuditTarget {
-  type: 'user' | 'company' | 'assignee' | 'supportType' | 'module' | 'ticket' | 'aiProvider';
+  type: 'user' | 'company' | 'assignee' | 'supportType' | 'module' | 'ticket' | 'aiProvider' | 'space';
   id: number | string;
 }
 

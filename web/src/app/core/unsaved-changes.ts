@@ -1,6 +1,6 @@
 import { Injectable, inject } from '@angular/core';
 import type { CanDeactivateFn } from '@angular/router';
-import { Auth } from './auth';
+import { Auth, needsSpace } from './auth';
 
 /** Asks the person, when there is something to lose, and resolves to whether what is on screen can be left. */
 type LeaveCheck = () => Promise<boolean>;
@@ -32,6 +32,10 @@ export class UnsavedChanges {
 
 /**
  * Keeps a screen from being left while the person would rather go on with what it holds unsaved.
- * Not once the session has ended: nothing can be saved any more, and the way to the login stays open.
+ * Not once the session has ended, or the space is not there for them any more: nothing can be saved,
+ * and the way to the login, or to another space, stays open.
  */
-export const unsavedChangesGuard: CanDeactivateFn<unknown> = () => !inject(Auth).user() || inject(UnsavedChanges).mayLeave();
+export const unsavedChangesGuard: CanDeactivateFn<unknown> = () => {
+  const user = inject(Auth).user();
+  return !user || needsSpace(user) || inject(UnsavedChanges).mayLeave();
+};

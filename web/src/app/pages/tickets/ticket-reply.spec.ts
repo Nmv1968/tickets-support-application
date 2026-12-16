@@ -3,7 +3,7 @@ import { provideHttpClientTesting } from '@angular/common/http/testing';
 import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import type { AuthUser } from '../../core/api';
+import type { SessionUser } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { isDisabled, screenOf, toasts } from '../../testing/screen';
 import { textOf } from '../../testing/text';
@@ -37,7 +37,7 @@ describe('TicketReply', () => {
     signIn(sessionUser());
   });
 
-  function signIn(user: AuthUser): void {
+  function signIn(user: SessionUser): void {
     TestBed.inject(Auth).user.set(user);
   }
 

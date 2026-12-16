@@ -6,6 +6,7 @@ import { Icon } from '../../core/icon';
 import type { IconName } from '../../core/icons';
 import { SoftDisabled } from '../../core/soft-disabled';
 import { Toast } from '../../core/toast';
+import { PASSWORD_MIN } from '../../core/ui';
 import { AiTab } from './ai-tab';
 import { BrandingTab } from './branding-tab';
 import { ModulesTab } from './modules-tab';
@@ -86,11 +87,11 @@ type TabId = 'users' | 'assignees' | 'companies' | 'supportTypes' | 'modules' | 
               <input id="pw-current" class="input" type="password" name="current" autocomplete="current-password" [(ngModel)]="current" />
             </div>
             <div>
-              <label class="label" for="pw-next">Contraseña nueva (mínimo 6 caracteres)</label>
+              <label class="label" for="pw-next">Contraseña nueva (mínimo {{ passwordMin }} caracteres)</label>
               <input id="pw-next" class="input" type="password" name="next" autocomplete="new-password" [(ngModel)]="next" />
             </div>
             <!-- Keeps the focus once the password is changed and the fields are empty again. -->
-            <button type="submit" class="btn btn-primary" [appSoftDisabled]="!current() || next().length < 6">Cambiar contraseña</button>
+            <button type="submit" class="btn btn-primary" [appSoftDisabled]="!current() || next().length < passwordMin">Cambiar contraseña</button>
           </form>
         }
       }
@@ -131,6 +132,7 @@ export class SettingsPage {
   protected readonly companies = COMPANIES;
   protected readonly current = signal('');
   protected readonly next = signal('');
+  protected readonly passwordMin = PASSWORD_MIN;
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
 
   /**

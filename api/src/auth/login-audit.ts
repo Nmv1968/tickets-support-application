@@ -3,7 +3,6 @@ import type { AttemptedName, AuditTarget, LoginFailureReason } from '../audit/ac
 import { ANONYMOUS_ACTOR, SYSTEM_ACTOR } from '../audit/actions';
 import type { AuditService } from '../audit/audit.service';
 import { detached } from '../spaces/space-context';
-import { MAX_FAILURES } from './login-failures';
 
 /** The rows of each kind (`Counted`) written in a minute at most: the rest of that minute are only counted, in one row for them all. */
 export const ROWS_PER_MINUTE = 30;
@@ -20,8 +19,9 @@ export interface FailedLogin {
   /** The user who has it, null when nobody does. */
   userId: number | null;
   reason: LoginFailureReason;
-  /** It was the one that locked the username (`LoginFailures`), or that reached the limit of its address (`AddressFailures`). */
-  locked: boolean;
+  /** How many failures locked the username, when this was the one that did (`LoginFailures`); null when it locked nothing. */
+  locked: number | null;
+  /** It was the one that reached the limit of its address (`AddressFailures`). */
   blocked: boolean;
 }
 
@@ -89,19 +89,19 @@ export class LoginAudit {
   }
 
   private reached({ locked, blocked }: Pick<FailedLogin, 'locked' | 'blocked'>, name: AttemptedName, target?: AuditTarget): void {
-    if (locked && this.allows('usernamesLocked')) {
-      this.audit.recordDetached({ action: 'auth.username_locked', actor: ANONYMOUS_ACTOR, target, details: { ...name, failures: MAX_FAILURES } });
+    if (locked !== null && this.allows('usernamesLocked')) {
+      this.audit.recordDetached({ action: 'auth.username_locked', actor: ANONYMOUS_ACTOR, target, details: { ...name, failures: locked } });
     }
     if (blocked && this.allows('addressesBlocked')) {
       this.audit.recordDetached({ action: 'auth.address_blocked', actor: ANONYMOUS_ACTOR, details: { failures: this.addressLimit } });
     }
   }
 
-  /** A change of the own password with a wrong current one: whoever has the session open did it. At most `MAX_FAILURES` in a row, so without a limit here. */
-  passwordChangeFailed(user: { id: number; username: string }, locked: boolean): void {
+  /** A change of the own password with a wrong current one: whoever has the session open did it. The lock of the username keeps them few, so without a limit here. */
+  passwordChangeFailed(user: { id: number; username: string }, locked: number | null): void {
     this.audit.recordDetached({ action: 'auth.password_change_failed' });
-    if (locked && this.allows('usernamesLocked')) {
-      this.audit.recordDetached({ action: 'auth.username_locked', target: { type: 'user', id: user.id }, details: { username: user.username, failures: MAX_FAILURES } });
+    if (locked !== null && this.allows('usernamesLocked')) {
+      this.audit.recordDetached({ action: 'auth.username_locked', target: { type: 'user', id: user.id }, details: { username: user.username, failures: locked } });
     }
   }
 

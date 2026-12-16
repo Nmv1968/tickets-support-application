@@ -1,4 +1,4 @@
-import { ADMIN_PERMISSIONS, AGENT_PERMISSIONS, getJson, markUser, sessionOf, SYSTEM_ROLES } from '../support/accounts';
+import { ADMIN_PERMISSIONS, AGENT_PERMISSIONS, FIRST_SPACE, getJson, markUser, sessionOf, SYSTEM_ROLES } from '../support/accounts';
 import type { SpaceRole, SpaceUser, UserRole } from '../support/accounts';
 import { Api, login, loginStatus } from '../support/api';
 import type { User } from '../support/api';
@@ -31,9 +31,10 @@ test('un administrador del espacio no puede tomar la cuenta de un superadministr
   const superadmin = await newUser('ADMIN');
   await markUser(superadmin.id, 'isSuperadmin');
   const second = await newUser('ADMIN');
-  const session = await login(superadmin.username, superadmin.password);
+  // A superadmin says in which space: there is more than one.
+  const session = await login(superadmin.username, superadmin.password, FIRST_SPACE.slug);
   expect(session.user).toEqual(sessionOf({ ...superadmin, role: 'ADMIN', superadmin: true }));
-  const roles = await getJson<SpaceRole[]>(request, session.token, '/api/roles');
+  const roles = await getJson<SpaceRole[]>(request, session.token, '/api/roles', FIRST_SPACE.slug);
   const before = await listed(api, superadmin.id);
   expect(before).toMatchObject({ role: 'ADMIN', active: true, superadmin: true });
 
@@ -53,7 +54,7 @@ test('un administrador del espacio no puede tomar la cuenta de un superadministr
   // Nothing of it changed: the same row, the same password, and the session it had goes on.
   expect(await listed(api, superadmin.id)).toEqual(before);
   expect(await loginStatus(superadmin.username, superadmin.password)).toBe(200);
-  expect(await getJson(request, session.token, '/api/auth/me')).toEqual(session.user);
+  expect(await getJson(request, session.token, '/api/auth/me', FIRST_SPACE.slug)).toEqual({ ...session.user, multiSpace: true });
 });
 
 test('otro superadministrador sí puede cambiar la cuenta de un superadministrador', async ({ api, newUser }) => {
@@ -171,5 +172,5 @@ test('un agente recibe solo el nombre de los usuarios, y los roles del espacio c
     { id: expect.any(Number), name: SYSTEM_ROLES.ADMIN, systemKey: 'ADMIN', permissions: ADMIN_PERMISSIONS },
     { id: expect.any(Number), name: SYSTEM_ROLES.AGENT, systemKey: 'AGENT', permissions: AGENT_PERMISSIONS },
   ]);
-  expect(await getJson(request, adminToken(), '/api/roles')).toEqual(roles);
+  expect(await getJson(request, adminToken(), '/api/roles', FIRST_SPACE.slug)).toEqual(roles);
 });

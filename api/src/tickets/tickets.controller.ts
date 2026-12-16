@@ -1,8 +1,9 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { IsString, MaxLength, MinLength } from 'class-validator';
 import { AnyPermission, CurrentUser, Permission } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
+import { McpClientGuard } from './mcp-client.guard';
 import { parseTicketFilters } from './ticket-filters';
 import type { TicketQuery } from './ticket-filters';
 import { EMPTY_NOTE, NOTE_TOO_LONG, TEXT_MAX, TicketInput } from './ticket-input';
@@ -16,6 +17,7 @@ export class NoteDto {
   text!: string;
 }
 
+@UseGuards(McpClientGuard)
 @Controller('tickets')
 export class TicketsController {
   constructor(private readonly tickets: TicketsService) {}

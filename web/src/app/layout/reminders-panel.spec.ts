@@ -2,13 +2,14 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
-import type { AuthUser, Ticket } from '../core/api';
+import { Router, provideRouter } from '@angular/router';
+import type { SessionUser, Ticket } from '../core/api';
 import { Auth } from '../core/auth';
 import { Reminders } from '../core/reminders';
 import { ticket } from '../testing/fixtures';
+import { buttonIn } from '../testing/screen';
 import { textOf } from '../testing/text';
-import { sessionUser } from '../testing/users';
+import { memberOf, sessionUser } from '../testing/users';
 import { resizeScreen } from '../testing/viewport';
 import { RemindersPanel } from './reminders-panel';
 
@@ -24,7 +25,7 @@ describe('RemindersPanel', () => {
   });
 
   /** What the drawer says, opened in a session of `user`. */
-  function openAs(user: AuthUser): string {
+  function openAs(user: SessionUser): string {
     TestBed.inject(Auth).user.set(user);
     const fixture = TestBed.createComponent(RemindersPanel);
     fixture.detectChanges();
@@ -92,6 +93,42 @@ describe('RemindersPanel on the screen', () => {
     forgotten.scrollIntoView();
     expect(forgotten.getBoundingClientRect().bottom).toBeLessThanOrEqual(200);
     expect(promises.getBoundingClientRect().bottom).toBeLessThanOrEqual(200);
+  });
+});
+
+// Its links name the case by its code, as the people do, and the space where there is more than one.
+describe('RemindersPanel, where it goes', () => {
+  const due = ticket({ id: 7, code: 'SOP-00012', promisedDate: '2026-11-05', promiseState: 'overdue' });
+
+  /** Presses what `pick` finds in the drawer, in a session of `user`. Returns the addresses it goes to. */
+  function goesTo(user: SessionUser, pick: (el: HTMLElement) => HTMLElement): string[] {
+    const reminders: Partial<Reminders> = { staleHours: signal(48), promiseSoonDays: signal(0), promises: signal<Ticket[]>([due]), stale: signal<Ticket[]>([due]), overdue: signal<Ticket[]>([]) };
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Reminders, useValue: reminders }] });
+    TestBed.inject(Auth).user.set(user);
+    const router = TestBed.inject(Router);
+    const addresses: string[] = [];
+    spyOn(router, 'navigateByUrl').and.callFake((url) => {
+      addresses.push(typeof url === 'string' ? url : router.serializeUrl(url));
+      return Promise.resolve(true);
+    });
+    const fixture = TestBed.createComponent(RemindersPanel);
+    fixture.detectChanges();
+    pick(fixture.nativeElement as HTMLElement).click();
+    return addresses;
+  }
+
+  const card = (el: HTMLElement): HTMLElement => el.querySelector<HTMLElement>('button[appReminderCard]')!;
+  const list = (el: HTMLElement): HTMLElement => buttonIn(el, 'Ver promesas en la lista');
+
+  it('opens a case by its code, and the list with its filter', () => {
+    expect(goesTo(sessionUser(), card)).toEqual(['/casos?caso=SOP-00012']);
+    expect(goesTo(sessionUser(), list)).toEqual(['/casos?promesa=due']);
+  });
+
+  it('stays in the space of the tab where there is more than one', () => {
+    expect(goesTo(memberOf('norte'), card)).toEqual(['/o/norte/casos?caso=SOP-00012']);
+    expect(goesTo(memberOf('norte'), list)).toEqual(['/o/norte/casos?promesa=due']);
   });
 });
 
