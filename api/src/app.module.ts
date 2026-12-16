@@ -4,6 +4,7 @@ import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { JwtModule, JwtService } from '@nestjs/jwt';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AiModule } from './ai/ai.module';
+import { AuditModule } from './audit/audit.module';
 import { AuthModule } from './auth/auth.module';
 import { BrandingModule } from './branding/branding.module';
 import { CatalogsModule } from './catalogs.module';
@@ -41,6 +42,8 @@ import { UsersModule } from './users/users.module';
     // JwtService of the login check: a request with a valid token counts for its user.
     ThrottlerModule.forRootAsync({ inject: [JwtService], useFactory: (jwt: JwtService) => throttlerOptions(process.env, jwt) }),
     PrismaModule,
+    // After the database, which closes after it: the audit waits a moment for its last rows as the API stops.
+    AuditModule,
     // Right after the database: it reads the default space as the API starts (defaultSpaceId), the one
     // of the public logo and of a superadmin who is a member of no space.
     SpacesModule,

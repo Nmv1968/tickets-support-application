@@ -8,6 +8,7 @@ import { readTransaction } from '../spaces/tenant-prisma';
 import type { ScopedClient, TenantPrisma } from '../spaces/tenant-prisma';
 import type { TicketFilters } from '../tickets/ticket-filters';
 import { exportRows, notesText } from './export-cases';
+import type { ExportFile } from './export-cases';
 import { describeSelection } from './filter-wording';
 import type { FilterNames } from './filter-wording';
 
@@ -23,7 +24,7 @@ export const PDF_EXPORT_LIMIT = 5_000;
  * `where` is the query of `filters`, whose order the rows follow. The count and the cases go as
  * in the export to Excel (`xlsxExport`); the names of the filters, in a transaction of their own.
  */
-export async function pdfExport(prisma: TenantPrisma, filters: TicketFilters, where: Prisma.TicketWhereInput): Promise<Buffer> {
+export async function pdfExport(prisma: TenantPrisma, filters: TicketFilters, where: Prisma.TicketWhereInput): Promise<ExportFile> {
   await refuseOverLimit(
     prisma,
     where,
@@ -92,7 +93,7 @@ export async function pdfExport(prisma: TenantPrisma, filters: TicketFilters, wh
     ],
   };
 
-  return renderPdf(definition);
+  return { file: await renderPdf(definition), count: rows.length };
 }
 
 /**

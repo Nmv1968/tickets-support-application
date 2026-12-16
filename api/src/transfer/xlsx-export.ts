@@ -3,17 +3,17 @@ import ExcelJS from 'exceljs';
 import { refuseOverLimit } from '../common/exports';
 import { PRIORITY_LABEL, STATUS_LABEL, moduleFullName, namesText, ticketCode } from '../common/labels';
 import { EXCEL_FORMAT, XLSX_EXPORT_LIMIT, excelMoment, paintHeader } from '../common/xlsx';
-import type { ScopedClient } from '../spaces/tenant-prisma';
+import type { TenantPrisma } from '../spaces/tenant-prisma';
 import type { TicketFilters } from '../tickets/ticket-filters';
 import { exportRows, notesText } from './export-cases';
+import type { ExportFile } from './export-cases';
 
 /**
  * The cases of the list as a spreadsheet, one row per case. `where` is the query of `filters`,
- * whose order the rows follow. Two queries of their own, the count and the cases: the cases are
- * loaded only once the count lets them through, and as many as the limit, which a transaction of
- * a few seconds might not hold.
+ * whose order the rows follow. The count goes first, by itself: the cases are loaded only once it lets
+ * them through (`exportRows`).
  */
-export async function xlsxExport(prisma: ScopedClient, filters: TicketFilters, where: Prisma.TicketWhereInput): Promise<Buffer> {
+export async function xlsxExport(prisma: TenantPrisma, filters: TicketFilters, where: Prisma.TicketWhereInput): Promise<ExportFile> {
   await refuseOverLimit(
     prisma,
     where,
@@ -78,5 +78,5 @@ export async function xlsxExport(prisma: ScopedClient, filters: TicketFilters, w
   }
   sheet.autoFilter = { from: 'A1', to: { row: 1, column: sheet.columnCount } };
 
-  return Buffer.from(await workbook.xlsx.writeBuffer());
+  return { file: Buffer.from(await workbook.xlsx.writeBuffer()), count: rows.length };
 }

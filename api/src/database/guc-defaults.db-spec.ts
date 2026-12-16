@@ -1,15 +1,15 @@
 import { readFileSync } from 'node:fs';
 import { Prisma, PrismaClient } from '@prisma/client';
-import { SCHEMA, createTestDatabase, describeDatabase, failureOf, prismaCli } from './testing';
-import type { TestDatabase } from './testing';
+import { NEW_ROWS, SCHEMA, SPACE_TABLES, baseRows, createTestDatabase, describeDatabase, failureOf, newCase, prismaCli, setSpace } from './testing';
+import type { BaseRows, TestDatabase } from './testing';
 
 // The default of `spaceId` since the migration 20261214120000_space_guc_defaults (docs/multi-tenant.md,
 // phase 1C, 2 and 3.4), on a real PostgreSQL: a new row takes the space its transaction names in the
 // setting app.space_id (set_config(..., true)), and without one it is refused, never written in space
 // 1. Also that the setting lasts only until its transaction ends, which is why the default reads it
 // through NULLIF, and that the rows created nested in a case take the space of the case. Connected as
-// the owner of the tables: the default holds for any role, and there is no row-level security yet
-// (phase 1F). Run with `npm run test:db` (see database/testing.ts).
+// the owner of the tables: the default holds for any role, and the policies that would refuse these
+// writes to the API before it does are in rls.db-spec.ts. Run with `npm run test:db` (see database/testing.ts).
 
 /** Creating the database and applying every migration can take a while. */
 const SLOW_MS = 300_000;
@@ -19,79 +19,6 @@ const SLOW_MS = 300_000;
  * byte for byte, for `prisma migrate diff` to find no difference (docs/multi-tenant-spikes.md, S3).
  */
 const SPACE_DEFAULT = "(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer";
-
-/** The 16 tables of a space (docs/multi-tenant.md 2): the 14 of a team's data, its roles and its memberships. */
-const SPACE_TABLES = [
-  'AiProviderConfig',
-  'Assignee',
-  'Attachment',
-  'Company',
-  'Membership',
-  'Setting',
-  'SlaPolicy',
-  'SpaceRole',
-  'SupportType',
-  'SystemModule',
-  'Ticket',
-  'TicketAssignee',
-  'TicketHistory',
-  'TicketNote',
-  'TicketSupportType',
-  'UserPreference',
-] as const;
-
-type SpaceTable = (typeof SPACE_TABLES)[number];
-
-/** Rows of space 2, written with their space, that the rows of the tests point at. */
-interface Rows {
-  user: number;
-  role: number;
-  company: number;
-  assignee: number;
-  supportType: number;
-  ticket: number;
-}
-
-/** A new case of the company of `rows`, with the number `number`, without its space. */
-const newCase = (rows: Rows, number: number) => ({
-  number,
-  date: new Date('2026-12-01T00:00:00Z'),
-  companyId: rows.company,
-  description: 'Caso de prueba del espacio de la transacción',
-  searchText: 'caso de prueba del espacio de la transaccion',
-});
-
-/** One new row of a table of a space, written without `spaceId`: what it gets comes from the default. */
-type Write = (db: PrismaClient, rows: Rows) => Prisma.PrismaPromise<{ spaceId: number }>;
-
-const spaceOnly = { select: { spaceId: true } } as const;
-
-/** A row of each table of a space, without its space. Each goes in once, in space 2: a second one would repeat a key unique in its space. */
-const WRITES: Record<SpaceTable, Write> = {
-  AiProviderConfig: (db) => db.aiProviderConfig.create({ data: { provider: 'falso-guc', model: 'modelo-falso' }, ...spaceOnly }),
-  Assignee: (db) => db.assignee.create({ data: { name: 'Responsable Guc', nameKey: 'responsable guc' }, ...spaceOnly }),
-  Attachment: (db, rows) =>
-    db.attachment.create({
-      data: { ticketId: rows.ticket, filename: 'nota.txt', storedName: 'dddddddd-dddd-dddd-dddd-dddddddddddd.txt', mime: 'text/plain', size: 1 },
-      ...spaceOnly,
-    }),
-  Company: (db) => db.company.create({ data: { name: 'Empresa Guc', sortKey: 'empresa guc' }, ...spaceOnly }),
-  Membership: (db, rows) => db.membership.create({ data: { userId: rows.user, roleId: rows.role }, ...spaceOnly }),
-  Setting: (db) => db.setting.create({ data: { key: 'guc', value: 'valor' }, ...spaceOnly }),
-  SlaPolicy: (db) => db.slaPolicy.create({ data: { priority: 'LOW', hours: 72 }, ...spaceOnly }),
-  SpaceRole: (db) => db.spaceRole.create({ data: { name: 'Rol Guc', nameKey: 'rol guc' }, ...spaceOnly }),
-  SupportType: (db) => db.supportType.create({ data: { name: 'Consulta Guc', nameKey: 'consulta guc', color: '#0000aa' }, ...spaceOnly }),
-  SystemModule: (db) => db.systemModule.create({ data: { name: 'Inventario', nameKey: 'inventario' }, ...spaceOnly }),
-  Ticket: (db, rows) => db.ticket.create({ data: newCase(rows, 101), ...spaceOnly }),
-  TicketAssignee: (db, rows) => db.ticketAssignee.create({ data: { ticketId: rows.ticket, assigneeId: rows.assignee }, ...spaceOnly }),
-  TicketHistory: (db, rows) => db.ticketHistory.create({ data: { ticketId: rows.ticket, field: 'status' }, ...spaceOnly }),
-  TicketNote: (db, rows) => db.ticketNote.create({ data: { ticketId: rows.ticket, text: 'Nota', searchText: 'nota' }, ...spaceOnly }),
-  TicketSupportType: (db, rows) => db.ticketSupportType.create({ data: { ticketId: rows.ticket, supportTypeId: rows.supportType }, ...spaceOnly }),
-  UserPreference: (db, rows) => db.userPreference.create({ data: { userId: rows.user, key: 'columnas', value: ['fecha'] }, ...spaceOnly }),
-};
-
-/** The statement that names the space of its transaction, as the API runs it: the id as text (S4). */
-const setSpace = (db: PrismaClient, space: string): Prisma.PrismaPromise<number> => db.$executeRaw`SELECT set_config('app.space_id', ${space}, true)`;
 
 /** A write of a model without a space fails on the NOT NULL of `spaceId`: P2011. */
 async function expectNoSpaceRefusal(work: Promise<unknown>): Promise<void> {
@@ -122,7 +49,7 @@ const readSetting = (db: PrismaClient): Prisma.PrismaPromise<Setting[]> =>
 describeDatabase(__filename, 'the space of a new row (migration 20261214120000_space_guc_defaults)', () => {
   let db: TestDatabase | undefined;
   let client: PrismaClient;
-  let rows: Rows;
+  let rows: BaseRows;
 
   beforeAll(async () => {
     db = await createTestDatabase('guc');
@@ -134,14 +61,7 @@ describeDatabase(__filename, 'the space of a new row (migration 20261214120000_s
     // of phase 1B. What the tests point at is written with its space, without the setting.
     await client.space.create({ data: { id: 2, slug: 'espacio-2', name: 'Espacio 2', lastTicketNumber: 0 } });
     await client.$executeRaw`SELECT setval(pg_get_serial_sequence('"Space"', 'id'), 2)`;
-    const user = await client.user.create({ data: { username: 'usuario-guc', name: 'Usuario Guc' } });
-    const company = await client.company.create({ data: { spaceId: 2, name: 'Empresa Base', sortKey: 'empresa base' } });
-    const assignee = await client.assignee.create({ data: { spaceId: 2, name: 'Responsable Base', nameKey: 'responsable base' } });
-    const supportType = await client.supportType.create({ data: { spaceId: 2, name: 'Falla Base', nameKey: 'falla base', color: '#aa0000' } });
-    const role = await client.spaceRole.create({ data: { spaceId: 2, name: 'Rol Base', nameKey: 'rol base' } });
-    const partial = { user: user.id, role: role.id, company: company.id, assignee: assignee.id, supportType: supportType.id, ticket: 0 };
-    const ticket = await client.ticket.create({ data: { ...newCase(partial, 1), spaceId: 2 } });
-    rows = { ...partial, ticket: ticket.id };
+    rows = await baseRows(client, 2);
   }, SLOW_MS);
 
   afterAll(async () => {
@@ -180,11 +100,11 @@ describeDatabase(__filename, 'the space of a new row (migration 20261214120000_s
 
   describe('a row of a space', () => {
     it.each(SPACE_TABLES)('%s: written without a space, is refused (P2011)', async (table) => {
-      await expectNoSpaceRefusal(WRITES[table](client, rows));
+      await expectNoSpaceRefusal(NEW_ROWS[table](client, rows));
     });
 
     it.each(SPACE_TABLES)('%s: written in a transaction that set app.space_id, takes that space', async (table) => {
-      const [, row] = await client.$transaction([setSpace(client, '2'), WRITES[table](client, rows)]);
+      const [, row] = await client.$transaction([setSpace(client, '2'), NEW_ROWS[table](client, rows)]);
       expect(row).toEqual({ spaceId: 2 });
     });
 
@@ -224,7 +144,7 @@ describeDatabase(__filename, 'the space of a new row (migration 20261214120000_s
   // set_config(..., true) is local to its transaction: the connection goes back to the pool without
   // the space, and the next statement on it, of any request, does not inherit it (spikes S1 and S4).
   // It does not go back to NULL, though, but to '': hence the NULLIF of the default (and of
-  // app_space_id() in phase 1F).
+  // app_space_id(), which the policies call).
   describe('the setting app.space_id', () => {
     let single: PrismaClient;
 
@@ -261,7 +181,7 @@ describeDatabase(__filename, 'the space of a new row (migration 20261214120000_s
         code: 'P2010',
         meta: { code: '22P02' },
       });
-      await expectNoSpaceRefusal(WRITES.Company(single, rows));
+      await expectNoSpaceRefusal(NEW_ROWS.Company(single, rows));
       await expectNoSpaceRefusalInSql(single.$executeRaw`INSERT INTO "Company" ("name", "sortKey") VALUES ('Empresa Vacía', 'empresa vacia')`);
       expect(await readSetting(single)).toEqual([{ value: '', pid: left.pid }]);
     });

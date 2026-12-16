@@ -187,10 +187,15 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   las dos URLs) no se rechazan: solo se avisan.
 - Una tabla o una secuencia nueva no lleva GRANT en su migración: los privilegios por defecto del
   dueño (`ALTER DEFAULT PRIVILEGES`, que pone `db-roles`) se los dan al crearla, y cada arranque
-  vuelve a aplicar los permisos de todas. Los roles no se crean en una migración: son de todo el
-  servidor, y la base sombra de `migrate diff` los repetiría. El rol del API corta una consulta a
-  los 30 s y una transacción inactiva a los 60 s; una tarea que necesite más sube su
-  `statement_timeout` solo dentro de su transacción, como la importación
+  vuelve a aplicar los permisos de todas. Una función nueva tampoco: cada arranque le quita EXECUTE a
+  `PUBLIC` sobre todas las del esquema (PostgreSQL se lo da al crearlas, y un respaldo con
+  `--no-privileges` no guarda que se le quitó) y se lo da al rol del API solo sobre las que son para
+  él, las que se llaman `app_…` (las de las políticas, ver abajo) y `audit_insert_global`
+  (`APP_FUNCTIONS`). Lo primero (`closeFunctions`) lo hace también con una `DATABASE_URL` del dueño,
+  cuando no prepara ningún rol. Una función de un trigger no necesita ninguno. Los roles no se crean en una
+  migración: son de todo el servidor, y la base sombra de `migrate diff` los repetiría. El rol del
+  API corta una consulta a los 30 s y una transacción inactiva a los 60 s; una tarea que necesite
+  más sube su `statement_timeout` solo dentro de su transacción, como la importación
   (`IMPORT_STATEMENT_TIMEOUT` de `src/transfer/sheet-import.ts`, con `set_config(…, true)`, que
   equivale a `SET LOCAL`). Una transacción (`tenantTransaction`, ver abajo) espera una conexión
   libre lo mismo que una consulta suelta, `maxWait: transactionMaxWait()` (`src/prisma.service.ts`):
@@ -199,7 +204,7 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   mientras la consulta suelta todavía espera. Su `timeout` es de 5 s, salvo que la llamada dé otro:
   las que solo agrupan lecturas de una solicitud dan `readTransaction(n)`, 30 s por cada una de sus
   `n` lecturas, lo que cada una tenía suelta (en la transacción corren una tras otra, por su única
-  conexión); la importación, 120 s, y el renombre de una entrada de un catálogo con casos, 30 s.
+  conexión); la importación y `everyCase`, 120 s, y el renombre de una empresa con casos, 30 s.
   Cada sentencia de la transacción se corta en ese tiempo, o en los 30 s del rol si es menor: el
   primer `set_config` de `tenantTransaction` fija su `statement_timeout`. El `timeout` de Prisma
   solo no corta la sentencia que corre, que seguiría ocupando su conexión.
@@ -216,29 +221,58 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   (del esquema y globales, sin `IN SCHEMA`) y CREATE en la base de datos (`REVOKE ALL`), y avisa en
   el log de cualquier otro rol con permisos o privilegios por defecto en el esquema (el usuario que
   la instalación usaba antes, el de otra instalación). Después se conecta con la URL del API y
-  comprueba, con `has_table_privilege`, `has_sequence_privilege`, `has_schema_privilege` y
-  `has_database_privilege` (sin CREATE en la base), que no le falta ni le sobra nada: un permiso que viene de `PUBLIC`, de
-  otro rol o de otro otorgante (que el `REVOKE` no quita), o un `GRANT` del usuario de
+  comprueba, con `has_table_privilege`, `has_sequence_privilege`, `has_function_privilege`,
+  `has_schema_privilege` y `has_database_privilege` (sin CREATE en la base), que no le falta ni le sobra
+  nada, y que `PUBLIC` no puede llamar a ninguna función del esquema: un permiso que viene de
+  `PUBLIC`, de otro rol o de otro otorgante (que el `REVOKE` no quita), o un `GRANT` del usuario de
   `DIRECT_DATABASE_URL` que no es dueño de las tablas (PostgreSQL solo avisa con un WARNING, que
-  Prisma no muestra), detienen el arranque. La contraseña del rol, en producción, sigue las reglas de
-  los secretos de `src/common/env-check.ts` (`src/common/secret-rules.ts`), y no puede tener
+  Prisma no muestra), detienen el arranque. La contraseña del rol, en producción, sigue las reglas
+  de los secretos de `src/common/env-check.ts` (`src/common/secret-rules.ts`), y no puede tener
   caracteres que SASLprep cambia: `saslPrep` de `src/db-roles.ts` no implementa las tablas de
   Unicode 3.2 que usa PostgreSQL, y una contraseña que no queda igual podría no coincidir.
 - Si `prisma migrate dev` borra la base de desarrollo, o corres `prisma migrate reset`, el esquema
   se crea de nuevo sin los permisos ni los privilegios por defecto del rol del API, y el API
   responde 404 a todo (sus consultas reciben 42501) hasta que `npm run db:roles` los vuelve a dar.
   `npm run start:dev` lo corre al iniciar: basta reiniciarlo.
-- Si la base de datos le niega un permiso al API (SQLSTATE 42501: una tabla sin GRANT o, con RLS,
-  una escritura que la política rechaza), `PrismaExceptionFilter` responde el mismo 404 que P2025,
+- Las tablas con datos de un espacio y `User` tienen seguridad por filas (RLS, la migración
+  `20261215160000_row_level_security`; docs/multi-tenant.md, 3.5): aunque una consulta olvide el
+  espacio, la base de datos solo le deja ver y escribir las filas del que nombra su transacción
+  (`app.space_id`), y sin él, ninguna. `TenantPrisma` filtra igual, y sigue haciendo falta: un dueño
+  de las tablas que es superusuario, el de una instalación con solo su `DATABASE_URL`, se salta las
+  políticas.
+  - **Una tabla nueva con `spaceId`** lleva en su migración `ENABLE` y `FORCE ROW LEVEL SECURITY` y sus
+    cuatro políticas, como las de esa migración: `SELECT` con `"spaceId" = "app_space_id"() OR
+    "app_all_spaces"()`, e `INSERT`, `UPDATE` y `DELETE` solo con `"spaceId" = "app_space_id"()`.
+    Prisma no las escribe ni `migrate diff` las compara: `src/database/rls.db-spec.ts` lee el catálogo
+    de PostgreSQL y falla con una tabla que no las tenga, o que las tenga distintas. La tabla se agrega
+    ahí con una fila de ejemplo (`NEW_ROWS`, en `src/database/testing.ts`).
+  - **Una migración que cambia datos** de una de esas tablas corre como su dueño, y `FORCE` también lo
+    alcanza a él si no es superusuario (una instalación con su propio PostgreSQL): no vería ninguna fila
+    y terminaría bien sin cambiar nada. Antes de su `UPDATE` pone
+    `ALTER TABLE … NO FORCE ROW LEVEL SECURITY`, y al final, `FORCE` otra vez. Una que agrega una
+    columna por la que se filtra, o que cambia muchas filas, termina con `ANALYZE` de sus tablas, como
+    la de RLS: sin estadísticas, PostgreSQL espera una fila donde la política deja miles, y la lista de
+    una instalación grande no responde hasta que pasa autovacuum.
+  - **Las funciones** que leen el contexto (`app_space_id()` y las demás) son una sola expresión
+    `STABLE`, para que PostgreSQL la ponga en su lugar y use los índices que empiezan por `spaceId`. Una
+    función `SECURITY DEFINER` fija su `search_path`, como `app_user_other_spaces`.
+  - **`User`** es de toda la instalación: se ve a uno mismo, a quien tiene o tuvo una membresía en el
+    espacio y a los superadministradores. Un alta no puede leer la fila que acaba de escribir, así que
+    va con `createMany` y un id ya reservado (`createAccount`). La política de `UPDATE` repite la regla
+    de `refuseProtectedAccount`, y `isSuperadmin` e `isAssistant` solo cambian con `app.console`, que
+    pone el arranque; el dueño de las tablas los cambia a mano, como explica el README.
+- Si la base de datos le niega un permiso al API (SQLSTATE 42501: una tabla sin GRANT, o una escritura
+  que una política rechaza), `PrismaExceptionFilter` responde el mismo 404 que P2025,
   para no decir que la fila existe, y lo registra como error con el método, la ruta sin su query
-  string y el stack de Prisma, que nombra la tabla. Prisma 6.19 lo da de dos formas: el SQL crudo
+  string y lo que dijo PostgreSQL, que nombra la tabla (`permission denied for table …`, `new row
+  violates row-level security policy for table "…"`). Prisma 6.19 lo da de dos formas: el SQL crudo
   falla con P2010 y el SQLSTATE en `meta.code`; una consulta de un modelo o un lote de
   `$transaction([...])` o de una transacción interactiva, con un `PrismaClientUnknownRequestError`
   que solo lo trae en el texto del mensaje (`PostgresError { code: "42501", … }`).
-  `src/database/db-roles.db-spec.ts` pasa por el filtro los errores reales de cada forma, así que
-  una versión de Prisma que los escriba de otro modo falla ahí. `HealthService` lee en cada chequeo con qué rol se
-  conecta el API y lo escribe en el log la primera vez y cada vez que cambia; si ese rol tiene
-  SUPERUSER o BYPASSRLS, como aviso.
+  `src/database/db-roles.db-spec.ts` y `src/database/rls.db-spec.ts` pasan por el filtro los errores
+  reales de cada forma, así que una versión de Prisma que los escriba de otro modo falla ahí.
+  `HealthService` lee en cada chequeo con qué rol se conecta el API y lo escribe en el log la
+  primera vez y cada vez que cambia; si ese rol tiene SUPERUSER o BYPASSRLS, como aviso.
 - Una consulta que esperó una conexión más que el `pool_timeout` (P2024), una transacción que se
   pasó de su tiempo o esperó de más una conexión (P2028), o una sentencia cortada por su
   `statement_timeout` (SQLSTATE 57014), responde 503 (`src/common/prisma-exception.filter.ts`).
@@ -252,8 +286,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   propio 503 cuando su transacción se pasa de su tiempo, y lo registra igual; uno sin conexión a
   tiempo lo responde el filtro.
 - Una escritura que deja sin valor una columna obligatoria (P2011) responde el 500 de siempre y queda
-  en el log como error, con la columna, el método y la ruta: con el default de `spaceId` (abajo), es
-  una escritura de los datos de un espacio hecha sin su contexto.
+  en el log como error, con la columna, el método y la ruta. Con el default de `spaceId` (abajo), es una
+  escritura de los datos de un espacio hecha sin su contexto por un API que se conecta como
+  superusuario: con su propio rol, la política la rechaza antes (42501).
 - El SQL escrito a mano va con las plantillas de Prisma (`` $queryRaw`…` `` y
   `` $executeRaw`…` ``), que envían cada valor como un parámetro de la sentencia, nunca unido a su
   texto. `npm run lint` falla con `$queryRawUnsafe` y `$executeRawUnsafe` sobre cualquier objeto, en
@@ -282,15 +317,29 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   con cada filtro y cada orden, y las de la campana, y falla si una no nombra el espacio o si una
   columna queda sin índice. Las que no lo llevan a propósito están en su lista `UNINDEXED`, con el
   motivo: la prioridad, de cuatro valores, y el texto de la búsqueda, que se busca con `contains`.
+- Lo que necesita todos los casos de una selección, sin un límite de página (el dashboard, su reporte
+  y las exportaciones), los lee con `everyCase` (`src/tickets/every-case.ts`), de mil en mil y en una
+  sola transacción. Un `findMany` de todos a la vez, con sus responsables o sus observaciones, falla
+  desde unos 8.000 casos (SQLSTATE 54001): Prisma busca lo de cada caso por el par de su clave
+  foránea, `(id, spaceId)`, y PostgreSQL lee esa lista como una condición por caso. Por lo mismo, la
+  importación, que compara la hoja con todos los casos, lee de cada uno el id de su empresa y toma el
+  nombre del catálogo.
+- Una lista de casos no cuenta lo de cada uno con `_count`: Prisma agrupa entonces las observaciones de
+  todo el espacio y las une a los casos, y mientras PostgreSQL no tiene estadísticas (el primer minuto
+  después de una importación grande) rehace los grupos por cada caso, más de 30 s con 20.000. Los cuenta
+  aparte, con un `groupBy` de los casos de la página (`countsOf` de `src/tickets/tickets.service.ts`).
 - Las empresas, los tipos de soporte y los responsables no repiten nombre dentro de un espacio,
   comparado sin mayúsculas, tildes ni espacios (`searchKey`), y un módulo no repite el de otro del
   mismo lugar (los submódulos de un módulo, o los módulos principales). Lo asegura la base de datos:
   cada catálogo guarda la clave del nombre (`Company.sortKey`, `nameKey` en los demás) con un
   índice único junto a `spaceId`, y el API convierte su rechazo (P2002, `violatesUnique` en
   `src/common/prisma-exception.filter.ts`) en el 409 de cada catálogo, también para un cambio de
-  nombre y para dos peticiones simultáneas. Toda escritura de un nombre escribe su clave al lado;
-  sin ella, la creación no compila. La importación agrega lo que falta con `skipDuplicates` y toma
-  la entrada que alguien registró mientras tanto.
+  nombre y para dos peticiones simultáneas. Con RLS, PostgreSQL no le dice al rol del API qué columnas
+  se repiten, y el `meta.target` de Prisma llega vacío: `violatesUnique` reconoce entonces el error por
+  su modelo, así que solo sirve en una tabla con un único índice que una petición pueda repetir.
+  Toda escritura de un nombre escribe su clave al lado; sin ella, la creación no compila. La
+  importación agrega lo que falta con `skipDuplicates` y toma la entrada que alguien registró
+  mientras tanto.
 - El índice de los módulos es `NULLS NOT DISTINCT`, para que los módulos principales (sin padre)
   tampoco repitan nombre. Prisma no sabe escribirlo en `schema.prisma` ni lo compara, así que solo
   está en las migraciones (`20261114120000_unique_catalog_names`, y `20261209120000_spaces`, que
@@ -301,7 +350,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   nombre, el nombre repetido, el nombre reservado, la entrada que no se elimina mientras tiene
   casos), y cada uno le da sus reglas en su `*.service.ts` (`COMPANIES`, `ASSIGNEES`,
   `SUPPORT_TYPES`): su tabla, sus mensajes, lo que guarda además del nombre (la clave de orden de
-  una empresa, el color de un tipo) y lo que un cambio de nombre arrastra a los casos. La
+  una empresa, el color de un tipo), cómo lo nombra la auditoría y qué anota de él (`audit`), y lo que
+  un cambio de nombre arrastra a los casos (`renameWrites`, que responde cuántos cambió). La
   importación agrega lo que falta con el `newEntry` de esas mismas reglas. Un cambio en cómo se
   guarda o se compara un nombre se hace ahí, una vez; los módulos usan de ahí el nombre reservado
   y el nombre obligatorio.
@@ -331,8 +381,10 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   - Lo que se hace con una cuenta está en `src/users/`: `createAccount` crea el usuario con su
     membresía, y `refuseProtectedAccount` es la única regla de quién puede cambiar a quién
     (`accounts.ts`): solo un superadministrador cambia a otro, o la cuenta de quien también está en
-    otros espacios. Toda escritura que puede quitarle un administrador a un espacio toma antes su
-    candado, `lockAdmins` (`admins.ts`).
+    otros espacios. La base de datos la repite en la política de `User`; `otherSpacesOf` cuenta esos
+    espacios con `app_user_other_spaces`, porque las políticas no dejan ver sus membresías. Toda
+    escritura que puede quitarle un administrador a un espacio toma antes su candado, `lockAdmins`
+    (`admins.ts`).
   - Para listar o buscar usuarios se empieza por la membresía
     (`membership.findMany({ where: { removedAt: null }, include: { user: true, role: true } })`):
     `prisma.user` no se filtra por espacio, y un id de la solicitud puede ser de alguien de otro.
@@ -348,13 +400,18 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   logo de la pantalla de ingreso), `allSpaces(fn)` para leer de todos sin escribir (el paso de los
   adjuntos a su carpeta, la búsqueda del usuario en el ingreso), `forUser(id, fn)` para leer solo a
   un usuario y sus membresías, de cualquier espacio (`JwtGuard`, y el ingreso con la contraseña ya
-  comprobada), y `asConsole(fn)`, sin espacio (el arranque). Esperan `fn` dentro del contexto, y
+  comprobada), y `asConsole(fn)`, sin espacio (el arranque). Lo que necesita un espacio y además la
+  consola, como el arranque al marcar al superadministrador o al asistente, usa
+  `withSpace(id, fn, { console: true })`. Esperan `fn` dentro del contexto, y
   ninguno se usa dentro de una transacción: lanzan un error. En `allSpaces` y en `forUser`,
   `TenantPrisma` rechaza toda escritura, también de `User` y `Space`, y además el SQL escrito a mano
   y `tenantTransaction`, que podrían escribir. Dentro de un
   temporizador o de un pipe de RxJS no se lee el contexto, que ahí puede faltar: se toma al empezar,
   como hace el flujo de `/api/events` con su espacio y su usuario, y lo que corre después lo nombra
   con `withSpace`.
+  `src/spaces/context-callers.spec.ts` tiene la lista de los archivos que pueden usar `allSpaces`,
+  `forUser`, `asConsole`, `detached` y `{ console: true }`, con el motivo de cada uno, y falla si otro
+  los usa: cada uno abre en la base de datos más que el espacio de una solicitud.
 - Los servicios usan `TenantPrisma` (`src/spaces/tenant-prisma.ts`), nunca `PrismaService` ni
   `ScopedPrisma`, que solo usa `tenantTransaction`:
   `constructor(private readonly prisma: TenantPrisma)`, con un import de valor y no `import type`,
@@ -364,7 +421,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   en uno sin espacio, lanza un error antes de correr, y una fila nueva que nombra otro espacio
   también. El `cursor` de una lectura lleva también el espacio, porque Prisma busca su fila sin el
   `where`, y un `cursor` dentro de una relación (la página de un `include` o de un `select`)
-  lanza un error. Las tablas globales van sin filtro, también sin contexto, pero una consulta que
+  lanza un error. Las tablas globales van sin filtro, en el mismo lote cuando hay un contexto (las
+  políticas de `User` leen de él el usuario y el espacio) y también sin uno, pero una consulta que
   sigue una relación desde una de ellas hacia una tabla de un espacio (`include: { created: true }`
   en `User`, un `_count`, un filtro, un orden o una escritura anidada) lanza un error antes de
   correr: esas filas serían de cualquier espacio. Se consulta esa tabla por su cuenta. La única
@@ -382,14 +440,39 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `this.prisma.tenantTransaction(async (tx) => …, opciones)`: una sola conexión, con el espacio
   nombrado una vez (`Promise.all` adentro está bien). Dentro, toda llamada a `TenantPrisma`, también
   la de otro servicio, va a esa transacción, a su conexión y a su rollback. No se anida: adentro no
-  se llama a un método que abre la suya (el alta, la edición o la nota de un caso, el renombre de una
-  entrada de un catálogo) ni a `withSpace` y los demás, que lanzan un error, y no se abre en
-  `allSpaces`. `fn` espera todo lo que empieza: lo que queda corriendo cuando termina falla con
-  P2028, porque la transacción ya se cerró.
-  Una consulta sola no la necesita: `TenantPrisma` ya la corre con su espacio. Una función que recibe
-  el cliente se tipa con `ScopedClient` si sirve dentro o fuera de una transacción (`xlsxExport`), y
-  con `ScopedTx` si tiene que correr dentro de una (`allocateTicketNumbers`, que toma un candado
-  hasta el INSERT): ahí `TenantPrisma` no compila.
+  se llama a un método que abre la suya (casi todos los que guardan un cambio: el alta, la edición o la
+  eliminación de un caso, de un usuario, de un módulo o de una entrada de un catálogo, y la
+  configuración) ni a `withSpace` y los demás, que lanzan un error, y no se abre en `allSpaces`.
+  `fn` espera todo lo que empieza: lo que queda corriendo cuando termina falla con P2028, porque la
+  transacción ya se cerró. Una consulta sola no la necesita: `TenantPrisma` ya la corre con su
+  espacio. Una función que recibe el cliente se tipa con `ScopedClient` si sirve dentro o fuera de
+  una transacción (`xlsxExport`), y con `ScopedTx` si tiene que correr dentro de una
+  (`allocateTicketNumbers`, que toma un candado hasta el INSERT): ahí `TenantPrisma` no compila.
+- La auditoría (`src/audit`, tabla `AuditLog`) anota quién hizo qué, cuándo y desde dónde. Un servicio
+  recibe `AuditService`, que es global, y la escribe de una de dos formas:
+  - Un cambio, con `await this.audit.record(tx, { action, target, details })` dentro de la
+    `tenantTransaction` que lo guarda, después de sus escrituras: la fila y el cambio quedan los dos o
+    ninguno. Nada lento va ahí adentro: se hace antes de abrirla (el hash de una contraseña). De una
+    edición, `changedFields` (`src/common/changed-fields.ts`) saca solo lo que cambió, con su valor de
+    antes y el de ahora, y responde `null` si no cambió nada: entonces no hay fila. Antes de leer el
+    valor de antes, la edición toma su candado con `await lockEdit(tx, 'company', spaceId, id)`
+    (`src/spaces/edit-lock.ts`), o sin el id para lo que un espacio tiene uno solo: sin él, la segunda
+    de dos ediciones opuestas a la vez no ve ningún cambio, no deja fila, y la auditoría termina
+    diciendo lo contrario de lo que hay. Algo nuevo que se edite agrega su nombre a `EditedKind` y su
+    caso a `src/database/concurrent-edits.db-spec.ts`. El número de cada candado consultivo del API
+    (7310 a 7313) está en el comentario de `EDITS_LOCK`.
+  - Lo que no es un cambio (un ingreso, una exportación), con
+    `this.audit.recordDetached({ action, target, details })`, sin `await`: se escribe después de
+    responder, nunca lanza un error, y si no se puede escribir lo dice el log. Al detenerse, el API
+    espera un momento a las que falten.
+
+  Las acciones y la forma de los `details` de cada una están en `src/audit/actions.ts`: un dato de más
+  no compila, y una acción nueva se agrega ahí (`AuditDetails` y `AUDIT_SCOPES`, que dice si su fila es
+  del espacio del contexto o de toda la instalación). Nunca van una contraseña, una clave ni su
+  pista, los bytes de un archivo ni el texto de un caso; `sanitizeDetails` quita además lo que tenga
+  un nombre así y recorta los textos largos. Quién, el espacio, la dirección y el navegador salen del
+  contexto; solo lo que el contexto no sabe (el ingreso, el arranque) da su `actor`. Las filas no se
+  cambian ni se borran, tampoco como dueño de la tabla: en una base de pruebas se van con la base.
 - `src/spaces/client-guard.spec.ts` falla si `PrismaService`, `PrismaClient`, `TransactionClient`
   o `ScopedPrisma` aparecen en el código fuera de los archivos que los necesitan (el cliente raíz y
   su módulo, los clientes de los espacios, el health, `db-roles`, las pruebas de la base de datos y
@@ -534,17 +617,18 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `inRequest`. El usuario con el que actúa una prueba sale de `testUser({ role: 'AGENT' })`, de
   `ADMIN_USER` o de `AGENT_USER`; la fila que leen el ingreso y `JwtGuard`, de `storedUser` con
   `storedMembership`; y las tablas de usuarios, membresías y roles, con su rollback, de
-  `fakeAccounts(filas)` de `src/users/testing.ts`. Una aplicación de prueba con un guard de mentira usa
-  `{ provide: APP_GUARD, useValue: spaceGuard() }`, que llena el contexto como `JwtGuard` (las rutas
-  con archivos lo necesitan), y una que importa el `AppModule`, `withFakeDatabase`, que da el mismo
-  objeto como los tres clientes. `src/app.http.spec.ts` arranca el `AppModule` entero, con
-  `configureApp` como `main.ts`, y le habla por HTTP con supertest: ahí se prueba lo que solo existe
-  al unir las piezas (los guards globales y su orden, el `ValidationPipe`, el filtro de errores de
-  Prisma).
-  Jest carga el `@nestjs/jwt` real, que se publica solo como módulo ES: `jest.esm-transform.cjs` lo
-  pasa a CommonJS (los paquetes que convierte están en `transformIgnorePatterns` de
-  `package.json`). `@nestjs/config` se sustituye siempre en las pruebas, para que nunca lean un
-  `.env`.
+  `fakeAccounts(filas)` de `src/users/testing.ts`. Un servicio que escribe en la auditoría recibe
+  `audit.service`, con `const audit = fakeAudit()`, y la prueba mira `audit.events`: lo que anotó, en
+  orden, con su espacio y sin lo de una transacción que falló. Una aplicación de prueba con un guard
+  de mentira usa `{ provide: APP_GUARD, useValue: spaceGuard() }`, que llena el contexto como
+  `JwtGuard` (las rutas con archivos lo necesitan), y una que importa el `AppModule`,
+  `withFakeDatabase`, que da el mismo objeto como los tres clientes. `src/app.http.spec.ts` arranca
+  el `AppModule` entero, con `configureApp` como `main.ts`, y le habla por HTTP con supertest: ahí
+  se prueba lo que solo existe al unir las piezas (los guards globales y su orden, el
+  `ValidationPipe`, el filtro de errores de Prisma). Jest carga el `@nestjs/jwt` real, que se
+  publica solo como módulo ES: `jest.esm-transform.cjs` lo pasa a CommonJS (los paquetes que
+  convierte están en `transformIgnorePatterns` de `package.json`). `@nestjs/config` se sustituye
+  siempre en las pruebas, para que nunca lean un `.env`.
 - Lo que solo se ve en un PostgreSQL de verdad va en un `*.db-spec.ts` de `src/database/`, que solo
   corre `npm run test:db`: las migraciones sobre los datos de una instalación (`migrations`), el rol
   del API (`db-roles`), las claves y el trigger de los espacios (`spaces`), el nombre repetido de un
@@ -557,8 +641,18 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   y el default de `spaceId` (`guc-defaults`: una fila sin espacio se rechaza, `set_config` dura
   solo su transacción y no pasa a otra del pool, y los creates anidados toman el espacio del caso),
   los roles y las membresías (`memberships`: lo que rechazan sus triggers y sus claves, y lo que se
-  lee en `forUser` y en `allSpaces`) y las cuentas (`accounts`: el alta, quien también está en otro
-  espacio, el último administrador con dos ediciones a la vez, y lo que hace el arranque).
+  lee en `forUser` y en `allSpaces`), las cuentas (`accounts`: el alta, quien también está en otro
+  espacio, el último administrador con dos ediciones a la vez, y lo que hace el arranque) y la
+  auditoría (`audit`: una fila no se cambia ni se borra, tampoco como dueño; quién puede escribir las de
+  toda la instalación, también después de restaurar un respaldo; y lo que escribe `AuditService`), las
+  filas de auditoría que deja un cambio de la configuración (`config-audit`), y las de dos ediciones
+  de lo mismo a la vez (`concurrent-edits`), la lista y la campana recién importados miles de casos,
+  sin estadísticas (`large-import`), y la seguridad por filas (`rls`: en cada tabla de un espacio,
+  qué deja leer y escribir cada contexto, sin el filtro de `TenantPrisma`; los usuarios y sus
+  marcas; el índice que usa la lista de casos; un respaldo restaurado, y un dueño de las tablas que
+  no es superusuario). Lo que hace el API se prueba con su rol de PostgreSQL, `apiUrl()` de la base
+  de prueba, porque las políticas no alcanzan al superusuario de `url`, que prepara los datos y mira
+  cómo quedaron; `urlWithContext` da a un cliente sin `TenantPrisma` el contexto que se le pida.
   Con `npm run test:db -- tenant-context` corre solo uno. El `testRegex` de `npm test` busca
   `.spec.ts`, y `.db-spec.ts` no lo cumple. Cada archivo envuelve sus pruebas en
   `describeDatabase(__filename, ...)`: `src/common/dto-messages.spec.ts` carga todo `src/` para
@@ -566,8 +660,10 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   de datos. Cada uno trabaja en bases propias, que crea con `createTestDatabase('<etiqueta>')` (una
   etiqueta distinta por archivo, solo minúsculas y dígitos; las que ya se usan son `empty`, `v1`,
   las que empiezan por `roles`, `spaces`, `catalogs`, `numbering`, `attachments`, `branding`,
-  `tenant`, `guc`, `memberships` y `accounts`; `membershipsapp` y `accountsapp` son sus roles de
-  PostgreSQL) y borra al terminar. Lo que comparten (el CLI de Prisma contra una base,
+  `tenant`, `guc`, `memberships`, `accounts`, `configaudit`, `edits`, `largeimport`, `audit`,
+  `auditrestored`, `rls`, `rlsrestored` y `rlsowned`; el rol de `apiUrl()` se llama como su base,
+  con `app` al final de la etiqueta, y `auditother`, `rlsowner` y `rlsownedapp` son otros roles de
+  PostgreSQL) y borra al terminar. Lo que comparten (el CLI de Prisma contra una base, `pg_dump`,
   `pg_restore`, un cliente que se cierra solo) está en `src/database/testing.ts`. Para correrlas
   basta un PostgreSQL 17 desechable en un puerto libre, creado como el de `docker-compose.yml`, y
   Docker:
@@ -620,7 +716,7 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 
   Los roles son de todo el servidor, no de una base: crean `<base sin _test>_roles…_test`
   (`support_rolesapp_test` y otros, con el mismo final) y las bases `support_roles_test`,
-  `support_rolesowner_test` y `support_rolesplain_test`, y borran todo al terminar, o al empezar la
+  `support_rolesowner_test`, `support_rolesplain_test` y `support_rolesrestored_test`, y borran todo al terminar, o al empezar la
   corrida siguiente si una quedó a medias. Una de ellas espera a que `pg_sleep(31)` se corte por el
   `statement_timeout` de 30 s mientras, a la vez, otro `pg_sleep(31)` termina dentro de una
   transacción con el límite de la importación, así que la corrida dura al menos medio minuto más.
@@ -893,7 +989,7 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   lo corre, hacia una carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que borra al
   terminar. Antes de correrlo deja en esa carpeta, sueltas en `adjuntos/`, copias como las que
   dejaban los respaldos de la v1; después comprueba el dump (con los datos de los casos, los adjuntos,
-  los usuarios, sus membresías y sus roles), que `adjuntos/<espacio>/` tenga cada
+  los usuarios, sus membresías, sus roles y la auditoría), que `adjuntos/<espacio>/` tenga cada
   archivo de la carpeta de ese espacio en el volumen, con sus bytes, que cada copia de la v1 siga
   ahí y aparezca en `adjuntos/1/` como enlace del mismo archivo, sin ocupar el doble, y que, al
   arrancar, el servicio espere a que el API responda antes de su primer respaldo. Para ver que espera,
@@ -1079,6 +1175,16 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   superadministrador. `tests/uploads-space.spec.ts` comprueba que las 4 rutas con archivos escriben
   en el espacio de la petición: de una vez por nginx, y en trozos de hasta 16 KB cada 5 ms directo al
   API, porque nginx junta el cuerpo antes de pasarlo.
+- Lo que la base de datos cuida por sí misma está en `support/database-rules.ts`, y lo prueba
+  `database-rules.spec.ts` en `fresh` y en `upgrade`, sobre la base como la dejó el arranque: que la
+  seguridad por filas esté en cada tabla de un espacio y en la de los usuarios, y alcance al rol del API
+  (lo lee por SQL como él, con `SET ROLE`), y que ni él ni el dueño de las tablas puedan cambiar,
+  borrar ni vaciar la auditoría. `refusal(sql)` de `support/stack.ts` devuelve el error con el que
+  PostgreSQL rechaza unas sentencias, en una transacción que se deshace. `auditRows(condición)` lee
+  la auditoría: con ella, `tests/audit.spec.ts` comprueba la fila que deja cada acción de un
+  administrador, y que una que el API rechaza no deja ninguna. Una acción nueva que se audita se agrega
+  ahí, salvo las de la configuración del espacio (el SLA, los recordatorios, el logo, la IA), que
+  cambiarían la pila de las demás pruebas y van en `src/database/config-audit.db-spec.ts` de `api/`.
 - Sin esperas fijas: se espera lo que muestra la pantalla o la respuesta del API.
 - Las guardas de accesibilidad (`tests/accessibility.spec.ts`, axe con las reglas de WCAG 2.0, 2.1 y
   2.2, A y AA, en los dos temas, como administrador y como agente, a 1280 × 800) y de pantallas

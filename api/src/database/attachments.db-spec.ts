@@ -33,7 +33,10 @@ async function filesUnder(folder: string): Promise<string[]> {
 
 describeDatabase(__filename, 'the files of the attachments, by space', () => {
   let db: TestDatabase | undefined;
+  /** The owner of the tables: prepares the data, and looks at what was written past any policy. */
   let client: PrismaClient;
+  /** The API: its role of the database, which the policies hold. */
+  let api: PrismaClient;
   /** The folder of the attachments (UPLOAD_DIR), inside a folder of its own (`outside`). */
   let outside: string;
   let root: string;
@@ -73,16 +76,17 @@ describeDatabase(__filename, 'the files of the attachments, by space', () => {
     const deployed = prismaCli(['migrate', 'deploy', '--schema', SCHEMA], db.url);
     if (deployed.status !== 0) throw new Error(`prisma migrate deploy falló (código de salida ${deployed.status}):\n${deployed.output}`);
     client = new PrismaClient({ datasourceUrl: db.url });
+    api = new PrismaClient({ datasourceUrl: await db.apiUrl() });
     await client.space.create({ data: { id: 2, slug: 'espacio-2', name: 'Espacio 2', lastTicketNumber: 0 } });
     await client.$executeRaw`SELECT setval(pg_get_serial_sequence('"Space"', 'id'), 2)`;
     cases[1] = await newCase(1);
     cases[2] = await newCase(2);
     const tickets = { get: (id: number) => Promise.resolve({ id }) };
-    service = new AttachmentsService(createTenantPrisma(client, createScopedPrisma(client)), tickets as unknown as TicketsService);
+    service = new AttachmentsService(createTenantPrisma(api, createScopedPrisma(api)), tickets as unknown as TicketsService);
   }, SLOW_MS);
 
   afterAll(async () => {
-    await client?.$disconnect();
+    await Promise.all([client, api].map((each) => each?.$disconnect()));
     await db?.drop();
   }, SLOW_MS);
 

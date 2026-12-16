@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { compareSync, hashSync } from 'bcryptjs';
+import { fakeAudit } from './common/testing';
 import { SeedService } from './seed.service';
 import { spaceContext } from './spaces/space-context';
 import type { SpaceProvisioner } from './spaces/space-provisioner';
@@ -21,8 +22,9 @@ function setup(rows: AccountRow[], defaultSpace: number | null = DEFAULT_SPACE) 
     space: { findFirst: ({ where }: { where: { id: number } }) => Promise.resolve(where.id === defaultSpace ? { id: defaultSpace } : null) },
   });
   const spaces = { provisionAll: jest.fn().mockResolvedValue(undefined), provision: jest.fn().mockResolvedValue(undefined) };
-  const seed = new SeedService(prisma, accounts.events, spaces as unknown as SpaceProvisioner);
-  return { ...accounts, spaces, start: () => seed.onApplicationBootstrap() };
+  const audit = fakeAudit();
+  const seed = new SeedService(prisma, accounts.events, spaces as unknown as SpaceProvisioner, audit.service);
+  return { ...accounts, spaces, audit, start: () => seed.onApplicationBootstrap() };
 }
 
 const saved = { ...process.env };
@@ -45,6 +47,15 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
+/** The row the audit keeps of what the start-up does with the user `id`: of the whole installation, by the API itself. */
+const byTheSystem = (action: string, id: number, details: object) => ({
+  action,
+  actor: { id: null, username: 'system' },
+  target: { type: 'user', id },
+  details,
+  spaceId: null,
+});
+
 /** The superadmin of an installation that needs nothing. */
 const JEFA: AccountRow = { username: 'jefa', passwordHash: 'x', role: 'ADMIN', isSuperadmin: true };
 /** Its assistant, as the seed leaves it. */
@@ -52,7 +63,7 @@ const CLAUDE: AccountRow = { username: 'claude', name: 'Claude', passwordHash: h
 
 describe('the first start', () => {
   it('makes the first user a superadmin and administrator, and the assistant an agent', async () => {
-    const { user, member, ended, start } = setup([]);
+    const { user, member, ended, audit, start } = setup([]);
 
     await start();
 
@@ -65,6 +76,7 @@ describe('the first start', () => {
     expect(log).toHaveBeenCalledWith('Usuario inicial "admin" creado como superadministrador, con la contraseña de ADMIN_PASSWORD.');
     // Nobody had a session.
     expect(ended).toEqual([]);
+    expect(audit.events).toEqual([byTheSystem('seed.superadmin_restored', user('admin')!.id, { username: 'admin', how: 'created' })]);
   });
 
   // Outside any request: each user and their membership in a transaction of the default space, under
@@ -98,14 +110,16 @@ describe('the first start', () => {
   });
 
   it('leaves a later start nothing to write', async () => {
-    const { stored, ended, start } = setup([]);
+    const { stored, ended, audit, start } = setup([]);
     await start();
     const before = stored();
+    const rows = audit.events.length;
 
     await start();
 
     expect(stored()).toEqual(before);
     expect(ended).toEqual([]);
+    expect(audit.events).toHaveLength(rows);
     expect(warn).not.toHaveBeenCalled();
   });
 });
@@ -135,7 +149,7 @@ describe('the superadmin', () => {
 
   it('is the administrator of ADMIN_USERNAME after the update from v1: marked, with the sessions open, and without ADMIN_PASSWORD', async () => {
     delete process.env.ADMIN_PASSWORD;
-    const { user, member, ended, start } = setup([
+    const { user, member, ended, audit, start } = setup([
       { username: 'admin', name: 'Ana', passwordHash: 'la-suya', role: 'ADMIN', tokenVersion: 4 },
       { username: 'jefa', passwordHash: 'x', role: 'ADMIN' },
       CLAUDE,
@@ -148,6 +162,7 @@ describe('the superadmin', () => {
     expect(user('jefa')?.isSuperadmin).toBe(false);
     expect(ended).toEqual([]);
     expect(log).toHaveBeenCalledWith('El usuario "admin" de ADMIN_USERNAME es ahora superadministrador.');
+    expect(audit.events).toEqual([byTheSystem('seed.superadmin_restored', user('admin')!.id, { username: 'admin', how: 'marked' })]);
     expect(warn).not.toHaveBeenCalled();
   });
 
@@ -182,13 +197,14 @@ describe('the superadmin', () => {
   ] as [string, Partial<AccountRow>][])(
     'is nobody while ADMIN_USERNAME is %s and another administrator can log in: a warning, and the team goes on',
     async (_case, admin) => {
-      const { stored, ended, start } = setup([{ username: 'jefa', passwordHash: 'x', role: 'ADMIN' }, { username: 'admin', ...admin }, CLAUDE]);
+      const { stored, ended, audit, start } = setup([{ username: 'jefa', passwordHash: 'x', role: 'ADMIN' }, { username: 'admin', ...admin }, CLAUDE]);
       const before = stored();
 
       await start();
 
       expect(stored()).toEqual(before);
       expect(ended).toEqual([]);
+      expect(audit.events).toEqual([]);
       expect(warn.mock.calls).toEqual([
         [
           'Ningún superadministrador puede iniciar sesión. El usuario "admin" de ADMIN_USERNAME no es un administrador activo con contraseña, ' +
@@ -208,7 +224,7 @@ describe('the superadmin', () => {
     ['a superadmin who was deactivated', { role: 'ADMIN', active: false, isSuperadmin: true }],
     ['a superadmin of other spaces who was deactivated', { role: 'AGENT', active: false, isSuperadmin: true, otherSpaces: 1 }],
   ] as [string, Partial<AccountRow>][])('is ADMIN_USERNAME, with the password it has, when it is %s and no administrator is left', async (_case, admin) => {
-    const { user, member, ended, start } = setup([
+    const { user, member, ended, audit, start } = setup([
       { username: 'jefa', passwordHash: 'x', role: 'ADMIN', member: { active: false } },
       { username: 'admin', name: 'Ana', passwordHash: 'la-suya', tokenVersion: 2, ...admin },
       CLAUDE,
@@ -221,6 +237,7 @@ describe('the superadmin', () => {
     expect(member('jefa')).toMatchObject({ active: false });
     expect(ended).toEqual(['admin 3']);
     expect(log).toHaveBeenCalledWith('No quedaba ningún administrador: el usuario "admin" vuelve a serlo, como superadministrador y con su contraseña de siempre.');
+    expect(audit.events).toEqual([byTheSystem('seed.superadmin_restored', user('admin')!.id, { username: 'admin', how: 'restored' })]);
   });
 
   it('gets the password of ADMIN_PASSWORD when it had none', async () => {
@@ -293,30 +310,33 @@ describe('the superadmin', () => {
 describe('the assistant', () => {
   // The migration marks nobody as the assistant, and v1 already kept its role and its password.
   it('is marked on the first start after the update, and its sessions go on', async () => {
-    const { user, member, ended, start } = setup([JEFA, { ...CLAUDE, isAssistant: false }]);
+    const { user, member, ended, audit, start } = setup([JEFA, { ...CLAUDE, isAssistant: false }]);
 
     await start();
 
     expect(user('claude')).toMatchObject({ isAssistant: true, isSuperadmin: false, tokenVersion: 3 });
     expect(member('claude')?.role).toBe('Agente');
     expect(ended).toEqual([]);
+    expect(audit.events).toEqual([]);
   });
 
   it('is an agent again on every start, whatever it was made in the app, and never a superadmin', async () => {
     for (const made of [{ role: 'ADMIN' }, { role: 'CUSTOM' }, { isSuperadmin: true }] as Partial<AccountRow>[]) {
-      const { user, member, ended, start } = setup([JEFA, { ...CLAUDE, name: 'Asistente', ...made }]);
+      const { user, member, ended, audit, start } = setup([JEFA, { ...CLAUDE, name: 'Asistente', ...made }]);
 
       await start();
 
       expect(user('claude')).toMatchObject({ name: 'Asistente', isSuperadmin: false, isAssistant: true, tokenVersion: 4 });
       expect(member('claude')?.role).toBe('Agente');
       expect(ended).toEqual(['claude 4']);
+      const details = { username: 'claude', passwordReset: false, madeAgent: true, adopted: false };
+      expect(audit.events).toEqual([byTheSystem('seed.assistant_reset', user('claude')!.id, details)]);
     }
   });
 
   // Name and active state are the team's; the password is the one of the .env.
   it('takes the password of MCP_PASSWORD, and keeps its name and its state', async () => {
-    const { user, member, ended, start } = setup([JEFA, { ...CLAUDE, name: 'Asistente', passwordHash: hashSync('la-de-antes', 4), member: { active: false } }]);
+    const { user, member, ended, audit, start } = setup([JEFA, { ...CLAUDE, name: 'Asistente', passwordHash: hashSync('la-de-antes', 4), member: { active: false } }]);
 
     await start();
 
@@ -324,6 +344,7 @@ describe('the assistant', () => {
     expect(compareSync('clave-asistente', user('claude')!.passwordHash!)).toBe(true);
     expect(member('claude')).toEqual({ role: 'Agente', active: false, removedAt: null });
     expect(ended).toEqual(['claude 4']);
+    expect(audit.events).toMatchObject([{ action: 'seed.assistant_reset', details: { passwordReset: true, madeAgent: false, adopted: false } }]);
   });
 
   // The MCP server would log in again after every restart of the API, for nothing.
@@ -368,7 +389,7 @@ describe('the assistant', () => {
 
   // MCP_USERNAME may name the account of a person by mistake: whoever reads the log finds out.
   it('says in the log what it took from a user who was not it', async () => {
-    const { user, member, ended, start } = setup([JEFA, { ...CLAUDE, name: 'Persona', isAssistant: false, role: 'ADMIN', passwordHash: 'la-suya' }]);
+    const { user, member, ended, audit, start } = setup([JEFA, { ...CLAUDE, name: 'Persona', isAssistant: false, role: 'ADMIN', passwordHash: 'la-suya' }]);
 
     await start();
 
@@ -383,10 +404,13 @@ describe('the assistant', () => {
       ],
     ]);
 
+    expect(audit.events).toMatchObject([{ action: 'seed.assistant_reset', details: { passwordReset: true, madeAgent: true, adopted: true } }]);
+
     // Once it is the assistant, there is nothing to tell apart.
     warn.mockClear();
     await start();
     expect(warn).not.toHaveBeenCalled();
+    expect(audit.events).toHaveLength(1);
   });
 
   // Otherwise nobody could give that person their role back: the API refuses another one to the assistant.
@@ -459,6 +483,19 @@ describe('a step that fails', () => {
       ],
     ]);
     expect(db.user.count).toHaveBeenCalledTimes(2);
+  });
+
+  it('is undone as well when its row of the audit cannot be written, and leaves none', async () => {
+    const { audit, user, ended, start } = setup([JEFA, { ...CLAUDE, role: 'ADMIN' }]);
+    const before = { ...user('claude') };
+    audit.record.mockRejectedValueOnce(new Error('the database went away'));
+
+    await start();
+
+    expect(user('claude')).toEqual(before);
+    expect(ended).toEqual([]);
+    expect(audit.events).toEqual([]);
+    expect(error).toHaveBeenCalledTimes(1);
   });
 
   it('leaves the next start to make the user', async () => {

@@ -1,6 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import { decryptSecret, encryptSecret } from '../common/crypto';
-import { inRequests } from '../common/testing';
+import { EDIT_LOCK, fakeAudit, inRequests, sqlText } from '../common/testing';
 import { runTenantTransaction } from '../spaces/tenant-prisma';
 import type { ScopedTx, TenantPrisma, TenantTransactionOptions } from '../spaces/tenant-prisma';
 import type { TicketsService } from '../tickets/tickets.service';
@@ -72,8 +72,8 @@ class FakePrisma {
   readonly aiProviderConfig = {
     findMany: (args: { where: { spaceId: number } }): Promise<ConfigRow[]> => Promise.resolve(this.inSpace(args.where)),
     findUnique: (args: { where: ConfigKey }): Promise<ConfigRow | null> => Promise.resolve(this.rows.get(at(args.where.spaceId_provider)) ?? null),
-    findFirst: (args: { where: { spaceId: number; active: true } }): Promise<ConfigRow | null> =>
-      Promise.resolve(this.inSpace(args.where).find((row) => row.active) ?? null),
+    findFirst: ({ where }: { where: { spaceId: number; active: true; provider?: { not: string } } }): Promise<ConfigRow | null> =>
+      Promise.resolve(this.inSpace(where).find((row) => row.active && row.provider !== where.provider?.not) ?? null),
     updateMany: (args: { where: { spaceId: number }; data: { active: boolean } }): Promise<void> => {
       for (const row of this.inSpace(args.where)) row.active = args.data.active;
       return Promise.resolve();
@@ -104,10 +104,17 @@ class FakePrisma {
 
   /**
    * A test puts a promise here to hold the next transaction between its read and its writes
-   * until the promise resolves. That is where another save can commit in the real database:
-   * the read takes no lock, and the writes that come after it land on whatever the row holds by then.
+   * until the promise resolves, as if another save could commit there. In the database the lock of the
+   * edits (`lockEdit`) keeps the saves of a space apart; here it holds nobody, because a key must never
+   * end under the URL of another server, whether there is a lock or not.
    */
   holdAfterRead: Promise<void> | null = null;
+
+  /** The one statement a save writes by hand: the lock. */
+  readonly $executeRaw = (sql: TemplateStringsArray): Promise<number> => {
+    expect(sqlText(sql)).toBe(EDIT_LOCK);
+    return Promise.resolve(1);
+  };
 
   /** The options each transaction was opened with, in order. */
   readonly transactions: (TenantTransactionOptions | undefined)[] = [];
@@ -124,7 +131,7 @@ class FakePrisma {
       await hold;
       return seen;
     };
-    const tx = hold ? { aiProviderConfig: { ...this.aiProviderConfig, findUnique } } : this;
+    const tx = hold ? { $executeRaw: this.$executeRaw, aiProviderConfig: { ...this.aiProviderConfig, findUnique } } : this;
     return runTenantTransaction((_store, work) => work(tx as unknown as ScopedTx), run, options);
   }
 }
@@ -157,9 +164,10 @@ function setup(...rows: ConfigRow[]) {
       return Promise.resolve();
     },
   };
+  const audit = fakeAudit();
   // Each call runs in a request of `requestSpace`, whatever space was current when the service was made.
-  const service = inRequests(new AiService(prisma as unknown as TenantPrisma, tickets as unknown as TicketsService), () => requestSpace);
-  return { prisma, savedReplies, service };
+  const service = inRequests(new AiService(prisma as unknown as TenantPrisma, tickets as unknown as TicketsService, audit.service), () => requestSpace);
+  return { prisma, savedReplies, audit, service };
 }
 
 /** Every request the service tried to send, in order. Nothing leaves the process. */
@@ -411,6 +419,98 @@ describe('saving a provider', () => {
 
     expect(prisma.row('compatible')?.active).toBe(true);
     expect(await compatible(service)).toMatchObject({ active: true, model: 'modelo-b', hasKey: true });
+  });
+});
+
+describe('a saved provider, in the audit', () => {
+  const target = { type: 'aiProvider', id: 'compatible' };
+
+  it('leaves one row with what changed, and says which provider it turned off', async () => {
+    const { audit, service } = setup(stored('openai', { apiKey: STORED_KEY, active: true }), stored('compatible', { baseUrl: HOME, model: 'modelo-a' }));
+
+    await service.save('compatible', { apiKey: TYPED_KEY, baseUrl: ELSEWHERE, model: 'modelo-a', active: true });
+
+    expect(audit.events).toEqual([
+      {
+        action: 'config.ai.updated',
+        target,
+        details: {
+          provider: 'compatible',
+          before: { baseUrl: HOME, active: false },
+          after: { baseUrl: ELSEWHERE, active: true },
+          keyChange: 'set',
+          deactivatedProvider: 'openai',
+        },
+        spaceId: 1,
+      },
+    ]);
+  });
+
+  it('says of a provider saved for the first time that it had nothing', async () => {
+    const { audit, service } = setup();
+
+    await service.save('compatible', { baseUrl: HOME, model: 'modelo-a', active: true });
+
+    expect(audit.events).toMatchObject([
+      {
+        details: {
+          before: { model: null, baseUrl: null, active: false },
+          after: { model: 'modelo-a', baseUrl: HOME, active: true },
+          keyChange: 'unchanged',
+          deactivatedProvider: null,
+        },
+      },
+    ]);
+  });
+
+  // The audit is for more people than the settings of the AI: nothing of the key is in it, encrypted
+  // or not, nor the end of it that the settings screen shows.
+  it('never has the key, nor its last characters: only whether there is a new one or it went away', async () => {
+    const { audit, service } = setup(stored('compatible', { apiKey: STORED_KEY, baseUrl: HOME }));
+
+    await service.save('compatible', { apiKey: TYPED_KEY });
+    await service.save('compatible', { apiKey: '' });
+    await service.save('compatible', { apiKey: TYPED_KEY });
+    // A new URL without a key drops the stored one.
+    await service.save('compatible', { baseUrl: ELSEWHERE });
+
+    expect(audit.events.map(({ details }) => details)).toEqual([
+      { provider: 'compatible', before: {}, after: {}, keyChange: 'set', deactivatedProvider: null },
+      { provider: 'compatible', before: {}, after: {}, keyChange: 'removed', deactivatedProvider: null },
+      { provider: 'compatible', before: {}, after: {}, keyChange: 'set', deactivatedProvider: null },
+      { provider: 'compatible', before: { baseUrl: HOME }, after: { baseUrl: ELSEWHERE }, keyChange: 'removed', deactivatedProvider: null },
+    ]);
+    const written = JSON.stringify(audit.record.mock.calls.map(([, event]) => event));
+    for (const secret of [STORED_KEY, TYPED_KEY, '0000', '1111', 'keyHint', 'apiKey']) expect(written).not.toContain(secret);
+  });
+
+  it('leaves none for a save that changes nothing, as the screen sends it: without the key', async () => {
+    const { audit, service } = setup(stored('compatible', { apiKey: STORED_KEY, baseUrl: HOME, model: 'modelo-a', active: true }));
+
+    await service.save('compatible', { baseUrl: ` ${HOME}/ `, model: 'modelo-a', active: true });
+    // There was no key to remove.
+    await service.save('openai', { apiKey: '' });
+
+    expect(audit.record).not.toHaveBeenCalled();
+  });
+
+  it('names only a provider of the same space as turned off', async () => {
+    const { audit, service } = setup(stored('openai', { apiKey: STORED_KEY, active: true, spaceId: 2 }), stored('compatible', { baseUrl: HOME }));
+
+    await service.save('compatible', { active: true });
+
+    expect(audit.events).toMatchObject([{ spaceId: 1, details: { deactivatedProvider: null } }]);
+  });
+
+  it('leaves none when the save fails, and the save fails when its row cannot be written', async () => {
+    const { prisma, audit, service } = setup(stored('compatible', { baseUrl: HOME }));
+
+    jest.spyOn(prisma.aiProviderConfig, 'upsert').mockRejectedValueOnce(new Error('sin conexión'));
+    await expect(service.save('compatible', { model: 'modelo-b' })).rejects.toThrow('sin conexión');
+    expect(audit.record).not.toHaveBeenCalled();
+
+    audit.record.mockRejectedValueOnce(new Error('sin auditoría'));
+    await expect(service.save('compatible', { model: 'modelo-b' })).rejects.toThrow('sin auditoría');
   });
 });
 

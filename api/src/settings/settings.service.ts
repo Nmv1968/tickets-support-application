@@ -1,6 +1,10 @@
 import { Injectable } from '@nestjs/common';
+import { AuditService } from '../audit/audit.service';
+import { changedFields } from '../common/changed-fields';
 import { currentSpaceId } from '../spaces/current-space';
+import { lockEdit } from '../spaces/edit-lock';
 import { TenantPrisma } from '../spaces/tenant-prisma';
+import type { ScopedClient } from '../spaces/tenant-prisma';
 
 const STALE_HOURS_KEY = 'reminders.staleHours';
 const PROMISE_SOON_DAYS_KEY = 'reminders.promiseSoonDays';
@@ -10,6 +14,20 @@ const DEFAULTS: Record<string, number> = {
   // Off until the team turns it on: the day-of and overdue promise reminders always apply.
   [PROMISE_SOON_DAYS_KEY]: 0,
 };
+
+/** The reminders of a space, as the settings screen reads and saves them. */
+export interface Reminders {
+  /** Hours an open case can go without any activity before it counts as forgotten. 0 turns it off. */
+  staleHours: number;
+  /** Days of advance notice before a promised delivery date. 0 = no advance notice. */
+  promiseSoonDays: number;
+}
+
+/** The setting each reminder is stored in. */
+const REMINDER_KEYS: readonly (readonly [keyof Reminders, string])[] = [
+  ['staleHours', STALE_HOURS_KEY],
+  ['promiseSoonDays', PROMISE_SOON_DAYS_KEY],
+];
 
 /** What the ticket queries need to know about reminders. Read once per request. */
 export interface ReminderRules {
@@ -28,24 +46,51 @@ export class SettingsService {
    */
   private readonly cache = new Map<number, Map<string, number>>();
 
-  constructor(private readonly prisma: TenantPrisma) {}
+  constructor(
+    private readonly prisma: TenantPrisma,
+    private readonly audit: AuditService,
+  ) {}
 
-  /** Hours an open case can go without any activity before it counts as forgotten. 0 turns it off. */
+  /** See `Reminders.staleHours`. */
   staleHours(): Promise<number> {
     return this.read(STALE_HOURS_KEY);
   }
 
-  setStaleHours(hours: number): Promise<void> {
-    return this.write(STALE_HOURS_KEY, hours);
-  }
-
-  /** Days of advance notice before a promised delivery date. 0 = no advance notice. */
+  /** See `Reminders.promiseSoonDays`. */
   promiseSoonDays(): Promise<number> {
     return this.read(PROMISE_SOON_DAYS_KEY);
   }
 
-  setPromiseSoonDays(days: number): Promise<void> {
-    return this.write(PROMISE_SOON_DAYS_KEY, days);
+  /**
+   * Saves the reminders that are sent, and leaves the others as they are (a null counts as not sent).
+   * One transaction for both and for the row of the audit: all of it, or none if a write fails.
+   */
+  async saveReminders(sent: { [Name in keyof Reminders]?: Reminders[Name] | null }): Promise<void> {
+    const spaceId = currentSpaceId();
+    const values = REMINDER_KEYS.flatMap(([name, key]) => {
+      const value = sent[name];
+      return value == null ? [] : [{ name, key, value }];
+    });
+    if (!values.length) return;
+    await this.prisma.tenantTransaction(async (tx) => {
+      await lockEdit(tx, 'reminders', spaceId);
+      const before: Partial<Reminders> = {};
+      const after: Partial<Reminders> = {};
+      for (const { name, key, value } of values) {
+        before[name] = await this.stored(tx, spaceId, key);
+        after[name] = value;
+        await tx.setting.upsert({
+          where: { spaceId_key: { spaceId, key } },
+          create: { spaceId, key, value: String(value) },
+          update: { value: String(value) },
+        });
+      }
+      const changed = changedFields(before, after);
+      if (changed) await this.audit.record(tx, { action: 'config.reminders.updated', details: changed });
+    });
+    // Only once they are stored: a save that fails leaves in memory what the database still has.
+    const cached = this.cached(spaceId);
+    for (const { key, value } of values) cached.set(key, value);
   }
 
   async reminderRules(): Promise<ReminderRules> {
@@ -58,21 +103,16 @@ export class SettingsService {
     const values = this.cached(spaceId);
     const cached = values.get(key);
     if (cached !== undefined) return cached;
-    const row = await this.prisma.setting.findUnique({ where: { spaceId_key: { spaceId, key } } });
-    const stored = Number(row?.value);
-    const value = row && Number.isFinite(stored) && stored >= 0 ? stored : DEFAULTS[key];
+    const value = await this.stored(this.prisma, spaceId, key);
     values.set(key, value);
     return value;
   }
 
-  private async write(key: string, value: number): Promise<void> {
-    const spaceId = currentSpaceId();
-    await this.prisma.setting.upsert({
-      where: { spaceId_key: { spaceId, key } },
-      create: { spaceId, key, value: String(value) },
-      update: { value: String(value) },
-    });
-    this.cached(spaceId).set(key, value);
+  /** The value of the database, read with `db`: the default for one that was never saved, or that is no number. */
+  private async stored(db: ScopedClient, spaceId: number, key: string): Promise<number> {
+    const row = await db.setting.findUnique({ where: { spaceId_key: { spaceId, key } } });
+    const value = Number(row?.value);
+    return row && Number.isFinite(value) && value >= 0 ? value : DEFAULTS[key];
   }
 
   /** The values of `spaceId` kept in memory. */

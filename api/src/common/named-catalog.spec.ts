@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { ASSIGNEES } from '../assignees/assignees.service';
 import { spaceContext } from '../spaces/space-context';
 import { NamedCatalogService, RENAME_TRANSACTION_TIMEOUT, entryDto, labelOfNone, requiredName, tidyName, usableName } from './named-catalog';
-import { TEST_SPACE, fakeTenantPrisma, inSpace, uniqueViolation } from './testing';
+import { TEST_SPACE, fakeAudit, fakeTenantPrisma, inSpace, uniqueViolation } from './testing';
 
 // What the catalogs share. The routes of `NamedCatalogService` are gone through by the specs of
 // the companies, the responsibles and the support types, each with its own rules; here is what
@@ -68,9 +68,11 @@ describe('a write the database refuses', () => {
     const assignee = {
       create: jest.fn().mockRejectedValue(error),
       update: jest.fn().mockRejectedValue(error),
+      findUnique: jest.fn().mockResolvedValue({ id: 4, name: 'Beto', active: true, _count: { tickets: 0 } }),
       findFirst: jest.fn().mockResolvedValue({ active: false }),
     };
-    return { assignee, catalog: new NamedCatalogService(fakeTenantPrisma({ assignee }).client, ASSIGNEES) };
+    const audit = fakeAudit();
+    return { assignee, audit, catalog: new NamedCatalogService(fakeTenantPrisma({ assignee }).client, audit.service, ASSIGNEES) };
   };
   const known = (code: string, target: string[]): Prisma.PrismaClientKnownRequestError =>
     new Prisma.PrismaClientKnownRequestError('refused', { code, clientVersion: Prisma.prismaVersion.client, meta: { target } });
@@ -79,7 +81,7 @@ describe('a write the database refuses', () => {
   // entry is looked for in the space of the request, by the key (a findUnique by the key alone
   // compiles, and Prisma refuses it as the API runs: a 500 in place of the 409).
   it('is told apart by the index of the key of the name, which it reads the other entry of the space by', () => inSpace(TEST_SPACE, async () => {
-    const { assignee, catalog } = failing(uniqueViolation('Assignee', 'spaceId', 'nameKey'));
+    const { assignee, catalog } = failing(uniqueViolation('Assignee'));
 
     await expect(catalog.create({ name: ' Ana  Pérez ' })).rejects.toThrow(new ConflictException(ASSIGNEES.messages.takenInactive));
     expect(assignee.findFirst).toHaveBeenCalledWith({ where: { spaceId: TEST_SPACE, nameKey: 'ana perez' }, select: { active: true } });
@@ -98,11 +100,13 @@ describe('a write the database refuses', () => {
     ['a missing row', known('P2025', [])],
     ['an error that is not of Prisma', new Error('connection lost')],
   ])('passes %s on as it is, for the filter of Prisma errors or as a 500', (_what, error) => inSpace(TEST_SPACE, async () => {
-    const { assignee, catalog } = failing(error);
+    const { assignee, audit, catalog } = failing(error);
 
     await expect(catalog.create({ name: 'Ana' })).rejects.toBe(error);
     await expect(catalog.update(4, { name: 'Ana' })).rejects.toBe(error);
     expect(assignee.findFirst).not.toHaveBeenCalled();
+    // Nothing changed: nothing to tell.
+    expect(audit.record).not.toHaveBeenCalled();
   }));
 
   // A write that changes no name cannot repeat one.
@@ -123,6 +127,7 @@ describe('a rename that owes writes to the cases', () => {
   const setup = (refusal?: Error) => {
     const calls: string[] = [];
     const assignee = {
+      findUnique: jest.fn().mockResolvedValue({ id: 4, name: 'Beto', active: true, _count: { tickets: 2 } }),
       update: jest.fn(() => {
         calls.push(`update ${place()}`);
         return refusal ? Promise.reject(refusal) : Promise.resolve({ id: 4, name: 'Ana', active: true, _count: { tickets: 2 } });
@@ -134,14 +139,15 @@ describe('a rename that owes writes to the cases', () => {
     };
     const renameWrites = jest.fn(() => {
       calls.push(`renameWrites ${place()}`);
-      return Promise.resolve();
+      return Promise.resolve(2);
     });
     const db = fakeTenantPrisma({ assignee });
-    return { db, calls, renameWrites, catalog: new NamedCatalogService(db.client, { ...ASSIGNEES, renameWrites }) };
+    const audit = fakeAudit();
+    return { db, audit, calls, renameWrites, catalog: new NamedCatalogService(db.client, audit.service, { ...ASSIGNEES, renameWrites }) };
   };
 
   it('renames the entry and writes to its cases in one transaction, which may last as long as a statement', () => inSpace(TEST_SPACE, async () => {
-    const { db, calls, renameWrites, catalog } = setup();
+    const { db, audit, calls, renameWrites, catalog } = setup();
 
     expect(await catalog.update(4, { name: ' Ana ' })).toEqual({ id: 4, name: 'Ana', active: true, tickets: 2 });
 
@@ -149,26 +155,46 @@ describe('a rename that owes writes to the cases', () => {
     expect(renameWrites).toHaveBeenCalledWith(db.tx, { id: 4, spaceId: TEST_SPACE }, 'Ana');
     expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
     expect(db.tenantTransaction.mock.calls[0][1]).toEqual({ timeout: RENAME_TRANSACTION_TIMEOUT });
+    // Its row of the audit goes with them, and says how many cases it wrote.
+    expect(audit.events).toEqual([
+      {
+        action: 'catalog.assignee.updated',
+        target: { type: 'assignee', id: 4 },
+        details: { before: { name: 'Beto' }, after: { name: 'Ana' }, reindexedCases: 2 },
+        spaceId: TEST_SPACE,
+      },
+    ]);
   }));
 
   // The refusal ends the transaction: PostgreSQL runs nothing more in it, and the cases keep their keys.
   it('touches no case when the index refuses the name, and reads the other entry after the transaction', () => inSpace(TEST_SPACE, async () => {
-    const { calls, renameWrites, catalog } = setup(uniqueViolation('Assignee', 'spaceId', 'nameKey'));
+    const { audit, calls, renameWrites, catalog } = setup(uniqueViolation('Assignee', 'spaceId', 'nameKey'));
 
     await expect(catalog.update(4, { name: 'Ana' })).rejects.toThrow(new ConflictException(ASSIGNEES.messages.taken));
 
     expect(renameWrites).not.toHaveBeenCalled();
     expect(calls).toEqual(['update in the transaction', 'findFirst alone']);
+    expect(audit.events).toEqual([]);
   }));
 
-  // One write needs no transaction of its own (spike S4).
-  it('opens no transaction for an edit that keeps the name', () => inSpace(TEST_SPACE, async () => {
-    const { db, calls, renameWrites, catalog } = setup();
+  it('writes nothing to them in an edit that sends no name, whose transaction has the time of any other', () => inSpace(TEST_SPACE, async () => {
+    const { db, audit, calls, renameWrites, catalog } = setup();
 
     await catalog.update(4, { active: false });
 
-    expect(calls).toEqual(['update alone']);
+    expect(calls).toEqual(['update in the transaction']);
     expect(renameWrites).not.toHaveBeenCalled();
-    expect(db.tenantTransaction).not.toHaveBeenCalled();
+    expect(db.tenantTransaction.mock.calls.map(([, options]) => options)).toEqual([undefined]);
+    expect(audit.events).toMatchObject([{ details: { before: { active: true }, after: { active: false } } }]);
+  }));
+
+  // The same name, sent with something else: no case was found by another one before.
+  it('counts no case for the audit when the name sent is the one it had', () => inSpace(TEST_SPACE, async () => {
+    const { audit, catalog } = setup();
+
+    await catalog.update(4, { name: 'Beto', active: false });
+    await catalog.update(4, { name: 'Beto' });
+
+    expect(audit.events.map(({ details }) => details)).toEqual([{ before: { active: true }, after: { active: false } }]);
   }));
 });

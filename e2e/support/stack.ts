@@ -41,17 +41,40 @@ export function sqlInt(value: number): string {
 }
 
 /**
- * What one statement answers, as the owner of the tables sees it (the role of `stack.mjs psql`, not
- * the one the API connects as): a single value of JSON, which the statement builds itself.
+ * `stack.mjs psql` with this SQL, as the owner of the tables (not the role the API connects as): a
+ * superuser, whom no policy holds and who may become another role with SET ROLE.
  */
+function psql(sql: string, settings: string[] = []): Promise<Finished> {
+  return run(process.execPath, [join(E2E_DIR, 'scripts', 'stack.mjs'), 'psql', '-q', '-A', '-t', ...settings, '-c', sql], '', { ...process.env, E2E_PROJECT: PROJECT });
+}
+
+/** What one statement answers, as the owner of the tables sees it: a single value of JSON, which the statement builds itself. */
 export async function queryJson<T>(sql: string): Promise<T> {
-  const result = await run(process.execPath, [join(E2E_DIR, 'scripts', 'stack.mjs'), 'psql', '-q', '-A', '-t', '-c', sql], '', { ...process.env, E2E_PROJECT: PROJECT });
+  const result = await psql(sql);
   if (result.status !== 0) throw new Error(`stack.mjs psql falló:\n${result.stderr.trim()}`);
   try {
     return JSON.parse(result.stdout) as T;
   } catch {
     throw new Error(`stack.mjs psql no devolvió un JSON:\n${result.stdout.trim()}`);
   }
+}
+
+/** The same of several statements, in order: each one that answers something, a value of JSON on one line. */
+export async function queryJsonLines<T>(sql: string[]): Promise<T[]> {
+  const result = await psql(sql.join('; '));
+  if (result.status !== 0) throw new Error(`stack.mjs psql falló:\n${result.stderr.trim()}`);
+  return result.stdout
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as T);
+}
+
+/** The error PostgreSQL refuses `sql` with. Run in a transaction that is undone: what it lets through changes nothing, and fails the test. */
+export async function refusal(sql: string[]): Promise<{ code: string; message: string }> {
+  const result = await psql(['BEGIN', ...sql, 'ROLLBACK'].join('; '), ['-v', 'VERBOSITY=verbose']);
+  const error = /ERROR: +([0-9A-Z]{5}): (.*)/.exec(result.stderr);
+  if (result.status === 0 || !error) throw new Error(`PostgreSQL no rechazó «${sql.join('; ')}»:\n${result.stderr.trim()}`);
+  return { code: error[1], message: error[2].trim() };
 }
 
 let apiName: Promise<string> | undefined;

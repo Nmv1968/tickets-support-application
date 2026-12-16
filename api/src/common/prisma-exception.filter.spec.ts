@@ -272,16 +272,19 @@ describe('PrismaExceptionFilter', () => {
     },
   );
 
-  it('logs that refusal as an error, once, with the route and the statement Prisma names, and not what the route was asked', async () => {
-    await request(app.getHttpServer()).get('/database/model-denied?search=Ana%20P%C3%A9rez');
+  it.each([
+    ['raw-denied', 'permission denied for table _prisma_migrations', 'prisma.$queryRaw()'],
+    ['model-denied', 'permission denied for table Company', 'prisma.company.findMany()'],
+    ['policy-denied', 'new row violates row-level security policy for table "SystemModule"', 'prisma.systemModule.create()'],
+  ])('logs that refusal (%s) as an error, once, with the route, what PostgreSQL said and the statement Prisma names, and not what the route was asked', async (failure, reason, statement) => {
+    await request(app.getHttpServer()).get(`/database/${failure}?search=Ana%20P%C3%A9rez`);
 
     expect(errorsOf('PrismaExceptionFilter')).toEqual([
       [
-        'La base de datos le negó un permiso a la API en GET /database/model-denied (SQLSTATE 42501); se respondió 404.',
-        expect.stringContaining('Invalid `prisma.company.findMany()` invocation'),
+        `La base de datos le negó un permiso a la API en GET /database/${failure} (SQLSTATE 42501): ${reason}; se respondió 404.`,
+        expect.stringContaining(`Invalid \`${statement}\` invocation`),
       ],
     ]);
-    expect(JSON.stringify(logs.error.mock.calls)).toContain('permission denied for table Company');
     expect(JSON.stringify(logs.error.mock.calls)).not.toContain('Ana');
     // An answered 404 is not one more error of Nest.
     expect(logs.error).toHaveBeenCalledTimes(1);
@@ -333,15 +336,25 @@ describe('violatesUnique', () => {
   it('tells the refusal of the unique index on the columns given', () => {
     const repeated = failure('P2002', { modelName: 'SystemModule', target: ['parentId', 'nameKey'] });
 
-    expect(violatesUnique(repeated, 'nameKey')).toBe(true);
-    expect(violatesUnique(repeated, 'parentId', 'nameKey')).toBe(true);
-    expect(violatesUnique(failure('P2002', { target: 'SystemModule_parentId_nameKey_key' }), 'parentId', 'nameKey')).toBe(true);
+    expect(violatesUnique(repeated, 'SystemModule', 'nameKey')).toBe(true);
+    expect(violatesUnique(repeated, 'SystemModule', 'parentId', 'nameKey')).toBe(true);
+    expect(violatesUnique(failure('P2002', { modelName: 'SystemModule', target: 'SystemModule_parentId_nameKey_key' }), 'SystemModule', 'parentId', 'nameKey')).toBe(true);
   });
 
-  it('is false for another index, another error, or one without the columns', () => {
-    expect(violatesUnique(failure('P2002', { modelName: 'Company', target: ['sortKey'] }), 'nameKey')).toBe(false);
-    expect(violatesUnique(failure('P2025', { target: ['nameKey'] }), 'nameKey')).toBe(false);
-    expect(violatesUnique(failure('P2002'), 'nameKey')).toBe(false);
-    expect(violatesUnique(new Error('P2002 nameKey'), 'nameKey')).toBe(false);
+  // What the role of the API gets: the policies of the table make PostgreSQL leave the detail out.
+  it('tells it by the model alone when Prisma cannot say the columns', () => {
+    const hidden = failure('P2002', { modelName: 'User', target: null });
+
+    expect(violatesUnique(hidden, 'User', 'username')).toBe(true);
+    // Another table written in the same transaction.
+    expect(violatesUnique(hidden, 'Membership', 'userId')).toBe(false);
+  });
+
+  it('is false for another index, another table or another error', () => {
+    expect(violatesUnique(failure('P2002', { modelName: 'Company', target: ['sortKey'] }), 'Company', 'nameKey')).toBe(false);
+    expect(violatesUnique(failure('P2002', { modelName: 'Company', target: ['nameKey'] }), 'Assignee', 'nameKey')).toBe(false);
+    expect(violatesUnique(failure('P2025', { modelName: 'Assignee', target: ['nameKey'] }), 'Assignee', 'nameKey')).toBe(false);
+    expect(violatesUnique(failure('P2002'), 'Assignee', 'nameKey')).toBe(false);
+    expect(violatesUnique(new Error('P2002 nameKey'), 'Assignee', 'nameKey')).toBe(false);
   });
 });

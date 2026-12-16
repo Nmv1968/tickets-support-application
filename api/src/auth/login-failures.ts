@@ -44,20 +44,22 @@ export class LoginFailures {
     return Math.max(0, (this.entries.get(username)?.lockedUntil ?? 0) - now);
   }
 
-  /** Counts a failed login; the `MAX_FAILURES`-th in a row locks the username for `LOCK_MS`. */
-  fail(username: string, now = Date.now()): void {
+  /**
+   * Counts a failed login; the `MAX_FAILURES`-th in a row locks the username for `LOCK_MS`, and it
+   * alone answers `locked`: once per lock.
+   */
+  fail(username: string, now = Date.now()): 'locked' | undefined {
     const entry = this.entries.get(username);
     // A request that started before the lock and failed after it leaves the lock as it is.
-    if (entry && entry.lockedUntil > now) return;
+    if (entry && entry.lockedUntil > now) return undefined;
 
     const previous = entry && !this.expired(entry, now) ? entry.count : 0;
     this.entries.delete(username);
     this.makeRoom(now);
     const count = previous + 1;
-    this.entries.set(
-      username,
-      count >= MAX_FAILURES ? { count: 0, lockedUntil: now + LOCK_MS, lastFailure: now } : { count, lockedUntil: 0, lastFailure: now },
-    );
+    const locks = count >= MAX_FAILURES;
+    this.entries.set(username, locks ? { count: 0, lockedUntil: now + LOCK_MS, lastFailure: now } : { count, lockedUntil: 0, lastFailure: now });
+    return locks ? 'locked' : undefined;
   }
 
   /** A successful login starts the count again. */

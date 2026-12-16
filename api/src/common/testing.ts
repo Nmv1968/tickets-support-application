@@ -6,13 +6,18 @@ import type { SystemRole } from '@prisma/client';
 import type request from 'supertest';
 import type { App } from 'supertest/types';
 import { configureApp } from '../app.setup';
+import { AUDIT_SCOPES } from '../audit/actions';
+import type { AuditEvent } from '../audit/actions';
+import type { AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma.service';
-import { fillRequestStore, spaceContext } from '../spaces/space-context';
+import { currentSpaceId } from '../spaces/current-space';
+import { fillRequestStore, requireStore, spaceContext } from '../spaces/space-context';
 import type { RequestWithStore, SpaceStore } from '../spaces/space-context';
 import type { SessionUser } from '../spaces/access';
 import { SYSTEM_ROLE_NAMES } from '../spaces/space-provisioner';
 import { ScopedPrisma, TenantPrisma, runTenantTransaction } from '../spaces/tenant-prisma';
 import type { ScopedTx, TenantTransactionOptions } from '../spaces/tenant-prisma';
+import { requestSpace } from './auth';
 import type { AuthUser } from './auth';
 import { searchKey } from './labels';
 import type { NameKeyColumn } from './named-catalog';
@@ -87,6 +92,9 @@ export function storedUser<More extends object>(overrides: Partial<SessionUser> 
 /** A statement written by hand (`$executeRaw`) as a fake of it reads it: its text with a ? for each value, spaces collapsed. */
 export const sqlText = (strings: TemplateStringsArray): string => strings.join('?').replace(/\s+/g, ' ').trim();
 
+/** The text of the lock an edit takes before it reads what it changes (`lockEdit`), as `sqlText` gives it. */
+export const EDIT_LOCK = 'SELECT pg_advisory_xact_lock(?::int, hashtext(?))';
+
 /** The message of an error the API answered over HTTP. */
 export const said = (answer: request.Response): string => (answer.body as { message: string }).message;
 
@@ -102,7 +110,7 @@ export async function startedApp(moduleRef: TestingModule, env: NodeJS.ProcessEn
 
 /** A store of the context as a test wants it: the space `spaceId` (TEST_SPACE unless given), nothing else unless `more` says. */
 export function testStore(spaceId: number | null = TEST_SPACE, more: Partial<SpaceStore> = {}): SpaceStore {
-  return { spaceId, userId: null, superadmin: false, permissions: [], ip: null, allSpaces: false, console: false, ...more };
+  return { spaceId, userId: null, superadmin: false, permissions: [], ip: null, userAgent: null, actor: null, allSpaces: false, console: false, ...more };
 }
 
 /**
@@ -147,11 +155,14 @@ export function spaceGuard(spaceId: number = TEST_SPACE, user: AuthUser = ADMIN_
     canActivate: (context: ExecutionContext): boolean => {
       const req = context.switchToHttp().getRequest<RequestWithStore & { user?: AuthUser }>();
       req.user = user;
-      fillRequestStore(req, { spaceId, userId: user.id, superadmin: user.superadmin, permissions: user.permissions });
+      fillRequestStore(req, { ...requestSpace(user), spaceId });
       return true;
     },
   };
 }
+
+/** The contexts of the transactions of `fakeTenantPrisma` that failed: a real database keeps nothing of them. */
+const undone = new WeakSet<SpaceStore>();
 
 /** What `fakeTenantPrisma` adds to the fake tables of a test. */
 export interface FakeTenantPrisma {
@@ -171,12 +182,29 @@ export interface FakeTenantPrisma {
  * A fake TenantPrisma over the fake tables of a test (`{ company: { findMany: jest.fn() }, $queryRaw:
  * jest.fn() }`): the same object, with `tenantTransaction`, `client` and `tx` added. It does not filter
  * by space nor set anything in a database: what a test checks of the space is what the service
- * passes (`currentSpaceId()` in a compound key, in raw SQL), inside `inSpace`.
+ * passes (`currentSpaceId()` in a compound key, in raw SQL), inside `inSpace`. Without an `$executeRaw`
+ * of the test, the lock of an edit goes through and any other statement fails.
  */
 export function fakeTenantPrisma<Tables extends object>(tables: Tables): Tables & FakeTenantPrisma {
   const fake = tables as Tables & FakeTenantPrisma;
+  if (!('$executeRaw' in tables)) {
+    const $executeRaw = (sql: TemplateStringsArray): Promise<number> =>
+      sqlText(sql) === EDIT_LOCK ? Promise.resolve(1) : Promise.reject(new Error(`The test has no $executeRaw for: ${sqlText(sql)}`));
+    Object.defineProperty(fake, '$executeRaw', { value: $executeRaw, configurable: true, writable: true });
+  }
   const tenantTransaction: FakeTenantPrisma['tenantTransaction'] = jest.fn((fn, options) =>
-    runTenantTransaction((_store, work) => work(fake as unknown as ScopedTx), fn, options),
+    runTenantTransaction(
+      (_store, work) => work(fake as unknown as ScopedTx),
+      async (tx) => {
+        try {
+          return await fn(tx);
+        } catch (error) {
+          undone.add(requireStore('fakeTenantPrisma'));
+          throw error;
+        }
+      },
+      options,
+    ),
   );
   Object.defineProperties(fake, {
     tenantTransaction: { value: tenantTransaction, enumerable: true, configurable: true, writable: true },
@@ -198,14 +226,67 @@ export function withFakeDatabase(builder: TestingModuleBuilder, tables: object):
   return builder.overrideProvider(PrismaService).useValue(fake).overrideProvider(ScopedPrisma).useValue(fake).overrideProvider(TenantPrisma).useValue(fake);
 }
 
+// The audit.
+
+/** An event a service recorded, as it gave it, and where it went. */
+export type RecordedEvent = AuditEvent & {
+  /** The space of its row, null for one of the whole installation. */
+  spaceId: number | null;
+  /** It went with `recordDetached`: after the fact, out of any transaction. Not there for one of `record`. */
+  detached?: true;
+};
+
+export interface FakeAudit {
+  /** For the constructor of the service of a test: `new SomeService(db.client, audit.service)`. */
+  readonly service: AuditService;
+  /** What the audit holds, in order. An event of a transaction of `fakeTenantPrisma` that failed is not there, as in the database. */
+  readonly events: RecordedEvent[];
+  readonly record: jest.Mock<Promise<void>, [tx: ScopedTx, event: AuditEvent]>;
+  readonly recordDetached: jest.Mock<void, [event: AuditEvent, copies?: () => Promise<readonly number[]>]>;
+}
+
+/**
+ * A stand-in of `AuditService` that keeps the events a service records:
+ * `expect(audit.events).toEqual([{ action: 'ticket.deleted', target: { type: 'ticket', id: 7 }, details: { code: 'SOP-00007' }, spaceId: 1 }])`.
+ * As the real one, `record` is for the transaction of the change: out of a `tenantTransaction`, or with
+ * another client than its `tx`, it fails. It does not ask who did it, which the context of a test rarely
+ * says; that is of `audit.service.spec.ts`.
+ */
+export function fakeAudit(): FakeAudit {
+  const kept: { event: RecordedEvent; store: SpaceStore }[] = [];
+  const keep = (event: AuditEvent, how: { detached?: true }): void => {
+    const store = requireStore('fakeAudit');
+    const spaceId = AUDIT_SCOPES[event.action] === 'space' ? currentSpaceId() : null;
+    kept.push({ event: { ...event, spaceId, ...how }, store });
+  };
+  const record: FakeAudit['record'] = jest.fn((tx, event) => {
+    if (spaceContext.getStore()?.tx !== tx) return Promise.reject(new Error(`${event.action}: record() va dentro de la tenantTransaction del cambio, con su tx.`));
+    keep(event, {});
+    return Promise.resolve();
+  });
+  const recordDetached: FakeAudit['recordDetached'] = jest.fn((event) => keep(event, { detached: true }));
+  return {
+    service: { record, recordDetached } as unknown as AuditService,
+    get events() {
+      return kept.filter(({ store }) => !undone.has(store)).map(({ event }) => event);
+    },
+    record,
+    recordDetached,
+  };
+}
+
 // The catalogs of names.
 
-/** The error Prisma throws when a unique index refuses a write, naming the columns of the index as Prisma 6 does on PostgreSQL. */
+/**
+ * The error Prisma throws when a unique index refuses a write. With the columns of the index in
+ * `target` it is the one of a role no policy holds; without them, the one the API gets, to whose role
+ * PostgreSQL does not say which columns they are (`violatesUnique`).
+ */
 export function uniqueViolation(modelName: string, ...target: string[]): Prisma.PrismaClientKnownRequestError {
-  return new Prisma.PrismaClientKnownRequestError(`Unique constraint failed on the fields: (${target.join(', ')})`, {
+  return new Prisma.PrismaClientKnownRequestError(`Unique constraint failed on the ${target.length > 0 ? `fields: (${target.join(', ')})` : '(not available)'}`, {
     code: 'P2002',
     clientVersion: Prisma.prismaVersion.client,
-    meta: { modelName, target },
+    meta: { modelName, target: target.length > 0 ? target : null },
   });
 }
 
@@ -232,8 +313,8 @@ export interface CatalogRow {
  * like the database a query finds rows only in the space it names: one that names no space, or
  * another one, finds nothing. Like the database, it holds the key of each name in the column `key`,
  * and its unique index, per space: a create or an update that would give a second entry the key of
- * another one fails as Prisma fails then (P2002, with the columns of the index), and stores
- * nothing. A new entry gets the id 9, then 10... Every call is a mock, to see what was asked.
+ * another one fails as Prisma fails then (P2002, `uniqueViolation`), and stores nothing. A new entry
+ * gets the id 9, then 10... Every call is a mock, to see what was asked.
  */
 export function catalogTable<Row extends CatalogRow>(modelName: string, key: NameKeyColumn, rows: Row[]) {
   type Stored = Row & Record<NameKeyColumn, string>;
@@ -242,7 +323,7 @@ export function catalogTable<Row extends CatalogRow>(modelName: string, key: Nam
   const inSpace = (where: { spaceId?: unknown }): boolean => where.spaceId === TEST_SPACE;
   /** The refusal of the index for a write of `data` to the row `selfId` (null: a new row), or null when it lets it through. */
   const refusal = (data: Record<string, unknown>, selfId: number | null): Prisma.PrismaClientKnownRequestError | null =>
-    data[key] !== undefined && table.some((row) => row.id !== selfId && row[key] === data[key]) ? uniqueViolation(modelName, 'spaceId', key) : null;
+    data[key] !== undefined && table.some((row) => row.id !== selfId && row[key] === data[key]) ? uniqueViolation(modelName) : null;
   const sent = (data: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(data).filter(([, value]) => value !== undefined));
   /** The row `where` names by its id, in its space. */
   const byId = (where: { id: number; spaceId?: unknown }): Stored | undefined => (inSpace(where) ? table.find((row) => row.id === where.id) : undefined);

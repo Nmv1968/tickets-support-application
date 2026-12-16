@@ -3,8 +3,8 @@ import type { ExecutionContext } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import type { Response } from 'express';
 import { isPublicRoute } from '../common/auth';
-import { fakeTenantPrisma, inRequest, inSpace } from '../common/testing';
-import type { FakeTenantPrisma } from '../common/testing';
+import { fakeAudit, fakeTenantPrisma, inRequest, inSpace } from '../common/testing';
+import type { FakeAudit, FakeTenantPrisma } from '../common/testing';
 import { setDefaultSpaceId } from '../spaces/current-space';
 import { spaceContext } from '../spaces/space-context';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
@@ -40,8 +40,11 @@ function calledWithin<T extends object>(target: T, context: (method: string) => 
   });
 }
 
-/** A BrandingService over `prisma`, each call made from a request of `requestSpace`. */
-const inRequests = (prisma: TenantPrisma): BrandingService => calledWithin(new BrandingService(prisma), () => asRequest);
+/** A BrandingService over `prisma`, with the audit a test looks at, if it does. */
+const serviceOn = (prisma: TenantPrisma, audit: FakeAudit = fakeAudit()): BrandingService => new BrandingService(prisma, audit.service);
+
+/** The same, each call made from a request of `requestSpace`. */
+const inRequests = (prisma: TenantPrisma, audit?: FakeAudit): BrandingService => calledWithin(serviceOn(prisma, audit), () => asRequest);
 
 /** Whether the route `method` of the controller is @Public(), as the guards read it. */
 const isPublic = (method: string): boolean =>
@@ -121,6 +124,10 @@ function database(): {
       spaceReads++;
       const found = [...spaces.values()].find((row) => row.logoHash === where.logoHash && row.deletedAt === where.deletedAt);
       return Promise.resolve(found ? { id: found.id } : null);
+    },
+    findUniqueOrThrow: ({ where }: { where: { id: number } }) => {
+      const row = spaces.get(where.id);
+      return row ? Promise.resolve({ logoHash: row.logoHash }) : Promise.reject(new Error(`No space ${where.id}`));
     },
     update: jest.fn(({ where, data }: { where: { id: number }; data: { logoHash: string | null } }) => {
       const row = spaces.get(where.id);
@@ -257,8 +264,8 @@ describe('BrandingService', () => {
 
     requestSpace = 1;
     expect(await inRequests(prisma).logo(2)).toEqual(other);
-    expect(await inRequest(() => new BrandingService(prisma).logo(2))).toEqual(other);
-    expect(await new BrandingService(prisma).logo(2)).toEqual(other);
+    expect(await inRequest(() => serviceOn(prisma).logo(2))).toEqual(other);
+    expect(await serviceOn(prisma).logo(2)).toEqual(other);
   });
 
   // The logo and the hash the public address finds the space by change together, or not at all.
@@ -272,6 +279,50 @@ describe('BrandingService', () => {
     expect(transactions).toHaveBeenCalledTimes(2);
     expect(transactions.mock.calls.map(([, options]) => options)).toEqual([undefined, undefined]);
   });
+
+  describe('in the audit', () => {
+    it('leaves one row for each change of the logo, with the versions and never the image', async () => {
+      const audit = fakeAudit();
+      const service = inRequests(database().prisma, audit);
+
+      const first = await service.setLogo(PNG);
+      const second = await service.setLogo(JPEG);
+      await service.removeLogo();
+
+      expect(audit.events).toEqual([
+        { action: 'config.branding.logo_changed', details: { before: null, after: first.version }, spaceId: 1 },
+        { action: 'config.branding.logo_changed', details: { before: first.version, after: second.version }, spaceId: 1 },
+        { action: 'config.branding.logo_removed', details: { before: second.version }, spaceId: 1 },
+      ]);
+    });
+
+    it('leaves none for the same image again, for a logo that was not there, nor for a file that is refused', async () => {
+      const audit = fakeAudit();
+      const service = inRequests(database().prisma, audit);
+      await service.setLogo(PNG);
+
+      await service.setLogo(PNG);
+      await expect(service.setLogo(SVG)).rejects.toBeInstanceOf(BadRequestException);
+      requestSpace = 2;
+      await service.removeLogo();
+
+      expect(audit.events.map(({ action, spaceId }) => [action, spaceId])).toEqual([['config.branding.logo_changed', 1]]);
+    });
+
+    // What is in memory changes only once the change is in: the visitors keep the logo there is.
+    it('fails with its row: the logo in memory stays as it was', async () => {
+      const audit = fakeAudit();
+      const service = inRequests(database().prisma, audit);
+      const saved = await service.setLogo(PNG);
+
+      audit.record.mockRejectedValue(new Error('sin auditoría'));
+      await expect(service.setLogo(JPEG)).rejects.toThrow('sin auditoría');
+      await expect(service.removeLogo()).rejects.toThrow('sin auditoría');
+
+      expect(await service.logo(1)).toEqual(saved);
+      expect(audit.events).toHaveLength(1);
+    });
+  });
 });
 
 /**
@@ -280,7 +331,7 @@ describe('BrandingService', () => {
  */
 describe('BrandingService, the hash of the logo', () => {
   /** A BrandingService over `prisma` as the public routes call it: from a request with no space. */
-  const forVisitors = (prisma: TenantPrisma): BrandingService => calledWithin(new BrandingService(prisma), () => inRequest);
+  const forVisitors = (prisma: TenantPrisma): BrandingService => calledWithin(serviceOn(prisma), () => inRequest);
 
   it('keeps the version of the logo on its space, and clears it with the logo', async () => {
     const { prisma, spaces } = database();
@@ -354,7 +405,7 @@ describe('BrandingService, the hash of the logo', () => {
     spaces.set(3, { id: 3, logoHash: null, deletedAt: new Date() });
     rows.set('3/logo', rows.get('1/logo') ?? '');
     // As the API starts: outside any request, with no context.
-    const service = new BrandingService(prisma);
+    const service = serviceOn(prisma);
     const update = (prisma.space.update as unknown as jest.Mock).mockClear();
 
     await service.onApplicationBootstrap();
@@ -376,7 +427,7 @@ describe('BrandingService, the hash of the logo', () => {
     const failing = { space: { findMany: () => Promise.reject(new Error('sin conexión')) } } as unknown as TenantPrisma;
     const logged = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
 
-    await expect(new BrandingService(failing).onApplicationBootstrap()).resolves.toBeUndefined();
+    await expect(serviceOn(failing).onApplicationBootstrap()).resolves.toBeUndefined();
 
     expect(logged).toHaveBeenCalledWith('No se pudo completar el hash del logo de los espacios: sin conexión');
     logged.mockRestore();
@@ -386,7 +437,7 @@ describe('BrandingService, the hash of the logo', () => {
 describe('BrandingController', () => {
   /** The controller as requests reach it (`asRoutes`), and its service as a request of `requestSpace` calls it. */
   const setup = (): { controller: BrandingController; service: BrandingService; res: { set: jest.Mock } } => {
-    const service = new BrandingService(database().prisma);
+    const service = serviceOn(database().prisma);
     return { controller: asRoutes(new BrandingController(service)), service: calledWithin(service, () => asRequest), res: { set: jest.fn() } };
   };
 

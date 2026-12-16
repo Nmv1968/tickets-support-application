@@ -1,7 +1,7 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { TEST_SPACE, catalogTable, fakeTenantPrisma, inSpace, sqlText } from '../common/testing';
+import { EDIT_LOCK, TEST_SPACE, catalogTable, fakeAudit, fakeTenantPrisma, inSpace, sqlText } from '../common/testing';
 import { spaceContext } from '../spaces/space-context';
 import { CompaniesController } from './companies.controller';
 import { CompaniesService, CompanyInput } from './companies.service';
@@ -27,7 +27,7 @@ describe('companies catalog', () => {
    * The controller and its service over a fake database that holds `rows` and records what is
    * written to it. Its table of companies refuses a second company with the key of a name, as the
    * unique index of `sortKey` does. `writes` lists the writes of the company and of its cases, in
-   * order, each with where it ran: in the transaction of a rename (the store has its tx), or alone.
+   * order, each with where it ran: in the transaction of the edit (the store has its tx), or alone.
    */
   const setup = (rows: Row[] = [zeta, nandu, acme], cases = acmeCases) => {
     const writes: string[] = [];
@@ -38,8 +38,8 @@ describe('companies catalog', () => {
     const updateRow = company.update;
     const db = fakeTenantPrisma({
       // A statement written by hand: its text, with a ? for each value, and the values.
-      $executeRaw: jest.fn<Promise<number>, [TemplateStringsArray, ...unknown[]]>(() => {
-        wrote('$executeRaw');
+      $executeRaw: jest.fn<Promise<number>, [TemplateStringsArray, ...unknown[]]>((sql) => {
+        if (sqlText(sql) !== EDIT_LOCK) wrote('$executeRaw');
         return Promise.resolve(cases.length);
       }),
       company: {
@@ -54,12 +54,13 @@ describe('companies catalog', () => {
         update: jest.fn().mockResolvedValue({}),
       },
     });
-    return { db, writes, controller: new CompaniesController(new CompaniesService(db.client)) };
+    const audit = fakeAudit();
+    return { db, audit, writes, controller: new CompaniesController(new CompaniesService(db.client, audit.service)) };
   };
 
-  /** The statements written by hand, each one as its text with a ? for each value, and its values. */
+  /** The statements written by hand but the lock of the edit, each one as its text with a ? for each value, and its values. */
   const statements = (db: ReturnType<typeof setup>['db']) =>
-    db.$executeRaw.mock.calls.map(([sql, ...values]) => ({ sql: sqlText(sql), values }));
+    db.$executeRaw.mock.calls.map(([sql, ...values]) => ({ sql: sqlText(sql), values })).filter(({ sql }) => sql !== EDIT_LOCK);
 
   it('lists every company with the cases it has: the active first, then by name', () => inSpace(TEST_SPACE, async () => {
     expect(await setup().controller.list()).toEqual([
@@ -87,14 +88,15 @@ describe('companies catalog', () => {
 
     // The import and the assistants find a company by name, whatever its case or accents.
     it.each(['Acme', 'ACME', ' acme ', 'corporacion nandu', 'CORPORACIÓN  ÑANDÚ'])('cannot repeat a name: "%s" is already there', (name) => inSpace(TEST_SPACE, async () => {
-      const { db, controller } = setup();
+      const { db, audit, controller } = setup();
 
       const failure = await controller.create({ name }).catch((error: unknown) => error);
 
       expect(failure).toBeInstanceOf(ConflictException);
       expect(failure).toHaveProperty('message', 'Ya existe una empresa con ese nombre');
-      // The database refused it: nothing was added.
+      // The database refused it: nothing was added, and the audit has nothing to say.
       expect(db.company.rows).toHaveLength(3);
+      expect(audit.events).toEqual([]);
     }));
 
     // A deactivated company is in none of the lists that offer one: the person types its name,
@@ -185,7 +187,7 @@ describe('companies catalog', () => {
 
       await controller.update(2, { name: 'Ñandú Express' });
 
-      expect(db.$executeRaw).not.toHaveBeenCalled();
+      expect(statements(db)).toEqual([]);
       expect(writes).toEqual(['company.update in the transaction']);
     }));
 
@@ -198,7 +200,21 @@ describe('companies catalog', () => {
       // database refused the name, and none of them was written either.
       expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
       expect(writes).toEqual(['company.update in the transaction']);
-      expect(db.$executeRaw).not.toHaveBeenCalled();
+      expect(statements(db)).toEqual([]);
+    }));
+
+    // Two edits at once on a real database, in database/concurrent-edits.db-spec.ts.
+    it.each([
+      ['an edit', (controller: CompaniesController) => controller.update(1, { active: false })],
+      ['a delete', (controller: CompaniesController) => controller.remove(2)],
+    ] as [string, (controller: CompaniesController) => Promise<unknown>][])('takes the lock of the edits of the company before %s reads it', (_case, change) => inSpace(TEST_SPACE, async () => {
+      const { db, controller } = setup();
+
+      await change(controller);
+
+      expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+      expect(sqlText(db.$executeRaw.mock.calls[0][0])).toBe(EDIT_LOCK);
+      expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.company.findUnique.mock.invocationCallOrder[0]);
     }));
 
     it('cannot take the name of a deactivated company either, and says where that one is', () => inSpace(TEST_SPACE, async () => {
@@ -239,9 +255,9 @@ describe('companies catalog', () => {
       // Nothing to compare the name with, and no search key to redo: neither the others nor the cases are read.
       expect(db.company.findMany).not.toHaveBeenCalled();
       expect(db.ticket.findMany).not.toHaveBeenCalled();
-      expect(db.$executeRaw).not.toHaveBeenCalled();
-      // One write, which needs no transaction of its own.
-      expect(writes).toEqual(['company.update alone']);
+      expect(statements(db)).toEqual([]);
+      // With its row of the audit.
+      expect(writes).toEqual(['company.update in the transaction']);
     }));
 
     // The checks of the request body let a null through, and the database takes it in neither column.
@@ -251,7 +267,7 @@ describe('companies catalog', () => {
       await controller.update(1, { name: null, active: null } as unknown as CompanyInput);
 
       expect(db.company.update.mock.calls[0][0].data).toEqual({ name: undefined, sortKey: undefined, active: undefined });
-      expect(db.$executeRaw).not.toHaveBeenCalled();
+      expect(statements(db)).toEqual([]);
     }));
   });
 
@@ -289,6 +305,64 @@ describe('companies catalog', () => {
       expect(failure).toBeInstanceOf(NotFoundException);
       expect(failure).toHaveProperty('message', 'La empresa no existe');
       expect(db.company.delete).not.toHaveBeenCalled();
+    }));
+  });
+
+  describe('the audit', () => {
+    const of = (id: number) => ({ target: { type: 'company', id }, spaceId: TEST_SPACE });
+
+    it('has a row for each company added, edited and deleted', () => inSpace(TEST_SPACE, async () => {
+      const { audit, controller } = setup();
+
+      await controller.create({ name: ' Beta  Sur ' });
+      await controller.update(1, { name: 'Acme Global', active: false });
+      await controller.update(3, { active: true });
+      await controller.remove(2);
+
+      expect(audit.events).toEqual([
+        { action: 'catalog.company.created', ...of(9), details: { name: 'Beta Sur', active: true } },
+        // With how many of its cases are found by the new name from then on.
+        { action: 'catalog.company.updated', ...of(1), details: { before: { name: 'Acme', active: true }, after: { name: 'Acme Global', active: false }, reindexedCases: 2 } },
+        { action: 'catalog.company.updated', ...of(3), details: { before: { active: false }, after: { active: true } } },
+        { action: 'catalog.company.deleted', ...of(2), details: { name: 'Corporación Ñandú', active: true } },
+      ]);
+    }));
+
+    it('says 0 cases of a renamed company that has none', () => inSpace(TEST_SPACE, async () => {
+      const { audit, controller } = setup();
+
+      await controller.update(2, { name: 'Ñandú Express' });
+
+      expect(audit.events).toMatchObject([{ details: { before: { name: 'Corporación Ñandú' }, after: { name: 'Ñandú Express' }, reindexedCases: 0 } }]);
+    }));
+
+    it('has none for what is refused, nor for an edit that leaves the company as it was', () => inSpace(TEST_SPACE, async () => {
+      const { audit, controller } = setup();
+
+      const refused = await Promise.allSettled([
+        controller.create({ name: 'ACME' }),
+        controller.create({ name: '  ' }),
+        controller.update(2, { name: 'Zeta' }),
+        controller.update(99, { active: false }),
+        controller.remove(1),
+        controller.remove(99),
+      ]);
+      expect(refused.map(({ status }) => status)).toEqual(Array.from({ length: 6 }, () => 'rejected'));
+
+      for (const same of [{}, { name: 'Acme' }, { name: ' Acme ', active: true }, { name: null, active: null }]) await controller.update(1, same as CompanyInput);
+
+      expect(audit.events).toEqual([]);
+    }));
+
+    // Both or neither: what the person is told is that the change was not made.
+    it('that cannot be written makes the change fail', () => inSpace(TEST_SPACE, async () => {
+      const { audit, controller } = setup();
+      const failure = new Error('sin auditoría');
+
+      for (const change of [() => controller.create({ name: 'Beta Sur' }), () => controller.update(1, { active: false }), () => controller.remove(2)]) {
+        audit.record.mockRejectedValueOnce(failure);
+        await expect(change()).rejects.toBe(failure);
+      }
     }));
   });
 

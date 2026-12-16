@@ -10,7 +10,7 @@ import type { App } from 'supertest/types';
 import { NO_RECORD_MESSAGE, PrismaExceptionFilter } from '../common/prisma-exception.filter';
 import { APP_ROLE_TIMEOUTS, appDatabaseUrl, derivedPassword, ensureDbRoles } from '../db-roles';
 import { IMPORT_STATEMENT_TIMEOUT, IMPORT_TRANSACTION } from '../transfer/sheet-import';
-import { SCHEMA, createTestDatabase, describeDatabase, dropTestRoles, pgRestore, prismaCli, testName, testServerUrl, urlAs, withClient, withSettings } from './testing';
+import { SCHEMA, createTestDatabase, describeDatabase, dropTestRoles, pgDump, pgRestore, prismaCli, testName, testServerUrl, urlAs, urlWithContext, withClient, withSettings } from './testing';
 import type { CommandRun, TestDatabase } from './testing';
 
 // The role the API connects as, prepared by db-roles.ts as the start of the container does it
@@ -58,6 +58,11 @@ async function grantsOf(url: string, role: string) {
              ARRAY(SELECT p FROM unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) AS p WHERE has_sequence_privilege(${role}::name, c.oid, p)) AS granted
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = 'public' AND c.relkind = 'S' ORDER BY c.relname`;
+    // The functions it may call, and the ones any role of the server may.
+    const functions = await db.$queryRaw<{ name: string; granted: boolean; everyone: boolean }[]>`
+      SELECT p.proname AS name, has_function_privilege(${role}::name, p.oid, 'EXECUTE') AS granted, has_function_privilege('public', p.oid, 'EXECUTE') AS everyone
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'public' ORDER BY p.proname`;
     const [schema] = await db.$queryRaw<{ usage: boolean; create: boolean }[]>`
       SELECT has_schema_privilege(${role}::name, 'public', 'USAGE') AS usage, has_schema_privilege(${role}::name, 'public', 'CREATE') AS create`;
     // CONNECT and TEMPORARY come from PUBLIC; CREATE would let it make schemas of its own.
@@ -72,6 +77,8 @@ async function grantsOf(url: string, role: string) {
     return {
       tables: Object.fromEntries(tables.map((row) => [row.name, row.granted])),
       sequences: Object.fromEntries(sequences.map((row) => [row.name, row.granted])),
+      functions: functions.filter((row) => row.granted).map((row) => row.name),
+      publicFunctions: functions.filter((row) => row.everyone).map((row) => row.name),
       schema,
       database,
       // Sorted here, not by the collation of the database: S (sequences) before r (tables).
@@ -121,11 +128,13 @@ async function sessionOf(url: string) {
   });
 }
 
-/** One responsible written, changed and deleted through `url`: the writes of the app, the sequence of the table included. */
+/**
+ * One responsible written, changed and deleted through `url`, in the space 1: the writes of the app, the
+ * sequence of the table included. Its connections name the space: the policies refuse a role that names
+ * none (rls.db-spec.ts).
+ */
 async function writeThrough(url: string, name: string): Promise<void> {
-  await withClient(url, async (db) => {
-    // The space is given: since phase 1C a row without one takes it from app.space_id, which a
-    // client of its own does not set (guc-defaults.db-spec.ts).
+  await withClient(urlWithContext(url, { spaceId: 1 }), async (db) => {
     const added = await db.assignee.create({ data: { spaceId: 1, name, nameKey: name.toLowerCase() } });
     await db.assignee.update({ where: { id: added.id }, data: { active: false } });
     await db.assignee.delete({ where: { id: added.id } });
@@ -143,6 +152,7 @@ const verified = (role: string): string =>
 const readmeRevokes = (db: PrismaClient) => db.$executeRaw`DO $$ BEGIN
   EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', current_setting('test.role'));
   EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', current_setting('test.role'));
+  EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM %I', current_setting('test.role'));
   EXECUTE format('REVOKE ALL ON SCHEMA public FROM %I', current_setting('test.role'));
   EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM %I', current_setting('test.role'));
   EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM %I', current_setting('test.role'));
@@ -195,6 +205,7 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
   const OWNER_CREATEROLE = testName('rolesowner');
   const OWNER_PLAIN = testName('rolesplainowner');
   const NOT_OWNER = testName('rolesnotowner');
+  const MIGRATOR = testName('rolesmigrator');
   const TARGET = testName('rolestarget');
   const MEMBER = testName('rolesmember');
   const ABOVE = testName('rolesabove');
@@ -202,7 +213,25 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
   const MANAGER = testName('rolesmanager');
   // A name APP_DB_USER may give, with a capital: PostgreSQL keeps it as it is only between quotes.
   const CAPITALS = testName('rolescapitals').replace(/^[a-z]/, (first) => first.toUpperCase());
-  const ROLES = [APP, CUSTOM, PARALLEL, SUPER, OWNED_APP, MISSING, DBA, OWNER_CREATEROLE, OWNER_PLAIN, NOT_OWNER, TARGET, MEMBER, ABOVE, REPLICATOR, MANAGER, CAPITALS];
+  const ROLES = [
+    APP,
+    CUSTOM,
+    PARALLEL,
+    SUPER,
+    OWNED_APP,
+    MISSING,
+    DBA,
+    OWNER_CREATEROLE,
+    OWNER_PLAIN,
+    NOT_OWNER,
+    MIGRATOR,
+    TARGET,
+    MEMBER,
+    ABOVE,
+    REPLICATOR,
+    MANAGER,
+    CAPITALS,
+  ];
 
   // Every connection to PostgreSQL opens a client of its own, and a test makes several.
   jest.setTimeout(COMMAND_MS);
@@ -216,9 +245,10 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
   beforeAll(async () => {
     db = await createTestDatabase('roles');
     // What an interrupted run left: its databases are gone (createTestDatabase drops them first, and
-    // the other two are made below the same way), so its roles can go.
+    // the others are made below the same way), so its roles can go.
     await (await createTestDatabase('rolesowner')).drop();
     await (await createTestDatabase('rolesplain')).drop();
+    await (await createTestDatabase('rolesrestored')).drop();
     await dropTestRoles(ROLES);
     expectSucceeded(deploy(db.url));
   }, SLOW_MS);
@@ -284,20 +314,27 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
       expect(await sessionOf(appUrl)).toMatchObject({ statementTimeout: '30s', idleTimeout: '1min' });
     });
 
-    it('may read and write every table but _prisma_migrations, use the sequences, and nothing else', async () => {
+    it('may read and write every table but _prisma_migrations and AuditLog, use the sequences, call its functions, and nothing else', async () => {
       const grants = await grantsOf(db!.url, APP);
-      const { _prisma_migrations: migrations, ...tables } = grants.tables;
+      const { _prisma_migrations: migrations, AuditLog: audit, ...tables } = grants.tables;
 
       expect(Object.keys(tables).length).toBeGreaterThanOrEqual(15);
       expect(Object.entries(tables).filter(([, granted]) => granted.join() !== 'SELECT,INSERT,UPDATE,DELETE')).toEqual([]);
       expect(migrations).toEqual([]);
+      // The audit is read and added to, never changed (docs/multi-tenant.md, 1E).
+      expect(audit).toEqual(['SELECT', 'INSERT']);
+      // Not the functions of the triggers, and none for every role of the server.
+      expect(grants.functions.filter((name) => !/^(app_|audit_insert_global$)/.test(name))).toEqual([]);
+      expect(grants.functions).toContain('audit_insert_global');
+      expect(grants.publicFunctions).toEqual([]);
       expect(Object.keys(grants.sequences).length).toBeGreaterThan(0);
       expect(Object.entries(grants.sequences).filter(([, granted]) => granted.join() !== 'USAGE,SELECT')).toEqual([]);
       expect(grants.schema).toEqual({ usage: true, create: false });
       expect(grants.database).toEqual({ create: false });
       expect(started).toContain(
-        `Permisos aplicados en el esquema «public»: SELECT, INSERT, UPDATE y DELETE en ${Object.keys(tables).length} tablas y USAGE en ` +
-          `${Object.keys(grants.sequences).length} secuencias; sin TRUNCATE, REFERENCES ni TRIGGER, y sin acceso a _prisma_migrations.`,
+        `Permisos aplicados en el esquema «public»: SELECT, INSERT, UPDATE y DELETE en ${Object.keys(tables).length} tablas, SELECT e INSERT en AuditLog ` +
+          `(la auditoría), USAGE en ${Object.keys(grants.sequences).length} secuencias y EXECUTE en ` +
+          `${grants.functions.length} ${grants.functions.length === 1 ? 'función' : 'funciones'}; sin TRUNCATE, REFERENCES ni TRIGGER, y sin acceso a _prisma_migrations.`,
       );
     });
 
@@ -325,6 +362,17 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
         await withClient(db!.url, (owning) => owning.$executeRaw`DROP TABLE "DeUnaMigracionNueva"`);
       }
     });
+
+    // PostgreSQL lets every role call a new function, until the next start: not here.
+    it('gives nobody the functions of the next migrations as they are made', async () => {
+      await withClient(db!.url, (owning) => owning.$executeRaw`CREATE FUNCTION "de_una_migracion_nueva"() RETURNS int LANGUAGE sql AS 'SELECT 1'`);
+      try {
+        expect((await grantsOf(db!.url, APP)).publicFunctions).toEqual([]);
+        await expect(withClient(appUrl, (app) => app.$queryRaw`SELECT "de_una_migracion_nueva"()`)).rejects.toThrow(/permission denied for function/);
+      } finally {
+        await withClient(db!.url, (owning) => owning.$executeRaw`DROP FUNCTION "de_una_migracion_nueva"()`);
+      }
+    });
   });
 
   describe('on the next start', () => {
@@ -333,6 +381,8 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
     it('changes nothing: the same URL, the same grants, no default privilege twice, and the API still logs in', async () => {
       const before = { grants: await grantsOf(db!.url, APP), role: await roleOf(APP), defaultAcls: await defaultAcls(db!.url) };
       expect(before.defaultAcls).toEqual([
+        // What every role may do with a new function, taken away: only the owner calls it.
+        expect.stringMatching(new RegExp(`^${serverUser()} \\(global\\) f \\{${serverUser()}=X/${serverUser()}\\}$`)),
         expect.stringMatching(new RegExp(`^${serverUser()} public S \\{${APP}=rU/${serverUser()}\\}$`)),
         expect.stringMatching(new RegExp(`^${serverUser()} public r \\{${APP}=arwd/${serverUser()}\\}$`)),
       ]);
@@ -347,7 +397,7 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
     });
 
     // The REVOKEs of db-roles.ts: a role made by hand, or by an older start, may have had more.
-    it('takes away what the role had beyond the grants of the app: TRUNCATE, REFERENCES, TRIGGER, MAINTAIN, CREATE on the schema and on the database, and broader default privileges', async () => {
+    it('takes away what the role had beyond the grants of the app: TRUNCATE, REFERENCES, TRIGGER, MAINTAIN, EXECUTE, CREATE on the schema and on the database, and broader default privileges', async () => {
       const clean = await grantsOf(db!.url, APP);
       await withSettings(
         db!.url,
@@ -355,14 +405,18 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
         (owning) => owning.$executeRaw`DO $$ BEGIN
           EXECUTE format('GRANT ALL ON ALL TABLES IN SCHEMA public TO %I', current_setting('test.role'));
           EXECUTE format('GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO %I', current_setting('test.role'));
+          EXECUTE format('GRANT ALL ON ALL FUNCTIONS IN SCHEMA public TO PUBLIC, %I', current_setting('test.role'));
           EXECUTE format('GRANT ALL ON SCHEMA public TO %I', current_setting('test.role'));
           EXECUTE format('GRANT CREATE ON DATABASE %I TO %I', current_database(), current_setting('test.role'));
           EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO %I', current_setting('test.role'));
           EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO %I', current_setting('test.role'));
+          EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON FUNCTIONS TO PUBLIC, %I', current_setting('test.role'));
         END $$`,
       );
       const widened = await grantsOf(db!.url, APP);
       expect(widened.tables.Ticket).toEqual(expect.arrayContaining(['TRUNCATE', 'REFERENCES', 'TRIGGER']));
+      expect(widened.tables.AuditLog).toEqual(expect.arrayContaining(['UPDATE', 'DELETE', 'TRUNCATE']));
+      expect(widened.publicFunctions).toEqual(expect.arrayContaining(['audit_insert_global', 'audit_log_immutable']));
       expect(widened.tables._prisma_migrations).toContain('SELECT');
       expect(widened.schema.create).toBe(true);
       expect(widened.database.create).toBe(true);
@@ -387,11 +441,13 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
         (owning) => owning.$executeRaw`DO $$ BEGIN
           EXECUTE format('ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO %I', current_setting('test.role'));
           EXECUTE format('ALTER DEFAULT PRIVILEGES GRANT ALL ON SEQUENCES TO %I', current_setting('test.role'));
+          EXECUTE format('ALTER DEFAULT PRIVILEGES GRANT ALL ON FUNCTIONS TO %I', current_setting('test.role'));
         END $$`,
       );
       expect((await grantsOf(db!.url, APP)).defaults).toEqual([
         `S ${APP}=rU/${serverUser()}`,
         `S ${APP}=rwU/${serverUser()} (global)`,
+        `f ${APP}=X/${serverUser()} (global)`,
         `r ${APP}=arwd/${serverUser()}`,
         expect.stringMatching(new RegExp(`^r ${APP}=arwdDxt(m)?/${serverUser()} \\(global\\)$`)),
       ]);
@@ -494,7 +550,7 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
         });
         expect(logged.error).toHaveBeenCalledTimes(1);
         expect(logged.error).toHaveBeenCalledWith(
-          `La base de datos le negó un permiso a la API en GET /denied/${route} (SQLSTATE 42501); se respondió 404.`,
+          expect.stringMatching(new RegExp(`^La base de datos le negó un permiso a la API en GET /denied/${route} \\(SQLSTATE 42501\\): permission denied for table \\w+; se respondió 404\\.$`)),
           expect.stringMatching(/permission denied for table/),
           'PrismaExceptionFilter',
         );
@@ -534,7 +590,7 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
 
       expect(await run(managed())).toBe(appUrl);
 
-      const [{ tickets }] = await withClient(appUrl, (app) => app.$queryRaw<{ tickets: number }[]>`SELECT count(*)::int AS tickets FROM "Ticket"`);
+      const [{ tickets }] = await withClient(urlWithContext(appUrl, { spaceId: 1 }), (app) => app.$queryRaw<{ tickets: number }[]>`SELECT count(*)::int AS tickets FROM "Ticket"`);
       expect(tickets).toBe(fixture.counts.Ticket);
       await writeThrough(appUrl, 'Responsable después de restaurar');
       expect((await grantsOf(db!.url, APP)).defaults).toHaveLength(2);
@@ -558,6 +614,36 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
           new RegExp(`^AVISO: DATABASE_URL usa el usuario dueño de las tablas \\(«${serverUser()}»\\): .*la seguridad por filas \\(RLS\\) no la protege`),
         );
     });
+
+    // A backup does not keep who may call a function (--no-privileges), and PostgreSQL lets every role of
+    // the server call a new one. There is no role of the API to prepare here, but that has to be mended too.
+    it('takes the functions of a restored backup away from every other role of the server', async () => {
+      const { image } = (JSON.parse(readFileSync(join(FIXTURE_DIR, 'fixture.json'), 'utf8')) as { postgres: { image: string } }).postgres;
+      const dump = pgDump(db!, image);
+      const restored = await createTestDatabase('rolesrestored');
+      try {
+        await withClient(restored.url, async (owning) => {
+          await owning.$executeRaw`DROP SCHEMA public CASCADE`;
+          await owning.$executeRaw`CREATE SCHEMA public`;
+        });
+        expectSucceeded(pgRestore(dump, restored, image));
+        const open = async () => (await grantsOf(restored.url, serverUser())).publicFunctions;
+        expect(await open()).toEqual(expect.arrayContaining(['app_user_other_spaces', 'audit_insert_global']));
+
+        expect(await run({ DATABASE_URL: restored.url, APP_SECRET })).toBe(restored.url);
+
+        expect(await open()).toEqual([]);
+        expect(logs).toHaveLength(1);
+        // Nor the ones a later migration makes, until the next start.
+        await withClient(restored.url, (owning) => owning.$executeRaw`CREATE FUNCTION "siguiente"() RETURNS int LANGUAGE sql AS 'SELECT 1'`);
+        expect(await open()).toEqual([]);
+        const defaults = await defaultAcls(restored.url);
+        expect(await run({ DATABASE_URL: restored.url, DIRECT_DATABASE_URL: restored.url, APP_SECRET })).toBe(restored.url);
+        expect(await defaultAcls(restored.url)).toEqual(defaults);
+      } finally {
+        await restored.drop();
+      }
+    }, SLOW_MS);
   });
 
   describe('DATABASE_URL with a role of its own', () => {
@@ -619,9 +705,16 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
       expect(logs.filter((line) => line.startsWith('AVISO'))).toEqual([]);
       for (const role of [CUSTOM, PARALLEL]) {
         const left = await grantsOf(db!.url, role);
-        expect({ tables: Object.values(left.tables).flat(), sequences: Object.values(left.sequences).flat(), schema: left.schema, defaults: left.defaults }).toEqual({
+        expect({
+          tables: Object.values(left.tables).flat(),
+          sequences: Object.values(left.sequences).flat(),
+          functions: left.functions,
+          schema: left.schema,
+          defaults: left.defaults,
+        }).toEqual({
           tables: [],
           sequences: [],
+          functions: [],
           schema: { usage: false, create: false },
           defaults: [],
         });
@@ -646,6 +739,51 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
         await withClient(db!.url, (owning) => owning.$executeRaw`REVOKE TRUNCATE ON "Ticket" FROM PUBLIC`);
       }
       expect(await run(managed())).toBe(appUrl);
+    });
+
+    // An owner that is not a superuser cannot take a grant of another user away, and PostgreSQL only
+    // warns: a function of someone else, which PostgreSQL gave to every role. One of an extension is
+    // not of the application, and is let be.
+    it('stops the start when every role of the server may call a function of the schema it cannot revoke, and says which', async () => {
+      const problem = new RegExp(
+        `^Los permisos de «${APP}» en la base de datos y en su esquema «public» no son los de la API\\. Le sobran: EXECUTE para PUBLIC en la función «ajena»\\. `,
+      );
+      await withSettings(
+        db!.url,
+        { role: MIGRATOR },
+        (owning) => owning.$executeRaw`DO $$ BEGIN
+          EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER PASSWORD %L', current_setting('test.role'), 'clave-del-migrador');
+          EXECUTE format('GRANT ALL ON ALL TABLES IN SCHEMA public TO %I WITH GRANT OPTION', current_setting('test.role'));
+          EXECUTE format('GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO %I WITH GRANT OPTION', current_setting('test.role'));
+          EXECUTE format('GRANT ALL ON ALL FUNCTIONS IN SCHEMA public TO %I WITH GRANT OPTION', current_setting('test.role'));
+          EXECUTE format('GRANT USAGE ON SCHEMA public TO %I WITH GRANT OPTION', current_setting('test.role'));
+          CREATE FUNCTION "ajena"() RETURNS int LANGUAGE sql AS 'SELECT 1';
+          GRANT EXECUTE ON FUNCTION "ajena"() TO PUBLIC;
+        END $$`,
+      );
+      const env = { DIRECT_DATABASE_URL: urlAs(db!.url, MIGRATOR, 'clave-del-migrador'), DATABASE_URL: appUrl };
+      try {
+        await expect(run(env)).rejects.toThrow(problem);
+        expect(logs).not.toContain(verified(APP));
+      } finally {
+        await withSettings(
+          db!.url,
+          { role: MIGRATOR },
+          (owning) => owning.$executeRaw`DO $$ BEGIN
+          DROP FUNCTION "ajena"();
+          EXECUTE format('DROP OWNED BY %I', current_setting('test.role'));
+        END $$`,
+        );
+      }
+      // The superuser takes it all back, and an extension in the schema does not stop the start.
+      await withClient(db!.url, (owning) => owning.$executeRaw`CREATE EXTENSION "pg_trgm" SCHEMA public`);
+      try {
+        await withClient(db!.url, (owning) => owning.$executeRaw`GRANT EXECUTE ON FUNCTION "similarity"(text, text) TO PUBLIC`);
+        expect(await run(managed())).toBe(appUrl);
+        expect((await grantsOf(db!.url, APP)).publicFunctions).toEqual(['similarity']);
+      } finally {
+        await withClient(db!.url, (owning) => owning.$executeRaw`DROP EXTENSION "pg_trgm"`);
+      }
     });
 
     // With CREATE on the database the role makes schemas of its own, and tables in them that none of
@@ -834,8 +972,14 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
 
         expect(logs.filter((line) => line.startsWith('AVISO'))).toEqual([]);
         expect(await sessionOf(url)).toEqual({ user: OWNED_APP, superuser: false, bypassRls: false, statementTimeout: '30s', idleTimeout: '1min' });
-        const { _prisma_migrations: migrations, Ticket: tickets } = (await grantsOf(owned!.url, OWNED_APP)).tables;
-        expect({ migrations, tickets }).toEqual({ migrations: [], tickets: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] });
+        const { tables, functions, publicFunctions } = await grantsOf(owned!.url, OWNED_APP);
+        expect({ migrations: tables._prisma_migrations, tickets: tables.Ticket, audit: tables.AuditLog }).toEqual({
+          migrations: [],
+          tickets: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+          audit: ['SELECT', 'INSERT'],
+        });
+        expect(functions).toContain('audit_insert_global');
+        expect(publicFunctions).toEqual([]);
         await writeThrough(url, 'Responsable de un dueño con CREATEROLE');
       });
 
@@ -898,6 +1042,28 @@ describeDatabase(__filename, 'the role of the database of the API (db-roles.ts)'
           `El usuario dueño de las tablas («${OWNER_PLAIN}») no puede crear el rol «${CAPITALS}»: le falta CREATEROLE. Pide a quien administra el servidor ` +
             `de PostgreSQL que cree el rol (CREATE ROLE "${CAPITALS}" LOGIN PASSWORD '…'), y pon su URL en DATABASE_URL.`,
         );
+      });
+
+      // Without a role of its own for the API: DATABASE_URL names the owner.
+      it('connects the API as the owner, takes its functions away from every role, and names the ones of another user', async () => {
+        const env = { DATABASE_URL: owned!.url, APP_SECRET };
+        const admin = owned!.database.url;
+        await withClient(owned!.url, (owning) => owning.$executeRaw`GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO PUBLIC`);
+        expect((await grantsOf(admin, OWNER_PLAIN)).publicFunctions).toContain('audit_insert_global');
+
+        expect(await run(env)).toBe(owned!.url);
+        expect((await grantsOf(admin, OWNER_PLAIN)).publicFunctions).toEqual([]);
+        expect(logs).toHaveLength(1);
+
+        await withClient(admin, (server) => server.$executeRaw`CREATE FUNCTION public."ajena"() RETURNS int LANGUAGE sql AS 'SELECT 1'`);
+        try {
+          logs = [];
+          expect(await run(env)).toBe(owned!.url);
+          expect(logs).toHaveLength(2);
+          expect(logs[1]).toMatch(new RegExp(`^AVISO: «${OWNER_PLAIN}» no pudo quitarles .* en el esquema «public»: «ajena»\\.`));
+        } finally {
+          await withClient(admin, (server) => server.$executeRaw`DROP FUNCTION public."ajena"()`);
+        }
       });
 
       // The administrator of the server made the role, and DATABASE_URL names it.

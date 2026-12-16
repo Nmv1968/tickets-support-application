@@ -75,6 +75,27 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   nadie toma la cuenta del superadministrador; y un `accounts.spec.ts` nuevo en las suites `fresh` y
   `upgrade`, las cuentas de una instalación nueva y el rol, el estado y las sesiones de cada usuario
   de la v1. `upgrade` tiene una pasada más en la CI (`no-active-admin`).
+- Auditoría ([docs/multi-tenant.md](docs/multi-tenant.md), fase 1E): la tabla `AuditLog` guarda quién
+  hizo qué, cuándo y desde qué dirección y navegador: los ingresos y los fallidos, los bloqueos, los
+  cambios de contraseña, de usuarios, de catálogos y de configuración, las importaciones, las
+  exportaciones, los casos eliminados y lo que el arranque hace con los usuarios de `ADMIN_USERNAME` y
+  `MCP_USERNAME`. La base de datos no deja cambiar ni borrar sus filas. No guarda contraseñas ni
+  claves. Todavía no hay una pantalla para verla: se lee en la base de datos (README, **Auditoría**).
+- `npm run test:db` prueba también la auditoría (`audit`): que nadie cambia una fila, tampoco el dueño
+  de la tabla, y quién puede escribir las de toda la instalación; que dos ediciones de lo mismo a la vez
+  dejan cada una la suya (`concurrent-edits`); y que la lista de casos y la campana responden recién
+  importados miles de casos (`large-import`).
+- Seguridad por filas de PostgreSQL ([docs/multi-tenant.md](docs/multi-tenant.md), fase 1F): la
+  migración `20261215160000_row_level_security` la activa en las tablas con los datos de un equipo, en
+  la de los usuarios y en la de la auditoría (ver **Seguridad**). Nada cambia para quien usa la
+  aplicación, ni para quien entra a la base de datos como `support`.
+- `npm run test:db` prueba también la seguridad por filas (`rls`), tabla por tabla, y falla si una
+  tabla nueva con datos de un espacio no la tiene. Las demás pruebas de `npm run test:db` que pasan
+  por los servicios del API se conectan con su usuario, al que esas políticas alcanzan.
+- Pruebas e2e nuevas: `tests/audit.spec.ts`, la fila que deja cada acción en la auditoría, y
+  `database-rules.spec.ts` en las suites `fresh` y `upgrade`, la seguridad por filas y la auditoría en
+  la base de datos de una instalación nueva y en la de una v1 actualizada. `npm run stack:backup-check`
+  comprueba además que el respaldo traiga la auditoría.
 - `npm run stack:upgrade` acepta `--admin-username <usuario>`, el `ADMIN_USERNAME` de la instalación
   de la que sale la copia.
 
@@ -111,8 +132,8 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   "Pasar a Docker" pasa a `docker compose run --rm --no-deps api sh docker-entrypoint.sh --migrate-only`,
   que aplica las migraciones con el `docker-compose.yml` nuevo y con uno anterior, sin iniciar el API.
 - Si la base de datos le niega un permiso al API (SQLSTATE 42501), la respuesta es el 404 "El
-  registro no existe" y el log del API lo registra como error, con el método y la ruta; antes
-  llegaba como un 500.
+  registro no existe" y el log del API lo registra como error, con el método, la ruta y lo que dijo
+  PostgreSQL, que nombra la tabla; antes llegaba como un 500.
 - En desarrollo, `api/.env` lleva dos URLs: `DIRECT_DATABASE_URL`, la del dueño de las tablas, para
   las migraciones, y `DATABASE_URL`, la de `support_app`, para el API. Un `api/.env` anterior
   necesita las líneas nuevas de `api/.env.example`: sin `DIRECT_DATABASE_URL`, `npm run db:migrate`
@@ -191,6 +212,26 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
 - La migración `20261215120000_roles_memberships` pasa el rol de cada usuario a su membresía del
   espacio 1 y quita `User.role`. Nadie pierde su rol, su estado ni su sesión abierta. "Desactivar", en
   Usuarios, escribe ahora la membresía; `User.active` deja fuera de toda la instalación.
+- En cada arranque, los demás usuarios del servidor de PostgreSQL pierden el permiso de llamar a las
+  funciones del esquema de la aplicación, y `support_app` recibe solo las que usa. Una función propia
+  puesta en ese esquema necesita un `GRANT EXECUTE` para el usuario que la llame.
+- Cada cambio se guarda junto con su fila de la auditoría, en una sola transacción: quedan los dos o
+  ninguno. Guardar los recordatorios, que eran dos escrituras sueltas, va también en una. Dos personas
+  que guardan lo mismo a la vez (una entrada de un catálogo, un usuario, la configuración) van una
+  después de la otra, y la última fila dice lo que quedó. Dos proveedores de IA activados a la vez ya
+  no quedan activos los dos.
+- El ingreso con un usuario que trae caracteres que la base de datos no admite (el NUL) responde 400
+  «El usuario tiene caracteres que no se admiten»; antes era un 500.
+- Restaurar un respaldo reemplaza la auditoría por la que traía: el README dice cómo exportarla antes a
+  un archivo CSV (**Auditoría**). Los pasos para restaurar terminan la base de datos con `ANALYZE`:
+  sin sus estadísticas, la lista de una instalación con miles de casos puede tardar demasiado durante
+  el primer minuto. "Pasar a Docker los datos de la base de desarrollo" tiene ese comando y otro, que
+  deja los triggers de la auditoría como los puso la migración.
+- Con la seguridad por filas, otro usuario de PostgreSQL que lee las tablas (uno para informes, por
+  ejemplo) recibe `permission denied for function app_space_id` hasta que `support` le da BYPASSRLS
+  (`ALTER ROLE informes BYPASSRLS;`). Y en un servidor donde el dueño de las tablas no es
+  superusuario, `pg_dump` necesita otro usuario, superusuario o con BYPASSRLS (README, **Base de
+  datos**).
 - El arranque busca el usuario de `ADMIN_USERNAME` cuando ningún superadministrador puede ingresar, no
   ya cuando ningún administrador puede: en el primer arranque después de actualizar lo hace
   superadministrador si es un administrador activo, y lo crea si no existe. Conviene revisar
@@ -209,6 +250,12 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
 
 ### Seguridad
 
+- La base de datos separa por sí misma los datos de cada espacio: aunque una consulta del API olvide
+  el suyo, solo ve y escribe las filas del espacio en el que trabaja la solicitud, y sin ninguno, no ve
+  ninguna. Tampoco deja que el API, fuera del arranque, nombre o quite un superadministrador, borre un
+  usuario, ni que un administrador cambie la cuenta de un superadministrador o la de quien también está
+  en otro espacio. Una instalación cuyo API se conecta todavía como el dueño de las tablas, con solo su
+  `DATABASE_URL`, no tiene esta protección: el log lo avisa.
 - Revisión de dependencias: Dependabot propone cada semana las actualizaciones de npm, de las
   imágenes de Docker y de las acciones de GitHub, y la CI corre `npm audit` y escanea las imágenes
   construidas. Las versiones de Node, PostgreSQL y nginx se cambian a mano: Dependabot no propone

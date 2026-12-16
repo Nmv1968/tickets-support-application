@@ -14,9 +14,9 @@ import type { TestDatabase } from './testing';
 // waits for a second connection; a statement is cut at the time of its transaction; outside a
 // transaction each query names its space to the database in a batch of its own; and the lock of the
 // numbering does not make a registration wait for an import.
-// The default of spaceId and set_config by themselves are in guc-defaults.db-spec.ts. Connected as
-// the owner of the tables: no row-level security yet (phase 1F). Run with `npm run test:db` (see
-// database/testing.ts).
+// The default of spaceId and set_config by themselves are in guc-defaults.db-spec.ts, and the policies,
+// in rls.db-spec.ts. The clients are the ones of the API, through its role of the database. Run with
+// `npm run test:db` (see database/testing.ts).
 
 /** Creating the database and applying every migration can take a while. */
 const SLOW_MS = 300_000;
@@ -86,6 +86,8 @@ async function within<T>(ms: number, what: string, work: Promise<T>): Promise<T>
 
 describeDatabase(__filename, 'TenantPrisma and tenantTransaction (docs/multi-tenant.md 3.2, spike S1)', () => {
   let db: TestDatabase | undefined;
+  /** The owner of the tables: prepares the rows, and looks at what was written past any policy. */
+  let owner: PrismaClient;
   let main: Clients;
   let one: Clients;
   /** A space besides space 1, which the migration creates. */
@@ -95,18 +97,19 @@ describeDatabase(__filename, 'TenantPrisma and tenantTransaction (docs/multi-ten
     db = await createTestDatabase('tenant');
     const deployed = prismaCli(['migrate', 'deploy', '--schema', SCHEMA], db.url);
     if (deployed.status !== 0) throw new Error(`prisma migrate deploy falló (código de salida ${deployed.status}):\n${deployed.output}`);
-    main = clientsOf(db.url, { connection_limit: '5', pool_timeout: '10' });
+    owner = new PrismaClient({ datasourceUrl: db.url });
+    const apiUrl = await db.apiUrl();
+    main = clientsOf(apiUrl, { connection_limit: '5', pool_timeout: '10' });
     // One connection, a short wait: a call that left the transaction would wait for a second one and fail (P2024).
-    one = clientsOf(db.url, { connection_limit: '1', pool_timeout: '2' });
+    one = clientsOf(apiUrl, { connection_limit: '1', pool_timeout: '2' });
 
-    space = (await main.root.space.create({ data: { slug: 'espacio-contexto', name: 'Espacio Contexto' } })).id;
-    await main.root.company.create({ data: { spaceId: space, name: 'Empresa Del Espacio', sortKey: 'empresa del espacio' } });
-    await main.root.company.create({ data: { spaceId: 1, name: 'Empresa Del Uno', sortKey: 'empresa del uno' } });
+    space = (await owner.space.create({ data: { slug: 'espacio-contexto', name: 'Espacio Contexto' } })).id;
+    await owner.company.create({ data: { spaceId: space, name: 'Empresa Del Espacio', sortKey: 'empresa del espacio' } });
+    await owner.company.create({ data: { spaceId: 1, name: 'Empresa Del Uno', sortKey: 'empresa del uno' } });
   }, SLOW_MS);
 
   afterAll(async () => {
-    await main?.root.$disconnect();
-    await one?.root.$disconnect();
+    await Promise.all([owner, main?.root, one?.root].map((client) => client?.$disconnect()));
     await db?.drop();
   }, SLOW_MS);
 
@@ -129,7 +132,7 @@ describeDatabase(__filename, 'TenantPrisma and tenantTransaction (docs/multi-ten
 
           expect(await main.prisma.company.findUnique({ where: { id: byTx.id } })).toMatchObject({ spaceId: space });
           expect(await tx.company.findUnique({ where: { id: byInjected.id } })).toMatchObject({ spaceId: space });
-          expect(await main.root.company.count({ where: { id: { in: [byTx.id, byInjected.id] } } })).toBe(0);
+          expect(await owner.company.count({ where: { id: { in: [byTx.id, byInjected.id] } } })).toBe(0);
         }),
       );
     });
@@ -138,16 +141,17 @@ describeDatabase(__filename, 'TenantPrisma and tenantTransaction (docs/multi-ten
       const failure = withSpace(space, () =>
         main.prisma.tenantTransaction(async () => {
           await main.prisma.company.create({ data: { name: 'Empresa Deshecha', sortKey: 'empresa deshecha' } });
-          await main.prisma.user.create({ data: { username: 'usuario-deshecho', name: 'Usuario Deshecho' } });
+          // Not `create`, which answers the row: a user of no space is not seen from one.
+          await main.prisma.user.createMany({ data: [{ username: 'usuario-deshecho', name: 'Usuario Deshecho' }] });
           await main.prisma.$executeRaw`INSERT INTO "Setting" ("key", "value", "updatedAt") VALUES ('deshecho', 'x', now())`;
           throw new Error('Se deshace todo');
         }),
       );
 
       await expect(failure).rejects.toThrow('Se deshace todo');
-      expect(await main.root.company.count({ where: { sortKey: 'empresa deshecha' } })).toBe(0);
-      expect(await main.root.user.count({ where: { username: 'usuario-deshecho' } })).toBe(0);
-      expect(await main.root.setting.count({ where: { key: 'deshecho' } })).toBe(0);
+      expect(await owner.company.count({ where: { sortKey: 'empresa deshecha' } })).toBe(0);
+      expect(await owner.user.count({ where: { username: 'usuario-deshecho' } })).toBe(0);
+      expect(await owner.setting.count({ where: { key: 'deshecho' } })).toBe(0);
     });
 
     // The raw SQL takes its space from the default of spaceId, which reads the setting of the transaction.
@@ -158,7 +162,7 @@ describeDatabase(__filename, 'TenantPrisma and tenantTransaction (docs/multi-ten
         }),
       );
 
-      expect(await main.root.setting.findMany({ where: { key: 'espacio-de-la-transaccion' }, select: { spaceId: true } })).toEqual([{ spaceId: space }]);
+      expect(await owner.setting.findMany({ where: { key: 'espacio-de-la-transaccion' }, select: { spaceId: true } })).toEqual([{ spaceId: space }]);
     });
 
     it('fails the work left running after the commit with P2028, and runs it nowhere else', async () => {
@@ -178,7 +182,7 @@ describeDatabase(__filename, 'TenantPrisma and tenantTransaction (docs/multi-ten
       expect((error as Prisma.PrismaClientKnownRequestError).code).toBe('P2028');
       // What PrismaExceptionFilter tells from load, to log it as a bug (LATE_WORK).
       expect((error as Error).message).toContain('A query cannot be executed on a committed transaction');
-      expect(await main.root.company.count({ where: { sortKey: 'empresa tardia' } })).toBe(0);
+      expect(await owner.company.count({ where: { sortKey: 'empresa tardia' } })).toBe(0);
     });
 
     // The hook of the transaction's own client (ScopedPrisma's) checks what TenantPrisma sends it.
@@ -212,7 +216,7 @@ describeDatabase(__filename, 'TenantPrisma and tenantTransaction (docs/multi-ten
       expect(await statementTimeout({ timeout: 1_500 })).toBe('1500ms');
       // Local to the transaction: the connection goes back to the pool with the setting of its role.
       const [after] = await main.root.$queryRaw<{ value: string }[]>`SELECT current_setting('statement_timeout') AS value`;
-      expect(after.value).toBe('0');
+      expect(after.value).toBe('30s');
     });
   });
 
@@ -265,9 +269,9 @@ describeDatabase(__filename, 'TenantPrisma and tenantTransaction (docs/multi-ten
     // in the cursor, one on a row of another space would answer the rows after it, and so tell it exists.
     it('finds no cursor on a row of another space, as one on a row that does not exist', async () => {
       // A row of the space after the one of space 1 that beforeAll wrote.
-      await one.root.company.create({ data: { spaceId: space, name: 'Empresa Del Cursor', sortKey: 'empresa del cursor' } });
+      await owner.company.create({ data: { spaceId: space, name: 'Empresa Del Cursor', sortKey: 'empresa del cursor' } });
       const mine = await withSpace(space, () => one.prisma.company.findMany({ orderBy: { id: 'asc' }, select: { id: true } }));
-      const others = await one.root.company.findMany({ where: { spaceId: { not: space } }, orderBy: { id: 'asc' }, select: { id: true } });
+      const others = await owner.company.findMany({ where: { spaceId: { not: space } }, orderBy: { id: 'asc' }, select: { id: true } });
       const page = (id: number) => withSpace(space, () => one.prisma.company.findMany({ cursor: { id }, orderBy: { id: 'asc' }, select: { id: true } }));
       const count = (id: number) => withSpace(space, () => one.prisma.company.count({ cursor: { id }, orderBy: { id: 'asc' } }));
 
@@ -300,7 +304,7 @@ describeDatabase(__filename, 'TenantPrisma and tenantTransaction (docs/multi-ten
       const writes = one.statements.filter((statement) => statement.includes('"Setting"'));
       expect(writes).toHaveLength(2);
       for (const write of writes) expect(write).toMatch(/^INSERT INTO [\s\S]* ON CONFLICT /);
-      expect(await one.root.setting.findMany({ where: { key: 'clave-del-espacio' }, select: { spaceId: true, value: true } })).toEqual([{ spaceId: space, value: '2' }]);
+      expect(await owner.setting.findMany({ where: { key: 'clave-del-espacio' }, select: { spaceId: true, value: true } })).toEqual([{ spaceId: space, value: '2' }]);
     });
 
     // Without statement_timeout the statement would run its 5 s, holding the only connection, and only
@@ -322,7 +326,7 @@ describeDatabase(__filename, 'TenantPrisma and tenantTransaction (docs/multi-ten
       expect(next).toEqual({ one: 1 });
     });
 
-    // The policies of phase 1F read them: app.space_id, app.user_id, app.all_spaces and app.console.
+    // The policies read them: app.space_id, app.user_id, app.all_spaces and app.console.
     it('names the user to the database with forUser, and no space, before it reads them', async () => {
       one.statements.length = 0;
       one.params.length = 0;
@@ -338,7 +342,7 @@ describeDatabase(__filename, 'TenantPrisma and tenantTransaction (docs/multi-ten
   // (120 s at most); each allocation takes the lock of the numbering shared (spaces/ticket-numbers.ts).
   describe('the numbers of the cases', () => {
     it('let a case be registered while an import holds the numbers it reserved', async () => {
-      const companyId = (await main.root.company.findFirstOrThrow({ where: { spaceId: 1 } })).id;
+      const companyId = (await owner.company.findFirstOrThrow({ where: { spaceId: 1 } })).id;
       let release!: () => void;
       const released = new Promise<void>((resolve) => (release = resolve));
       let reserved!: () => void;

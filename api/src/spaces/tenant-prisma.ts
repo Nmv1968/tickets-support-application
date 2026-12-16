@@ -78,8 +78,9 @@ export function readTransaction(reads: number): TenantTransactionOptions {
  * TenantPrisma)`). Each query of a tenant model goes to the space of the context, with `AND spaceId`
  * in its `where` and `spaceId` in its new rows, after `set_config` of that space in the same batch.
  * Without a context, or without a space, it throws before anything runs. The global models (User,
- * Space, InstanceSetting) go without a filter, and follow no relation into the models of a space. The
- * one exception is who is logging in: under `forUser` a read finds only that user and their
+ * Space, InstanceSetting) go without a filter, after `set_config` too, and follow no relation into the
+ * models of a space. The policies of the database say the same of every query, and of User which ones the
+ * context may read and write (docs/multi-tenant.md 3.5). The one exception is who is logging in: under `forUser` a read finds only that user and their
  * memberships, and there, as under `allSpaces`, a read of User may bring its memberships, each with its
  * role and its space (`ACCESS_RELATIONS` of prisma-extension.ts).
  *

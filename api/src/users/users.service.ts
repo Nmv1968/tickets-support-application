@@ -1,17 +1,21 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable } from '@nestjs/common';
 import { Prisma, SystemRole } from '@prisma/client';
 import { IsBoolean, IsEnum, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
+import type { AuditEvent, AuditRole, AuditTarget } from '../audit/actions';
+import { AuditService } from '../audit/audit.service';
 import { ADMIN_ONLY_MESSAGE } from '../common/auth';
 import type { AuthUser } from '../common/auth';
+import { changedFields } from '../common/changed-fields';
 import { MAX_ID } from '../common/id.pipe';
 import { rolePermissions } from '../common/permissions';
 import { violatesUnique } from '../common/prisma-exception.filter';
 import { END_SESSIONS } from '../common/session-token';
 import { EventsService } from '../events/events.service';
 import { currentSpaceId } from '../spaces/current-space';
+import { lockEdit } from '../spaces/edit-lock';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import type { ScopedTx } from '../spaces/tenant-prisma';
-import { createAccount, refuseProtectedAccount } from './accounts';
+import { createAccount, otherSpacesOf, refuseProtectedAccount } from './accounts';
 import { lockAdmins, workingSpaceAdmin } from './admins';
 import { hashPassword, loginName, seededUsernames } from './credentials';
 
@@ -96,6 +100,40 @@ function toDto(member: Member): UserDto {
 /** Whether `member` is one of the administrators `workingSpaceAdmin` counts. */
 const administers = (member: Member): boolean => member.role.systemKey === SystemRole.ADMIN && isActive(member) && !!member.user.passwordHash;
 
+const auditTarget = (id: number): AuditTarget => ({ type: 'user', id });
+
+const auditRole = ({ id, name }: MemberRole): AuditRole => ({ id, name });
+
+/** What an edit of a user writes, as `UsersService.update` works it out. Undefined or null: nothing of it. */
+interface UserEdit {
+  name?: string;
+  /** An administrator gives them another password. Only that: no event says which one. */
+  passwordReset: boolean;
+  /** Another role than the one they have. */
+  newRole: MemberRole | null;
+  active?: boolean;
+}
+
+/** What the audit says of an edit of `member`, as they were: one event for each kind of change, none for what was already so. */
+function editEvents({ active, role, user }: Member, edit: UserEdit): AuditEvent[] {
+  const target = auditTarget(user.id);
+  const { username } = user;
+  const events: AuditEvent[] = [];
+  const renamed = changedFields({ name: user.name }, { name: edit.name ?? user.name });
+  if (renamed || edit.passwordReset) {
+    const names = renamed ?? { before: {}, after: {} };
+    events.push({ action: 'users.updated', target, details: { username, ...names, passwordReset: edit.passwordReset ? true : undefined } });
+  }
+  if (edit.newRole) {
+    events.push({ action: 'memberships.role_changed', target, details: { username, before: auditRole(role), after: auditRole(edit.newRole) } });
+  }
+  if (edit.active === false && active) events.push({ action: 'memberships.deactivated', target, details: { username } });
+  if (edit.active === true && !(active && user.active)) {
+    events.push({ action: 'memberships.reactivated', target, details: { username, accountActivated: user.active ? undefined : true } });
+  }
+  return events;
+}
+
 const usernameTaken = (): ConflictException => new ConflictException('Ya existe un usuario con ese nombre de usuario');
 
 /**
@@ -109,6 +147,7 @@ export class UsersService {
   constructor(
     private readonly prisma: TenantPrisma,
     private readonly events: EventsService,
+    private readonly audit: AuditService,
   ) {}
 
   /**
@@ -132,11 +171,14 @@ export class UsersService {
     try {
       return await this.prisma.tenantTransaction(async (tx) => {
         const role = (await askedRole(tx, spaceId, dto)) ?? (await systemRole(tx, spaceId, SystemRole.AGENT));
-        return toDto(await membershipOf(tx, spaceId, await createAccount(tx, spaceId, account, role.id)));
+        const id = await createAccount(tx, spaceId, account, role.id);
+        await this.audit.record(tx, { action: 'users.created', target: auditTarget(id), details: { username, name: account.name, role: auditRole(role) } });
+        return toDto(await membershipOf(tx, spaceId, id));
       });
     } catch (error) {
-      // Somebody took it between the look above and this write.
-      throw violatesUnique(error, 'username') ? usernameTaken() : error;
+      // Somebody took it between the look above and this write, or has it in another space: the look above
+      // does not see the users of the others.
+      throw violatesUnique(error, 'User', 'username') ? usernameTaken() : error;
     }
   }
 
@@ -164,6 +206,8 @@ export class UsersService {
     const { ends, user } = await this.prisma.tenantTransaction(async (tx) => {
       const asksRole = dto.roleId != null || dto.role != null;
       if (asksRole || active !== undefined) await lockAdmins(tx, spaceId);
+      // The account is one for every space: so is the lock of its edits. Always after the other one.
+      await lockEdit(tx, 'user', id);
       await refuseFormerManager(tx, spaceId, me);
       const member = await membershipOf(tx, spaceId, id);
       const role = await askedRole(tx, spaceId, dto);
@@ -179,13 +223,16 @@ export class UsersService {
       }
 
       // A new password, another role or the user deactivated: the sessions the user has open end.
-      // Whoever had the old password, or an administrator demoted, does not go on with them.
+      // Whoever had the old password, or an administrator demoted, does not go on with them. The role and
+      // the state in this space of somebody who works in others too leave their sessions alone, which are
+      // of all of them: each request reads the membership again, so it is not let in here with the old one.
       const ends = passwordHash !== undefined || active === false || newRole !== null;
+      const endsSessions = passwordHash !== undefined || (ends && (await otherSpacesOf(tx, id, spaceId)) === 0);
       if (active !== undefined || newRole) {
         await tx.membership.update({ where: { userId_spaceId: { userId: id, spaceId } }, data: { active, roleId: newRole?.id } });
       }
-      if (edit.account || ends) {
-        await tx.user.update({ where: { id }, data: { name, passwordHash, active: unblocks ? true : undefined, ...(ends ? END_SESSIONS : {}) } });
+      if (edit.account || endsSessions) {
+        await tx.user.update({ where: { id }, data: { name, passwordHash, active: unblocks ? true : undefined, ...(endsSessions ? END_SESSIONS : {}) } });
       }
 
       const after = await membershipOf(tx, spaceId, id);
@@ -193,9 +240,10 @@ export class UsersService {
       if (administers(member) && !administers(after) && (await tx.membership.count({ where: workingSpaceAdmin(spaceId) })) === 0) {
         throw new BadRequestException('Debe quedar al menos un administrador activo. Haz administrador a otra persona antes.');
       }
+      for (const event of editEvents(member, { name, passwordReset: passwordHash !== undefined, newRole, active })) await this.audit.record(tx, event);
       return { ends, user: toDto(after) };
     });
-    // Once the edit is committed: the streams of events those sessions keep open end too.
+    // Once the edit is committed: the streams of events the user has open end too. Where their session goes on, the app opens another.
     if (ends) this.events.sessionsEnded(id);
     return user;
   }

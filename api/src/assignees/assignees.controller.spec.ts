@@ -1,7 +1,7 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { TEST_SPACE, catalogTable, fakeTenantPrisma, inSpace } from '../common/testing';
+import { TEST_SPACE, catalogTable, fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
 import { AssigneesController } from './assignees.controller';
 import { AssigneeInput, AssigneesService, meansNobody } from './assignees.service';
 
@@ -24,7 +24,8 @@ describe('responsibles catalog', () => {
    */
   const setup = (rows: Row[] = [zoe, jose, ana]) => {
     const db = fakeTenantPrisma({ assignee: catalogTable('Assignee', 'nameKey', rows) });
-    return { db, controller: new AssigneesController(new AssigneesService(db.client)) };
+    const audit = fakeAudit();
+    return { db, audit, controller: new AssigneesController(new AssigneesService(db.client, audit.service)) };
   };
 
   it('lists everyone with the cases they have: the active first, then by name', () => inSpace(TEST_SPACE, async () => {
@@ -160,9 +161,9 @@ describe('responsibles catalog', () => {
 
       expect(await controller.update(1, { active: false })).toMatchObject({ id: 1, name: 'Ana', active: false, tickets: 3 });
       expect(db.assignee.update.mock.calls[0][0].data).toEqual({ name: undefined, nameKey: undefined, active: false });
-      // Nothing to compare the name with: the other rows are not read.
+      // Nothing to compare the name with: the other rows are not read, only their own, for the audit.
       expect(db.assignee.findMany).not.toHaveBeenCalled();
-      expect(db.assignee.findUnique).not.toHaveBeenCalled();
+      expect(db.assignee.findUnique.mock.calls.map(([{ where }]) => where)).toEqual([{ id: 1, spaceId: 1 }]);
     }));
 
     // The checks of the request body let a null through, and the database takes it in neither column.
@@ -203,6 +204,43 @@ describe('responsibles catalog', () => {
 
       await expect(controller.remove(99)).rejects.toBeInstanceOf(NotFoundException);
       expect(db.assignee.delete).not.toHaveBeenCalled();
+    }));
+  });
+
+  describe('the audit', () => {
+    const of = (id: number) => ({ target: { type: 'assignee', id }, spaceId: TEST_SPACE });
+
+    it('has a row for each responsible added, edited and deleted', () => inSpace(TEST_SPACE, async () => {
+      const { audit, controller } = setup();
+
+      await controller.create({ name: 'Luis Ñáñez' });
+      await controller.update(1, { name: 'Ana Ñáñez' });
+      await controller.update(3, { active: true });
+      await controller.remove(2);
+
+      expect(audit.events).toEqual([
+        { action: 'catalog.assignee.created', ...of(9), details: { name: 'Luis Ñáñez', active: true } },
+        { action: 'catalog.assignee.updated', ...of(1), details: { before: { name: 'Ana' }, after: { name: 'Ana Ñáñez' } } },
+        { action: 'catalog.assignee.updated', ...of(3), details: { before: { active: false }, after: { active: true } } },
+        { action: 'catalog.assignee.deleted', ...of(2), details: { name: 'José Pérez', active: true } },
+      ]);
+    }));
+
+    it('has none for what is refused, nor for an edit that leaves the responsible as they were', () => inSpace(TEST_SPACE, async () => {
+      const { audit, controller } = setup();
+
+      const refused = await Promise.allSettled([
+        controller.create({ name: 'ana' }),
+        controller.create({ name: 'ninguno' }),
+        controller.update(2, { name: 'Zoe' }),
+        controller.update(99, { active: false }),
+        controller.remove(1),
+        controller.remove(99),
+      ]);
+      expect(refused.map(({ status }) => status)).toEqual(Array.from({ length: 6 }, () => 'rejected'));
+      await controller.update(1, { name: 'Ana', active: true });
+
+      expect(audit.events).toEqual([]);
     }));
   });
 

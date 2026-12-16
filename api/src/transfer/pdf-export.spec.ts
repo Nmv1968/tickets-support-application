@@ -50,6 +50,7 @@ describe('pdf', () => {
       ticket: { count: jest.fn().mockResolvedValue(5000), findMany: jest.fn().mockResolvedValue([exportRow()]) },
       systemModule: { findUnique: jest.fn().mockResolvedValue({ name: 'Facturas', parent: { name: 'Ventas' } }) },
     });
+    const [inTransactionOfCases, nameInTransaction] = [db.ticket.findMany, db.systemModule.findUnique].map(inTransactionCalls);
 
     const file = await serviceOn(db).pdf({ moduleId: 4, dir: 'asc' });
 
@@ -59,8 +60,11 @@ describe('pdf', () => {
     expect(db.ticket.findMany).toHaveBeenCalledWith(expect.objectContaining({ where, orderBy: [{ number: 'asc' }] }));
     expect(paragraphs()).toContain('Filtros: Módulo: Ventas > Facturas  ·  Sin archivados');
     expect(paragraphs()).toContain('Total: 1   ·   Resueltos: 0   ·   Pendientes: 1   ·   Sin resolver: 0');
-    // One name to look up goes by itself, as any query: a transaction would only make it slower.
-    expect(db.tenantTransaction).not.toHaveBeenCalled();
+    // One name to look up goes by itself, as any query: a transaction would only make it slower. The
+    // one there is, is of the cases (`everyCase`).
+    expect(inTransactionOfCases).toEqual([true]);
+    expect(nameInTransaction).toEqual([false]);
+    expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
   });
 
   // In the order of the list it was asked from. By company is by the key of its name, as the list orders.
@@ -183,10 +187,10 @@ describe('pdf', () => {
     expect(db.supportType.findUnique).toHaveBeenCalledWith({ where: { id: 5 }, select: { name: true } });
     // The users are of every space: only a member of this one is named.
     expect(db.membership.findFirst).toHaveBeenCalledWith({ where: { userId: 3 }, select: { user: { select: { name: true } } } });
-    // Several names, one transaction: one connection for them all (docs/multi-tenant.md 3.3), with
-    // the 30 s each lookup had on its own.
-    expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
-    expect(db.tenantTransaction.mock.calls[0][1]).toEqual(readTransaction(3));
+    // Several names, one transaction after the one of the cases: one connection for them all
+    // (docs/multi-tenant.md 3.3), with the 30 s each lookup had on its own.
+    expect(db.tenantTransaction).toHaveBeenCalledTimes(2);
+    expect(db.tenantTransaction.mock.calls[1][1]).toEqual(readTransaction(3));
     expect(lookups).toEqual([[true], [true], [true]]);
     expect(paragraphs()).toContain('Filtros: Empresa: ACME  ·  Tipo de soporte: Capacitación  ·  Registrado por: José Pérez  ·  Solo archivados');
   });
