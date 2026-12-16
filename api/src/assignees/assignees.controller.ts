@@ -1,5 +1,6 @@
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post } from '@nestjs/common';
-import { Member, Permission } from '../common/auth';
+import { CurrentUser, Member, Permission } from '../common/auth';
+import type { AuthUser } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
 import { AssigneeInput, AssigneesService } from './assignees.service';
 import type { AssigneeDto } from './assignees.service';
@@ -12,8 +13,8 @@ export class AssigneesController {
   /** Everyone, active first. The screens that assign a case offer the active ones. */
   @Member()
   @Get()
-  list(): Promise<AssigneeDto[]> {
-    return this.assignees.list();
+  list(@CurrentUser() me: AuthUser): Promise<AssigneeDto[]> {
+    return this.assignees.list(me);
   }
 
   @Permission('catalogos.editar')

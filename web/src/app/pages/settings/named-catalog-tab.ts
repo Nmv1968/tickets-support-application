@@ -12,7 +12,7 @@ export interface NamedEntry {
   name: string;
   active: boolean;
   /** Cases that have it. With any, it cannot be deleted. */
-  tickets: number;
+  tickets?: number;
 }
 
 /** A catalog that is a list of names, each with its cases: what its tab lists, sends and says. */

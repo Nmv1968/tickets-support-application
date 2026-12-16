@@ -6,7 +6,9 @@ import { FAILURE, MODULES, TRAINING } from '../testing/fixtures';
 import { httpTestBed } from '../testing/http';
 import { chooseOption, clearSelect, closeSelect, optionTexts, removeChosen, typeInSelect } from '../testing/ng-select';
 import { screenOf, toasts } from '../testing/screen';
+import { provideActiveSpace, sessionWith } from '../testing/space';
 import type { Priority, TicketStatus } from './api';
+import { Auth } from './auth';
 import { AssigneeSelect, CompanySelect, ModuleSelect, PrioritySelect, StatusSelect, SupportTypeSelect } from './case-selects';
 import { Catalogs, NOBODY } from './catalogs';
 
@@ -20,7 +22,7 @@ import { Catalogs, NOBODY } from './catalogs';
     <label for="filter-company">Empresa</label>
     <app-company-select inputId="filter-company" placeholder="Todas" [items]="catalogs.companies()" [(value)]="filterCompanyId" />
     <label for="status">Estado</label>
-    <app-status-select inputId="status" [(value)]="status" />
+    <app-status-select inputId="status" [offered]="statuses()" [(value)]="status" />
     <label for="filter-status">Estado</label>
     <app-status-select inputId="filter-status" placeholder="Todos" clearable [(value)]="filterStatus" />
     <label for="priority">Prioridad</label>
@@ -43,6 +45,7 @@ class CaseForm {
   readonly companyId = signal<number | null>(null);
   readonly filterCompanyId = signal<number | null>(null);
   readonly status = signal<TicketStatus>('PENDING');
+  readonly statuses = signal<readonly TicketStatus[]>(['UNRESOLVED', 'PENDING', 'RESOLVED']);
   readonly filterStatus = signal<TicketStatus | null>('RESOLVED');
   readonly priority = signal<Priority | null>(null);
   readonly assignee = signal<number | 'none' | null>(null);
@@ -60,7 +63,7 @@ describe('The selects of the fields of a case', () => {
   let el: HTMLElement;
 
   beforeEach(() => {
-    http = httpTestBed();
+    http = httpTestBed(provideActiveSpace());
     const catalogs = TestBed.inject(Catalogs);
     catalogs.companies.set([
       { id: 1, name: 'Acme', active: true, tickets: 3 },
@@ -133,6 +136,19 @@ describe('The selects of the fields of a case', () => {
       render();
     }));
 
+    // The catalog is of who edits it: for anybody else the API refuses a new company.
+    it('creatable, offers none to who may not add one to the catalog', fakeAsync(() => {
+      TestBed.inject(Auth).user.set(sessionWith(['casos.ver', 'casos.editar']));
+      render();
+      typeInSelect(select('company'), 'Ferretería');
+      render();
+
+      expect(optionTexts(select('company'))).toEqual(['Sin resultados']);
+      expect(box('company').hasAttribute('maxlength')).toBeFalse();
+      closeSelect(select('company'));
+      render();
+    }));
+
     it('cuts a name to create where the catalog does, and says when the form needs it', fakeAsync(() => {
       render();
 
@@ -159,6 +175,17 @@ describe('The selects of the fields of a case', () => {
       expect(() => clearSelect(select('status'))).toThrowError(/cannot be cleared/);
       pick('status', 'Resuelto');
       expect(form.status()).toBe('RESOLVED');
+    }));
+
+    it('offers the ones the screen gives it, and always the one it has', fakeAsync(() => {
+      form.statuses.set(['UNRESOLVED', 'PENDING']);
+      render();
+      expect(offers('status')).toEqual(['Sin resolver', 'Pendiente']);
+
+      form.status.set('RESOLVED');
+      render();
+      expect(chosen('status')).toEqual(['Resuelto']);
+      expect(offers('status')).toEqual(['Sin resolver', 'Pendiente', 'Resuelto']);
     }));
 
     it('in a filter, can be emptied: every status', fakeAsync(() => {

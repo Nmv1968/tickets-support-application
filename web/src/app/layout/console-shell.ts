@@ -1,6 +1,7 @@
 import { NgTemplateOutlet } from '@angular/common';
-import { ChangeDetectionStrategy, Component, ElementRef, Injector, computed, inject, viewChild } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, Injector, computed, inject, viewChild } from '@angular/core';
 import { Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
+import { ConsoleAlerts } from '../core/alerts';
 import { AppLogo } from '../core/app-logo';
 import { Auth } from '../core/auth';
 import { ConfirmDialog } from '../core/confirm';
@@ -11,10 +12,14 @@ import { SkipLink } from '../core/skip-link';
 import { CONSOLE_URL, SPACES_URL, SpaceSession } from '../core/space';
 import { Theme } from '../core/theme';
 
+/** Where the alerts are: its link says how many are new. */
+const AUDIT_URL = `${CONSOLE_URL}/auditoria`;
+
 const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
   { path: `${CONSOLE_URL}/espacios`, label: 'Espacios', icon: 'domain' },
   { path: `${CONSOLE_URL}/usuarios`, label: 'Usuarios', icon: 'account-multiple-outline' },
   { path: `${CONSOLE_URL}/asistentes`, label: 'Asistentes', icon: 'connection' },
+  { path: AUDIT_URL, label: 'Auditoría', icon: 'clipboard-text-clock-outline' },
 ];
 
 /**
@@ -44,6 +49,9 @@ const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
             <a class="nav-link" [routerLink]="link.path" routerLinkActive="active" ariaCurrentWhenActive="page">
               <app-icon [name]="link.icon" class="text-lg leading-none" />
               {{ link.label }}
+              @if (link.path === auditUrl && alerts.unread()) {
+                <span class="badge ml-auto bg-danger-fill text-white">{{ alerts.unread() }}<span class="sr-only"> sin leer</span></span>
+              }
             </a>
           }
         </nav>
@@ -83,7 +91,7 @@ const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
           </button>
         </header>
 
-        <!-- On a short screen a bar of tabs under the content would be after everything: the three screens go over it. -->
+        <!-- On a short screen a bar of tabs under the content would be after everything: the screens go over it. -->
         <nav class="hidden border-b border-line bg-surface max-md:short:flex" aria-label="Consola">
           <ng-container [ngTemplateOutlet]="tabs" />
         </nav>
@@ -101,8 +109,18 @@ const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
     <ng-template #tabs>
       @for (link of links; track link.path) {
         <a class="tab-link" [routerLink]="link.path" routerLinkActive="active" ariaCurrentWhenActive="page">
-          <app-icon [name]="link.icon" class="text-xl leading-none" />
-          {{ link.label }}
+          <span class="relative">
+            <app-icon [name]="link.icon" class="text-xl leading-none" />
+            @if (link.path === auditUrl && alerts.unread()) {
+              <span class="absolute -top-1 left-3 min-w-4 rounded-full bg-danger-fill px-1 text-center text-[10px] leading-4 font-semibold text-white" aria-hidden="true">{{ alerts.unread() }}</span>
+            }
+          </span>
+          <span class="relative">
+            {{ link.label }}
+            @if (link.path === auditUrl && alerts.unread()) {
+              <span class="sr-only">{{ alerts.unread() }} sin leer</span>
+            }
+          </span>
         </a>
       }
     </ng-template>
@@ -117,6 +135,8 @@ export class ConsoleShell {
   private readonly space = inject(SpaceSession);
   private readonly main = viewChild.required<ElementRef<HTMLElement>>('main');
 
+  protected readonly alerts = inject(ConsoleAlerts);
+  protected readonly auditUrl = AUDIT_URL;
   protected readonly links = SCREENS;
   /** The way out: to the cases, of the only space there is, or to choose one. */
   protected readonly back = computed((): { url: string; label: string; icon: IconName } =>
@@ -127,6 +147,8 @@ export class ConsoleShell {
 
   constructor() {
     this.space.toConsole();
+    this.alerts.start();
+    inject(DestroyRef).onDestroy(() => this.alerts.stop());
     // What had the focus, the link of the menu or the button of the selector, is gone. Not on the first screen
     // of a tab, a reload among them: there the first Tab goes to "Saltar al contenido", as everywhere.
     if (inject(Router).navigated) focusAfterRender(inject(Injector), () => this.main().nativeElement);

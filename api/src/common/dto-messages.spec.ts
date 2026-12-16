@@ -56,6 +56,7 @@ const BREAKERS: Record<string, (rule: Rule) => unknown[]> = {
   isInt: () => [1.5, 'uno'],
   isNumber: () => ['uno'],
   isEnum: () => ['NO_EXISTE'],
+  isIn: () => ['no.existe'],
   isArray: () => ['x'],
   isObject: () => ['x', []],
   minLength: (rule) => ['x'.repeat(Number(rule.constraints[0]) - 1)],

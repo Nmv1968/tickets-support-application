@@ -135,6 +135,9 @@ describe('checkEnv', () => {
       ['TRUST_PROXY_HOPS', 'true', 'Corrige TRUST_PROXY_HOPS en el archivo .env: debe ser un número entero de 0 o más (sin definirla, vale 1).'],
       ['EVENTS_MAX_STREAMS', '0', 'Corrige EVENTS_MAX_STREAMS en el archivo .env: debe ser un número entero de 1 o más (sin definirla, vale 10).'],
       ['EVENTS_MAX_STREAMS', 'muchas', 'Corrige EVENTS_MAX_STREAMS en el archivo .env: debe ser un número entero de 1 o más (sin definirla, vale 10).'],
+      ['ALERT_USER_FAILURES', '0', 'Corrige ALERT_USER_FAILURES en el archivo .env: debe ser un número entero de 1 o más (sin definirla, vale 10).'],
+      ['ALERT_ADDRESS_FAILURES', 'diez', 'Corrige ALERT_ADDRESS_FAILURES en el archivo .env: debe ser un número entero de 1 o más (sin definirla, vale 10).'],
+      ['ALERT_WINDOW_MINUTES', '-5', 'Corrige ALERT_WINDOW_MINUTES en el archivo .env: debe ser un número entero de 1 o más (sin definirla, vale 15).'],
     ])('refuses to start, in any environment, with %s=%s', (name, value, message) => {
       for (const NODE_ENV of ['production', undefined]) {
         expect(checkEnv({ ...VALID, NODE_ENV, [name]: value })).toEqual({ errors: [message], warnings: [] });
@@ -159,6 +162,50 @@ describe('checkEnv', () => {
           ],
           warnings: [],
         });
+      }
+    });
+  });
+
+  describe('the webhook of the alerts', () => {
+    const URL_MESSAGE = 'Corrige ALERT_WEBHOOK_URL en el archivo .env: debe ser una dirección completa, que empiece con https:// o http://, sin usuario ni contraseña.';
+
+    it('accepts none, one of the internet, and one of the internal network that is in its list', () => {
+      for (const more of [
+        {},
+        { ALERT_WEBHOOK_URL: '', ALERT_WEBHOOK_ALLOWED_HOSTS: '' },
+        { ALERT_WEBHOOK_URL: 'https://avisos.example/gancho/abc123' },
+        { ALERT_WEBHOOK_URL: 'http://avisos:8080/soporte', ALERT_WEBHOOK_ALLOWED_HOSTS: 'avisos:8080' },
+      ]) {
+        expect(checkEnv({ ...VALID, NODE_ENV: 'production', ...more })).toEqual({ errors: [], warnings: [] });
+      }
+    });
+
+    it('refuses to start with an address it could not call, without repeating it: it has a secret in it', () => {
+      for (const ALERT_WEBHOOK_URL of ['avisos.example/abc123', 'ftp://avisos.example/abc123', 'https://ana:abc123@avisos.example']) {
+        expect(checkEnv({ ...VALID, ALERT_WEBHOOK_URL })).toEqual({ errors: [URL_MESSAGE], warnings: [] });
+      }
+    });
+
+    it('warns that the alerts would not go to an address of the internal network, the list of the AI notwithstanding', () => {
+      for (const ALERT_WEBHOOK_URL of ['http://avisos:8080/abc123', 'http://127.0.0.1/abc123', 'http://[::1]/abc123', 'http://169.254.169.254/abc123']) {
+        const { errors, warnings } = checkEnv({ ...VALID, ALERT_WEBHOOK_URL, AI_ALLOWED_HOSTS: 'avisos:8080' });
+        expect(errors).toEqual([]);
+        expect(warnings).toEqual([
+          'ALERT_WEBHOOK_URL es de la red interna del servidor, y las alertas no se van a enviar: si es ahí donde van, agrega ese servidor a ALERT_WEBHOOK_ALLOWED_HOSTS en el archivo .env.',
+        ]);
+      }
+    });
+
+    // The one to paste by mistake is the address of the webhook, whole: the log would have its secret at each start.
+    it('refuses to start with a whole address in its list, without repeating it either', () => {
+      const address = 'http://avisos:8080/gancho?clave=abc123';
+      for (const ALERT_WEBHOOK_ALLOWED_HOSTS of [address, `otro.interno:8080, ${address}`, 'ana:abc123@avisos:8080']) {
+        const { errors, warnings } = checkEnv({ ...VALID, ALERT_WEBHOOK_URL: 'https://avisos.example/soporte', ALERT_WEBHOOK_ALLOWED_HOSTS });
+        expect(errors).toEqual([
+          'Corrige ALERT_WEBHOOK_ALLOWED_HOSTS en el archivo .env: tiene algo que no es un nombre ni una dirección IP, y que no se repite aquí porque puede llevar una clave. ' +
+            'Escribe cada servidor con su puerto y sin http:// ni ruta, como avisos.interna:8080.',
+        ]);
+        expect(warnings).toEqual([]);
       }
     });
   });

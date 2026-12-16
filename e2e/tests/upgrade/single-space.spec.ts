@@ -9,7 +9,7 @@ import { accountsAfterStart, snapshotFixture, upgradeSnapshot } from '../../supp
 // (docs/multi-tenant.md, Q16), but the way of its superadmin to the console. Only reads.
 
 /** One person of each role who can still log in after the update, with their password of before; none without a fixture. */
-function people(): { who: string; username: string; password: string; name: string; superadmin: boolean }[] {
+function people(): { who: string; username: string; password: string; name: string; administrator: boolean; superadmin: boolean }[] {
   const snapshot = upgradeSnapshot();
   const { users, superadmins } = accountsAfterStart(snapshot.invariants.users);
   const passwords = new Map((snapshotFixture(snapshot)?.users ?? []).map((user) => [user.username, user.password]));
@@ -21,7 +21,7 @@ function people(): { who: string; username: string; password: string; name: stri
     { who: 'el superadmin', person: able.find((user) => user.superadmin) },
     { who: 'un administrador', person: able.find((user) => user.role === 'ADMIN' && !user.superadmin) },
     { who: 'un agente', person: able.find((user) => user.role === 'AGENT') },
-  ].flatMap(({ who, person }) => (person ? [{ who, username: person.username, password: person.password, name: person.name, superadmin: person.superadmin }] : []));
+  ].flatMap(({ who, person }) => (person ? [{ who, username: person.username, password: person.password, name: person.name, administrator: person.role === 'ADMIN', superadmin: person.superadmin }] : []));
 }
 
 test.describe('con un solo espacio', () => {

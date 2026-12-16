@@ -17,7 +17,7 @@ describe('LoginAudit', () => {
 
   const setup = (secret = SECRET) => {
     const audit = fakeAudit();
-    const logins = new LoginAudit(audit.service, () => Promise.resolve([]), 20, secret);
+    const logins = new LoginAudit(audit.service, (userId) => Promise.resolve([userId * 10]), 20, secret);
     /** A failed login, in a request of its own. */
     const fail = (login: Partial<FailedLogin>) =>
       inRequest(() => logins.failed({ username: 'ana', userId: 2, reason: 'wrong_password', locked: null, blocked: false, ...login }), '10.0.0.7');
@@ -45,6 +45,36 @@ describe('LoginAudit', () => {
       expect(await hashOf('pepe', 'otro-secreto-de-otra-instalacion-de-32-caracteres')).not.toEqual(await hashOf('pepe'));
       // Nor is there one to look for when the installation has none.
       expect(await hashOf('pepe', '')).not.toEqual(await hashOf('pepe', ''));
+    });
+  });
+
+  // The alerts count them (alerts/alert.service.spec.ts).
+  describe('what gets no row', () => {
+    it('is every failure past the ones of a minute, still with the spaces of its user', async () => {
+      const { audit, fail, failTimes } = setup();
+      await failTimes(ROWS_PER_MINUTE, {});
+      expect(audit.withoutRow).not.toHaveBeenCalled();
+
+      await fail({ username: 'beto', userId: 5 });
+      await failTimes(ROWS_PER_MINUTE + 1, { username: 'inventado', userId: null, reason: 'unknown_user' });
+
+      expect(audit.withoutRow).toHaveBeenCalledTimes(2);
+      const [[known, copies], [unknown, none]] = audit.withoutRow.mock.calls;
+      expect(known).toMatchObject({ action: 'auth.login_failed', target: { type: 'user', id: 5 }, details: { username: 'beto', reason: 'wrong_password' } });
+      expect(await copies!()).toEqual([50]);
+      expect(unknown.details).toMatchObject({ usernameLength: 9, reason: 'unknown_user' });
+      expect(none).toBeUndefined();
+    });
+
+    it('is the failed login that a wrong current password is for the alerts, whose own row says another thing', async () => {
+      const { audit, logins } = setup();
+
+      await inRequest(() => logins.passwordChangeFailed({ id: 5, username: 'beto' }, null), '10.0.0.7');
+
+      expect(audit.events.map(({ action }) => action)).toEqual(['auth.password_change_failed']);
+      const [[event, copies]] = audit.withoutRow.mock.calls;
+      expect(event).toEqual({ action: 'auth.login_failed', target: { type: 'user', id: 5 }, details: { username: 'beto', reason: 'wrong_password' } });
+      expect(await copies!()).toEqual([50]);
     });
   });
 

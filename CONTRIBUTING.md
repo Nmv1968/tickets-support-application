@@ -97,9 +97,10 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   su flujo siga en pie.
 - Un archivo por tarea. En `src/tickets/`, la entrada de un caso (`ticket-input.ts`), los filtros de
   la lista (`ticket-filters.ts`), lo que se responde de un caso (`ticket-mappers.ts`), lo que escribe
-  una edición (`ticket-update.ts`) y el servicio, que solo lee y escribe en la base de datos. En
-  `src/transfer/`, la lectura del archivo, los catálogos de nombres, la importación, la plantilla y
-  cada exportación, con `TransferService` como entrada del controlador. Lo que comparten los PDF
+  una edición (`ticket-update.ts`), los permisos que pide cada campo (`ticket-permissions.ts`) y el
+  servicio, que solo lee y escribe en la base de datos. En `src/transfer/`, la lectura del archivo, los
+  catálogos de nombres, la importación, la plantilla y cada exportación, con `TransferService` como
+  entrada del controlador. Lo que comparten los PDF
   del API (el encabezado y el pie de cada página, los colores) está en `src/common/pdf.ts`; las
   hojas de Excel (el encabezado, el formato de las fechas), en `src/common/xlsx.ts`, y todo archivo
   que el API entrega (la descarga con su tipo y su nombre con la fecha, y el límite de casos que se
@@ -245,6 +246,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     "app_all_spaces"()`, e `INSERT`, `UPDATE` y `DELETE` solo con `"spaceId" = "app_space_id"()`.
     Prisma no las escribe ni `migrate diff` las compara: `src/database/rls.db-spec.ts` lee el catálogo
     de PostgreSQL y falla con una tabla que no las tenga, o que las tenga distintas.
+    Dos tablas mezclan filas de un espacio y de toda la instalación, `AuditLog` y `Alert`, y tienen
+    políticas propias: el API solo lee y agrega las de su espacio, y las otras entran por una función
+    `SECURITY DEFINER`.
     La tabla se agrega además a lo que borra la eliminación de un espacio:
     1. en `SPACE_TABLES`, con una fila de ejemplo en `NEW_ROWS` (`src/database/testing.ts`). Sin ella
        falla `src/database/space-purge.db-spec.ts`, que compara esa lista con las tablas que tienen
@@ -416,7 +420,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     todas `RESTRICT`: los casos, de a 200 (`CASES_PER_BATCH`), y antes que cada lote lo que cuelga de él
     (historial, observaciones, adjuntos, responsables y tipos de soporte del caso); después los catálogos
     (empresas, responsables, tipos de soporte, y los módulos desde los que no tienen otro adentro), las
-    membresías, los roles, la configuración, el SLA, la IA y las preferencias. Una tabla nueva va antes que
+    membresías, los roles, la configuración, el SLA, la IA y las preferencias, y las alertas, con
+    `app_alert_purge()`, porque el API no puede borrar filas de `Alert`. Una tabla nueva va antes que
     las que apunta: si puede tener miles de filas, por lotes, y si cuelga de un caso, dentro del lote de los
     casos (`someCases`). Al final van la fila de `Space`, con `space.purged` en la
     auditoría, y la carpeta de adjuntos. Se puede cortar en cualquier punto: cada paso busca lo que
@@ -442,6 +447,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     `InstanceSetting` (`envAssistantId`): así, al cambiar `MCP_USERNAME`, el nuevo toma el lugar del de
     antes, y nunca el de uno creado en la consola. Con uno de esos en el espacio, no toca a ninguno de los
     dos y lo avisa en el log.
+  - El arranque solo hace superadministrador al usuario de `ADMIN_USERNAME` cuando ninguno puede ingresar.
+    El primero que encuentra o deja a alguien que administre lo anota en `InstanceSetting` (`inUse`). Desde
+    entonces, cada vez que lo hace lo dicen la auditoría (`inUse`) y una alerta.
   - El nombre de un espacio no se repite (409, sin contar mayúsculas ni tildes), porque con él se elige a
     cuál entrar y cuál eliminar. No hay un índice único: lo comprueba `refuseTakenName` bajo el candado
     7314, que toma todo lo que cambia un nombre. El de uno que se está eliminando ya está libre.
@@ -462,10 +470,19 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     escritura que puede quitarle un administrador a un espacio toma antes su candado, `lockAdmins`
     (`admins.ts`). Crear o editar a alguien desde Usuarios comprueba otra vez, dentro de la transacción y
     con la sesión de la solicitud, que quien lo pide sigue administrando a los usuarios del espacio
-    (`stillManages`, en `users.service.ts`: 401 o 403). Antes detiene las ediciones de su propia cuenta con
+    (`stillManages`, en `managers.ts`: 401 o 403). Antes detiene las ediciones de su propia cuenta con
     `holdEdits` (`edit-lock.ts`), el mismo candado de `lockEdit` en modo compartido: todo lo que le quita
     esa administración espera a que termine, o esto a eso, y sus demás solicitudes no esperan. Los candados
     de dos cuentas se toman en el orden de sus ids (`lockAccount`).
+  - Los roles de un espacio los maneja `roles.service.ts`. Lo que escribe apoyándose en un rol lo detiene
+    con `lockRoles` (`managers.ts`), antes de leerlo: el que se asigna, también desde la consola, y el de
+    quien lo pide, que `stillManages` agrega solo. Editar o eliminar un rol toma ese candado para sí. El
+    orden es siempre el mismo: primero las cuentas, después los roles (el id más bajo antes) y al final la
+    lista de roles del espacio, que solo toma quien crea uno, para contarlos.
+  - Quien administra a los usuarios con un rol del equipo no da lo que no tiene: `refuseBeyond`
+    (`managers.ts`) recibe el rol que se crea, se cambia, se elimina o se asigna, y el de la persona que
+    se cambia, y responde 403 si tiene un permiso que falta en el de quien lo pide. Administrador siempre
+    lo tiene. Una ruta nueva que asigne un rol o cambie a un usuario la llama también.
   - Para listar o buscar usuarios se empieza por la membresía
     (`membership.findMany({ where: { removedAt: null }, include: { user: true, role: true } })`):
     `prisma.user` no se filtra por espacio, y un id de la solicitud puede ser de alguien de otro.
@@ -539,7 +556,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     valor de antes, la edición toma su candado con `await lockEdit(tx, 'company', spaceId, id)`
     (`src/spaces/edit-lock.ts`), o sin el id para lo que un espacio tiene uno solo: sin él, la segunda
     de dos ediciones opuestas a la vez no ve ningún cambio, no deja fila, y la auditoría termina
-    diciendo lo contrario de lo que hay. Algo nuevo que se edite agrega su nombre a `EditedKind` y su
+    diciendo lo contrario de lo que hay. Un caso lo toma también, aunque su edición no se audite: qué
+    permiso pide depende del estado que tiene. Algo nuevo que se edite agrega su nombre a `EditedKind` y su
     caso a `src/database/concurrent-edits.db-spec.ts`. El número de cada candado consultivo del API
     (7310 a 7314) está en el comentario de `EDITS_LOCK`.
   - Lo que no es un cambio (un ingreso, una exportación), con
@@ -558,6 +576,30 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   largos. Quién, el espacio, la dirección y el navegador salen del contexto; solo lo que el contexto
   no sabe (el ingreso, el arranque) da su `actor`. Las filas no se cambian ni se borran, tampoco
   como dueño de la tabla: en una base de pruebas se van con la base.
+
+  Una acción nueva lleva además su frase en español en `web/src/app/core/audit-sentences.ts`
+  (`ACTIONS`), que es lo que muestra **Auditoría**: su grupo y su nombre en el filtro, lo que dice la
+  línea y, en `facts`, los datos que se ven al abrirla. Sin ella falla `src/audit/sentences.spec.ts`, que
+  compara las dos listas. `GET /api/audit` y `GET /api/admin/audit` (`audit-reader.ts`) solo leen, por
+  páginas que siguen desde un id: las fechas son instantes que arma la web con la hora del navegador. Una
+  edición guarda solo lo que cambió, y por eso el nombre de una empresa, un responsable, un tipo o un
+  módulo se busca al leer.
+- Las alertas (`src/alerts`, tabla `Alert`) salen de la auditoría, y ningún otro servicio sabe que
+  existen: `AlertService` mira cada evento que pasa por `AuditService` y, si alguien tiene que enterarse,
+  escribe la alerta en la misma transacción que su fila. Lo que cambia quién es superadministrador deja
+  siempre una fila que sea una alerta, también en `SeedService`. Una nueva se agrega en tres lugares: su tipo, para
+  quién es y lo que dice, en `alerts.ts`; y cuándo aparece, en `alertsOf` de `alert.service.ts`. Los
+  ingresos fallidos se cuentan en memoria (`FailureWindow`), y `dedupeKey` evita que un reinicio repita
+  una. Se cuentan todos: el que `LoginAudit` no anota, por su límite de filas por minuto, pasa por
+  `AuditService.withoutRow`, que se lo muestra a `AlertService` y escribe solo la alerta. Una alerta que no
+  se pudo guardar la da el fallo siguiente (`lost`), y solo los primeros usuarios y direcciones de cada
+  ventana tienen la suya (`OWN_ALERTS`): cualquiera puede provocarlas. Una alerta nueva que alguien sin
+  cuenta pueda causar necesita un tope parecido, y un tipo que empiece por `login.`, que en la lista y en el
+  webhook va aparte. Cuando la alerta ya está guardada se avisa a los navegadores abiertos, con un evento
+  `alerts` sin datos que solo reciben los administradores de ese espacio, y al webhook
+  (`alert-webhook.ts`), que sale por `guardedFetch` como las peticiones a la IA. Nada de eso demora ni hace fallar lo que la causó. Lo que
+  cada uno ha leído está en una preferencia suya del espacio (`alerts.read`) y, para la consola, en
+  `User.alertsReadId`.
 - `src/spaces/client-guard.spec.ts` falla si `PrismaService`, `PrismaClient`, `TransactionClient`
   o `ScopedPrisma` aparecen en el código fuera de los archivos que los necesitan (el cliente raíz y
   su módulo, los clientes de los espacios, el health, `db-roles`, las pruebas de la base de datos y
@@ -698,7 +740,7 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   | `@Member()` | Todos los que trabajan en el espacio. |
   | `@Permission('casos.ver', …)` | Quien tiene todos esos permisos. |
   | `@AnyPermission('casos.editar', …)` | Quien tiene al menos uno. |
-  | `@SpaceAdmin()` | El rol de sistema Administrador y los superadministradores: solo el logo, que ningún permiso cubre. |
+  | `@SpaceAdmin()` | El rol de sistema Administrador y los superadministradores: el logo, la auditoría y las alertas del espacio, que ningún permiso cubre. |
   | `@Superadmin()` | Los superadministradores, en un espacio o en ninguno: la consola. |
 
   Se niega por defecto: `PermissionsGuard` rechaza a todos en una ruta sin decorador, también a un
@@ -715,15 +757,23 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `permissions` (lo que se mira para decidir) y `viaSuperadmin`, si entró al espacio sin ser miembro.
   Sin un espacio elegido, `space`, `role` y `spaceRole` son `null` y no hay permisos.
   `@CurrentSession()` da lo que dice el token, y el token mismo.
-  `role` es el rol de sistema, `ADMIN` o `AGENT`, y `null` en un rol propio del espacio: queda para los
-  clientes de la v1. Quien no tiene el permiso recibe el 403 «Solo un administrador puede hacer
-  esto.», que citan `mcp/GUIA.md` y las pruebas, y en una ruta `@Superadmin()`, «Solo un
-  superadministrador puede hacer esto.».
+  `role` es el rol de sistema, `ADMIN` o `AGENT`, y `null` en un rol propio del espacio: queda en las
+  respuestas para los clientes de la v1, y ninguna ruta lo recibe (un rol se elige con `roleId`). Quien
+  no tiene el permiso recibe un 403 que escribe `noPermission`: con un rol de sistema, «Solo un
+  administrador puede hacer esto.», que citan `mcp/GUIA.md` y las pruebas; con uno propio del espacio, «No
+  tienes permiso para hacer esto en este espacio.», o «No tienes permiso para hacer esto.» si la
+  instalación tiene uno solo. En una ruta `@Superadmin()` es «Solo un superadministrador puede hacer
+  esto.».
+- Lo que depende de qué trae la solicitud, y no solo de la ruta, lo pide el servicio con
+  `requirePermissions(tx, user, [...])`. Los permisos de un caso los da `requiredTicketPermissions`
+  (`src/tickets/ticket-permissions.ts`), la misma para el alta, la edición y cada fila de una hoja: lo que
+  escriba casos de otra forma la usa también. Es una tabla con una entrada por campo de `TicketInput`: un
+  campo nuevo no compila sin la suya, y lleva su fila en `ticket-permissions.spec.ts`.
 - Un cambio de rol, una baja y una activación no cierran la sesión de nadie, que es la de todos sus
   espacios: valen desde la siguiente solicitud, porque `JwtGuard` lee la membresía en cada una. Lo que
   avisan, confirmada la transacción, es a los flujos de `/api/events`: `membershipChanged` (otro rol, o
-  entrar a un espacio), `membershipEnded` (desactivado o fuera de él) y `spaceClosed` (suspendido o
-  eliminado).
+  entrar a un espacio), `membershipEnded` (desactivado o fuera de él), `rolesChanged` (el rol que tiene
+  dejó de ser el mismo) y `spaceClosed` (suspendido o eliminado).
 - Todo lo que cambia la contraseña de un usuario, o lo deja fuera de toda la instalación, escribe además
   `END_SESSIONS` (`src/common/session-token.ts`) en el mismo `update`: sube su `tokenVersion`, y
   `JwtGuard` rechaza desde entonces todo token firmado antes. Un token se firma siempre con
@@ -816,23 +866,25 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   (`accounts`: el alta, quien también está en otro espacio, el último administrador con dos
   ediciones a la vez, y lo que hace el arranque), los espacios y sus miembros como los maneja un
   superadministrador (`admin-spaces`: varios creados a la vez, el paso al contador de los casos con
-  altas en curso, el predeterminado, y lo que no deja arrancar al API), lo que borra la eliminación de
-  un espacio (`space-purge`: cortada después de cada una de sus transacciones y retomada, con miles de
-  casos, con otro espacio cuyas filas no cambian, y con cada tabla de un espacio que tenga la base), los
-  usuarios, los superadministradores y los asistentes de la consola (`admin-accounts`: el último
-  superadministrador con dos ediciones a la vez, un asistente por espacio, y que no se lea ni se escriba
-  en otro), las API keys de la IA ligadas a su espacio
-  (`ai-keys`) y la auditoría (`audit`: una fila no se cambia
-  ni se borra, tampoco como dueño; quién puede escribir las de toda la instalación, también después
-  de restaurar un respaldo; y lo que escribe `AuditService`), las filas de auditoría que deja un
-  cambio de la configuración (`config-audit`), y las de dos ediciones de lo mismo a la vez
-  (`concurrent-edits`), la lista y la campana recién importados miles de casos, sin estadísticas
-  (`large-import`), y la seguridad por filas (`rls`: en cada tabla de un espacio, qué deja leer y
-  escribir cada contexto, sin el filtro de `TenantPrisma`; los usuarios y sus marcas; el índice que
-  usa la lista de casos; un respaldo restaurado, y un dueño de las tablas que no es superusuario).
-  Lo que hace el API se prueba con su rol de PostgreSQL, `apiUrl()` de la base de prueba, porque las
-  políticas no alcanzan al superusuario de `url`, que prepara los datos y mira cómo quedaron;
-  `urlWithContext` da a un cliente sin `TenantPrisma` el contexto que se le pida. Con
+  altas en curso, el predeterminado, y lo que no deja arrancar al API), lo que borra la eliminación
+  de un espacio (`space-purge`: cortada después de cada una de sus transacciones y retomada, con
+  miles de casos, con otro espacio cuyas filas no cambian, y con cada tabla de un espacio que tenga
+  la base), los usuarios, los superadministradores y los asistentes de la consola (`admin-accounts`:
+  el último superadministrador con dos ediciones a la vez, un asistente por espacio, y que no se lea
+  ni se escriba en otro), las API keys de la IA ligadas a su espacio (`ai-keys`) y la auditoría
+  (`audit`: una fila no se cambia ni se borra, tampoco como dueño; quién puede escribir las de toda
+  la instalación, también después de restaurar un respaldo; y lo que escribe `AuditService`), lo que
+  la pantalla lee de ella (`audit-viewer`: cada espacio lo suyo, la consola todo, y las páginas de
+  una tabla con 100 000 filas por el índice), las alertas (`alerts`: quién ve cada una, una sola por
+  asunto y ventana, lo que cada quien ha leído, y que no queden si se deshace lo que las causó), las
+  filas de auditoría que deja un cambio de la configuración (`config-audit`), y las de dos ediciones
+  de lo mismo a la vez (`concurrent-edits`), la lista y la campana recién importados miles de casos,
+  sin estadísticas (`large-import`), y la seguridad por filas (`rls`: en cada tabla de un espacio,
+  qué deja leer y escribir cada contexto, sin el filtro de `TenantPrisma`; los usuarios y sus
+  marcas; el índice que usa la lista de casos; un respaldo restaurado, y un dueño de las tablas que
+  no es superusuario). Lo que hace el API se prueba con su rol de PostgreSQL, `apiUrl()` de la base
+  de prueba, porque las políticas no alcanzan al superusuario de `url`, que prepara los datos y mira
+  cómo quedaron; `urlWithContext` da a un cliente sin `TenantPrisma` el contexto que se le pida. Con
   `npm run test:db -- tenant-context` corre solo uno. El `testRegex` de `npm test` busca `.spec.ts`,
   y `.db-spec.ts` no lo cumple. Cada archivo envuelve sus pruebas en
   `describeDatabase(__filename, ...)`: `src/common/dto-messages.spec.ts` carga todo `src/` para
@@ -840,9 +892,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   de datos. Cada uno trabaja en bases propias, que crea con `createTestDatabase('<etiqueta>')` (una
   etiqueta distinta por archivo, solo minúsculas y dígitos; las que ya se usan son `empty`, `v1`,
   las que empiezan por `roles`, `spaces`, `catalogs`, `numbering`, `attachments`, `branding`,
-  `tenant`, `guc`, `memberships`, `accounts`, `adminspaces`, `adminaccounts`, `spacepurge`, `aikeys`,
-  `session`, `configaudit`, `edits`,
-  `largeimport`, `audit`, `auditrestored`, `rls`, `rlsrestored` y `rlsowned`; el rol de `apiUrl()`
+  `tenant`, `guc`, `memberships`, `accounts`, `adminspaces`, `adminaccounts`, `spacepurge`,
+  `aikeys`, `session`, `configaudit`, `edits`, `spaceroles`, `largeimport`, `audit`,
+  `auditrestored`, `auditviewer`, `alerts`, `rls`, `rlsrestored` y `rlsowned`; el rol de `apiUrl()`
   se llama como su base, con `app` al final de la etiqueta, y `auditother`, `rlsowner` y
   `rlsownedapp` son otros roles de PostgreSQL) y borra al terminar. Lo que comparten (el CLI de
   Prisma contra una base, `pg_dump`, `pg_restore`, un cliente que se cierra solo) está en
@@ -976,16 +1028,32 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 - Lo que no se puede deshacer (eliminar) pregunta antes con el servicio `Confirm`, no con el
   `confirm` del navegador.
 - Lo que una persona no puede usar (pestañas, botones) se oculta con `Auth.can('<permiso>')`, el
-  mismo permiso que pide la ruta del API, o con `Auth.isSpaceAdmin()` para el logo; no se deshabilita.
-  Cada pestaña de Configuración declara lo que pide en `needs` (`settings.ts`). El API responde 403
-  de todas formas: ocultarlo es para no ofrecer lo que no va a funcionar. En Usuarios, la fila de un
-  superadministrador va sin botones para quien no lo es, y la del asistente, sin el de cambiar el
-  rol. La configuración de la IA no se lee para saber si está lista: para eso está
-  `Catalogs.aiReady`, que sale de `GET /ai/status`. Un texto que
-  manda a una pestaña de administradores (Usuarios, SLA, Recordatorios, IA, Logo) le dice a un agente,
-  que no la ve, que eso lo hace un administrador, y su prueba revisa los dos roles. Un mensaje del API
-  que llega también a un agente (los de la IA sin configurar, en `ai.service.ts`) lo dice para
-  cualquiera de los dos: "Un administrador debe ... en Configuración > IA".
+  mismo permiso que pide la ruta del API, o con `Auth.isSpaceAdmin()` para el logo, la auditoría y las
+  alertas; no se deshabilita. Las pantallas lo preguntan a `SpaceSession` (`can`), y las de los casos, a
+  `caseRights()` (`src/app/core/case-rights.ts`), que separa editar, cerrar y archivar como el API.
+  Cada pestaña de Configuración declara lo que pide en `needs` (`settings.ts`), y cada pantalla del menú,
+  su permiso en `SCREENS` (`screens.ts`) y en su ruta, con `permissionGuard`. El API responde 403
+  de todas formas: ocultarlo es para no ofrecer lo que no va a funcionar.
+  - Un caso que se puede leer y no cambiar se muestra como texto, nunca con campos apagados, y ninguna
+    pantalla pide al API lo que le va a negar: una que sigue los casos en vivo lo hace con `caseEvents()`
+    (`case-events.ts`), que calla cuando la persona deja de poder verlos. El rol puede cambiar con la
+    pantalla abierta, y entonces el menú, los botones y las pestañas cambian con él.
+  - Los nombres de los permisos, lo que dice cada uno y sus grupos están en `ui.ts` (`PERMISSION_LABEL`,
+    `PERMISSION_HELP`, `PERMISSION_GROUPS`). Lo que el API no dejaría dar tampoco se ofrece:
+    `withinReach` (`roles.ts`) es el `refuseBeyond` de la web.
+  - En las pruebas, `provideActiveSpace()` (`src/app/testing/space.ts`) pone a un administrador en el
+    espacio, con todos los botones, y `provideActiveSpace(sessionWith(['casos.ver']))`, a alguien con un
+    rol que solo deja eso. Un botón o una pantalla nuevos se prueban con los dos: quien puede lo ve, y
+    quien no, no.
+  - En Usuarios, la fila de un superadministrador va sin botones para quien no lo es, y la del
+    asistente, sin el select de su rol.
+  - La configuración de la IA no se lee para saber si está lista: para eso está `Catalogs.aiReady`, que
+    sale de `GET /ai/status`.
+  - Un texto que manda a una pestaña de Configuración le dice a quien no la ve que eso lo hace un
+    administrador, y su prueba revisa los dos casos. Un mensaje del API que llega también a quien no
+    puede arreglarlo (los de la IA sin configurar, en `ai.service.ts`) dice quién puede: "Un
+    administrador debe ... en Configuración > IA", o "Alguien con permiso de configuración de IA debe ..."
+    a quien tiene un rol del equipo.
 - La sesión es una cookie que la web no puede leer: ningún token pasa por su código ni queda en el
   navegador. `Auth` (`src/app/core/auth.ts`) guarda solo de quién es, en `st.user`, y un contador de
   renovaciones, en `st.session`, con el que una pestaña sabe que otra cambió la contraseña. Un token
@@ -1038,6 +1106,12 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     y dice qué se pierde, con cuántos.
   - Una contraseña que se muestra una sola vez (`assistant-credentials-dialog.ts`) está solo en el diálogo:
     ni en un servicio, ni en `localStorage`, ni en la dirección.
+- Lo que comparten un espacio y la consola recibe cuál de los dos es: `<app-audit-table scope="space">`
+  (`src/app/core/audit-table.ts`) es la lista de la auditoría en Configuración y en la consola, y
+  `<app-alert-list [feed]>` (`src/app/core/alerts.ts`), la de las alertas, con `Alerts` en la campana y
+  `ConsoleAlerts` en la consola. La consola no tiene un flujo en vivo: pregunta cada dos minutos y al volver
+  a la ventana. Una acción que la web no conoce, de una versión posterior, muestra su código y sus datos en
+  líneas, nunca el JSON.
 - Quien tiene una contraseña temporal (`mustChangePassword`) solo puede estar en `/cambiar-contrasena`: lo
   deciden los guards de `space-guards.ts` y, si el API responde `PASSWORD_CHANGE_REQUIRED` con la pantalla
   ya abierta, `authInterceptor`.
@@ -1391,10 +1465,13 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `support/fixtures.ts`), a través del API o de la pantalla. Ninguna depende de otra ni del orden:
   corren en paralelo sobre la misma base de datos. Lo que se guarda por usuario (columnas, filtros
   a la vista) se prueba con un usuario propio de la prueba (`newUser` y `pageAs`). `newUser()` crea
-  un agente y `newUser('ADMIN')`, un administrador, en el primer espacio; las pruebas que no dicen con
-  quién corren como el administrador de la pila, en ese mismo espacio.
+  un agente y `newUser('ADMIN')`, un administrador, en el primer espacio; `newUser(rol, espacio)`, a
+  alguien solo en el espacio de la prueba. Las que no dicen con quién corren como el administrador de la
+  pila, en el primer espacio.
 - Lo que cambia la configuración de un equipo, o cuenta todos sus casos, va en un espacio de la
   propia prueba: `newSpace()` lo crea y da `space.api`, el API como superadministrador dentro de él.
+  También los roles del equipo: `space.api.createRole('Lectura', ['casos.ver'])` crea uno, que se le da a
+  `newUser` o a `addMember`. El primer espacio, que es de todas las pruebas, tiene solo los dos de sistema.
   `api.addMember(espacio, usuario, 'ADMIN')` pone ahí a alguien, `api.removeMember` lo saca (también
   del primero: `FIRST_SPACE`), `api.setSpaceStatus` lo suspende, y
   `pageAs(usuario, { space: espacio.slug })` abre un navegador ya dentro. `newSuperadmin()` crea un
@@ -1403,6 +1480,12 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   cuántos hay. Algo nuevo con datos de un
   equipo se agrega a `tests/spaces-isolation.spec.ts`, que recorre desde otro espacio todo lo que un
   equipo tiene.
+- Lo que cada rol ve y puede hacer está en `tests/roles-permissions.spec.ts`, por la pantalla y por el API:
+  los dos de sistema, uno que solo lee, uno que solo cierra, uno que no ve los casos y uno que administra
+  a los usuarios. Una ruta o un botón nuevos que pidan un permiso se agregan ahí. `support/roles.ts` lleva
+  a las guardas de accesibilidad, de pantallas y de pantallas bajas por lo que muestra un equipo con roles
+  propios (`makeRolesShowcase` y `walkRoles`): las pestañas Usuarios y Roles, un caso de solo lectura y la
+  campana con una alerta.
 - Los selectores son los que usa una persona: roles, etiquetas y textos en español de las
   plantillas. Los desplegables se eligen con `chooseOption` de `support/ui.ts`.
 - Lo que una prueba hace en el API sin pasar por la pantalla está en `support/`: `Api` (como el
@@ -1413,21 +1496,25 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `loggedIn(usuario)` de `support/session.ts` da la sesión de un navegador, con su cookie, y
   `openLive(token, espacio)` de `support/live.ts`, un flujo en vivo con lo que va llegando y si el API ya
   lo cerró (`ended()`).
-- Lo que no muestran ni la pantalla ni el API se mira desde dentro de la pila con `support/stack.ts`.
-  `queryJson(sql)` corre una consulta en su base (`node scripts/stack.mjs psql`, como dueño de las
-  tablas) y devuelve el JSON que arma la consulta; los valores van con `sqlText` y `sqlInt`.
-  `slowRequest` manda una petición desde el contenedor del API, directo a él y en trozos, y
-  `spaceFiles` mira la carpeta de adjuntos de un espacio. `nginxLimits` corre `web/limits.sh` en el
-  contenedor de la web con otras variables, y devuelve lo que escribiría. `support/multipart.ts` arma
-  el cuerpo de un formulario. `apiLog()` lee lo que escribió el contenedor del API.
-  `support/accounts.ts` tiene la forma de una sesión y de la lista de usuarios (`sessionOf`,
-  `SpaceUser`), lo que guarda la base de los espacios, los roles y las membresías (`storedAccounts`),
-  y `markUser`, que escribe en la base la marca de superadministrador o de asistente de un usuario de la
-  prueba, como quedaría sin pasar por la consola (`api.makeSuperadmin` es la ruta).
-  `tests/roles-space.spec.ts` prueba con él que otro administrador no puede tomar la cuenta de un
-  superadministrador. `tests/uploads-space.spec.ts` comprueba que las 4 rutas con archivos escriben
-  en el espacio de la petición: de una vez por nginx, y en trozos de hasta 16 KB cada 5 ms directo al
-  API, porque nginx junta el cuerpo antes de pasarlo.
+- Lo que no muestran ni la pantalla ni el API se mira desde dentro de la pila con
+  `support/stack.ts`. `queryJson(sql)` corre una consulta en su base (`node scripts/stack.mjs psql`,
+  como dueño de las tablas) y devuelve el JSON que arma la consulta; los valores van con `sqlText` y
+  `sqlInt`. `slowRequest` manda una petición desde el contenedor del API, directo a él y en trozos,
+  y `spaceFiles` mira la carpeta de adjuntos de un espacio. `nginxLimits` corre `web/limits.sh` en
+  el contenedor de la web con otras variables, y devuelve lo que escribiría. `support/multipart.ts`
+  arma el cuerpo de un formulario. `apiLog()` lee lo que escribió el contenedor del API. La pila
+  tiene además un servidor de mentira, `webhook` (`docker-compose.e2e.yml`), al que el API envía las
+  alertas: `webhookRequests()` da las peticiones que recibió, de todas las pruebas, y cada una busca
+  las suyas. `loginsFrom(dirección, ingresos)` ingresa varias veces como si llegaran de una
+  dirección propia de la prueba: las demás ingresan todas desde la misma, y sus fallos no se deben
+  mezclar. `support/accounts.ts` tiene la forma de una sesión (`sessionOf`), lo que guarda la base
+  de los espacios, los roles y las membresías (`storedAccounts`), y `markUser`, que escribe en la
+  base la marca de superadministrador o de asistente de un usuario de la prueba, como quedaría sin
+  pasar por la consola (`api.makeSuperadmin` es la ruta). `tests/roles-space.spec.ts` prueba con él
+  que otro administrador no puede tomar la cuenta de un superadministrador.
+  `tests/uploads-space.spec.ts` comprueba que las 4 rutas con archivos escriben en el espacio de la
+  petición: de una vez por nginx, y en trozos de hasta 16 KB cada 5 ms directo al API, porque nginx
+  junta el cuerpo antes de pasarlo.
 - Lo que la base de datos cuida por sí misma está en `support/database-rules.ts`, y lo prueba
   `database-rules.spec.ts` en `fresh` y en `upgrade`, sobre la base como la dejó el arranque: que la
   seguridad por filas esté en cada tabla de un espacio y en la de los usuarios, y alcance al rol del API
@@ -1436,12 +1523,14 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   PostgreSQL rechaza unas sentencias, en una transacción que se deshace. `auditRows(condición)` lee
   la auditoría: con ella, `tests/audit.spec.ts` comprueba la fila que deja cada acción de un
   administrador, y que una que el API rechaza no deja ninguna. Una acción nueva que se audita se agrega
-  ahí, salvo las de la configuración del espacio (el SLA, los recordatorios, el logo, la IA), que
-  cambiarían la pila de las demás pruebas y van en `src/database/config-audit.db-spec.ts` de `api/`.
+  ahí, y `tests/alerts.spec.ts` prueba las que avisan: a quién, en la campana y en la consola, y lo que
+  sale al webhook. Quedan fuera las de la configuración del espacio (el SLA, los recordatorios, el logo,
+  la IA), que cambiarían la pila de las demás pruebas: van en `src/database/config-audit.db-spec.ts` de
+  `api/`.
   `tablesWithRowsOf(espacio)` dice qué tablas tienen todavía una fila de un espacio: después de
   eliminarlo, solo `AuditLog`.
 - La consola se prueba en `tests/superadmin-console.spec.ts`, con `support/console.ts`: `openConsole`
-  abre una de sus tres pantallas, `spaceRow`, `userRow` y `findUser` dan una fila, y `answer` responde
+  abre una de sus cuatro pantallas, `spaceRow`, `userRow` y `findUser` dan una fila, y `answer` responde
   una pregunta. `walkConsole` recorre sus pantallas y sus diálogos con los datos de
   `makeConsoleShowcase`, y llama a una función en cada uno: por ahí pasan las guardas de accesibilidad,
   de pantallas, de pantallas bajas y de las cabeceras de seguridad. Un diálogo nuevo de la consola se

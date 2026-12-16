@@ -501,6 +501,8 @@ describeDatabase(__filename, 'the spaces of the console', () => {
           username: 'ana',
           name: 'Ana',
           active: true,
+          accountActive: true,
+          accountEditable: true,
           canLogin: false,
           superadmin: false,
           assistant: false,

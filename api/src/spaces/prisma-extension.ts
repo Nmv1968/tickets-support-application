@@ -35,14 +35,15 @@ export const TENANT_MODELS: ReadonlySet<Prisma.ModelName> = new Set<Prisma.Model
   'SpaceRole',
   'Membership',
   'AuditLog',
+  'Alert',
 ]);
 
 /**
- * The models whose rows are written once and stay (docs/multi-tenant.md, 1E): they are read and added
+ * The models whose rows are written once and stay (docs/multi-tenant.md, 1E and 10.9): they are read and added
  * to, nothing else, in any context. The database refuses the rest too, to whatever role: here it fails
  * before it runs, and says why.
  */
-export const APPEND_ONLY_MODELS: ReadonlySet<Prisma.ModelName> = new Set<Prisma.ModelName>(['AuditLog']);
+export const APPEND_ONLY_MODELS: ReadonlySet<Prisma.ModelName> = new Set<Prisma.ModelName>(['AuditLog', 'Alert']);
 
 /**
  * The models of the whole installation: no `spaceId`, no filter here but the one of `forUser`; which
@@ -422,6 +423,14 @@ function redirect(tx: ScopedTx, model: string | undefined, operation: string, ar
   return method.call(delegate, args);
 }
 
+/**
+ * Whether a read found a row whose relation was gone by the time it looked for it. Prisma reads each relation in a
+ * statement of its own: between the two, somebody else may have changed the row and deleted what it pointed at, as
+ * with a role that its members no longer have. Prisma gives this error no code.
+ */
+const goneMeanwhile = (error: unknown): boolean =>
+  error instanceof Prisma.PrismaClientUnknownRequestError && error.message.includes('Inconsistent query result');
+
 /** `query` after `set_config` of `store`, in one batch of the root client: the context lasts for this query only. */
 async function inBatch(root: BatchRoot, store: SpaceStore, query: Prisma.PrismaPromise<unknown>): Promise<unknown> {
   const [, result] = await root.$transaction([setConfigStatement(root, store), query]);
@@ -441,6 +450,8 @@ async function inBatch(root: BatchRoot, store: SpaceStore, query: Prisma.PrismaP
  *   (docs/multi-tenant.md 3.5) ask who reads and writes it, and from where. It is the one that may run
  *   without a context, as it came: the spaces and the default one are read as the API starts, before there
  *   is one. With none, the database shows the superadmins and no other user.
+ * Outside a transaction, a read that something deleted broke in the middle is done once more (`goneMeanwhile`).
+ *
  * A fluent call (`findUnique(…).notes()`) fails: sent to the transaction it would answer the wrapper
  * `{ notes: […] }` instead of the list (spike S1). Inside the transaction, the hook of its own
  * client (ScopedPrisma's, `scopedOperation`) checks the arguments of the call.
@@ -468,5 +479,11 @@ export async function tenantOperation(root: BatchRoot, params: OperationParams):
   }
   // Throws before anything runs when the context or the arguments do not allow the query.
   const scoped = scopedArgs(model, operation, args, store);
-  return store ? inBatch(root, store, query(scoped)) : query(scoped);
+  const run = async (): Promise<unknown> => (store ? inBatch(root, store, query(scoped)) : query(scoped));
+  try {
+    return await run();
+  } catch (error) {
+    if (READS.has(operation) && goneMeanwhile(error)) return run();
+    throw error;
+  }
 }

@@ -1,7 +1,7 @@
 import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { SystemRole } from '@prisma/client';
 import type { AuthUser } from '../common/auth';
-import type { ScopedTx } from '../spaces/tenant-prisma';
+import type { ScopedClient, ScopedTx } from '../spaces/tenant-prisma';
 
 // The account of a user is global: one username, one name and one password for every space they are
 // in (docs/multi-tenant.md 2). What the users of Configuración and the seed do with it, beyond the
@@ -44,7 +44,7 @@ export async function createAccount(tx: ScopedTx, spaceId: number, account: NewA
  * were deactivated or taken out, their name still shows as an author, and they may come back. A function
  * of the database counts them (docs/multi-tenant.md 3.5), and only the number comes out of it: neither the
  * models nor SQL written here see a membership of another space. The policy that lets an administrator
- * change the account of a user asks it too.
+ * change the account of a user asks it too, and so does `editableAccounts`.
  */
 export async function otherSpacesOf(tx: ScopedTx, userId: number, spaceId: number): Promise<number> {
   const [{ count }] = await tx.$queryRaw<{ count: number }[]>`SELECT app_user_other_spaces(${userId}::int, ${spaceId}::int) AS count`;
@@ -67,15 +67,31 @@ export interface AccountEdit {
   membership: boolean;
 }
 
+/** A user as the rule of their account needs them. */
+type Account = { id: number; isSuperadmin: boolean };
+
 /**
- * Who may change an account from the space `spaceId` (docs/multi-tenant.md 4, and Q5 in 9). Only a
- * superadmin changes a superadmin, in anything, or the account of somebody who is in other spaces too:
- * with their password, an administrator of this space would enter wherever they enter. Their role and
- * their state in this space are still of its administrators. The whole rule is in this function, and it
- * goes for one's own account as well.
+ * The ids of the `users` whose account `me` may change from the space `spaceId` (docs/multi-tenant.md 4, and
+ * Q5 in 9). Only a superadmin changes the one of a superadmin, or of somebody who is in other spaces too:
+ * with their password, an administrator of this space would enter wherever they enter. It goes for one's own
+ * account as well.
  */
-export async function refuseProtectedAccount(tx: ScopedTx, spaceId: number, user: { id: number; isSuperadmin: boolean }, edit: AccountEdit, me: Pick<AuthUser, 'superadmin'>): Promise<void> {
+export async function editableAccounts(db: Pick<ScopedClient, '$queryRaw'>, spaceId: number, users: readonly Account[], me: Pick<AuthUser, 'superadmin'>): Promise<ReadonlySet<number>> {
+  if (me.superadmin) return new Set(users.map(({ id }) => id));
+  const ids = users.filter(({ isSuperadmin }) => !isSuperadmin).map(({ id }) => id);
+  if (!ids.length) return new Set();
+  // In one query: the list of users asks it of all of them.
+  const here = await db.$queryRaw<{ id: number }[]>`SELECT u.id FROM unnest(${ids}::int[]) AS u(id) WHERE app_user_other_spaces(u.id, ${spaceId}::int) = 0`;
+  return new Set(here.map(({ id }) => id));
+}
+
+/**
+ * Refuses an edit of `user` that is not for `me`: of their account, by the rule of `editableAccounts`; of
+ * their role or their state in this space, only for a superadmin when they are one. Of anybody else, those
+ * two are of the administrators of the space, wherever else they are.
+ */
+export async function refuseProtectedAccount(tx: ScopedTx, spaceId: number, user: Account, edit: AccountEdit, me: Pick<AuthUser, 'superadmin'>): Promise<void> {
   if (me.superadmin) return;
-  const refused = user.isSuperadmin ? edit.account || edit.membership : edit.account && (await otherSpacesOf(tx, user.id, spaceId)) > 0;
+  const refused = (edit.membership && user.isSuperadmin) || (edit.account && !(await editableAccounts(tx, spaceId, [user], me)).has(user.id));
   if (refused) throw new ForbiddenException(PROTECTED_ACCOUNT_MESSAGE);
 }

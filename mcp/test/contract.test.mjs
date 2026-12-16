@@ -125,6 +125,24 @@ describe('routes', () => {
   });
 });
 
+describe('permissions', () => {
+  // The assistant is always an agent (docs/multi-tenant.md 4): without one of these, a tool would be
+  // refused what it has always done.
+  test('the role of the assistant may do what the tools do', () => {
+    const agent = all(block(read('api', 'src', 'common', 'permissions.ts'), '  AGENT: [', ']'), /'([\w.]+)'/g);
+    assert.ok(agent.length >= 5, 'the reading of SYSTEM_PERMISSIONS broke');
+    for (const permission of ['casos.ver', 'casos.editar', 'casos.cerrar', 'casos.archivar', 'catalogos.editar']) {
+      assert.ok(agent.includes(permission), `Agente has no "${permission}"`);
+    }
+  });
+
+  test('the refusal GUIA.md quotes is the one the API gives an agent', () => {
+    const message = /ADMIN_ONLY_MESSAGE = '([^']+)'/.exec(read('api', 'src', 'common', 'auth.ts'))?.[1];
+    assert.ok(message, 'ADMIN_ONLY_MESSAGE not found');
+    assert.ok(read('mcp', 'GUIA.md').includes(`"${message}"`), `GUIA.md does not quote "${message}"`);
+  });
+});
+
 describe('parameters and bodies', () => {
   test('the query parameters of buscar_casos are filters of the list of cases', () => {
     const sent = all(block(SERVER, "api('GET', 'tickets', {", '});'), /^\s+(\w+)[,:]/gm).filter((name) => name !== 'query');

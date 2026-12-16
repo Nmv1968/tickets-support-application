@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post } from '@nestjs/common';
 import { CurrentSession, CurrentUser, Member, Permission } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
@@ -8,8 +8,8 @@ import type { UserDto, UserName } from './users.service';
 
 /**
  * The people who log in (`UsersService`). The list is open to every user, since the case list
- * names who registered each case, with nothing but the names for who does not manage them. Creating
- * and editing users is for administrators.
+ * names who registered each case, with nothing but the names for who does not manage them. The rest
+ * is for who does, as far as their own role goes (`refuseBeyond`).
  */
 @Controller('users')
 export class UsersController {
@@ -31,5 +31,13 @@ export class UsersController {
   @Patch(':id')
   update(@Param('id', IdPipe) id: number, @Body() dto: UpdateUserDto, @CurrentUser() me: AuthUser, @CurrentSession() session: RequestSession): Promise<UserDto> {
     return this.users.update(id, dto, me, session);
+  }
+
+  /** Takes a user out of the space. Their account stays, and so do the other spaces they are in. */
+  @Permission('usuarios.gestionar')
+  @Delete(':id/membership')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  removeMembership(@Param('id', IdPipe) id: number, @CurrentUser() me: AuthUser, @CurrentSession() session: RequestSession): Promise<void> {
+    return this.users.removeMembership(id, me, session);
   }
 }

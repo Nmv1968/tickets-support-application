@@ -6,17 +6,26 @@ import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import type { SessionUser, SpaceSummary } from '../core/api';
+import { Alerts } from '../core/alerts';
 import { Auth } from '../core/auth';
 import { Confirm } from '../core/confirm';
 import { Live } from '../core/live';
 import { Reminders } from '../core/reminders';
 import { Theme } from '../core/theme';
 import { answerCatalogs } from '../testing/catalogs';
+import { httpTestBed } from '../testing/http';
+import { toasts } from '../testing/screen';
 import { listedSpace } from '../testing/spaces';
 import { textOf } from '../testing/text';
-import { memberOf, sessionUser } from '../testing/users';
+import { sessionWith } from '../testing/space';
+import { SPACES, memberOf, sessionUser } from '../testing/users';
 import { resizeScreen } from '../testing/viewport';
 import { Shell } from './shell';
+
+/** The alerts of who administers the space, with `unread` new ones: their own service asks for them. */
+function quietAlerts(unread = 0): Partial<Alerts> {
+  return { items: signal([]), unread: signal(unread), start: () => undefined, stop: () => undefined };
+}
 
 // Every screen asks through Confirm and counts on the shell to draw the question. Without the
 // dialog a question is never answered, and what waits for it (deleting a case, leaving a form
@@ -29,9 +38,9 @@ describe('Shell, with a session', () => {
   it('reads the user of the session again when it opens', async () => {
     localStorage.setItem('st.user', JSON.stringify(sessionUser()));
     const live: Partial<Live> = { catalogs: signal(0), settings: signal(0), connected: signal(true), start: () => undefined, stop: () => undefined };
-    const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refreshSoon: () => undefined };
+    const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refresh: () => Promise.resolve(), refreshSoon: () => undefined };
     TestBed.configureTestingModule({
-      providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Live, useValue: live }, { provide: Reminders, useValue: reminders }],
+      providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() }, { provide: Reminders, useValue: reminders }],
     });
     const http = TestBed.inject(HttpTestingController);
     const auth = TestBed.inject(Auth);
@@ -56,9 +65,9 @@ describe('Shell, the frame around every screen', () => {
   beforeEach(async () => {
     // The live updates and the bell stay quiet: both would open connections of their own.
     const live: Partial<Live> = { catalogs: signal(0), settings: signal(0), connected: signal(true), start: () => undefined, stop: () => undefined };
-    const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refreshSoon: () => undefined };
+    const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refresh: () => Promise.resolve(), refreshSoon: () => undefined };
     TestBed.configureTestingModule({
-      providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Live, useValue: live }, { provide: Reminders, useValue: reminders }],
+      providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() }, { provide: Reminders, useValue: reminders }],
     });
     http = TestBed.inject(HttpTestingController);
     fixture = TestBed.createComponent(Shell);
@@ -163,6 +172,7 @@ describe('Shell, the frame around every screen', () => {
 
   // White on the red of the theme was 3.9:1.
   it('writes the count of the bell in white on a red that holds 4.5:1 with it', async () => {
+    TestBed.inject(Auth).user.set(sessionUser());
     (TestBed.inject(Reminders).count as WritableSignal<number>).set(3);
     await show();
     for (const badge of Array.from(el.querySelectorAll<HTMLElement>('.bg-danger-fill'))) {
@@ -224,6 +234,8 @@ describe('Shell, the frame around every screen', () => {
       [320, 200],
     ]) {
       it(`on a short screen (${width} × ${height}) has the four screens behind "Menú", under the header`, async () => {
+        TestBed.inject(Auth).user.set(sessionUser());
+        await show();
         resizeScreen(width, height);
         fillTheScreen();
 
@@ -306,7 +318,7 @@ describe('Shell, the link of the screen on', () => {
 
   beforeEach(async () => {
     const live: Partial<Live> = { catalogs: signal(0), settings: signal(0), connected: signal(true), start: () => undefined, stop: () => undefined };
-    const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refreshSoon: () => undefined };
+    const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refresh: () => Promise.resolve(), refreshSoon: () => undefined };
     TestBed.configureTestingModule({
       providers: [
         provideHttpClient(),
@@ -315,14 +327,16 @@ describe('Shell, the link of the screen on', () => {
           { path: 'casos', component: Blank },
           { path: 'tablero', component: Blank },
         ]),
-        { provide: Live, useValue: live },
+        { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() },
         { provide: Reminders, useValue: reminders },
       ],
     });
     http = TestBed.inject(HttpTestingController);
+    TestBed.inject(Auth).user.set(sessionUser());
     fixture = TestBed.createComponent(Shell);
     el = fixture.nativeElement as HTMLElement;
     fixture.detectChanges();
+    http.expectOne('/api/auth/me').flush(sessionUser());
     answerCatalogs(http);
     await TestBed.inject(Router).navigateByUrl('/tablero');
     fixture.detectChanges();
@@ -330,7 +344,10 @@ describe('Shell, the link of the screen on', () => {
     fixture.detectChanges();
   });
 
-  afterEach(() => http.verify());
+  afterEach(() => {
+    localStorage.removeItem('st.user');
+    http.verify();
+  });
 
   /** The links of a menu, by the text they show. */
   const links = (menu: string): Map<string, HTMLAnchorElement> =>
@@ -375,6 +392,134 @@ describe('Shell, the link of the screen on', () => {
   });
 });
 
+// What the person may see here: no link, no bell and no screen that would be empty or refused.
+describe('Shell, for who does not have every screen', () => {
+  let fixture: ComponentFixture<Shell>;
+  let el: HTMLElement;
+  let http: HttpTestingController;
+  let refreshes: number;
+
+  afterEach(() => {
+    localStorage.removeItem('st.user');
+    http.verify();
+  });
+
+  async function open(url: string, user: SessionUser): Promise<void> {
+    refreshes = 0;
+    const live: Partial<Live> = { catalogs: signal(0), settings: signal(0), connected: signal(true), start: () => undefined, stop: () => undefined };
+    const none = signal([]);
+    const reminders: Partial<Reminders> = {
+      count: signal(3),
+      promises: none,
+      stale: none,
+      overdue: none,
+      staleHours: signal(48),
+      promiseSoonDays: signal(2),
+      start: () => undefined,
+      stop: () => undefined,
+      refresh: () => Promise.resolve(void refreshes++),
+      refreshSoon: () => undefined,
+    };
+    const screens = ['casos', 'tablero', 'dashboard', 'configuracion'].map((path) => ({ path, component: Blank }));
+    http = httpTestBed(provideRouter([...screens, { path: 'o/:slug', children: screens }]), { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() }, { provide: Reminders, useValue: reminders });
+    TestBed.inject(Auth).user.set(user);
+    await TestBed.inject(Router).navigateByUrl(url);
+    fixture = TestBed.createComponent(Shell);
+    el = fixture.nativeElement as HTMLElement;
+    fixture.detectChanges();
+    http.expectOne('/api/auth/me').flush(user);
+    answerCatalogs(http);
+    await show();
+    http.match('/api/auth/spaces').forEach((request) => request.flush([]));
+    await show();
+  }
+
+  async function show(): Promise<void> {
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+  }
+
+  /** What the server says the person is now, as it arrives when somebody changes their role (see Live). */
+  async function become(user: SessionUser): Promise<void> {
+    TestBed.inject(Auth).user.set(user);
+    await show();
+  }
+
+  const links = (menu: string): string[] => Array.from(el.querySelectorAll(`${menu} a`), (link) => textOf(link));
+  const bells = (): number => el.querySelectorAll('button[aria-label^="Avisos"]').length;
+
+  it('has the links of the screens they have, in each menu, and the bell only with the cases', async () => {
+    for (const [permissions, names] of [
+      [['casos.ver'], ['Casos', 'Tablero', 'Configuración']],
+      [['dashboard.ver'], ['Dashboard', 'Configuración']],
+      [[], ['Configuración']],
+    ] as const) {
+      await open('/configuracion', sessionWith(permissions));
+      for (const menu of ['aside nav', 'nav.md\\:hidden', '#short-menu']) expect(links(menu)).withContext(`${menu}: ${permissions.join()}`).toEqual([...names]);
+      expect(bells()).withContext(permissions.join()).toBe(permissions.some((permission) => permission === 'casos.ver') ? 2 : 0);
+      fixture.destroy();
+      TestBed.resetTestingModule();
+      localStorage.removeItem('st.user');
+    }
+    await open('/configuracion', sessionUser());
+    expect(links('aside nav')).toEqual(['Casos', 'Tablero', 'Dashboard', 'Configuración']);
+  });
+
+  // The bell is of the cases for everybody, and says nothing else while there is no alert.
+  it('counts in the bell the alerts that are new to who administers the space', async () => {
+    const bell = (): HTMLElement => el.querySelector('aside button[aria-label^="Avisos"]')!;
+    await open('/casos', sessionUser({ role: 'ADMIN' }));
+    expect(bell().getAttribute('aria-label')).toBe('Avisos: 3 casos');
+    expect(textOf(bell())).toBe('Avisos 3');
+
+    const { unread } = TestBed.inject(Alerts) as unknown as { unread: WritableSignal<number> };
+    unread.set(1);
+    await show();
+    expect(bell().getAttribute('aria-label')).toBe('Avisos: 4 (3 casos y 1 alerta nueva)');
+    unread.set(2);
+    await show();
+    expect(bell().getAttribute('aria-label')).toBe('Avisos: 5 (3 casos y 2 alertas nuevas)');
+    expect(textOf(bell())).toBe('Avisos 5');
+    (TestBed.inject(Reminders).count as WritableSignal<number>).set(0);
+    await show();
+    expect(bell().getAttribute('aria-label')).toBe('Avisos: 2 alertas nuevas');
+    expect(textOf(bell())).toBe('Avisos 2');
+  });
+
+  it('takes the person out of a screen their role no longer has, and says why', async () => {
+    const norte = { space: SPACES['norte'], multiSpace: true };
+    await open('/o/norte/tablero?caso=SOP-00012', sessionWith(['casos.ver', 'dashboard.ver'], norte));
+    await become(sessionWith(['dashboard.ver'], norte));
+
+    expect(TestBed.inject(Router).url).toBe('/o/norte/dashboard');
+    expect(toasts()).toEqual(['Tu rol cambió: ya no puedes ver esa pantalla.']);
+    expect(links('aside nav')).toEqual(['Dashboard', 'Configuración']);
+  });
+
+  it('leaves them where they are when they still have the screen', async () => {
+    await open('/dashboard', sessionWith(['casos.ver', 'dashboard.ver']));
+    await become(sessionWith(['dashboard.ver']));
+    expect(TestBed.inject(Router).url).toBe('/dashboard');
+    expect(toasts()).toEqual([]);
+  });
+
+  it('closes the reminders with the cases, and asks for them again as they come back', async () => {
+    await open('/dashboard', sessionWith(['casos.ver', 'dashboard.ver']));
+    el.querySelector<HTMLButtonElement>('aside button[aria-label^="Avisos"]')!.click();
+    await show();
+    expect(el.querySelector('app-reminders-panel')).not.toBeNull();
+    expect(refreshes).toBe(0);
+
+    await become(sessionWith(['dashboard.ver']));
+    expect(el.querySelector('app-reminders-panel')).toBeNull();
+    expect(refreshes).toBe(1);
+    await become(sessionWith(['casos.ver', 'dashboard.ver']));
+    expect(refreshes).toBe(2);
+    expect(bells()).toBe(2);
+  });
+});
+
 // Whose cases are on screen, and the way to others, only where there are others. A team alone in its
 // installation has the frame it always had: the same words, the same stops of the Tab key.
 describe('Shell, the space it is in', () => {
@@ -402,14 +547,14 @@ describe('Shell, the space it is in', () => {
    */
   async function open(url: string, user: SessionUser, { now = user, spaces }: { now?: SessionUser; spaces?: SpaceSummary[] } = {}): Promise<void> {
     const live: Partial<Live> = { catalogs: signal(0), settings: signal(0), connected: signal(true), start: () => undefined, stop: () => undefined };
-    const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refreshSoon: () => undefined };
+    const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refresh: () => Promise.resolve(), refreshSoon: () => undefined };
     const screens = ['casos', 'tablero', 'configuracion'].map((path) => ({ path, component: Blank }));
     TestBed.configureTestingModule({
       providers: [
         provideHttpClient(),
         provideHttpClientTesting(),
         provideRouter([...screens, { path: 'espacios', component: Blank }, { path: 'consola', component: Blank }, { path: 'o/:slug', children: screens }]),
-        { provide: Live, useValue: live },
+        { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() },
         { provide: Reminders, useValue: reminders },
       ],
     });

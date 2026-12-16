@@ -1,4 +1,5 @@
 import type { Priority } from '@prisma/client';
+import type { PermissionKey } from '../common/permissions';
 import type { TicketFilters } from '../tickets/ticket-filters';
 
 // What the audit records (docs/multi-tenant.md 5): each action, and what its `details` say. A detail
@@ -86,13 +87,20 @@ export interface AuditDetails extends NamedCatalogDetails {
   'users.updated': Edited<{ name: string }> & { username: string; passwordReset?: true };
   /** An administrator asked for a new user with a name somebody has already, maybe in another space: the 409 tells them so. */
   'users.create_conflict': { username: string };
-  // From the console of the superadmin: who is put in the space and who is taken out of it.
+  /** Put in the space from the console of the superadmin. */
   'memberships.added': { username: string; role: AuditRole };
+  /** Taken out of it, from there or by who manages its users. */
   'memberships.removed': { username: string; role: AuditRole };
   'memberships.role_changed': { username: string; before: AuditRole; after: AuditRole };
   'memberships.deactivated': { username: string };
   /** `accountActivated`: their account was closed for the whole installation, and it opened it too. */
   'memberships.reactivated': { username: string; accountActivated?: true };
+
+  // The roles the team makes, with their permissions as the API names them. Who has one is in the rows of the users.
+  'roles.created': { name: string; permissions: PermissionKey[] };
+  /** `name`: what it was called before the edit. Only the permissions that changed. */
+  'roles.updated': Edited<{ name: string }> & { name: string; granted: PermissionKey[]; revoked: PermissionKey[] };
+  'roles.deleted': { name: string; permissions: PermissionKey[] };
 
   // The accounts of the installation, from the console of the superadmin: the same one in every space.
   /** `assistant`: the user of the MCP server of a space. The spaces they are put in have their own `memberships.added`. */
@@ -148,8 +156,11 @@ export interface AuditDetails extends NamedCatalogDetails {
   'ticket.deleted': { code: string };
 
   // What the start-up does with the accounts of the .env.
-  /** `how`: the account was made, an administrator's was marked, or a closed one was opened again. */
-  'seed.superadmin_restored': { username: string; how: 'created' | 'marked' | 'restored' };
+  /**
+   * `how`: the account was made, an administrator's was marked, or a closed one was opened again. `inUse`: not by the
+   * first start of the installation, nor the first one after the update from a version without superadmins (`SeedService`).
+   */
+  'seed.superadmin_restored': { username: string; how: 'created' | 'marked' | 'restored'; inUse?: true };
   /** What ended its sessions: the password of the .env, the role it had. `adopted`: it was the account of somebody else until then. */
   'seed.assistant_reset': { username: string; passwordReset: boolean; madeAgent: boolean; adopted: boolean };
 }
@@ -178,6 +189,9 @@ export const AUDIT_SCOPES: Readonly<Record<AuditAction, 'space' | 'global' | 'bo
   'memberships.role_changed': 'space',
   'memberships.deactivated': 'space',
   'memberships.reactivated': 'space',
+  'roles.created': 'space',
+  'roles.updated': 'space',
+  'roles.deleted': 'space',
   'user.created': 'global',
   'user.updated': 'global',
   'user.password_reset': 'global',
@@ -218,7 +232,7 @@ export const AUDIT_SCOPES: Readonly<Record<AuditAction, 'space' | 'global' | 'bo
 
 /** What an action was done to: the kind of thing and its id (the code of a provider of AI, for one). */
 export interface AuditTarget {
-  type: 'user' | 'company' | 'assignee' | 'supportType' | 'module' | 'ticket' | 'aiProvider' | 'space';
+  type: 'user' | 'role' | 'company' | 'assignee' | 'supportType' | 'module' | 'ticket' | 'aiProvider' | 'space';
   id: number | string;
 }
 

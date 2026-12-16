@@ -2,10 +2,12 @@ import type { HttpTestingController } from '@angular/common/http/testing';
 import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import type { ComponentFixture } from '@angular/core/testing';
 import type { AdminUser } from '../../core/admin-api';
+import type { UserRole } from '../../core/api';
 import { Confirm } from '../../core/confirm';
 import { adminSpace, adminUser, membership } from '../../testing/admin';
 import { httpTestBed } from '../../testing/http';
 import { screenOf, toasts } from '../../testing/screen';
+import { TEAM_ROLE } from '../../testing/space';
 import { CONFLICT } from '../../testing/spaces';
 import { textOf } from '../../testing/text';
 import { SPACE_ROLES } from '../../testing/users';
@@ -37,6 +39,7 @@ describe('MembershipsDialog', () => {
     render();
   }
 
+  /** The dialog, with the roles of the spaces they are in read. */
   function open(user: AdminUser): void {
     fixture = TestBed.createComponent(MembershipsDialog);
     changed = jasmine.createSpy('changed');
@@ -44,15 +47,17 @@ describe('MembershipsDialog', () => {
     el = fixture.nativeElement as HTMLElement;
     now(user);
     http.expectOne('/api/admin/spaces').flush([adminSpace('norte'), adminSpace('sur')]);
+    for (const { space } of user.memberships) rolesRead(space.id);
     render();
   }
 
   const { button, click, offers, pick, chosen } = screenOf(() => el, render);
   const rows = (): HTMLElement[] => Array.from(el.querySelectorAll<HTMLElement>('ul[aria-label="Sus espacios"] > li'));
   /** The ids of the roles of the space `spaceId`. */
-  function rolesRead(spaceId: number): void {
-    http.expectOne(`/api/admin/spaces/${spaceId}/roles`).flush(SPACE_ROLES);
+  function rolesRead(spaceId: number, roles: UserRole[] = [...SPACE_ROLES, TEAM_ROLE]): void {
+    http.expectOne(`/api/admin/spaces/${spaceId}/roles`).flush(roles);
     tick();
+    render();
   }
   const put = (url: string) => http.expectOne({ method: 'PUT', url });
 
@@ -80,7 +85,6 @@ describe('MembershipsDialog', () => {
   it('stores a role as it is chosen, with the id it has in that space', fakeAsync(() => {
     open(adminUser());
     pick('Rol en Equipo Norte', 'Administrador');
-    rolesRead(11);
     const sent = put('/api/admin/spaces/11/members/7');
     expect(sent.request.body).toEqual({ roleId: 41 });
     expect(chosen('Rol en Equipo Norte')).toEqual(['Administrador']);
@@ -98,7 +102,6 @@ describe('MembershipsDialog', () => {
   it('goes back to the role there is when the API says no', fakeAsync(() => {
     open(adminUser());
     pick('Rol en Equipo Norte', 'Administrador');
-    rolesRead(11);
     put('/api/admin/spaces/11/members/7').flush({ message: 'No se puede' }, CONFLICT);
     render();
     expect(chosen('Rol en Equipo Norte')).toEqual(['Agente']);
@@ -106,11 +109,29 @@ describe('MembershipsDialog', () => {
     tick(60_000);
   }));
 
-  // From phase 4 on a space has roles of its own: theirs is shown, and the two every space has are offered.
-  it('shows a role of the space alone', fakeAsync(() => {
-    open(adminUser({ memberships: [membership('norte', 'AGENT', { role: { id: 50, name: 'Supervisor', systemKey: null } })] }));
+  // The teams make roles of their own: each space offers its own ones.
+  it('offers every role of each space, the ones it made too', fakeAsync(() => {
+    open(adminUser({ memberships: [membership('norte', 'AGENT', { role: TEAM_ROLE })] }));
     expect(chosen('Rol en Equipo Norte')).toEqual(['Supervisor']);
-    expect(offers('Rol en Equipo Norte')).toEqual(['Agente', 'Administrador', 'Supervisor']);
+    expect(offers('Rol en Equipo Norte')).toEqual(['Administrador', 'Agente', 'Supervisor']);
+
+    pick('member-space', 'Equipo Sur');
+    rolesRead(12, SPACE_ROLES);
+    expect(offers('member-role')).toEqual(['Administrador', 'Agente']);
+  }));
+
+  it('says the role they have before the ones of the space are read, also when they cannot be', fakeAsync(() => {
+    fixture = TestBed.createComponent(MembershipsDialog);
+    el = fixture.nativeElement as HTMLElement;
+    now(adminUser({ memberships: [membership('norte', 'AGENT', { role: TEAM_ROLE })] }));
+    http.expectOne('/api/admin/spaces').flush([]);
+    expect(chosen('Rol en Equipo Norte')).toEqual(['Supervisor']);
+    http.expectOne('/api/admin/spaces/11/roles').flush({ message: 'No se puede' }, CONFLICT);
+    tick();
+    render();
+    expect(toasts()).toEqual(['No se puede']);
+    expect(chosen('Rol en Equipo Norte')).toEqual(['Supervisor']);
+    tick(60_000);
   }));
 
   it('adds them to a space they are not in', fakeAsync(() => {
@@ -120,12 +141,16 @@ describe('MembershipsDialog', () => {
     expect(el.textContent).toContain('Elige el espacio.');
     expect(document.activeElement?.id).toBe('member-space');
 
+    // Each space has its roles: there is none to choose before the space.
+    expect(el.querySelector('label[for="member-role"]')).toBeNull();
     pick('member-space', 'Equipo Sur');
     expect(el.textContent).not.toContain('Elige el espacio.');
-    click(button('Agregar'));
     rolesRead(12);
+    expect(chosen('member-role')).toEqual(['Agente']);
+    pick('member-role', 'Supervisor');
+    click(button('Agregar'));
     const sent = put('/api/admin/spaces/12/members/7');
-    expect(sent.request.body).toEqual({ roleId: 42 });
+    expect(sent.request.body).toEqual({ roleId: 43 });
     sent.flush({});
     render();
     expect(toasts()).toEqual(['Luis Mora está ahora en Equipo Sur']);
@@ -134,6 +159,14 @@ describe('MembershipsDialog', () => {
     expect(chosen('member-space')).toEqual([]);
     expect(offers('member-space')).toEqual(['Ya está en todos los espacios']);
     tick(60_000);
+  }));
+
+  it('adds them as an agent when it is sent before the roles of the space are read', fakeAsync(() => {
+    open(adminUser());
+    pick('member-space', 'Equipo Sur');
+    click(button('Agregar'));
+    rolesRead(12);
+    expect(put('/api/admin/spaces/12/members/7').request.body).toEqual({ roleId: 42 });
   }));
 
   it('asks before it takes them out of one, with what that leaves them', fakeAsync(() => {
@@ -152,6 +185,7 @@ describe('MembershipsDialog', () => {
     remove('Equipo Norte');
     expect(message()).toBe('Deja de ver sus casos. No podrá ingresar: en el otro lo desactivaron, o está suspendido. Lo que registró ahí se conserva con su nombre.');
     now(adminUser({ memberships: [membership('norte'), deactivated, suspended] }));
+    rolesRead(13);
     remove('Equipo Norte');
     expect(message()).toBe('Deja de ver sus casos. No podrá ingresar: en los demás lo desactivaron, o están suspendidos. Lo que registró ahí se conserva con su nombre.');
     remove('Equipo Sur');

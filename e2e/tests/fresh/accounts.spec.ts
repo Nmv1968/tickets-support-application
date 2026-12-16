@@ -1,7 +1,7 @@
 import { FIRST_SPACE, getJson, oneTeam, sessionOf, storedAccounts, SYSTEM_ROLES } from '../../support/accounts';
-import type { SpaceRole, SpaceUser } from '../../support/accounts';
+import type { SpaceRole } from '../../support/accounts';
 import { login } from '../../support/api';
-import type { Role } from '../../support/api';
+import type { Role, User } from '../../support/api';
 import { ADMIN_PASSWORD, ADMIN_USERNAME, STACK_ENV } from '../../support/env';
 import { expect, test } from '../../support/fixtures';
 
@@ -34,7 +34,7 @@ test.describe('las cuentas de una instalación nueva', () => {
 
   test('la lista de usuarios dice el rol de cada uno y quién es el superadministrador, y los roles son los dos de siempre', async ({ request }) => {
     const { token } = await login(ADMIN_USERNAME, ADMIN_PASSWORD);
-    const users = await getJson<SpaceUser[]>(request, token, '/api/users');
+    const users = await getJson<User[]>(request, token, '/api/users');
     expect(users).toHaveLength(2);
     for (const { username, role, superadmin } of [ADMIN, ASSISTANT]) {
       const spaceRole = { id: expect.any(Number), name: SYSTEM_ROLES[role], systemKey: role };

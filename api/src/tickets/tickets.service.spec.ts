@@ -1,8 +1,9 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ADMIN_USER, day, fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
+import type { PermissionKey } from '../common/permissions';
+import { ADMIN_USER, AGENT_USER, EDIT_LOCK, day, fakeAudit, fakeTenantPrisma, inSpace, sqlText, testUser } from '../common/testing';
 import type { FakeAudit, FakeTenantPrisma } from '../common/testing';
 import type { SettingsService } from '../settings/settings.service';
 import { spaceContext } from '../spaces/space-context';
@@ -74,6 +75,9 @@ describe('TicketsService', () => {
     history: [],
   });
 
+  /** Somebody with a role of the team that has only `permissions`. */
+  const withOnly = (...permissions: PermissionKey[]) => testUser({ role: null, spaceRole: { id: 7, name: 'Mesa', systemKey: null }, permissions });
+
   /** Where the next case goes: `id`, the next id of the sequence of the cases; `counter`, the counter of a space that has one. */
   type NextCase = { id: number; counter?: number };
 
@@ -120,6 +124,8 @@ describe('TicketsService', () => {
       },
       // Every priority gives 8 hours.
       slaPolicy: { findUnique: jest.fn().mockResolvedValue({ hours: 8 }) },
+      // One space, for the text of a 403.
+      space: { count: jest.fn().mockResolvedValue(1) },
     });
 
   /** How many observations and files the cases have, as the database groups them: `{ 7: 2 }` is two of the case 7, and a case that is not there has none. */
@@ -759,6 +765,30 @@ describe('TicketsService', () => {
       expect(await created(caseDb(), { archived: true })).toMatchObject({ archivedAt: NOW });
       expect(await created(caseDb(), { archived: false })).toMatchObject({ archivedAt: null });
     });
+
+    // What each field asks for is in ticket-permissions.spec.ts.
+    it('asks who registers it closed or archived for what closing or archiving it would', async () => {
+      const refused = new ForbiddenException('No tienes permiso para hacer esto.');
+      const base = { companyId: 2, description: 'No abre' };
+
+      for (const [input, permissions] of [
+        [{ status: 'RESOLVED' }, ['casos.ver', 'casos.editar', 'casos.archivar']],
+        [{ archived: true }, ['casos.ver', 'casos.editar', 'casos.cerrar']],
+        [{}, ['casos.ver', 'casos.cerrar', 'casos.archivar']],
+      ] as [Partial<TicketInput>, PermissionKey[]][]) {
+        const db = caseDb();
+        await expect(serviceOn(db).create({ ...base, ...input }, withOnly(...permissions))).rejects.toEqual(refused);
+        // Before a number is taken for it.
+        expect(db.$queryRaw).not.toHaveBeenCalled();
+        expect(db.ticket.create).not.toHaveBeenCalled();
+      }
+
+      const db = caseDb();
+      await serviceOn(db).create({ ...base, status: 'RESOLVED', archived: true }, withOnly('casos.ver', 'casos.editar', 'casos.cerrar', 'casos.archivar'));
+      await serviceOn(db).create(base, withOnly('casos.ver', 'casos.editar'));
+      await serviceOn(db).create({ ...base, status: 'RESOLVED', archived: true }, AGENT_USER);
+      expect(db.ticket.create).toHaveBeenCalledTimes(3);
+    });
   });
 
   describe('update', () => {
@@ -880,11 +910,76 @@ describe('TicketsService', () => {
     it('answers 404 "El caso no existe" for a case that is not there', async () => {
       const db = caseDb(null);
 
-      const failure = await serviceOn(db).update(99, { archived: true }, user).catch((error: unknown) => error);
+      // Also for who could not edit it.
+      for (const who of [user, withOnly('casos.ver', 'casos.cerrar')]) {
+        const failure = await serviceOn(db).update(99, { archived: true }, who).catch((error: unknown) => error);
 
-      expect(failure).toBeInstanceOf(NotFoundException);
-      expect(failure).toHaveProperty('message', 'El caso no existe');
+        expect(failure).toBeInstanceOf(NotFoundException);
+        expect(failure).toHaveProperty('message', 'El caso no existe');
+      }
       expect(db.ticket.update).not.toHaveBeenCalled();
+    });
+
+    // The route lets in who has any of the three (docs/multi-tenant.md 4): what each one changes is checked here.
+    describe('by who has some of the permissions', () => {
+      const closes = withOnly('casos.ver', 'casos.cerrar');
+      const archives = withOnly('casos.ver', 'casos.archivar');
+      const edits = withOnly('casos.ver', 'casos.editar');
+      const resolved = row({ status: 'RESOLVED', resolvedAt: NOW });
+
+      it.each([
+        ['closes it', row(), { status: 'RESOLVED' }, closes],
+        ['closes it and tells the client', row(), { status: 'RESOLVED', customerReply: 'Buen día.' }, closes],
+        ['opens it again', resolved, { status: 'PENDING' }, closes],
+        ['archives it', resolved, { archived: true }, archives],
+        ['brings it back', row({ archivedAt: NOW }), { archived: false }, archives],
+        ['edits it', row(), { description: 'Otra', status: 'UNRESOLVED', customerReply: 'Buen día.' }, edits],
+        // The state and the archive as the case has them are no change of them.
+        ['edits a closed one', resolved, { description: 'Otra', status: 'RESOLVED', archived: false }, edits],
+      ] as [string, Record<string, unknown>, TicketInput, typeof user][])('is written when it %s', async (_case, found, dto, who) => {
+        const db = caseDb(found);
+        await serviceOn(db).update(7, dto, who);
+        expect(db.ticket.update).toHaveBeenCalledTimes(1);
+      });
+
+      // It asks for no permission. Written, it would be activity, and the case would not be a forgotten one.
+      it.each([
+        ['nothing', {}],
+        ['the state it has', { status: 'PENDING' }],
+        ['a field without a value', { description: null }],
+      ] as [string, TicketInput][])('writes nothing when it sends %s', async (_case, dto) => {
+        for (const who of [closes, archives]) {
+          const db = caseDb(row());
+          await serviceOn(db).update(7, dto, who);
+          expect(db.ticket.update).not.toHaveBeenCalled();
+        }
+      });
+
+      it.each([
+        ['closes it', row(), { status: 'RESOLVED' }, edits],
+        ['opens it again', resolved, { status: 'PENDING' }, edits],
+        ['closes it and edits it', row(), { status: 'RESOLVED', description: 'Otra' }, closes],
+        ['writes to the client of a closed one', resolved, { customerReply: 'Buen día.' }, closes],
+        ['archives it', row(), { archived: true }, edits],
+        ['archives it and edits it', row(), { archived: true, priority: 'HIGH' }, archives],
+        ['closes it and archives it', row(), { status: 'RESOLVED', archived: true }, closes],
+      ] as [string, Record<string, unknown>, TicketInput, typeof user][])('is refused whole when it %s', async (_case, found, dto, who) => {
+        const db = caseDb(found);
+        await expect(serviceOn(db).update(7, dto, who)).rejects.toEqual(new ForbiddenException('No tienes permiso para hacer esto.'));
+        expect(db.ticket.update).not.toHaveBeenCalled();
+        expect(db.ticketHistory.createMany).not.toHaveBeenCalled();
+      });
+    });
+
+    // Whether an edit opens the case again depends on the state another edit may be writing.
+    it('reads the case under the lock of its edits', async () => {
+      const db = caseDb();
+
+      await serviceOn(db).update(7, { status: 'PENDING' }, user);
+
+      const [sql, ...values] = db.$executeRaw.mock.calls[0] as [TemplateStringsArray, ...unknown[]];
+      expect([sqlText(sql), ...values]).toEqual([EDIT_LOCK, 7313, 'ticket:1:7']);
+      expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.ticket.findUnique.mock.invocationCallOrder[0]);
     });
   });
 

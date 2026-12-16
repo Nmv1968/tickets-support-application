@@ -95,8 +95,8 @@ const protection = (client: Pick<PrismaClient, '$queryRaw'>) => client.$queryRaw
       CASE WHEN NOT c.relforcerowsecurity THEN 'FORCE' END,
       CASE WHEN NOT 'r' = ANY (p.commands) THEN 'SELECT' END,
       CASE WHEN NOT 'a' = ANY (p.commands) THEN 'INSERT' END,
-      -- Nobody changes the audit: having no policy for it is what refuses it.
-      CASE WHEN NOT 'w' = ANY (p.commands) AND c.relname <> 'AuditLog' THEN 'UPDATE' END,
+      -- Nobody changes the audit nor an alert: having no policy for it is what refuses it.
+      CASE WHEN NOT 'w' = ANY (p.commands) AND c.relname NOT IN ('AuditLog', 'Alert') THEN 'UPDATE' END,
       CASE WHEN NOT 'd' = ANY (p.commands) AND c.relname <> 'AuditLog' THEN 'DELETE' END
     ], NULL) AS missing
   FROM pg_class c,
@@ -116,8 +116,8 @@ async function executables(client: PrismaClient, role: string): Promise<{ everyo
   return { everyone: named('everyone'), own: named('own') };
 }
 
-/** What the role of the API runs: the functions of the policies and the one of the audit, not the ones of the triggers. */
-const API_FUNCTIONS = ['app_all_spaces', 'app_console', 'app_space_id', 'app_user_id', 'app_user_is_superadmin', 'app_user_other_spaces', 'audit_insert_global'];
+/** What the role of the API runs: the functions of the policies, and the ones of the audit and of the alerts, not the ones of the triggers. */
+const API_FUNCTIONS = ['app_alert_insert', 'app_alert_purge', 'app_all_spaces', 'app_console', 'app_space_id', 'app_user_id', 'app_user_is_superadmin', 'app_user_other_spaces', 'audit_insert_global'];
 
 /** A node of a plan of EXPLAIN (FORMAT JSON). */
 interface PlanNode {
@@ -234,7 +234,7 @@ describeDatabase(__filename, 'row-level security', () => {
     it('has the same policies in every table of a space: its own rows, and every one only to read, with app.all_spaces', async () => {
       const policies = await owner.$queryRaw<{ table: string; command: string; read: string | null; written: string | null }[]>`
         SELECT tablename::text AS "table", cmd AS command, qual AS read, with_check AS written
-        FROM pg_policies WHERE schemaname = 'public' AND tablename NOT IN ('User', 'AuditLog') AND permissive = 'PERMISSIVE' AND roles = '{public}'`;
+        FROM pg_policies WHERE schemaname = 'public' AND tablename NOT IN ('User', 'AuditLog', 'Alert') AND permissive = 'PERMISSIVE' AND roles = '{public}'`;
       const own = '("spaceId" = app_space_id())';
 
       expect(policies).toHaveLength(SPACE_TABLES.length * 4);

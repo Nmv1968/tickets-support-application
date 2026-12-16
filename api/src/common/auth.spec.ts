@@ -128,10 +128,14 @@ function activate(guard: JwtGuard, context: ExecutionContext): Promise<boolean> 
   return inRequest(() => guard.canActivate(context));
 }
 
+/** PermissionsGuard in an installation with the spaces `ids`, which only the text of a refusal looks at. */
+const permissionsGuard = (...ids: number[]): PermissionsGuard =>
+  new PermissionsGuard(new Reflector(), { space: spaceTable(...ids.map((id) => storedSpace(id))) } as unknown as TenantPrisma);
+
 /** Whether PermissionsGuard lets `user` use this route. */
-function may(user: AuthUser, controller: Type, method: string): boolean {
+async function may(user: AuthUser, controller: Type, method: string): Promise<boolean> {
   try {
-    return new PermissionsGuard(new Reflector()).canActivate(contextFor(controller, method, user));
+    return await permissionsGuard(1).canActivate(contextFor(controller, method, user));
   } catch (error) {
     if (error instanceof ForbiddenException) return false;
     throw error;
@@ -174,77 +178,99 @@ describe('PermissionsGuard', () => {
     own(): void {}
   }
 
-  const guard = new PermissionsGuard(new Reflector());
-  const withPermissions = (...permissions: AuthUser['permissions']): AuthUser => testUser({ role: null, permissions });
+  const guard = permissionsGuard(1);
+  const withPermissions = (...permissions: AuthUser['permissions']): AuthUser => testUser({ role: null, spaceRole: { id: 7, name: 'Consulta', systemKey: null }, permissions });
 
   afterEach(() => jest.restoreAllMocks());
 
-  it('asks for every permission of @Permission(), and for one of those of @AnyPermission()', () => {
-    expect(may(withPermissions('casos.ver', 'exportar'), DemoController, 'both')).toBe(true);
-    expect(may(withPermissions('casos.ver'), DemoController, 'both')).toBe(false);
-    expect(may(withPermissions('exportar'), DemoController, 'both')).toBe(false);
+  it('asks for every permission of @Permission(), and for one of those of @AnyPermission()', async () => {
+    expect(await may(withPermissions('casos.ver', 'exportar'), DemoController, 'both')).toBe(true);
+    expect(await may(withPermissions('casos.ver'), DemoController, 'both')).toBe(false);
+    expect(await may(withPermissions('exportar'), DemoController, 'both')).toBe(false);
 
-    expect(may(withPermissions('casos.cerrar'), DemoController, 'either')).toBe(true);
-    expect(may(withPermissions('casos.editar'), DemoController, 'either')).toBe(true);
-    expect(may(withPermissions('casos.ver'), DemoController, 'either')).toBe(false);
+    expect(await may(withPermissions('casos.cerrar'), DemoController, 'either')).toBe(true);
+    expect(await may(withPermissions('casos.editar'), DemoController, 'either')).toBe(true);
+    expect(await may(withPermissions('casos.ver'), DemoController, 'either')).toBe(false);
   });
 
-  it('lets whoever works in the space through @Member(), and whoever is logged in through @NoSpace()', () => {
-    expect(may(withPermissions(), DemoController, 'member')).toBe(true);
+  it('lets whoever works in the space through @Member(), and whoever is logged in through @NoSpace()', async () => {
+    expect(await may(withPermissions(), DemoController, 'member')).toBe(true);
     // Who has not chosen one yet, a superadmin too.
     for (const user of [agent, superadmin]) {
-      expect(may({ ...user, ...NO_SPACE }, DemoController, 'member')).toBe(false);
-      expect(may({ ...user, ...NO_SPACE }, DemoController, 'session')).toBe(true);
+      expect(await may({ ...user, ...NO_SPACE }, DemoController, 'member')).toBe(false);
+      expect(await may({ ...user, ...NO_SPACE }, DemoController, 'session')).toBe(true);
     }
   });
 
   // The logo: a role of the team with the 11 permissions is still not the administrator of the space.
-  it('lets only the administrators of the space and the superadmins through @SpaceAdmin()', () => {
-    expect(may(admin, DemoController, 'spaceAdmin')).toBe(true);
-    expect(may(superadmin, DemoController, 'spaceAdmin')).toBe(true);
-    expect(may(testUser({ superadmin: true, role: 'AGENT' }), DemoController, 'spaceAdmin')).toBe(true);
-    expect(may(agent, DemoController, 'spaceAdmin')).toBe(false);
-    expect(may(withPermissions(...PERMISSION_KEYS), DemoController, 'spaceAdmin')).toBe(false);
-    expect(may({ ...superadmin, ...NO_SPACE }, DemoController, 'spaceAdmin')).toBe(false);
+  it('lets only the administrators of the space and the superadmins through @SpaceAdmin()', async () => {
+    expect(await may(admin, DemoController, 'spaceAdmin')).toBe(true);
+    expect(await may(superadmin, DemoController, 'spaceAdmin')).toBe(true);
+    expect(await may(testUser({ superadmin: true, role: 'AGENT' }), DemoController, 'spaceAdmin')).toBe(true);
+    expect(await may(agent, DemoController, 'spaceAdmin')).toBe(false);
+    expect(await may(withPermissions(...PERMISSION_KEYS), DemoController, 'spaceAdmin')).toBe(false);
+    expect(await may({ ...superadmin, ...NO_SPACE }, DemoController, 'spaceAdmin')).toBe(false);
   });
 
-  it('lets only a superadmin through @Superadmin(), in a space or in none', () => {
-    expect(may(superadmin, DemoController, 'console')).toBe(true);
-    expect(may({ ...superadmin, ...NO_SPACE }, DemoController, 'console')).toBe(true);
-    expect(may(admin, DemoController, 'console')).toBe(false);
+  it('lets only a superadmin through @Superadmin(), in a space or in none', async () => {
+    expect(await may(superadmin, DemoController, 'console')).toBe(true);
+    expect(await may({ ...superadmin, ...NO_SPACE }, DemoController, 'console')).toBe(true);
+    expect(await may(admin, DemoController, 'console')).toBe(false);
   });
 
-  it('takes the decorator of the controller for a route without one, and that of the route first', () => {
-    expect(may(admin, WholeController, 'inherited')).toBe(false);
-    expect(may(superadmin, WholeController, 'inherited')).toBe(true);
-    expect(may(admin, WholeController, 'own')).toBe(true);
+  it('takes the decorator of the controller for a route without one, and that of the route first', async () => {
+    expect(await may(admin, WholeController, 'inherited')).toBe(false);
+    expect(await may(superadmin, WholeController, 'inherited')).toBe(true);
+    expect(await may(admin, WholeController, 'own')).toBe(true);
   });
 
-  it('answers 403 with the text of v1', () => {
-    const attempt = (): boolean => guard.canActivate(contextFor(DemoController, 'spaceAdmin', agent));
+  it('answers 403 with the text of v1 to who has a system role, however many spaces there are', async () => {
+    for (const one of [guard, permissionsGuard(1, 2)]) {
+      const refused = one.canActivate(contextFor(DemoController, 'spaceAdmin', agent));
 
-    expect(attempt).toThrow(ForbiddenException);
-    expect(attempt).toThrow(ADMIN_ONLY_MESSAGE);
+      await expect(refused).rejects.toEqual(new ForbiddenException('Solo un administrador puede hacer esto.'));
+    }
     expect(ADMIN_ONLY_MESSAGE).toBe('Solo un administrador puede hacer esto.');
   });
 
-  it('tells an administrator of a space that the console is for a superadmin', () => {
-    expect(() => guard.canActivate(contextFor(DemoController, 'console', admin))).toThrow('Solo un superadministrador puede hacer esto.');
+  // Not only an administrator may: another role of the team can have the permission.
+  it('tells who has a role of the team that they have no permission, and in this space only when there is another one', async () => {
+    const refused = (one: PermissionsGuard, method: string): Promise<unknown> => one.canActivate(contextFor(DemoController, method, withPermissions('casos.ver')));
+
+    for (const method of ['both', 'either', 'spaceAdmin']) {
+      await expect(refused(guard, method)).rejects.toEqual(new ForbiddenException('No tienes permiso para hacer esto.'));
+      await expect(refused(permissionsGuard(1, 2), method)).rejects.toEqual(new ForbiddenException('No tienes permiso para hacer esto en este espacio.'));
+    }
+    // The console is of no space.
+    await expect(refused(permissionsGuard(1, 2), 'console')).rejects.toThrow('Solo un superadministrador puede hacer esto.');
+  });
+
+  it('counts no spaces for who it lets in', async () => {
+    const count = jest.fn();
+    const counting = new PermissionsGuard(new Reflector(), { space: { count } } as unknown as TenantPrisma);
+
+    await expect(counting.canActivate(contextFor(DemoController, 'either', withPermissions('casos.cerrar')))).resolves.toBe(true);
+
+    expect(count).not.toHaveBeenCalled();
+  });
+
+  it('tells an administrator of a space that the console is for a superadmin', async () => {
+    await expect(guard.canActivate(contextFor(DemoController, 'console', admin))).rejects.toThrow('Solo un superadministrador puede hacer esto.');
   });
 
   // Forgotten is closed, never open.
-  it('refuses a route that does not say who may use it, to everybody, and logs which one', () => {
+  it('refuses a route that does not say who may use it, to everybody, and logs which one', async () => {
     const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
 
-    for (const user of [agent, admin, superadmin]) expect(may(user, DemoController, 'forgotten')).toBe(false);
+    for (const user of [agent, admin, superadmin]) expect(await may(user, DemoController, 'forgotten')).toBe(false);
 
     expect(error).toHaveBeenCalledWith(expect.stringContaining('DemoController.forgotten no dice quién puede usarla'));
   });
 
-  it('asks nothing of a public route, and for a session on any other', () => {
-    expect(guard.canActivate(contextFor(DemoController, 'open'))).toBe(true);
+  it('asks nothing of a public route, and for a session on any other', async () => {
+    await expect(guard.canActivate(contextFor(DemoController, 'open'))).resolves.toBe(true);
     for (const method of ['session', 'member', 'both', 'forgotten']) {
-      expect(thrownBy(() => guard.canActivate(contextFor(DemoController, method)))).toEqual(SESSION_OVER);
+      await expect(guard.canActivate(contextFor(DemoController, method))).rejects.toEqual(SESSION_OVER);
     }
   });
 
@@ -311,7 +337,7 @@ describe('the inventory of the routes', () => {
     'POST /tickets/:id/attachments': 'casos.editar',
     'DELETE /attachments/:id': 'casos.editar',
     'POST /ai/analyze': 'casos.editar',
-    // What each field of the case asks for comes in phase 4.
+    // What each field of the case asks for is in ticket-permissions.spec.ts.
     'PATCH /tickets/:id': 'casos.editar | casos.cerrar | casos.archivar',
     'POST /ai/reply/:ticketId': 'casos.editar | casos.cerrar',
     'DELETE /tickets/:id': 'casos.archivar',
@@ -341,6 +367,10 @@ describe('the inventory of the routes', () => {
     // What an agent may not do, as in v1.
     'POST /users': 'usuarios.gestionar',
     'PATCH /users/:id': 'usuarios.gestionar',
+    'DELETE /users/:id/membership': 'usuarios.gestionar',
+    'POST /roles': 'usuarios.gestionar',
+    'PATCH /roles/:id': 'usuarios.gestionar',
+    'DELETE /roles/:id': 'usuarios.gestionar',
     'PUT /sla': 'config.sla',
     'PUT /settings/reminders': 'config.sla',
     'GET /ai/config': 'config.ia',
@@ -349,6 +379,10 @@ describe('the inventory of the routes', () => {
     'POST /ai/test/:provider': 'config.ia',
     'PUT /branding/logo': 'spaceAdmin',
     'DELETE /branding/logo': 'spaceAdmin',
+    'GET /audit': 'spaceAdmin',
+    'GET /audit/actors': 'spaceAdmin',
+    'GET /alerts': 'spaceAdmin',
+    'PUT /alerts/read': 'spaceAdmin',
 
     // The console, from no space too.
     'GET /admin/spaces': 'superadmin',
@@ -363,6 +397,10 @@ describe('the inventory of the routes', () => {
     'POST /admin/users': 'superadmin',
     'PATCH /admin/users/:id': 'superadmin',
     'POST /admin/users/:id/password': 'superadmin',
+    'GET /admin/audit': 'superadmin',
+    'GET /admin/audit/actors': 'superadmin',
+    'GET /admin/alerts': 'superadmin',
+    'PUT /admin/alerts/read': 'superadmin',
     'GET /admin/assistants': 'superadmin',
     'POST /admin/spaces/:id/assistant': 'superadmin',
     'POST /admin/spaces/:id/assistant/password': 'superadmin',
@@ -391,6 +429,13 @@ describe('the inventory of the routes', () => {
     return 'permissions' in access ? access.permissions.join(access.for === 'all' ? ' + ' : ' | ') : access.for;
   };
 
+  /** The routes that answer 403 to `user`. */
+  const closedTo = async (user: AuthUser): Promise<string[]> => {
+    const closed: string[] = [];
+    for (const { route, controller, method } of all) if (!(await may(user, controller, method))) closed.push(route);
+    return closed;
+  };
+
   it('says who may use each one, and has no route that does not', () => {
     const found = Object.fromEntries(all.map((entry) => [entry.route, requirement(entry.controller, entry.method)]));
 
@@ -410,15 +455,19 @@ describe('the inventory of the routes', () => {
   });
 
   // With the permissions in place of the two roles of v1, an agent and an administrator find every
-  // route as they did: this is the list of what v1 marked @AdminOnly(). The console is new.
-  it('closes to an agent what v1 closed, and nothing to an administrator but the console', () => {
+  // route as they did: this is the list of what v1 marked @AdminOnly(). The viewer of the audit, the alerts
+  // and the console are new.
+  it('closes to an agent what v1 closed, and nothing to an administrator but the console', async () => {
     const ofTheConsole = all.filter((entry) => entry.route.includes(' /admin/')).map((entry) => entry.route);
-    const closedTo = (user: AuthUser): string[] => all.filter((entry) => !may(user, entry.controller, entry.method)).map((entry) => entry.route);
 
-    expect(closedTo(agent).sort()).toEqual(
+    expect((await closedTo(agent)).sort()).toEqual(
       [
         'POST /users',
         'PATCH /users/:id',
+        'DELETE /users/:id/membership',
+        'POST /roles',
+        'PATCH /roles/:id',
+        'DELETE /roles/:id',
         'GET /ai/config',
         'PUT /ai/config/:provider',
         'POST /ai/models',
@@ -427,11 +476,37 @@ describe('the inventory of the routes', () => {
         'PUT /branding/logo',
         'DELETE /branding/logo',
         'PUT /settings/reminders',
+        'GET /audit',
+        'GET /audit/actors',
+        'GET /alerts',
+        'PUT /alerts/read',
         ...ofTheConsole,
       ].sort(),
     );
-    expect(closedTo(admin)).toEqual(ofTheConsole);
-    expect(closedTo(superadmin)).toEqual([]);
+    expect(await closedTo(admin)).toEqual(ofTheConsole);
+    expect(await closedTo(superadmin)).toEqual([]);
+  });
+
+  /** Somebody with a role of the team that has only `permissions`. */
+  const withOnly = (...permissions: AuthUser['permissions']): AuthUser => testUser({ role: null, spaceRole: { id: 7, name: 'Consulta', systemKey: null }, permissions });
+
+  it('lets who only sees the cases write nothing but what is their own', async () => {
+    const closed = new Set(await closedTo(withOnly('casos.ver')));
+
+    const written = all.map(({ route }) => route).filter((route) => !route.startsWith('GET ') && !closed.has(route));
+    expect(written.sort()).toEqual(['POST /auth/login', 'POST /auth/logout', 'POST /auth/password', 'POST /auth/session', 'POST /auth/space', 'PUT /preferences/:key']);
+  });
+
+  it('gives nothing of a case to who may not see them, whatever else they may do', async () => {
+    const without = PERMISSION_KEYS.filter((key) => !['casos.ver', 'casos.editar', 'casos.cerrar', 'casos.archivar', 'importar'].includes(key));
+    const open = new Set(all.map(({ route }) => route));
+    for (const route of await closedTo(withOnly(...without))) open.delete(route);
+
+    expect([...open].filter((route) => /tickets|attachments|export|import|reply|analyze|dashboard/.test(route)).sort()).toEqual([
+      // Only numbers.
+      'GET /dashboard',
+      'GET /dashboard/export/pdf',
+    ]);
   });
 });
 
@@ -596,7 +671,7 @@ describe('JwtGuard and the role', () => {
     await expect(activate(jwtGuard({ sub: 2, role: 'ADMIN', ver: 0 }, { user: { findUnique: () => Promise.resolve(storedAgent()) } }), context)).resolves.toBe(true);
 
     expect(context.request.user).toEqual(agent);
-    expect(may(context.request.user!, UsersController, 'create')).toBe(false);
+    expect(await may(context.request.user!, UsersController, 'create')).toBe(false);
   });
 
   // One question to the database per request, and only about the user of the token.

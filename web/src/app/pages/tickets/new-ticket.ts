@@ -2,12 +2,14 @@ import { ChangeDetectionStrategy, Component, ElementRef, Injector, afterNextRend
 import { FormsModule } from '@angular/forms';
 import { Api } from '../../core/api';
 import type { Priority, TicketDetail, TicketStatus } from '../../core/api';
+import { caseRights } from '../../core/case-rights';
 import { AssigneeSelect, CompanySelect, ModuleSelect, PrioritySelect, StatusSelect, SupportTypeSelect } from '../../core/case-selects';
 import { Catalogs } from '../../core/catalogs';
 import { focusProblem } from '../../core/focus';
 import { Hint } from '../../core/hint';
 import { Icon } from '../../core/icon';
 import { SoftDisabled } from '../../core/soft-disabled';
+import { SpaceSession } from '../../core/space';
 import { Toast } from '../../core/toast';
 import { todayIso } from '../../core/ui';
 import { MISSING_COMPANY, MISSING_DESCRIPTION, futureDate } from './ticket-form';
@@ -65,7 +67,7 @@ import { MISSING_COMPANY, MISSING_DESCRIPTION, futureDate } from './ticket-form'
         <app-company-select
           #company
           inputId="nt-company"
-          placeholder="Elige o escribe una empresa"
+          [placeholder]="space.can('catalogos.editar') ? 'Elige o escribe una empresa' : 'Elige una empresa'"
           creatable
           required
           [invalid]="!!problems().company"
@@ -100,7 +102,7 @@ import { MISSING_COMPANY, MISSING_DESCRIPTION, futureDate } from './ticket-form'
       </div>
       <div class="xl:col-span-2">
         <label class="label" for="nt-status">Estado</label>
-        <app-status-select inputId="nt-status" [(value)]="status" />
+        <app-status-select inputId="nt-status" [offered]="statuses()" [(value)]="status" />
       </div>
       <div class="xl:col-span-2">
         <label class="label" for="nt-assignee">Responsables</label>
@@ -142,6 +144,10 @@ export class NewTicketForm {
   private readonly api = inject(Api);
   private readonly toast = inject(Toast);
   protected readonly catalogs = inject(Catalogs);
+  protected readonly space = inject(SpaceSession);
+  private readonly rights = caseRights();
+  /** A case already solved is registered as such by who may resolve one. */
+  protected readonly statuses = computed(() => this.rights.statusesFrom(null));
 
   /** A case was registered. The list shows it by itself (see TicketEvents): this is for what only the list can do next. */
   readonly registered = output<TicketDetail>();

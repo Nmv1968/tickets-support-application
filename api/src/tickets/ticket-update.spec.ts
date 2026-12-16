@@ -16,11 +16,19 @@ describe('planTicketUpdate', () => {
     slaHours: null,
     ...changes,
   });
-  /** What an edit that changes nothing writes: the mark that somebody worked on the case. */
+  /** What an edit writes that sends a field as the case has it: the mark that somebody worked on the case. */
   const untouched = { data: { lastActivityAt: NOW }, history: [] };
+  const nothing = { data: {}, history: [] };
 
-  it('writes only the activity mark when nothing is sent', () => {
-    expect(planTicketUpdate(stored(), {}, context())).toEqual({ data: { lastActivityAt: NOW }, history: [] });
+  // Any role that may only close or archive can send these: they ask for no permission, and the case
+  // must not leave the forgotten ones for them.
+  it.each<[string, TicketInput]>([
+    ['nothing', {}],
+    ['the status it has', { status: 'PENDING' }],
+    ['the archive as it is', { archived: false }],
+    ['both as they are', { status: 'PENDING', archived: false }],
+  ])('writes nothing, not even the activity mark, for an edit that sends %s', (_case, dto) => {
+    expect(planTicketUpdate(stored(), dto, context())).toEqual(nothing);
   });
 
   describe('status', () => {
@@ -123,7 +131,7 @@ describe('planTicketUpdate', () => {
     it('leaves them alone when the input does not carry them, or carries a null', () => {
       expect(planTicketUpdate(stored(), { status: 'RESOLVED' }, context()).data).not.toHaveProperty('assignees');
       const unsent = { assigneeIds: null } as unknown as TicketInput;
-      expect(planTicketUpdate(stored(), unsent, context())).toEqual(untouched);
+      expect(planTicketUpdate(stored(), unsent, context())).toEqual(nothing);
     });
 
     // "Cliente" was a switch of the case that won over the person. It is a responsible of the catalog now.
@@ -380,9 +388,9 @@ describe('planTicketUpdate', () => {
       // The case carries a type and is archived: a null taken for "none" or for "no" would show.
       const before = stored({ supportTypes: carrying(TRAINING), archivedAt: new Date('2026-11-05T12:00:00.000Z') });
       for (const field of fields) {
-        expect(planTicketUpdate(before, nulls({ [field]: null }), context())).toEqual(untouched);
+        expect(planTicketUpdate(before, nulls({ [field]: null }), context())).toEqual(nothing);
       }
-      expect(planTicketUpdate(before, nulls(Object.fromEntries(fields.map((field) => [field, null]))), context())).toEqual(untouched);
+      expect(planTicketUpdate(before, nulls(Object.fromEntries(fields.map((field) => [field, null]))), context())).toEqual(nothing);
     });
 
     it('keeps the stored text in the search key when only the other one is sent', () => {

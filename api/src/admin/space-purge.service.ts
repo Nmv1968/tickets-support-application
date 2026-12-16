@@ -77,6 +77,8 @@ const STEPS: readonly Step[] = [
   async (tx, { spaceId }) => (await tx.slaPolicy.deleteMany({ where: { spaceId } })).count,
   async (tx, { spaceId }) => (await tx.aiProviderConfig.deleteMany({ where: { spaceId } })).count,
   async (tx, { spaceId }) => (await tx.userPreference.deleteMany({ where: { spaceId } })).count,
+  // The role of the API does not delete an alert: the function of the database does, of the space of this transaction.
+  async (tx) => (await tx.$queryRaw<{ purged: number }[]>`SELECT app_alert_purge() AS purged`)[0].purged,
 ];
 
 /**

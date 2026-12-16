@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, Injector, c
 import { FormsModule } from '@angular/forms';
 import { AdminApi, letsIn } from '../../core/admin-api';
 import type { AdminMembership, AdminUser } from '../../core/admin-api';
-import type { Role } from '../../core/api';
+import type { UserRole } from '../../core/api';
 import { Confirm } from '../../core/confirm';
 import { focusProblem } from '../../core/focus';
 import { Icon } from '../../core/icon';
@@ -10,8 +10,8 @@ import { liveResource } from '../../core/loading';
 import { SELECT } from '../../core/select';
 import { SoftDisabled } from '../../core/soft-disabled';
 import { Toast } from '../../core/toast';
-import { ROLE_LABEL, ROLE_OPTIONS } from '../../core/ui';
 import { ConsoleDialog } from './console-dialog';
+import { spaceRoles } from './space-roles';
 import { consoleWrites } from './writes';
 
 /** What somebody who is not a superadmin has left once they are out of a space, with the memberships `others`. */
@@ -50,14 +50,14 @@ function leftText(others: AdminMembership[]): string {
                   <ng-select
                     class="w-40"
                     bindValue="id"
-                    bindLabel="label"
+                    bindLabel="name"
                     appendTo="body"
                     [ariaLabel]="'Rol en ' + space.name"
-                    [items]="rolesOf(membership)"
+                    [items]="roles.of(space.id) ?? [membership.role]"
                     [clearable]="false"
                     [searchable]="false"
                     [disabled]="writes.busy()"
-                    [ngModel]="chosen()?.spaceId === space.id ? chosen()!.role : (membership.role.systemKey ?? membership.role.name)"
+                    [ngModel]="chosen()?.spaceId === space.id ? chosen()!.roleId : membership.role.id"
                     (ngModelChange)="changeRole(membership, $event)"
                   />
                   <button type="button" class="btn btn-ghost btn-icon px-2 py-1 text-danger" title="Quitar del espacio" [appSoftDisabled]="writes.busy()" [attr.aria-label]="'Quitar de ' + space.name" (click)="remove(membership)">
@@ -71,7 +71,7 @@ function leftText(others: AdminMembership[]): string {
           <p class="rounded-control bg-elevated px-3 py-4 text-center text-muted">{{ user().superadmin ? 'No es miembro de ninguno.' : 'No está en ningún espacio: no puede ingresar.' }}</p>
         }
 
-        <form class="grid gap-3 xs:grid-cols-[1fr_10rem_auto] xs:items-start" (ngSubmit)="add()">
+        <form class="grid gap-3 xs:items-start" [class]="spaceId() === null ? 'xs:grid-cols-[1fr_auto]' : 'xs:grid-cols-[1fr_10rem_auto]'" (ngSubmit)="add()">
           <div>
             <label class="label" for="member-space">Agregar a un espacio</label>
             <ng-select
@@ -90,10 +90,24 @@ function leftText(others: AdminMembership[]): string {
               <p class="field-error"><app-icon name="alert-circle-outline" class="text-danger" /> Elige el espacio.</p>
             }
           </div>
-          <div>
-            <label class="label" for="member-role">Rol</label>
-            <ng-select labelForId="member-role" name="role" bindValue="id" bindLabel="label" appendTo="body" [items]="roles" [clearable]="false" [searchable]="false" [(ngModel)]="role" />
-          </div>
+          <!-- Each space has roles of its own: the ones of the chosen one. -->
+          @if (spaceId() !== null) {
+            <div>
+              <label class="label" for="member-role">Rol</label>
+              <ng-select
+                labelForId="member-role"
+                name="role"
+                bindValue="id"
+                bindLabel="name"
+                appendTo="body"
+                [items]="roles.of(spaceId()) ?? []"
+                [loading]="!roles.of(spaceId())"
+                [clearable]="false"
+                [searchable]="false"
+                [(ngModel)]="role"
+              />
+            </div>
+          }
           <button type="submit" class="btn btn-primary xs:mt-5" [appSoftDisabled]="writes.busy()"><app-icon name="plus" /> Agregar</button>
         </form>
       </div>
@@ -117,7 +131,6 @@ export class MembershipsDialog {
   readonly changed = output<void>();
 
   protected readonly writes = consoleWrites(() => this.changed.emit());
-  protected readonly roles = ROLE_OPTIONS;
   protected readonly spaces = liveResource({
     load: async (_, abort) => (await this.api.spaces(abort)).filter((space) => !space.deleting),
     failed: (error) => this.toast.error(error),
@@ -125,21 +138,19 @@ export class MembershipsDialog {
   /** The spaces they are not in. */
   protected readonly left = computed(() => (this.spaces.value() ?? []).filter((space) => !this.user().memberships.some((membership) => membership.space.id === space.id)));
   protected readonly spaceId = signal<number | null>(null);
-  protected readonly role = signal<Role>('AGENT');
+  protected readonly roles = spaceRoles(() => [...this.user().memberships.map(({ space }) => space.id), ...(this.spaceId() === null ? [] : [this.spaceId()!])]);
+  /** The role they are added with: Agente until another one is chosen. */
+  protected readonly role = linkedSignal(() => this.roles.agent(this.spaceId()));
   /** "Agregar" was pressed without a space. */
   protected readonly tried = signal(false);
   /** The role just chosen in a row, until the list has it. Refused, its select goes back to the one there is. */
-  protected readonly chosen = linkedSignal<AdminUser, { spaceId: number; role: Role } | null>({ source: this.user, computation: () => null });
+  protected readonly chosen = linkedSignal<AdminUser, { spaceId: number; roleId: number } | null>({ source: this.user, computation: () => null });
 
-  /** The roles a row offers: the two of every space, and the one they have when it is neither. */
-  protected rolesOf({ role }: AdminMembership): readonly { id: string; label: string }[] {
-    return role.systemKey ? ROLE_OPTIONS : [...ROLE_OPTIONS, { id: role.name, label: role.name }];
-  }
-
-  protected async changeRole({ space, role }: AdminMembership, key: Role): Promise<void> {
-    if (key === role.systemKey) return;
-    this.chosen.set({ spaceId: space.id, role: key });
-    const stored = await this.writes.run(async () => this.api.putMember(space.id, this.user().id, await this.api.roleId(space.id, key)), `Rol en ${space.name}: ${ROLE_LABEL[key]}`);
+  protected async changeRole({ space, role }: AdminMembership, roleId: UserRole['id']): Promise<void> {
+    const next = this.roles.of(space.id)?.find(({ id }) => id === roleId);
+    if (!next || roleId === role.id) return;
+    this.chosen.set({ spaceId: space.id, roleId });
+    const stored = await this.writes.run(() => this.api.putMember(space.id, this.user().id, roleId), `Rol en ${space.name}: ${next.name}`);
     if (!stored) this.chosen.set(null);
   }
 
@@ -148,10 +159,11 @@ export class MembershipsDialog {
     const space = this.left().find(({ id }) => id === this.spaceId());
     this.tried.set(!space);
     if (!space) return focusProblem(this.injector, () => this.host.querySelector('#member-space'), 'Elige el espacio.');
-    const added = await this.writes.run(async () => this.api.putMember(space.id, this.user().id, await this.api.roleId(space.id, this.role())), `${this.user().name} está ahora en ${space.name}`);
-    if (!added) return;
-    this.spaceId.set(null);
-    this.role.set('AGENT');
+    const added = await this.writes.run(
+      async () => this.api.putMember(space.id, this.user().id, this.role() ?? (await this.roles.readAgent(space.id))),
+      `${this.user().name} está ahora en ${space.name}`,
+    );
+    if (added) this.spaceId.set(null);
   }
 
   protected async remove({ space }: AdminMembership): Promise<void> {

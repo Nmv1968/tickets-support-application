@@ -2,6 +2,7 @@ import type { HttpTestingController, TestRequest } from '@angular/common/http/te
 import { TestBed, fakeAsync, tick } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { httpTestBed } from '../testing/http';
+import { sessionWith } from '../testing/space';
 import { sessionUser } from '../testing/users';
 import type { ReminderList, Ticket } from './api';
 import { Auth } from './auth';
@@ -71,6 +72,17 @@ describe('Reminders', () => {
   }));
 
   // Any change to a case can add or remove a reminder. Several in a row are one read.
+  // The API answers 403 to them: their role lets them see no case.
+  it('asks for nothing for who may not see the cases, and forgets the ones it had', fakeAsync(() => {
+    load({ stale: [ticket(1, 2)] });
+    TestBed.inject(Auth).user.set(sessionWith(['dashboard.ver'], { id: 7 }));
+    void reminders.refresh();
+    tick();
+
+    http.expectNone('/api/tickets/reminders');
+    expect(reminders.count()).toBe(0);
+  }));
+
   it('is read again shortly after cases change, once for several changes', fakeAsync(() => {
     reminders.start();
     read().flush(list({}));

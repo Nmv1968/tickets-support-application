@@ -6,7 +6,7 @@ import { DeferBlockBehavior, DeferBlockState, TestBed, fakeAsync, flush, flushMi
 import type { DeferBlockFixture } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { SAID_MS } from '../../core/announcer';
-import type { Company, Ticket, TicketDetail, UserName } from '../../core/api';
+import type { Company, Permission, Ticket, TicketDetail, UserName } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { Catalogs } from '../../core/catalogs';
 import { Confirm } from '../../core/confirm';
@@ -18,6 +18,7 @@ import { httpTestBed } from '../../testing/http';
 import { clearSelect, closeSelect, ngSelect, optionTexts, removeChosen, typeInSelect } from '../../testing/ng-select';
 import { heardOnFocus, isDisabled, paste, said, screenOf, toasts } from '../../testing/screen';
 import { DESKTOP, PHONE, ScreenWidth, provideScreenWidth } from '../../testing/screen-width';
+import { sessionWith } from '../../testing/space';
 import { textOf } from '../../testing/text';
 import { sessionUser } from '../../testing/users';
 import { resizeScreen } from '../../testing/viewport';
@@ -2362,6 +2363,90 @@ describe('TicketsPage', () => {
         expect(event.defaultPrevented).toBeFalse();
         expect(el.querySelector('app-ai-draft')).toBeNull();
       }
+    }));
+  });
+
+  // What the API would refuse is not offered: the list itself is the same for all who see the cases.
+  describe('for who may not do everything with the cases', () => {
+    const as = (...permissions: Permission[]): void => TestBed.inject(Auth).user.set(sessionWith(['casos.ver', ...permissions]));
+    /** The buttons of the list that do something with the cases, besides looking at them. */
+    const offered = (): string[] => {
+      const names = Array.from(el.querySelectorAll('button'), (item) => item.getAttribute('aria-label') ?? textOf(item));
+      return ['Nuevo caso', 'Nuevo con IA', 'Importar', 'Exportar'].filter((name) => names.some((other) => other.endsWith(name)));
+    };
+    const tip = (): string => Array.from(el.querySelectorAll('span'), textOf).find((text) => text.startsWith('Consejo')) ?? '';
+
+    it('has each button for who may do what it does', fakeAsync(() => {
+      for (const [permissions, buttons] of [
+        [[], []],
+        [['exportar'], ['Exportar']],
+        [['casos.editar'], ['Nuevo caso', 'Nuevo con IA']],
+        // The rows of a sheet are new cases: it takes the two.
+        [['importar'], []],
+        [['casos.editar', 'importar', 'exportar'], ['Nuevo caso', 'Nuevo con IA', 'Importar', 'Exportar']],
+      ] as [Permission[], string[]][]) {
+        as(...permissions);
+        open();
+        expect(offered()).withContext(permissions.join()).toEqual(buttons);
+        expect(!!tip()).withContext(permissions.join()).toBe(permissions.includes('casos.editar'));
+        fixture.destroy();
+      }
+    }));
+
+    it('opens nothing with a screenshot pasted by who may not register a case', fakeAsync(() => {
+      as('exportar');
+      open();
+      const event = paste(document.body, [picture]);
+      render();
+      settle();
+      expect(event.defaultPrevented).toBeFalse();
+      expect(el.querySelector('app-ai-draft')).toBeNull();
+    }));
+
+    it('says of an empty list only the ways of filling it the person has', fakeAsync(() => {
+      for (const [permissions, text] of [
+        [[], 'Todavía no hay casos.'],
+        [['casos.editar'], 'Todavía no hay casos. Usa «Nuevo caso» o pega una captura (Ctrl+V).'],
+        [['casos.editar', 'importar'], 'Todavía no hay casos. Usa «Nuevo caso», pega una captura (Ctrl+V) o importa tu hoja de Excel.'],
+      ] as [Permission[], string][]) {
+        as(...permissions);
+        open([]);
+        expect(textOf(find('tbody'))).withContext(permissions.join()).toBe(text);
+        fixture.destroy();
+      }
+    }));
+
+    it('opens a case of the list for who only sees them', fakeAsync(() => {
+      as();
+      open();
+      click(find('tbody tr button'));
+      http.expectOne({ method: 'GET', url: '/api/tickets/7' }).flush(ticket());
+      settle();
+      expect(el.querySelector('app-ticket-panel app-ticket-facts')).not.toBeNull();
+    }));
+
+    it('registers a case with the companies and the statuses the person may give it', fakeAsync(() => {
+      as('casos.editar');
+      open();
+      click(button('Nuevo caso'));
+      expect(offers('nt-status')).toEqual(['Sin resolver', 'Pendiente']);
+      typeInSelect(select('nt-company'), 'Ferretería');
+      render();
+      expect(optionTexts(select('nt-company'))).toEqual(['Sin resultados']);
+      closeSelect(select('nt-company'));
+      render();
+      expect(textOf(select('nt-company'))).toContain('Elige una empresa');
+    }));
+
+    // Somebody else changed their role with the form open: what it would register is refused.
+    it('takes away the form of a new case, and its button, with the permission', fakeAsync(() => {
+      open();
+      click(button('Nuevo caso'));
+      expect(el.querySelector('app-new-ticket')).not.toBeNull();
+      as();
+      render();
+      expect(el.querySelector('app-new-ticket')).toBeNull();
+      expect(offered()).toEqual([]);
     }));
   });
 

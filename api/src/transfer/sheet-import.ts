@@ -7,6 +7,7 @@ import type { AuditService } from '../audit/audit.service';
 import type { AuthUser } from '../common/auth';
 import { PRIORITIES, PRIORITY_LABEL, formatDateOnly, noteSearchKey, parseDateOnly, searchKey, ticketSearchKey, todayDateOnly } from '../common/labels';
 import { tidyName } from '../common/named-catalog';
+import type { PermissionKey } from '../common/permissions';
 import { canceledStatement } from '../common/prisma-exception.filter';
 import { COMPANIES, COMPANY_NAME_MAX } from '../companies/companies.service';
 import { transactionMaxWait } from '../prisma.service';
@@ -18,6 +19,7 @@ import type { TicketSlot } from '../spaces/ticket-numbers';
 import { SUPPORT_TYPES, SUPPORT_TYPE_NAME_MAX, meansNoType } from '../support-types/support-types.service';
 import { originalName } from '../tickets/attachment-files';
 import { MAX_ASSIGNEES, MAX_SUPPORT_TYPES, TEXT_MAX } from '../tickets/ticket-input';
+import { requiredTicketPermissions } from '../tickets/ticket-permissions';
 import { activityStamp, slaDueAt } from '../tickets/ticket-update';
 import { ModuleCatalog, NameCatalog, moduleKey } from './name-catalogs';
 import type { CatalogEntry } from './name-catalogs';
@@ -165,6 +167,10 @@ const PRIORITY_BY_LABEL = new Map(PRIORITIES.map((priority) => [searchKey(PRIORI
 /** Why a row is rejected: it names something that is in no catalog. */
 const notFound = (what: string, value: string): string => `${what} «${value}» no existe`;
 
+/** Why a row is rejected: whoever imports could not register its case by hand, for lack of `permission`. */
+const notAllowed = (permission: PermissionKey): string =>
+  permission === 'casos.cerrar' ? 'El caso viene Resuelto y no tienes permiso para cerrar casos' : 'No tienes permiso para registrar un caso así';
+
 /**
  * The support types a row names in its "tipo" cells, or the responsibles in its "responsable"
  * cells, each once. A cell may hold several, separated by commas or semicolons, which is how the
@@ -295,7 +301,8 @@ async function reserveCaseIds(tx: ScopedTx, count: number): Promise<number[]> {
 /**
  * Reads a sheet of cases and stores them. A row that names a company, a responsible, a support
  * type, a module, a priority or a status that does not exist is rejected: it is not imported,
- * and the answer says which row it is and why. `createMissing` adds to the catalogs the
+ * and the answer says which row it is and why. So is one whose case `user` could not register by hand
+ * (`requiredTicketPermissions`): already resolved, for who may not close cases. `createMissing` adds to the catalogs the
  * companies, responsibles and support types they lack instead of rejecting those rows; a module,
  * a priority or a status is never created from a sheet. `dryRun` writes nothing: it reports what
  * would happen. Everything goes in the space of the context, the one of the request. A real import
@@ -445,6 +452,9 @@ export async function importSheet(
     if (status === null) {
       if (!unknownStatuses.has(searchKey(statusText))) unknownStatuses.set(searchKey(statusText), statusText);
       reasons.push(notFound('El estado', statusText));
+    } else {
+      const lacking = requiredTicketPermissions(null, { status }).filter((key) => !user.permissions.includes(key));
+      reasons.push(...lacking.map(notAllowed));
     }
 
     // (A status that is not one is among the reasons already: it is named again for the compiler.)

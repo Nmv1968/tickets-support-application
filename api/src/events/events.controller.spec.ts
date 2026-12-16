@@ -123,6 +123,24 @@ describe('the stream of events', () => {
     stream.close();
   });
 
+  it('tells who administers the space that there is an alert more of it, and nothing about it', async () => {
+    const superadmin = storedUser({ id: 7, isSuperadmin: true, memberships: [] });
+    stored.set(7, superadmin);
+    const team = storedUser({ id: 8, memberships: [storedMembership('ADMIN', { role: customRole(...Object.values(Permission)) })] });
+    stored.set(8, team);
+    const streams = [await open(await tokenOf(5, 2)), await open(await tokenOf(7, superadmin.tokenVersion)), await open(await tokenOf(6, 0)), await open(await tokenOf(8, team.tokenVersion))];
+    await pass(0);
+
+    events.alertAdded(SPACE);
+    events.alertAdded(SPACE + 1);
+    events.alertAdded(null);
+
+    const ALERTS: MessageEvent = { type: 'alerts', data: '' };
+    // An agent does not read them, nor does a role of the team with every permission.
+    expect(streams.map(({ seen }) => seen)).toEqual([[PING, ALERTS], [PING, ALERTS], [PING], [PING]]);
+    streams.forEach((stream) => stream.close());
+  });
+
   // One query per heartbeat, the one JwtGuard makes: the stream asks nothing else of the database.
   it('reads its user at each heartbeat as JwtGuard does, and nothing more', async () => {
     const stream = await open(await tokenOf(5, 2));

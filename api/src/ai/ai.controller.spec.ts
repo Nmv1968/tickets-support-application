@@ -1,7 +1,7 @@
 import { BadRequestException, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import type { ArgumentMetadata, PipeTransform, Type } from '@nestjs/common';
 import { ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
-import { TEST_SPACE, inSpace } from '../common/testing';
+import { AGENT_USER, TEST_SPACE, inSpace } from '../common/testing';
 import type { TicketsService } from '../tickets/tickets.service';
 import { AiController } from './ai.controller';
 import type { AiService } from './ai.service';
@@ -28,27 +28,27 @@ describe('AI endpoints', () => {
 
       // A form field sent twice arrives as a list; a JSON body can carry anything.
       for (const text of [['uno', 'dos'], 5, { a: 1 }]) {
-        const attempt = (): unknown => controller.analyze(undefined, text);
+        const attempt = (): unknown => controller.analyze(undefined, AGENT_USER, text);
         expect(attempt).toThrow(BadRequestException);
         expect(attempt).toThrow('El campo "text" no es válido. Debe ser un solo texto.');
       }
       expect(analyze).not.toHaveBeenCalled();
     });
 
-    it('hands the service the text without the spaces around it', async () => {
+    it('hands the service the text without the spaces around it, and who asks', async () => {
       const analyze = jest.fn().mockResolvedValue({ description: 'No abre' });
       const controller = setup({ analyze });
 
-      await expect(inSpace(TEST_SPACE, () => controller.analyze(undefined, '  No abre el sistema \n'))).resolves.toEqual({ description: 'No abre' });
+      await expect(inSpace(TEST_SPACE, () => controller.analyze(undefined, AGENT_USER, '  No abre el sistema \n'))).resolves.toEqual({ description: 'No abre' });
 
-      expect(analyze).toHaveBeenCalledWith('No abre el sistema', []);
+      expect(analyze).toHaveBeenCalledWith('No abre el sistema', [], AGENT_USER);
     });
 
     it('asks for an image or a text when neither comes', () => {
       const controller = setup({ analyze: jest.fn() });
 
       for (const text of [undefined, '', '   ']) {
-        expect(() => controller.analyze([], text)).toThrow('Envía una imagen o un texto');
+        expect(() => controller.analyze([], AGENT_USER, text)).toThrow('Envía una imagen o un texto');
       }
     });
   });
@@ -80,9 +80,9 @@ describe('AI endpoints', () => {
       const reply = jest.fn().mockResolvedValue(undefined);
       const get = jest.fn().mockResolvedValue({ id: 7, customerReply: 'Buen día.' });
 
-      await expect(inSpace(TEST_SPACE, () => setup({ reply }, { get }).reply(7))).resolves.toEqual({ id: 7, customerReply: 'Buen día.' });
+      await expect(inSpace(TEST_SPACE, () => setup({ reply }, { get }).reply(7, AGENT_USER))).resolves.toEqual({ id: 7, customerReply: 'Buen día.' });
 
-      expect(reply).toHaveBeenCalledWith(7);
+      expect(reply).toHaveBeenCalledWith(7, AGENT_USER);
       expect(get).toHaveBeenCalledWith(7);
     });
 
@@ -90,10 +90,10 @@ describe('AI endpoints', () => {
       const get = jest.fn();
       const missing = new NotFoundException('El caso no existe');
 
-      await expect(setup({ reply: jest.fn().mockRejectedValue(missing) }, { get }).reply(99)).rejects.toBe(missing);
+      await expect(setup({ reply: jest.fn().mockRejectedValue(missing) }, { get }).reply(99, AGENT_USER)).rejects.toBe(missing);
 
       const refused = await setup({ reply: jest.fn().mockRejectedValue(new AiError('Falta elegir el modelo en Configuración > IA.')) }, { get })
-        .reply(7)
+        .reply(7, AGENT_USER)
         .catch((caught: unknown) => caught);
       expect(refused).toBeInstanceOf(UnprocessableEntityException);
       expect((refused as UnprocessableEntityException).message).toBe('Falta elegir el modelo en Configuración > IA.');

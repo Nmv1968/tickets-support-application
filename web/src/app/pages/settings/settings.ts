@@ -5,26 +5,34 @@ import { Auth } from '../../core/auth';
 import { Icon } from '../../core/icon';
 import type { IconName } from '../../core/icons';
 import { SoftDisabled } from '../../core/soft-disabled';
+import { SpaceSession } from '../../core/space';
 import { Toast } from '../../core/toast';
 import { PASSWORD_MIN } from '../../core/ui';
 import { AiTab } from './ai-tab';
+import { AuditTab } from './audit-tab';
 import { BrandingTab } from './branding-tab';
 import { ModulesTab } from './modules-tab';
 import { ASSIGNEES, COMPANIES, NamedCatalogTab } from './named-catalog-tab';
 import { RemindersTab } from './reminders-tab';
+import { RolesTab } from './roles-tab';
 import { SlaTab } from './sla-tab';
 import { SupportTypesTab } from './support-types-tab';
 import { UsersTab } from './users-tab';
 
-type TabId = 'users' | 'assignees' | 'companies' | 'supportTypes' | 'modules' | 'sla' | 'reminders' | 'ai' | 'branding' | 'account';
+type TabId = 'users' | 'roles' | 'assignees' | 'companies' | 'supportTypes' | 'modules' | 'sla' | 'reminders' | 'ai' | 'branding' | 'audit' | 'account';
 
 @Component({
   selector: 'app-settings',
-  imports: [FormsModule, UsersTab, NamedCatalogTab, SupportTypesTab, ModulesTab, SlaTab, RemindersTab, AiTab, BrandingTab, Icon, SoftDisabled],
+  imports: [FormsModule, UsersTab, RolesTab, NamedCatalogTab, SupportTypesTab, ModulesTab, SlaTab, RemindersTab, AiTab, BrandingTab, AuditTab, Icon, SoftDisabled],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="mx-auto max-w-4xl space-y-4 p-3 md:p-5">
       <h1 class="text-lg font-semibold">Configuración</h1>
+
+      <!-- Where they land when there is nothing else for them: why, and what to do about it. -->
+      @if (nothingElse()) {
+        <p class="card p-4">Tu rol{{ role() ? ', «' + role() + '»,' : '' }} no da acceso a los casos ni a otra parte de Soporte. Si lo necesitas para tu trabajo, pídeselo a un administrador.</p>
+      }
 
       <!--
         More tabs than fit in a line: a phone scrolls them sideways, a wider screen puts them in two lines.
@@ -55,6 +63,9 @@ type TabId = 'users' | 'assignees' | 'companies' | 'supportTypes' | 'modules' | 
         @case ('users') {
           <app-users-tab />
         }
+        @case ('roles') {
+          <app-roles-tab />
+        }
         @case ('assignees') {
           <app-named-catalog-tab [catalog]="assignees" />
         }
@@ -79,6 +90,9 @@ type TabId = 'users' | 'assignees' | 'companies' | 'supportTypes' | 'modules' | 
         @case ('branding') {
           <app-branding-tab />
         }
+        @case ('audit') {
+          <app-audit-tab />
+        }
         @case ('account') {
           <form class="card max-w-md space-y-3 p-4" (ngSubmit)="changePassword()">
             <h2 class="font-semibold">Cambiar mi contraseña</h2>
@@ -102,14 +116,16 @@ type TabId = 'users' | 'assignees' | 'companies' | 'supportTypes' | 'modules' | 
 export class SettingsPage {
   private readonly toast = inject(Toast);
   private readonly auth = inject(Auth);
+  private readonly space = inject(SpaceSession);
 
   /**
    * `needs`: what it takes to see the tab, the same the API asks of what is done in it: a permission
-   * or, for the logo, to be an administrator of the space. Everyone has their own account. An agent
-   * has the catalogs besides.
+   * or, for the logo and the audit, to be an administrator of the space: no role of the team has those. Everyone has
+   * their own account. An agent has the catalogs besides.
    */
   private readonly allTabs: { id: TabId; label: string; icon: IconName; needs: Permission | 'space-admin' | null }[] = [
     { id: 'users', label: 'Usuarios', icon: 'account-multiple-outline', needs: 'usuarios.gestionar' },
+    { id: 'roles', label: 'Roles', icon: 'shield-account-outline', needs: 'usuarios.gestionar' },
     { id: 'assignees', label: 'Responsables', icon: 'account-hard-hat-outline', needs: 'catalogos.editar' },
     { id: 'companies', label: 'Empresas', icon: 'domain', needs: 'catalogos.editar' },
     { id: 'supportTypes', label: 'Tipos de soporte', icon: 'tag-multiple-outline', needs: 'catalogos.editar' },
@@ -119,11 +135,15 @@ export class SettingsPage {
     { id: 'ai', label: 'IA', icon: 'creation-outline', needs: 'config.ia' },
     // "Logo" and not "Empresa": the companies of the catalog are the clients, and have their own tab.
     { id: 'branding', label: 'Logo', icon: 'image-outline', needs: 'space-admin' },
+    { id: 'audit', label: 'Auditoría', icon: 'clipboard-text-clock-outline', needs: 'space-admin' },
     { id: 'account', label: 'Mi cuenta', icon: 'account-key-outline', needs: null },
   ];
   protected readonly tabs = computed(() =>
-    this.allTabs.filter(({ needs }) => needs === null || (needs === 'space-admin' ? this.auth.isSpaceAdmin() : this.auth.can(needs))),
+    this.allTabs.filter(({ needs }) => needs === null || (needs === 'space-admin' ? this.auth.isSpaceAdmin() : this.space.can(needs))),
   );
+  /** No screen of the space and no other tab: they only have their account. */
+  protected readonly nothingElse = computed(() => this.tabs().length === 1 && this.space.screens().length === 1);
+  protected readonly role = computed(() => this.auth.user()?.spaceRole?.name);
   /** The tab chosen. */
   protected readonly tab = signal<TabId>('users');
   /** The tab on screen: the one chosen while this user has it, the first one they have otherwise. */

@@ -5,8 +5,10 @@ import type { AuditService } from '../audit/audit.service';
 import { currentSpaceId } from '../spaces/current-space';
 import { lockEdit } from '../spaces/edit-lock';
 import type { ScopedClient, ScopedTx, TenantPrisma } from '../spaces/tenant-prisma';
+import type { AuthUser } from './auth';
 import { changedFields } from './changed-fields';
 import { searchKey } from './labels';
+import type { PermissionKey } from './permissions';
 import { violatesUnique } from './prisma-exception.filter';
 
 // The catalogs of names: the companies, the responsibles and the support types. A case points at
@@ -77,9 +79,16 @@ export interface NamedEntryDto {
   name: string;
   /** False keeps it on the cases that have it and takes it out of the lists for new ones. */
   active: boolean;
-  /** Cases that have it, open or closed. With any, it cannot be deleted. */
-  tickets: number;
+  /** Cases that have it, open or closed. With any, it cannot be deleted. Left out for who may not know it (`COUNT_CASES`). */
+  tickets?: number;
 }
+
+/**
+ * With any of these, the list says how many cases each entry has: who sees the cases or their figures, and
+ * who edits the catalogs, where an entry with cases cannot be deleted. The list itself is of every member:
+ * a role without them is not told how many cases a company reports (docs/multi-tenant.md 4).
+ */
+const COUNT_CASES: readonly PermissionKey[] = ['casos.ver', 'dashboard.ver', 'catalogos.editar'];
 
 /** The answer for `row`. The fields of its own of a catalog (`extra`) go after the name, where the API has always had them. */
 export function entryDto(row: CountedEntry): NamedEntryDto;
@@ -198,17 +207,21 @@ export interface NamedCatalogRules<Row extends CountedEntry, Dto, Input extends 
  * the 409 of the catalog. Each write goes in one transaction with its row of the audit, and the edits of
  * one entry go one after the other (`lockEdit`). A catalog's service is this one, given its rules.
  */
-export class NamedCatalogService<Row extends CountedEntry, Dto, Input extends NamedInput> {
+export class NamedCatalogService<Row extends CountedEntry, Dto extends NamedEntryDto, Input extends NamedInput> {
   constructor(
     private readonly prisma: TenantPrisma,
     private readonly audit: AuditService,
     private readonly rules: NamedCatalogRules<Row, Dto, Input>,
   ) {}
 
-  /** Every entry of the space, active first, then by name. The screens that register or edit a case offer the active ones. */
-  async list(): Promise<Dto[]> {
+  /**
+   * Every entry of the space, active first, then by name. The screens that register or edit a case offer the
+   * active ones. With its number of cases only when `me` may know it (`COUNT_CASES`).
+   */
+  async list(me: Pick<AuthUser, 'permissions'>): Promise<Dto[]> {
     const rows = await this.rules.table(this.prisma).findMany({ where: { spaceId: currentSpaceId() }, include: WITH_CASES });
-    return rows.sort((a, b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name, 'es')).map(this.rules.toDto);
+    const entries = rows.sort((a, b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name, 'es')).map(this.rules.toDto);
+    return COUNT_CASES.some((key) => me.permissions.includes(key)) ? entries : entries.map((entry) => ({ ...entry, tickets: undefined }));
   }
 
   async create(input: Input): Promise<Dto> {

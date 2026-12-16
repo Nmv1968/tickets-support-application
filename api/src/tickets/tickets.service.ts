@@ -2,10 +2,12 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { Prisma } from '@prisma/client';
 import type { Attachment } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
+import { requirePermissions } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { noteSearchKey, parseDateOnly, parseTicketCode, ticketCode, ticketSearchKey, todayDateOnly } from '../common/labels';
 import { SettingsService } from '../settings/settings.service';
 import { currentSpaceId } from '../spaces/current-space';
+import { lockEdit } from '../spaces/edit-lock';
 import { TenantPrisma, readTransaction } from '../spaces/tenant-prisma';
 import type { ScopedTx } from '../spaces/tenant-prisma';
 import { allocateTicketNumbers } from '../spaces/ticket-numbers';
@@ -15,6 +17,7 @@ import { EMPTY_NOTE, MISSING_ENTRY } from './ticket-input';
 import type { TicketInput } from './ticket-input';
 import { baseInclude, detailDto, detailInclude, listDto, listInclude, moduleName } from './ticket-mappers';
 import type { CaseCounts, TicketDetailDto, TicketListDto } from './ticket-mappers';
+import { requiredTicketPermissions } from './ticket-permissions';
 import { activityStamp, assertReportDate, cleanReply, elapsedMinutes, planTicketUpdate, slaDueAt } from './ticket-update';
 import type { TicketUpdateContext } from './ticket-update';
 import { removeStoredFiles } from './upload-dir';
@@ -149,7 +152,9 @@ export class TicketsService {
     return detailDto(ticket, await this.settings.reminderRules());
   }
 
+  /** Registers a case. One that starts resolved or archived asks `user` for what closing or archiving it would (`requiredTicketPermissions`). */
   async create(dto: TicketInput, user: AuthUser): Promise<TicketDetailDto> {
+    await requirePermissions(this.prisma, user, requiredTicketPermissions(null, dto));
     const { companyId } = dto;
     const description = dto.description?.trim();
     if (companyId == null) throw new BadRequestException('La empresa es obligatoria');
@@ -205,14 +210,18 @@ export class TicketsService {
     return this.get(ticket.id);
   }
 
+  /** Edits a case. `user` needs a permission for each kind of change that `dto` makes (`requiredTicketPermissions`): the route asks for any of them. */
   async update(id: number, dto: TicketInput, user: AuthUser): Promise<TicketDetailDto> {
-    // The case as it is, what the edit points at, and the edit with its history lines: one transaction.
+    // The case as it is, what the edit points at, and the edit with its history lines: one transaction. One edit
+    // at a time: whether this one opens the case again depends on the state another one may be writing.
     await this.prisma.tenantTransaction(async (tx) => {
+      await lockEdit(tx, 'ticket', currentSpaceId(), id);
       const before = await tx.ticket.findUnique({ where: { id }, include: baseInclude });
       if (!before) throw new NotFoundException(TICKET_NOT_FOUND);
+      await requirePermissions(tx, user, requiredTicketPermissions(before, dto));
 
       const { data, history } = planTicketUpdate(before, dto, { now: new Date(), ...(await this.lookups(tx, dto)) });
-      await tx.ticket.update({ where: { id }, data });
+      if (Object.keys(data).length > 0) await tx.ticket.update({ where: { id }, data });
       // In the space of the case: a line of its history can only point at it there (docs/multi-tenant.md 3.7).
       await tx.ticketHistory.createMany({ data: history.map((change) => ({ ...change, ticketId: id, spaceId: before.spaceId, userId: user.id })) });
     });

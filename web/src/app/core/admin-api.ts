@@ -1,8 +1,7 @@
 import { HttpClient } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { answer } from './api';
-import type { Role, SpaceSummary, UserRole } from './api';
-import { ROLE_LABEL } from './ui';
+import type { SpaceSummary, UserRole } from './api';
 
 // The API of the console, for the superadmins. The same shapes as api/src/admin/admin.dto.ts, where each
 // one is explained: what changes there changes here.
@@ -146,12 +145,9 @@ export class AdminApi {
   removeMember(spaceId: number, userId: number): Promise<void> {
     return this.send('DELETE', `spaces/${spaceId}/members/${userId}`);
   }
-  /** The id the space `spaceId` gives to one of the roles every space has. */
-  async roleId(spaceId: number, key: Role): Promise<number> {
-    const roles = await this.send<UserRole[]>('GET', `spaces/${spaceId}/roles`);
-    const role = roles.find(({ systemKey }) => systemKey === key);
-    if (!role) throw new Error(`No se encontró el rol ${ROLE_LABEL[key]} en ese espacio. Recarga la página.`);
-    return role.id;
+  /** The roles of the space `spaceId`, the ones it made too: Administrador, Agente and the rest by name. Nobody goes in to it for them. */
+  roles(spaceId: number): Promise<UserRole[]> {
+    return this.send('GET', `spaces/${spaceId}/roles`);
   }
 
   // Assistants

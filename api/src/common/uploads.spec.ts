@@ -149,7 +149,7 @@ describe('the upload routes that keep the file in memory', () => {
 
     // A long chat pasted whole: the AI gets its start (8000 characters), as before.
     await request(app.getHttpServer()).post('/api/ai/analyze').field('text', 'x'.repeat(MB)).attach('images', bytes(10), png).expect(200);
-    expect(ai.analyze).toHaveBeenCalledWith('x'.repeat(8000), [expect.objectContaining({ mime: 'image/png' })]);
+    expect(ai.analyze).toHaveBeenCalledWith('x'.repeat(8000), [expect.objectContaining({ mime: 'image/png' })], expect.objectContaining({ username: 'admin' }));
     const longer = await request(app.getHttpServer()).post('/api/ai/analyze').field('text', 'x'.repeat(MB + 1));
     expect(longer.status).toBe(400);
     expect(said(longer)).toBe('Los campos de texto que acompañan a los archivos superan lo que se admite.');

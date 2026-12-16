@@ -10,7 +10,7 @@ import { BrandingService } from '../branding/branding.service';
 import { ModulesService } from '../catalog/modules.service';
 import { SlaService } from '../catalog/sla.service';
 import { requestSpace } from '../common/auth';
-import { inSpace, superadminSession } from '../common/testing';
+import { inSpace, superadminSession, testUser } from '../common/testing';
 import { CompaniesService } from '../companies/companies.service';
 import { EventsService } from '../events/events.service';
 import { SettingsService } from '../settings/settings.service';
@@ -18,7 +18,8 @@ import { SpaceProvisioner } from '../spaces/space-provisioner';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { SupportTypesService } from '../support-types/support-types.service';
-import type { TicketsService } from '../tickets/tickets.service';
+import { TicketsService } from '../tickets/tickets.service';
+import { RolesService } from '../users/roles.service';
 import { UsersService } from '../users/users.service';
 import { SCHEMA, createTestDatabase, describeDatabase, prismaCli } from './testing';
 import type { TestDatabase } from './testing';
@@ -95,6 +96,8 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
     const assignees = new AssigneesService(prisma, audit);
     const types = new SupportTypesService(prisma, audit);
     const modules = new ModulesService(prisma, audit);
+    const team = await owner.spaceRole.create({ data: { spaceId: SPACE, name: 'Mesa', nameKey: 'mesa', permissions: ['CASOS_VER', 'CASOS_EDITAR'] }, ...only });
+    const roles = new RolesService(prisma, new EventsService(), audit);
     const users = new UsersService(prisma, new EventsService(), audit);
     const settings = new SettingsService(prisma, audit, new EventsService());
     const sla = new SlaService(prisma, audit);
@@ -151,6 +154,16 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
         edit: (name: string) => users.update(user.id, { name }, me, me),
         hold: (tx) => tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" = ${user.id} FOR UPDATE`,
         stored: async () => (await owner.user.findUniqueOrThrow({ where: { id: user.id } })).name,
+        field: 'name',
+      },
+      {
+        what: 'the name of a role',
+        action: 'roles.updated',
+        from: 'Mesa',
+        to: 'Mesa de ayuda',
+        edit: (name: string) => roles.update(team.id, { name }, me),
+        hold: (tx) => tx.$queryRaw`SELECT 1 FROM "SpaceRole" WHERE "id" = ${team.id} FOR UPDATE`,
+        stored: async () => (await owner.spaceRole.findUniqueOrThrow({ where: { id: team.id } })).name,
         field: 'name',
       },
       {
@@ -261,6 +274,25 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
 
     expect(answers).toEqual(expected);
   }, SLOW_MS);
+
+  // To move a pending case to "Sin resolver" is an edit; to do the same with one that somebody has just closed opens
+  // it again, which is another permission.
+  it('of a case ask for the permission of what they change by then, not of what there was when they began', async () => {
+    const tickets = new TicketsService(prisma, new SettingsService(prisma, audit, new EventsService()), audit);
+    const { id: companyId } = await owner.company.findFirstOrThrow({ where: { spaceId: SPACE } });
+    const asked = { companyId, description: 'No imprime' };
+    const { id } = await asMe(() => tickets.create(asked, me));
+    const { id: userId } = await owner.user.findUniqueOrThrow({ where: { username: 'ana' } });
+    const editor = testUser({ id: userId, username: 'ana', role: null, spaceRole: { id: 7, name: 'Mesa', systemKey: null }, permissions: ['casos.ver', 'casos.editar'] });
+
+    await overlapped(
+      (tx) => tx.$queryRaw`SELECT 1 FROM "Ticket" WHERE "id" = ${id} FOR UPDATE`,
+      () => tickets.update(id, { status: 'RESOLVED' }, me),
+      () => expect(tickets.update(id, { status: 'UNRESOLVED' }, editor)).rejects.toMatchObject({ status: 403, message: 'No tienes permiso para hacer esto.' }),
+    );
+
+    expect(await owner.ticket.findUniqueOrThrow({ where: { id } })).toMatchObject({ status: 'RESOLVED', resolvedAt: expect.any(Date) as Date });
+  });
 
   // A logo that was never saved has no row to lock, and a delete finds nothing to wait for.
   it('take away the logo that the other one has just saved, with the row of each', async () => {

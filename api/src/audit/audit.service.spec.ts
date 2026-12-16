@@ -52,6 +52,121 @@ const asAna = <T>(work: () => T | Promise<T>, more: Partial<SpaceStore> = {}): P
 /** The detached writes of `audit`, done. */
 const written = (audit: AuditService): Promise<void> => audit.onApplicationShutdown();
 
+describe('AuditService.watchWith', () => {
+  beforeEach(() => void jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined));
+  afterEach(() => jest.restoreAllMocks());
+
+  it('asks for what goes with each row, and writes it after it, in its transaction: with the copies too', async () => {
+    const { db, audit, rows } = setup();
+    const along: [number | null, number | null | undefined, unknown][] = [];
+    const write = (tx: unknown, spaceId: number | null): Promise<void> => {
+      along.push([spaceId, spaceContext.getStore()?.spaceId, tx]);
+      rows.push({ along: spaceId });
+      return Promise.resolve();
+    };
+    const seen = jest.fn(() => ({ write, ended: () => undefined }));
+    audit.watchWith({ seen });
+
+    await asAna(() => db.tenantTransaction((tx) => audit.record(tx, DELETED)));
+    await asAna(() => audit.recordDetached(FAILED_LOGIN, () => Promise.resolve([3, 4])));
+    await written(audit);
+
+    // Once for each event, however many rows it has.
+    expect(seen).toHaveBeenCalledTimes(2);
+    expect(rows.map((row) => ('along' in row ? `con ${String(row.along)}` : row.spaceId))).toEqual([1, 'con 1', null, 'con null', 3, 'con 3', 4, 'con 4']);
+    expect(along.map(([spaceId, context]) => [spaceId, context])).toEqual([
+      [1, 1],
+      [null, null],
+      [3, 3],
+      [4, 4],
+    ]);
+  });
+
+  it('writes nothing with a row that was there already', async () => {
+    const { db, audit } = setup();
+    db.auditLog.createMany.mockResolvedValue({ count: 0 });
+    const write = jest.fn().mockResolvedValue(undefined);
+    audit.watchWith({ seen: () => ({ write, ended: () => undefined }) });
+
+    await asAna(() => audit.recordDetached({ action: 'auth.space_entered', details: { viaSuperadmin: true }, dedupeKey: '2:1:9' }));
+    await written(audit);
+
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('shows it too an event that gets no row, and writes only what goes with it, wherever its copies would be', async () => {
+    const { audit, rows, contexts } = setup();
+    const write = (_tx: unknown, spaceId: number | null): Promise<void> => {
+      rows.push({ along: spaceId, context: spaceContext.getStore()?.spaceId });
+      return Promise.resolve();
+    };
+    const seen = jest.fn().mockReturnValueOnce(null).mockReturnValue({ write, ended: () => undefined });
+    audit.watchWith({ seen });
+    const copies = jest.fn(() => Promise.resolve([3]));
+
+    await asAna(() => audit.withoutRow(FAILED_LOGIN, copies));
+    await written(audit);
+    // Nothing goes with it: there is nothing to look for either.
+    expect(copies).not.toHaveBeenCalled();
+
+    await asAna(() => audit.withoutRow(FAILED_LOGIN, copies));
+    await written(audit);
+    expect(seen).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'auth.login_failed', ip: '10.0.0.7', details: FAILED_LOGIN.details }));
+    expect(rows).toEqual([
+      { along: null, context: null },
+      { along: 3, context: 3 },
+    ]);
+    expect(contexts).toEqual([]);
+  });
+
+  it('says once whether all that goes with an event is in the database, its copies too', async () => {
+    const { db, audit } = setup();
+    const ended = jest.fn<void, [boolean]>();
+    audit.watchWith({ seen: () => ({ write: () => Promise.resolve(), ended }) });
+    const record = async (copies?: () => Promise<number[]>): Promise<unknown[]> => {
+      ended.mockClear();
+      await asAna(() => audit.recordDetached(FAILED_LOGIN, copies));
+      await written(audit);
+      return ended.mock.calls;
+    };
+
+    expect(await record(() => Promise.resolve([3, 4]))).toEqual([[true]]);
+    db.auditLog.createMany.mockRejectedValueOnce(new Error('espacio en purga'));
+    expect(await record(() => Promise.resolve([3, 4]))).toEqual([[false]]);
+    expect(await record(() => Promise.reject(new Error('no responde')))).toEqual([[false]]);
+
+    // The transaction did its work, and could not be committed.
+    const run = db.tenantTransaction.getMockImplementation()!;
+    db.tenantTransaction.mockImplementationOnce(async (work, options) => {
+      await run(work, options);
+      throw new Error('transacción vencida');
+    });
+    expect(await record()).toEqual([[false]]);
+    expect(await record()).toEqual([[true]]);
+  });
+
+  it('says that one there was no room for is not there', async () => {
+    const { db, audit } = setup();
+    const ended = jest.fn<void, [boolean]>();
+    audit.watchWith({ seen: () => ({ write: () => Promise.resolve(), ended }) });
+    let go: () => void = () => undefined;
+    const run = db.tenantTransaction.getMockImplementation()!;
+    db.tenantTransaction.mockImplementationOnce(async (work, options) => {
+      await new Promise<void>((resolve) => (go = resolve));
+      return run(work, options);
+    });
+
+    await asAna(() => {
+      for (let i = 0; i < MAX_WAITING + 2; i++) audit.recordDetached(FAILED_LOGIN);
+    });
+    expect(ended.mock.calls).toEqual([[false], [false]]);
+    await new Promise((resolve) => setImmediate(resolve));
+    go();
+    await written(audit);
+    expect(ended.mock.calls.filter(([stored]) => stored)).toHaveLength(MAX_WAITING);
+  });
+});
+
 describe('AuditService.record', () => {
   it('writes the row in the transaction of the change, with who, the space, its slug and where from, taken from the context', async () => {
     const { db, audit, rows, contexts } = setup();

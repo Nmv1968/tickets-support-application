@@ -16,6 +16,34 @@ services:
   api:
     restart: "no"
     labels: *e2e-labels
+    # The alerts go to the service below too. It is on the network of Docker, where the API only calls
+    # what the second variable names. The key in the address is for a test to look for it in the log.
+    environment:
+      ALERT_WEBHOOK_URL: http://webhook:8080/alertas?clave=clave-del-webhook-de-pruebas
+      ALERT_WEBHOOK_ALLOWED_HOSTS: webhook:8080
+    depends_on:
+      webhook:
+        condition: service_started
+  # The server of another system the alerts are sent to (ALERT_WEBHOOK_URL): writes each request it gets in
+  # its log, in a line of JSON (`webhookRequests` of support/stack.ts). On the image the api is built from.
+  webhook:
+    image: node:22-alpine
+    init: true
+    restart: "no"
+    labels: *e2e-labels
+    command:
+      - node
+      - -e
+      - |
+        require('node:http').createServer((request, response) => {
+          const parts = [];
+          request.on('data', (part) => parts.push(part));
+          request.on('end', () => {
+            const { method, url, headers } = request;
+            console.log(JSON.stringify({ method, url, type: headers['content-type'], body: Buffer.concat(parts).toString('utf8') }));
+            response.writeHead(204).end();
+          });
+        }).listen(8080);
   web:
     restart: "no"
     labels: *e2e-labels

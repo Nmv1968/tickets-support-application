@@ -1,5 +1,5 @@
 import { HttpErrorResponse } from '@angular/common/http';
-import type { Priority, PromiseState, Role, TicketStatus } from './api';
+import type { Permission, Priority, PromiseState, TicketStatus } from './api';
 import type { IconName } from './icons';
 
 export const STATUSES: TicketStatus[] = ['UNRESOLVED', 'PENDING', 'RESOLVED'];
@@ -25,13 +25,42 @@ export const PRIORITY_LABEL: Record<Priority, string> = {
 /** The priorities as a select offers them, from the lowest. */
 export const PRIORITY_OPTIONS: readonly { id: Priority; label: string }[] = PRIORITIES.map((id) => ({ id, label: PRIORITY_LABEL[id] }));
 
-export const ROLE_LABEL: Record<Role, string> = {
-  ADMIN: 'Administrador',
-  AGENT: 'Agente',
+/** What a role lets do, each as what the person does with it. */
+export const PERMISSION_LABEL: Readonly<Record<Permission, string>> = {
+  'casos.ver': 'Ver los casos',
+  'casos.editar': 'Registrar y editar casos',
+  'casos.cerrar': 'Resolver y reabrir casos',
+  'casos.archivar': 'Archivar y eliminar casos',
+  'catalogos.editar': 'Editar los catálogos',
+  'usuarios.gestionar': 'Gestionar usuarios y roles',
+  'config.sla': 'Configurar el SLA y los recordatorios',
+  'config.ia': 'Configurar la IA',
+  importar: 'Importar casos',
+  exportar: 'Exportar',
+  'dashboard.ver': 'Ver el dashboard',
 };
 
-/** The roles as a select offers them: the one a new user gets first. */
-export const ROLE_OPTIONS: readonly { id: Role; label: string }[] = (['AGENT', 'ADMIN'] as const).map((id) => ({ id, label: ROLE_LABEL[id] }));
+/** The same, whole: what each one opens and what it leaves out. */
+export const PERMISSION_HELP: Readonly<Record<Permission, string>> = {
+  'casos.ver': 'La lista, el tablero, el contenido de cada caso con sus adjuntos, y los avisos. Sin otro permiso, solo se leen.',
+  'casos.editar': 'Crear casos, a mano o con IA, cambiar sus datos y agregar o quitar observaciones, adjuntos y tiempo. No alcanza para resolverlos.',
+  'casos.cerrar': 'Pasar un caso a Resuelto, con su respuesta para el cliente, y volver a abrirlo.',
+  'casos.archivar': 'Sacar casos de la lista, recuperarlos y eliminarlos para siempre.',
+  'catalogos.editar': 'Agregar y cambiar responsables, empresas, tipos de soporte y módulos.',
+  'usuarios.gestionar': 'Crear usuarios, cambiar sus contraseñas, darles un rol y definir los roles. Nadie puede dar un permiso que no tiene.',
+  'config.sla': 'Los plazos de cada prioridad y cuándo avisa la campana.',
+  'config.ia': 'Los proveedores de IA, sus claves, su modelo y su dirección.',
+  importar: 'Registrar muchos casos a la vez desde una hoja de Excel. Necesita también «Registrar y editar casos».',
+  exportar: 'Descargar en Excel o PDF los casos y el dashboard que la persona puede ver.',
+  'dashboard.ver': 'Los totales, los tiempos y los gráficos del equipo. No abre los casos.',
+};
+
+/** The permissions as the form of a role lists them: every one, in the group of what it is about. */
+export const PERMISSION_GROUPS: readonly { label: string; permissions: readonly Permission[] }[] = [
+  { label: 'Casos', permissions: ['casos.ver', 'casos.editar', 'casos.cerrar', 'casos.archivar'] },
+  { label: 'Dashboard y archivos', permissions: ['dashboard.ver', 'importar', 'exportar'] },
+  { label: 'Configuración', permissions: ['catalogos.editar', 'config.sla', 'config.ia', 'usuarios.gestionar'] },
+];
 
 /** Text colour class per priority. */
 export const PRIORITY_CLASS: Record<Priority, string> = {

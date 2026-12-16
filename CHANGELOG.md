@@ -69,7 +69,7 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   con los roles Administrador y Agente de siempre, y 11 permisos. La sesión (`GET /api/auth/me` y el
   ingreso) trae además `space`, `spaceRole`, `permissions`, `superadmin` y `viaSuperadmin`;
   `GET /api/users`, `spaceRole`, `superadmin` y `assistant`; y `GET /api/roles` lista los roles.
-  `role` sigue donde estaba, y `POST` y `PATCH /api/users` aceptan `roleId` o `role`.
+  `role` sigue donde estaba en las respuestas (ver **Cambiado**).
 - `npm run test:db` prueba también los roles, las membresías y lo que el arranque hace con los
   usuarios (`memberships` y `accounts`); una prueba e2e nueva, `tests/roles-space.spec.ts`, que
   nadie toma la cuenta del superadministrador; y un `accounts.spec.ts` nuevo en las suites `fresh` y
@@ -80,7 +80,7 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   cambios de contraseña, de usuarios, de catálogos y de configuración, las importaciones, las
   exportaciones, los casos eliminados y lo que el arranque hace con los usuarios de `ADMIN_USERNAME` y
   `MCP_USERNAME`. La base de datos no deja cambiar ni borrar sus filas. No guarda contraseñas ni
-  claves. Todavía no hay una pantalla para verla: se lee en la base de datos (README, **Auditoría**).
+  claves. Cómo verla está en el README (**Auditoría**).
 - `npm run test:db` prueba también la auditoría (`audit`): que nadie cambia una fila, tampoco el dueño
   de la tabla, y quién puede escribir las de toda la instalación; que dos ediciones de lo mismo a la vez
   dejan cada una la suya (`concurrent-edits`); y que la lista de casos y la campana responden recién
@@ -152,6 +152,53 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
 - Prueba e2e nueva, `superadmin-console`, de la consola y del cambio obligatorio de la contraseña. Las de
   accesibilidad, tamaños de pantalla, pantallas bajas y cabeceras de seguridad recorren también esas
   pantallas.
+- Roles propios de un espacio ([docs/multi-tenant.md](docs/multi-tenant.md), fase 4; README, **Roles y
+  permisos**): además de Administrador y Agente, que no cambian, un equipo tiene los que necesite, hasta 50
+  en total, cada uno con los permisos que se elijan entre los 11. Se crean en **Configuración > Roles**, una
+  pestaña nueva, y se dan en **Usuarios**, donde el rol de cada persona es ahora un select. En el API,
+  `POST /api/roles` con `{"name": "…", "permissions": […]}`, `PATCH` y `DELETE /api/roles/:id`, para quien
+  tiene `usuarios.gestionar`. Un cambio vale al momento para todos los que tienen el rol, sin ingresar de
+  nuevo, y uno que alguien tiene no se puede eliminar (409). Quien administra a los usuarios sin ser
+  administrador no puede dar, ni cambiar en nadie, más de lo que su propio rol permite. La auditoría anota
+  cada rol que se crea, se cambia y se elimina (`roles.…`).
+- Cada pantalla muestra solo lo que el rol de la persona deja hacer: el menú, las pestañas de
+  Configuración, los botones y los estados a los que puede pasar un caso. Un caso que no puede cambiar se
+  lee como texto, sin campos. Quien no ve los casos entra a la primera pantalla que le corresponde, sin
+  que la aplicación pida ninguno, y si abre el enlace de uno, un aviso lo dice. Cuántos casos tiene cada
+  empresa, cada responsable y cada tipo de soporte (`tickets`, en el API) solo lo recibe quien ve los casos o el
+  dashboard, o edita los catálogos.
+- En **Usuarios**, la fila de quien trabaja también en otro espacio ya no ofrece a un administrador cambiar su
+  nombre ni su contraseña, que el API rechaza con un 403. `GET /api/users` lo dice en `accountEditable`, y en
+  `accountActive` si la cuenta no está desactivada en todos los espacios.
+- Los permisos de un caso se piden por lo que cambia: `casos.cerrar` para resolverlo o volver a abrirlo,
+  `casos.archivar` para archivarlo, `casos.editar` para lo demás. Valen igual al registrarlo y al
+  importarlo: una fila que ya viene Resuelta se rechaza si quien importa no puede cerrar casos, y crear los
+  nombres que faltan en los catálogos pide `catalogos.editar`. Los administradores y los agentes tienen
+  todos esos permisos: no notan nada.
+- `DELETE /api/users/:id/membership` quita a alguien del espacio. Su nombre queda en lo que hizo, su cuenta
+  y sus demás espacios no cambian, y un superadministrador lo puede agregar otra vez desde la consola. En
+  **Usuarios** es **Quitar del espacio**, un botón que solo está cuando la instalación tiene varios.
+- `npm run test:db` prueba también los roles de un espacio (`space-roles`): que nadie reciba un rol que se
+  está eliminando, ni cree un usuario después de que a su rol le quitaron el permiso.
+- Visor de la auditoría ([docs/multi-tenant.md](docs/multi-tenant.md), fase 5). **Configuración > Auditoría**,
+  para los administradores de un espacio, y **Consola > Auditoría**, para los superadministradores, que ven la
+  de todos los espacios y la de la instalación, con lo que ocupa la tabla. Cada evento dice en español quién
+  hizo qué, con sus datos al abrirlo, y se filtra por fechas, por persona, por lo que hizo y, en la consola,
+  por espacio. En el API, `GET /api/audit` y `GET /api/admin/audit`, cada una con `/actors`: solo leen, y no
+  hay ninguna ruta que cambie o borre un evento.
+- Alertas (README, **Alertas**): muchos ingresos fallidos de un mismo usuario o desde una misma dirección, un
+  superadministrador que entra a un espacio que no es suyo, un cambio de superadministradores, también el que
+  hace el arranque, y un espacio suspendido o eliminado. Los administradores del espacio las ven en la campana, que las cuenta, y los
+  superadministradores, en la consola; cada quien las marca como leídas. Sin ninguna, nada cambia en la
+  pantalla. Un ataque desde muchas direcciones, o con muchos nombres, da unas pocas alertas y una que dice
+  cuántos son, sin sacar de la lista a las demás. `ALERT_USER_FAILURES`, `ALERT_ADDRESS_FAILURES` y `ALERT_WINDOW_MINUTES` dicen desde cuántos
+  ingresos fallidos, y `ALERT_WEBHOOK_URL`, con `ALERT_WEBHOOK_ALLOWED_HOSTS` si está en la red interna, a
+  dónde enviarlas además.
+- `npm run test:db` prueba también lo que se lee de la auditoría (`audit-viewer`, con 100 000 filas) y las
+  alertas (`alerts`). En `e2e/`, `tests/roles-permissions.spec.ts` reemplaza a `tests/roles.spec.ts` y
+  recorre lo que ve y puede hacer cada rol; `tests/audit.spec.ts` prueba también las dos pantallas de la
+  auditoría, y `tests/alerts.spec.ts`, nueva, las alertas en la campana, en la consola y en un webhook de
+  mentira que la pila de pruebas tiene ahora (`webhook`).
 - Pruebas e2e nuevas: `spaces-isolation` (nada de un espacio se ve, se encuentra ni se cambia desde
   otro), `space-selector`, `session-cookie`, `limits` y `mcp-version`; y `single-space`, en las
   suites `fresh` y `upgrade`, que una instalación con un solo espacio muestra lo mismo que la v1. La
@@ -342,6 +389,11 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
 - El usuario asistente de `MCP_USERNAME` sigue en el espacio donde está aunque otro pase a ser el
   predeterminado. En el arranque vuelve al predeterminado solo si no está en ninguno; antes, uno al que
   habían sacado de su espacio seguía fuera.
+- `POST` y `PATCH /api/users` reciben el rol en `roleId`, el id de uno de los que lista `GET /api/roles`,
+  y ya no su nombre en `role` (400). Las respuestas siguen trayendo `role`: `ADMIN`, `AGENT` o, con un rol
+  propio del espacio, `null`. Un usuario que se crea sin `roleId` sigue siendo Agente.
+- Un `PATCH /api/tickets/:id` que no cambia nada del caso no cuenta como movimiento, y el caso sigue
+  olvidado si ya lo estaba; antes, sí contaba. La web solo envía los campos que cambiaron.
 - En `api/`, cada ruta declara quién puede usarla con un decorador de `src/common/auth.ts` (`@Member`,
   `@Permission`…), en lugar de `@AdminOnly` solo en algunas; en `web/`, `Auth.can('<permiso>')`
   reemplaza a `Auth.isAdmin()`. Ver CONTRIBUTING.

@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
+import { requirePermissions } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import type { FileKind } from '../common/exports';
 import { SettingsService } from '../settings/settings.service';
@@ -30,7 +31,9 @@ export class TransferService {
     private readonly audit: AuditService,
   ) {}
 
-  import(file: SheetFile, options: ImportOptions, user: AuthUser): Promise<ImportResult> {
+  /** Adding to the catalogs what the sheet names is editing them: 403 without 'catalogos.editar'. A preview adds nothing. */
+  async import(file: SheetFile, options: ImportOptions, user: AuthUser): Promise<ImportResult> {
+    if (options.createMissing && !options.dryRun) await requirePermissions(this.prisma, user, ['catalogos.editar']);
     return importSheet(this.prisma, this.audit, file, options, user);
   }
 

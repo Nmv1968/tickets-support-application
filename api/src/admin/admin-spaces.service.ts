@@ -18,6 +18,7 @@ import type { ScopedTx, TenantTransactionOptions } from '../spaces/tenant-prisma
 import { switchToCounters } from '../spaces/ticket-numbers';
 import { otherSpacesOf, refuseAssistantRole } from '../users/accounts';
 import { lockAdmins, lockSuperadmins } from '../users/admins';
+import { lockRoles } from '../users/managers';
 import { auditRole, auditTarget, membershipOf, roleOf, toDto } from '../users/users.service';
 import type { UserDto } from '../users/users.service';
 import type { AdminRoleDto, AdminSpaceDto, CreateSpaceDto, UpdateSpaceDto } from './admin.dto';
@@ -186,6 +187,8 @@ export class AdminSpacesService {
       await lockMember(tx, spaceId, userId);
       const user = await tx.user.findUnique({ where: { id: userId }, select: { username: true, isAssistant: true } });
       if (!user) throw new NotFoundException('El usuario no existe');
+      // Under the lock of the role: an administrator of the space may be deleting it.
+      await lockRoles(tx, spaceId, { hold: [roleId] });
       const role = await roleOf(tx, roleId);
       refuseAssistantRole(user, role);
       const key = { userId_spaceId: { userId, spaceId } };
@@ -201,9 +204,9 @@ export class AdminSpacesService {
         await tx.membership.update({ where: key, data: { roleId } });
         await this.audit.record(tx, { action: 'memberships.role_changed', target, details: { username, before: auditRole(before.role), after: auditRole(role) } });
       } else {
-        return { member: toDto(await membershipOf(tx, spaceId, userId)), changed: false };
+        return { member: toDto(await membershipOf(tx, spaceId, userId), true), changed: false };
       }
-      return { member: toDto(await membershipOf(tx, spaceId, userId)), changed: true };
+      return { member: toDto(await membershipOf(tx, spaceId, userId), true), changed: true };
     });
     if (changed) this.events.membershipChanged({ userId, spaceId });
     return member;

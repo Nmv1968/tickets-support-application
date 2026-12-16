@@ -1,7 +1,7 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { EDIT_LOCK, TEST_SPACE, catalogTable, fakeAudit, fakeTenantPrisma, inSpace, sqlText } from '../common/testing';
+import { ADMIN_USER, EDIT_LOCK, TEST_SPACE, catalogTable, fakeAudit, fakeTenantPrisma, inSpace, sqlText } from '../common/testing';
 import { spaceContext } from '../spaces/space-context';
 import { CompaniesController } from './companies.controller';
 import { CompaniesService, CompanyInput } from './companies.service';
@@ -63,7 +63,7 @@ describe('companies catalog', () => {
     db.$executeRaw.mock.calls.map(([sql, ...values]) => ({ sql: sqlText(sql), values })).filter(({ sql }) => sql !== EDIT_LOCK);
 
   it('lists every company with the cases it has: the active first, then by name', () => inSpace(TEST_SPACE, async () => {
-    expect(await setup().controller.list()).toEqual([
+    expect(await setup().controller.list(ADMIN_USER)).toEqual([
       { id: 1, name: 'Acme', active: true, tickets: 3 },
       { id: 2, name: 'Corporación Ñandú', active: true, tickets: 0 },
       { id: 3, name: 'Zeta', active: false, tickets: 1 },
