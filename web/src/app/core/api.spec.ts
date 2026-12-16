@@ -5,7 +5,7 @@ import { ticket } from '../testing/fixtures';
 import { httpTestBed } from '../testing/http';
 import { nextTask } from '../testing/screen';
 import { Api, withReadableBody } from './api';
-import type { TicketDetail } from './api';
+import type { SpaceRole, TicketDetail } from './api';
 import { TicketEvents } from './ticket-events';
 import type { TicketEvent } from './ticket-events';
 import { errorMessage } from './ui';
@@ -316,6 +316,47 @@ describe('Api, the catalogs of companies and support types', () => {
 
     const removed = api.deleteSupportType(2);
     http.expectOne({ method: 'DELETE', url: '/api/support-types/2' }).flush(null);
+    await removed;
+  });
+});
+
+describe('Api, the users and the roles of the space', () => {
+  let api: Api;
+  let http: HttpTestingController;
+
+  beforeEach(() => {
+    http = httpTestBed();
+    api = TestBed.inject(Api);
+  });
+
+  afterEach(() => http.verify());
+
+  it('reads, makes, changes and deletes a role', async () => {
+    const supervisor: SpaceRole = { id: 43, name: 'Supervisor', systemKey: null, permissions: ['casos.ver'] };
+    const read = api.roles();
+    http.expectOne({ method: 'GET', url: '/api/roles' }).flush([supervisor]);
+    expect(await read).toEqual([supervisor]);
+
+    const made = api.createRole({ name: 'Supervisor', permissions: ['casos.ver'] });
+    const post = http.expectOne({ method: 'POST', url: '/api/roles' });
+    expect(post.request.body).toEqual({ name: 'Supervisor', permissions: ['casos.ver'] });
+    post.flush(supervisor);
+    expect(await made).toEqual(supervisor);
+
+    const changed = api.updateRole(43, { name: 'Consulta' });
+    const patch = http.expectOne({ method: 'PATCH', url: '/api/roles/43' });
+    expect(patch.request.body).toEqual({ name: 'Consulta' });
+    patch.flush({ ...supervisor, name: 'Consulta' });
+    expect((await changed).name).toBe('Consulta');
+
+    const deleted = api.deleteRole(43);
+    http.expectOne({ method: 'DELETE', url: '/api/roles/43' }).flush(null);
+    await deleted;
+  });
+
+  it('takes a user out of the space', async () => {
+    const removed = api.removeMembership(7);
+    http.expectOne({ method: 'DELETE', url: '/api/users/7/membership' }).flush(null);
     await removed;
   });
 });

@@ -9,6 +9,7 @@ import { Auth } from '../core/auth';
 import { Confirm } from '../core/confirm';
 import { Theme } from '../core/theme';
 import { httpTestBed } from '../testing/http';
+import { nextTask } from '../testing/screen';
 import { textOf } from '../testing/text';
 import { memberOf, sessionUser, withoutSpace } from '../testing/users';
 import { resizeScreen } from '../testing/viewport';
@@ -37,8 +38,11 @@ describe('ConsoleShell', () => {
     fixture.detectChanges();
   }
 
-  // Nothing of a space is asked for: no catalogs, no bell, no live updates.
-  afterEach(() => http.verify());
+  // Nothing of a space is asked for: no catalogs, no bell, no live updates. Only what there is to be warned of in the installation.
+  afterEach(() => {
+    http.match('/api/admin/alerts');
+    http.verify();
+  });
 
   const seen = (element: HTMLElement): boolean => element.getClientRects().length > 0;
   /** What the Tab key stops at, in the order it does, by what each one is called. */
@@ -48,10 +52,10 @@ describe('ConsoleShell', () => {
       .map((stop) => stop.getAttribute('aria-label') ?? textOf(stop));
   const superadmin = memberOf('norte', { superadmin: true, role: 'ADMIN' });
 
-  it('has its three screens, the way out and who is there, on any screen', async () => {
+  it('has its screens, the way out and who is there, on any screen', async () => {
     await open(superadmin);
     const theme = TestBed.inject(Theme).dark() ? 'Tema claro' : 'Tema oscuro';
-    const screens = ['Espacios', 'Usuarios', 'Asistentes'];
+    const screens = ['Espacios', 'Usuarios', 'Asistentes', 'Auditoría'];
 
     resizeScreen(1280, 720);
     expect(stops()).toEqual(['Saltar al contenido', ...screens, 'Elegir un espacio', theme, 'Salir']);
@@ -74,6 +78,23 @@ describe('ConsoleShell', () => {
     el.querySelector<HTMLAnchorElement>('aside a[href="/consola/usuarios"]')!.click();
     await show();
     expect(current()).toEqual(['Usuarios']);
+  });
+
+  it('says next to Auditoría how many alerts are new, and nothing while there are none', async () => {
+    await open(superadmin);
+    /** The link as a screen reader says it. */
+    const audit = (menu: string): string => {
+      const link = el.querySelector(`${menu} a[href="/consola/auditoria"]`)!.cloneNode(true) as HTMLElement;
+      for (const hidden of Array.from(link.querySelectorAll('[aria-hidden=true]'))) hidden.remove();
+      return textOf(link);
+    };
+    expect([audit('aside'), audit('nav.md\\:hidden')]).toEqual(['Auditoría', 'Auditoría']);
+
+    http.expectOne('/api/admin/alerts').flush({ items: [], unread: 2 });
+    await nextTask();
+    await show();
+    expect([audit('aside'), audit('nav.md\\:hidden')]).toEqual(['Auditoría 2 sin leer', 'Auditoría 2 sin leer']);
+    expect(textOf(el.querySelector('nav.md\\:hidden [aria-hidden=true].bg-danger-fill'))).toBe('2');
   });
 
   // Nothing of the console may name the space of the tab.

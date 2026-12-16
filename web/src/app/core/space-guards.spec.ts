@@ -5,13 +5,14 @@ import { TestBed } from '@angular/core/testing';
 import { Router, RouterOutlet, provideRouter } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
 import { nextTask, toasts } from '../testing/screen';
+import { sessionWith } from '../testing/space';
 import { GONE, NOT_FOUND } from '../testing/spaces';
-import { memberOf, sessionAnswer, sessionUser, withoutSpace } from '../testing/users';
+import { SPACES, memberOf, sessionAnswer, sessionUser, withoutSpace } from '../testing/users';
 import type { SessionUser } from './api';
 import { RELOAD_TAB } from './auth';
 import { authInterceptor } from './auth-interceptor';
 import { OPEN_URL } from './space';
-import { changePasswordGuard, homeRedirect, legacySpaceRedirect, spaceGuard, spacesGuard, superadminGuard } from './space-guards';
+import { changePasswordGuard, homeRedirect, legacySpaceRedirect, permissionGuard, spaceGuard, spacesGuard, superadminGuard } from './space-guards';
 
 @Component({ imports: [RouterOutlet], changeDetection: ChangeDetectionStrategy.OnPush, template: '<router-outlet />' })
 class Frame {}
@@ -30,8 +31,10 @@ describe('The guards of the spaces', () => {
     if (user) localStorage.setItem('st.user', JSON.stringify(user));
     opened = jasmine.createSpy('openUrl');
     const screens = [
-      { path: 'casos', component: Screen },
-      { path: 'tablero', component: Screen },
+      { path: 'casos', canActivate: [permissionGuard('casos.ver')], component: Screen },
+      { path: 'tablero', canActivate: [permissionGuard('casos.ver')], component: Screen },
+      { path: 'dashboard', canActivate: [permissionGuard('dashboard.ver')], component: Screen },
+      { path: 'configuracion', component: Screen },
     ];
     TestBed.configureTestingModule({
       providers: [
@@ -176,6 +179,43 @@ describe('The guards of the spaces', () => {
       const url = await goTo('/o/sur/casos', () => http.expectOne('/api/auth/me').flush(null, { status: 503, statusText: 'Service Unavailable' }));
       expect(url).toBe('/espacios');
       expect(carried()).toEqual({ returnUrl: '/o/sur/casos' });
+    });
+  });
+
+  // Who may not see what a screen shows lands on the first one they have: no screen asks for data it will not get.
+  describe('for a role that does not open every screen', () => {
+    const NO_CASE = 'No tienes permiso para ver los casos de este enlace. Un administrador puede dártelo.';
+
+    it('take the person to the first screen they have, and say nothing: they asked for nothing in particular', async () => {
+      await start(sessionWith(['dashboard.ver']));
+      for (const url of ['/', '/casos', '/tablero', '/espacios', '/casos?olvidados=1']) expect(await goTo(url)).withContext(url).toBe('/dashboard');
+      expect(await goTo('/configuracion')).toBe('/configuracion');
+      expect(toasts()).toEqual([]);
+    });
+
+    it('have Configuración for who has no other, where their account is', async () => {
+      await start(sessionWith([]));
+      for (const url of ['/', '/casos', '/dashboard']) expect(await goTo(url)).withContext(url).toBe('/configuracion');
+      expect(toasts()).toEqual([]);
+    });
+
+    it('say why to who follows the link of a case', async () => {
+      await start(sessionWith(['dashboard.ver'], { space: SPACES['norte'], multiSpace: true }));
+      expect(await goTo('/casos?caso=SOP-00012')).toBe('/o/norte/dashboard');
+      expect(toasts()).toEqual([NO_CASE]);
+    });
+
+    it('let them into the ones they have', async () => {
+      await start(sessionWith(['casos.ver']));
+      expect(await goTo('/tablero')).toBe('/tablero');
+      expect(await goTo('/')).toBe('/casos');
+      expect(await goTo('/dashboard')).toBe('/casos');
+    });
+
+    // Their role is another one in each space: what counts is the one of the space of the address.
+    it('go by the role they have in the space of the address', async () => {
+      await start(memberOf('norte'));
+      expect(await goTo('/o/sur/casos', visit('sur', sessionWith(['dashboard.ver'], { space: SPACES['sur'], multiSpace: true })))).toBe('/o/sur/dashboard');
     });
   });
 

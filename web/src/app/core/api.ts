@@ -54,7 +54,7 @@ export interface AuthUser {
   role: Role | null;
   /** The role in that space. Null for a superadmin who is not a member of it. */
   spaceRole: UserRole | null;
-  /** What the user may do in that space. The screens ask `Auth.can`. */
+  /** What the user may do in that space. The screens ask `SpaceSession.can`. */
   permissions: Permission[];
   /** In that space for being a superadmin, without being a member of it. */
   viaSuperadmin: boolean;
@@ -89,7 +89,12 @@ export interface User extends Pick<AuthUser, 'id' | 'username' | 'name' | 'super
   spaceRole: UserRole;
   /** The user of the MCP server, whose role is always the one of an agent: the API answers 409 to any other. */
   assistant: boolean;
+  /** Whether they may come into this space. */
   active: boolean;
+  /** False for one a superadmin deactivated in every space: to activate them is to change their account. */
+  accountActive: boolean;
+  /** Whether who reads it may change what is one for every space, the name and the password: not of somebody who is in others too, but for a superadmin. */
+  accountEditable: boolean;
   /** False for a user without a password, until one is set. */
   canLogin: boolean;
 }
@@ -103,8 +108,8 @@ export interface Assignee {
   name: string;
   /** False keeps the cases they have and takes them out of the lists for new ones. */
   active: boolean;
-  /** Cases assigned to them, open or closed. With any, the responsible cannot be deleted. */
-  tickets: number;
+  /** Cases assigned to them, open or closed. With any, the responsible cannot be deleted. Only for who may know it, as whoever edits the catalogs. */
+  tickets?: number;
 }
 
 /** A responsible as a case has them. */
@@ -116,8 +121,8 @@ export interface Company {
   name: string;
   /** False keeps its cases and takes it out of the lists for new ones. */
   active: boolean;
-  /** Cases of the company, open or closed. With any, the company cannot be deleted. */
-  tickets: number;
+  /** Cases of the company, open or closed. With any, the company cannot be deleted. Only for who may know it, as whoever edits the catalogs. */
+  tickets?: number;
 }
 
 /** A label a case can carry ("Tipo de soporte"): system failure, the user did not know how… */
@@ -128,8 +133,8 @@ export interface SupportType {
   color: string;
   /** False keeps it on the cases that carry it and takes it out of the lists for new ones. */
   active: boolean;
-  /** Cases that carry it. With any, the type cannot be deleted. */
-  tickets: number;
+  /** Cases that carry it. With any, the type cannot be deleted. Only for who may know it, as whoever edits the catalogs. */
+  tickets?: number;
 }
 
 /** A support type as a case carries it. */
@@ -535,16 +540,32 @@ export class Api {
   users(): Promise<(User | UserName)[]> {
     return this.get('users');
   }
-  createUser(input: { username: string; name: string; password: string; roleId: number }): Promise<User> {
+  /** Without `roleId`, an agent. */
+  createUser(input: { username: string; name: string; password: string; roleId?: number }): Promise<User> {
     return this.send('POST', 'users', input);
   }
   updateUser(id: number, input: { name?: string; active?: boolean; password?: string; roleId?: number }): Promise<User> {
     return this.send('PATCH', `users/${id}`, input);
   }
+  /** Takes them out of the space. They go on in the others they are in, and what they registered keeps their name. Only the console puts them in again. */
+  removeMembership(userId: number): Promise<void> {
+    return this.send('DELETE', `users/${userId}/membership`);
+  }
 
   // Roles
+  /** The ones of the space: the two every space has, and then its own by name. */
   roles(): Promise<SpaceRole[]> {
     return this.get('roles');
+  }
+  /** `permissions` is the whole of what the role lets do, with the ones each of them needs (see `withNeeded`): the API refuses a set that is not. */
+  createRole(input: Pick<SpaceRole, 'name' | 'permissions'>): Promise<SpaceRole> {
+    return this.send('POST', 'roles', input);
+  }
+  updateRole(id: number, input: Partial<Pick<SpaceRole, 'name' | 'permissions'>>): Promise<SpaceRole> {
+    return this.send('PATCH', `roles/${id}`, input);
+  }
+  deleteRole(id: number): Promise<void> {
+    return this.send('DELETE', `roles/${id}`);
   }
 
   // Responsibles

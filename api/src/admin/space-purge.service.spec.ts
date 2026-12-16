@@ -26,6 +26,8 @@ function setup(deleted: number[] = [7], failures = 0) {
       deleteMany: jest.fn(({ where }: { where: { key: string } }) => Promise.resolve({ count: Number(notes.delete(where.key)) })),
     },
     ticket: { ...nothing, findMany: jest.fn().mockResolvedValue([]) },
+    // The alerts go through a function of the database.
+    $queryRaw: jest.fn().mockResolvedValue([{ purged: 0 }]),
     ...Object.fromEntries(
       ['company', 'assignee', 'supportType', 'systemModule', 'membership', 'spaceRole', 'setting', 'slaPolicy', 'aiProviderConfig', 'userPreference'].map((model) => [
         model,

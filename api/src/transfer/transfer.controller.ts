@@ -30,8 +30,8 @@ export class TransferController {
 
   /**
    * `dryRun=1` only reports what would be imported. `createMissing=1` adds the companies,
-   * responsibles and support types of the sheet that do not exist; without it, the rows that name
-   * them are rejected.
+   * responsibles and support types of the sheet that do not exist, which asks for 'catalogos.editar'
+   * too; without it, the rows that name them are rejected.
    */
   @Permission('importar', 'casos.editar')
   @Post('import')

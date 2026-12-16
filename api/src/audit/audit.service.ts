@@ -9,7 +9,7 @@ import type { AuditActor, AuditEvent } from './actions';
 import { MAX_ORIGIN, cleanText, sanitizeDetails } from './sanitize';
 
 /** A row of AuditLog before it is written: an event with who, where and when from. */
-interface AuditRow {
+export interface AuditRow {
   /** Null for a row of the whole installation. */
   spaceId: number | null;
   actorUserId: number | null;
@@ -22,6 +22,30 @@ interface AuditRow {
   ip: string | null;
   userAgent: string | null;
   dedupeKey: string | null;
+}
+
+/** What goes with a row and with each of its copies. */
+export interface WithTheRow {
+  /** Writes it in the transaction of the row, once the row is there: in the space of the row, or in none. */
+  write(tx: ScopedTx, spaceId: number | null): Promise<void>;
+  /**
+   * Whether all of it is in the database, the copies too: once what is written after the answer is over, however
+   * it ends. Not for `record`, whose transaction is of whoever opened it.
+   */
+  ended(stored: boolean): void;
+}
+
+/** Who looks at every event on its way to the audit: the alerts (`AlertService`). */
+export interface AuditWatcher {
+  /** What to write with `row` and with each of its copies, null for nothing. It never throws. */
+  seen(row: AuditRow): WithTheRow | null;
+}
+
+/** An event to write after the answer. `recorded`: with its row, and not only what goes with it. */
+interface Detached {
+  row: AuditRow;
+  recorded: boolean;
+  along: WithTheRow | null;
 }
 
 /** Events waiting to be written by `recordDetached` at most: with the database down, the rest are counted and lost. */
@@ -61,7 +85,14 @@ export class AuditService implements OnApplicationShutdown {
   private unreported = 0;
   private reportedAt = -Infinity;
 
+  private watcher: AuditWatcher | null = null;
+
   constructor(private readonly prisma: TenantPrisma) {}
+
+  /** From now on, `watcher` sees every event. It asks for it, and not the other way round: the audit needs nobody. */
+  watchWith(watcher: AuditWatcher): void {
+    this.watcher = watcher;
+  }
 
   /**
    * Writes the row of a change in its transaction: `tx` is the one `tenantTransaction` gave. Call it
@@ -74,9 +105,10 @@ export class AuditService implements OnApplicationShutdown {
    */
   async record(tx: ScopedTx, event: AuditEvent, copies: readonly number[] = []): Promise<void> {
     const row = this.rowOf(event);
-    await this.write(tx, row);
-    if (AUDIT_SCOPES[event.action] === 'both') await this.write(tx, { ...row, spaceId: currentSpaceId() });
-    for (const spaceId of copies) await inOtherSpace(tx, spaceId, () => this.write(tx, { ...row, spaceId }));
+    const along = this.watcher?.seen(row) ?? null;
+    await this.write(tx, row, along);
+    if (AUDIT_SCOPES[event.action] === 'both') await this.write(tx, { ...row, spaceId: currentSpaceId() }, along);
+    for (const spaceId of copies) await inOtherSpace(tx, spaceId, () => this.write(tx, { ...row, spaceId }, along));
   }
 
   /**
@@ -90,6 +122,18 @@ export class AuditService implements OnApplicationShutdown {
    * written, for who can record it again later.
    */
   recordDetached(event: AuditEvent, copies?: () => Promise<readonly number[]>, lost?: () => void): void {
+    this.detach(event, true, copies, lost);
+  }
+
+  /**
+   * An event that gets no row: one over the rows of a minute (`LoginAudit`), or one that has another. Who looks
+   * at every event sees it as any other, and what they write of it goes to the same places, `copies` too.
+   */
+  withoutRow(event: AuditEvent, copies?: () => Promise<readonly number[]>): void {
+    this.detach(event, false, copies);
+  }
+
+  private detach(event: AuditEvent, recorded: boolean, copies?: () => Promise<readonly number[]>, lost?: () => void): void {
     let row: AuditRow;
     try {
       // Now, with the context of the request: by the time it is written, there is none.
@@ -99,13 +143,17 @@ export class AuditService implements OnApplicationShutdown {
       lost?.();
       return;
     }
+    // Also one there is no room for: who counts them counts this one.
+    const along = this.watcher?.seen(row) ?? null;
+    if (!recorded && !along) return;
     if (this.waiting >= MAX_WAITING) {
       this.failed(event.action, new Error(`ya hay ${MAX_WAITING} eventos esperando`));
       lost?.();
+      along?.ended(false);
       return;
     }
     this.waiting++;
-    this.last = this.last.then(() => this.writeDetached(row, copies, lost)).finally(() => this.waiting--);
+    this.last = this.last.then(() => this.writeDetached({ row, recorded, along }, copies, lost)).finally(() => this.waiting--);
   }
 
   /**
@@ -123,22 +171,27 @@ export class AuditService implements OnApplicationShutdown {
   }
 
   /** One row and its copies, each in a short transaction of its own. Never fails. */
-  private async writeDetached(row: AuditRow, copies?: () => Promise<readonly number[]>, lost?: () => void): Promise<void> {
+  private async writeDetached(written: Detached, copies?: () => Promise<readonly number[]>, lost?: () => void): Promise<void> {
     // The request goes on first: its answer does not wait for what comes next.
     await new Promise((resolve) => setImmediate(resolve));
-    if (!(await this.writeAlone(row))) lost?.();
-    if (!copies) return;
+    let stored = await this.writeAlone(written);
+    if (!stored) lost?.();
     try {
-      for (const spaceId of await detached(null, copies)) await this.writeAlone({ ...row, spaceId });
+      const spaces = copies ? await detached(null, copies) : [];
+      for (const spaceId of spaces) stored = (await this.writeAlone({ ...written, row: { ...written.row, spaceId } })) && stored;
     } catch (error) {
-      this.failed(row.action, error);
+      this.failed(written.row.action, error);
+      stored = false;
     }
+    written.along?.ended(stored);
   }
 
-  /** Whether the row was written. */
-  private async writeAlone(row: AuditRow): Promise<boolean> {
+  /** Whether it was written: the row with what goes with it, or only the second when it gets none (`withoutRow`). */
+  private async writeAlone({ row, recorded, along }: Detached): Promise<boolean> {
     try {
-      await detached(row.spaceId, () => this.prisma.tenantTransaction((tx) => this.write(tx, row)));
+      await detached(row.spaceId, () =>
+        this.prisma.tenantTransaction(async (tx) => (recorded ? this.write(tx, row, along) : along?.write(tx, row.spaceId))),
+      );
       return true;
     } catch (error) {
       this.failed(row.action, error);
@@ -170,8 +223,8 @@ export class AuditService implements OnApplicationShutdown {
     };
   }
 
-  /** Writes the row with `tx`, whose context is the space of the row. */
-  private async write(tx: ScopedTx, row: AuditRow): Promise<void> {
+  /** Writes the row with `tx`, whose context is the space of the row, and what goes with it. */
+  private async write(tx: ScopedTx, row: AuditRow, along: WithTheRow | null): Promise<void> {
     if (row.spaceId === null) {
       // The only way in of a row without a space (migration 20261215140000_audit_log). `$executeRaw`:
       // Prisma cannot read the void it answers.
@@ -179,11 +232,16 @@ export class AuditService implements OnApplicationShutdown {
       await tx.$executeRaw`SELECT audit_insert_global(
         NULL::text, ${row.actorUserId}::integer, ${row.actorUsername}::text, ${row.asSuperadmin}::boolean, ${row.action}::text,
         ${row.targetType}::text, ${row.targetId}::text, ${details}::text::jsonb, ${row.ip}::text, ${row.userAgent}::text, ${row.dedupeKey}::text)`;
+      await along?.write(tx, null);
       return;
     }
     const space = await tx.space.findUnique({ where: { id: row.spaceId }, select: { slug: true } });
     // createMany answers no row (the role of the API may not see it), and skips one whose dedupeKey is there.
-    await tx.auditLog.createMany({ data: [{ ...row, details: row.details ?? undefined, spaceSlug: space?.slug }], skipDuplicates: row.dedupeKey !== null });
+    const { count } = await tx.auditLog.createMany({
+      data: [{ ...row, details: row.details ?? undefined, spaceSlug: space?.slug }],
+      skipDuplicates: row.dedupeKey !== null,
+    });
+    if (count > 0) await along?.write(tx, row.spaceId);
   }
 
   /** Says in the log that an event was not written: the first time at once, then once a minute at most, with how many. */

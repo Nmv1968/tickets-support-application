@@ -1,5 +1,6 @@
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post } from '@nestjs/common';
-import { Member, Permission } from '../common/auth';
+import { CurrentUser, Member, Permission } from '../common/auth';
+import type { AuthUser } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
 import { CompaniesService, CompanyInput } from './companies.service';
 import type { CompanyDto } from './companies.service';
@@ -12,8 +13,8 @@ export class CompaniesController {
   /** Every company, active first. The screens that register a case offer the active ones. */
   @Member()
   @Get()
-  list(): Promise<CompanyDto[]> {
-    return this.companies.list();
+  list(@CurrentUser() me: AuthUser): Promise<CompanyDto[]> {
+    return this.companies.list(me);
   }
 
   @Permission('catalogos.editar')

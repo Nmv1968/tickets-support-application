@@ -6,12 +6,14 @@ import { Say } from '../../core/announcer';
 import { Api } from '../../core/api';
 import type { Priority, TicketDetail, TicketStatus } from '../../core/api';
 import { BackdropClick } from '../../core/backdrop-click';
+import { caseRights } from '../../core/case-rights';
 import { AssigneeSelect, CompanySelect, ModuleSelect, PrioritySelect, StatusSelect, SupportTypeSelect } from '../../core/case-selects';
 import { Catalogs, findByName } from '../../core/catalogs';
 import { focusAfterRender, focusProblem } from '../../core/focus';
 import { Hint } from '../../core/hint';
 import { Icon } from '../../core/icon';
 import { SoftDisabled } from '../../core/soft-disabled';
+import { SpaceSession } from '../../core/space';
 import { Toast } from '../../core/toast';
 import { errorMessage, imagesFrom, pastedImages, shrinkImage, todayIso } from '../../core/ui';
 import { MISSING_COMPANY, MISSING_DESCRIPTION, futureDate } from './ticket-form';
@@ -131,14 +133,14 @@ const MAX_IMAGES = 4;
               </div>
               <div class="xs:col-span-2 sm:col-span-1">
                 <label class="label" for="ai-status">Estado</label>
-                <app-status-select inputId="ai-status" [(value)]="status" />
+                <app-status-select inputId="ai-status" [offered]="statuses()" [(value)]="status" />
               </div>
               <div class="xs:col-span-2">
                 <label class="label" for="ai-company">Empresa <span class="text-danger" aria-hidden="true">*</span></label>
                 <app-company-select
                   #company
                   inputId="ai-company"
-                  placeholder="Elige o escribe una empresa"
+                  [placeholder]="mayAddCompany() ? 'Elige o escribe una empresa' : 'Elige una empresa'"
                   creatable
                   required
                   [invalid]="!!problems().company"
@@ -156,7 +158,12 @@ const MAX_IMAGES = 4;
                   -->
                   <p id="ai-company-read" class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                     @if (read.inactive) {
-                      <span appSay>La IA leyó «{{ read.name }}», que está desactivada. Elige otra empresa, o actívala en Configuración &gt; Empresas.</span>
+                      <span appSay>
+                        La IA leyó «{{ read.name }}», que está desactivada. Elige otra empresa, o
+                        {{ mayAddCompany() ? 'actívala en Configuración > Empresas.' : 'pide a un administrador que la active.' }}
+                      </span>
+                    } @else if (!mayAddCompany()) {
+                      <span appSay>La IA leyó «{{ read.name }}», que no está registrada. Elige otra empresa, o pide a un administrador que la registre.</span>
                     } @else {
                       <span appSay>La IA leyó «{{ read.name }}», que no está registrada.</span>
                       <button type="button" class="btn btn-soft px-2 py-1 text-xs whitespace-normal" [appSoftDisabled]="creatingCompany()" (click)="createReadCompany(read.name)">
@@ -275,6 +282,12 @@ export class AiDraftDialog implements OnInit {
   private readonly api = inject(Api);
   private readonly toast = inject(Toast);
   protected readonly catalogs = inject(Catalogs);
+  private readonly space = inject(SpaceSession);
+  private readonly rights = caseRights();
+  /** A case already solved is registered as such by who may resolve one. */
+  protected readonly statuses = computed(() => this.rights.statusesFrom(null));
+  /** The company a case is of may be added to the catalog from here. */
+  protected readonly mayAddCompany = computed(() => this.space.can('catalogos.editar'));
 
   /** Images already available when the dialog opens (a screenshot pasted on the list). */
   readonly initialImages = input<File[]>([]);

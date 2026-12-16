@@ -1,7 +1,14 @@
-import type { Route } from '@angular/router';
+import { TestBed } from '@angular/core/testing';
+import { ActivatedRouteSnapshot, convertToParamMap, provideRouter } from '@angular/router';
+import type { CanActivateFn, Route, RouterStateSnapshot } from '@angular/router';
 import { routes } from './app.routes';
+import type { Permission } from './core/api';
+import { Auth, ROLE_PERMISSIONS } from './core/auth';
+import { SCREENS } from './core/screens';
 import { superadminGuard } from './core/space-guards';
 import { unsavedChangesGuard } from './core/unsaved-changes';
+import { httpTestBed } from './testing/http';
+import { sessionWith } from './testing/space';
 
 // The case form opens on two screens. The Back button of the browser does not close the form:
 // it takes away the screen the form is on, and only the guard of that route asks first. What
@@ -27,8 +34,28 @@ describe('The routes of the app', () => {
     expect(paths('o/:slug')).toEqual(paths(''));
   });
 
+  // The menu has no link to a screen the role of the person does not open, and its address takes them to
+  // another one. What the guard does is in space-guards.spec.ts; this is that each screen asks for what SCREENS says.
+  it('ask, before each screen, for the permission the menu goes by', () => {
+    httpTestBed(provideRouter([]));
+    const auth = TestBed.inject(Auth);
+    const snapshot = { queryParamMap: convertToParamMap({}) } as ActivatedRouteSnapshot;
+    const enters = (route: Route, permissions: readonly Permission[]): boolean => {
+      auth.user.set(sessionWith(permissions));
+      return (route.canActivate ?? []).every((guard) => TestBed.runInInjectionContext(() => (guard as CanActivateFn)(snapshot, {} as RouterStateSnapshot)) === true);
+    };
+    for (const parent of ['', 'o/:slug']) {
+      for (const { path, needs } of SCREENS) {
+        const route = screensOf(parent).find((screen) => `/${screen.path}` === path)!;
+        const without = ROLE_PERMISSIONS.ADMIN.filter((permission) => permission !== needs);
+        expect(enters(route, without)).withContext(path).toBe(needs === null);
+        expect(enters(route, needs ? [needs] : [])).withContext(path).toBeTrue();
+      }
+    }
+  });
+
   // Of no space: the same address in an installation with one and with several.
-  it('have the console at one address, with its three screens, all loaded with it and only for superadmins', () => {
+  it('have the console at one address, with its four screens, all loaded with it and only for superadmins', () => {
     const [found, ...more] = routes.filter((route) => route.path === 'consola');
     expect(more).toEqual([]);
     expect(found.canActivate).toEqual([superadminGuard]);
@@ -37,6 +64,7 @@ describe('The routes of the app', () => {
       ['espacios', 'Espacios · Consola · Soporte'],
       ['usuarios', 'Usuarios · Consola · Soporte'],
       ['asistentes', 'Asistentes · Consola · Soporte'],
+      ['auditoria', 'Auditoría · Consola · Soporte'],
     ]);
     expect(found.children?.find((route) => route.path === '')?.redirectTo).toBe('espacios');
   });

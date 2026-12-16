@@ -1,4 +1,7 @@
-import { allowedHosts } from '../ai/guarded-fetch';
+import { allowedHosts, isInternalUrl } from '../ai/guarded-fetch';
+import { ALERT_ENV, alertEnvValue } from '../alerts/alert-settings';
+import type { AlertVariable } from '../alerts/alert-settings';
+import { webhookUrl } from '../alerts/alert-webhook';
 import { DEFAULT_MAX_STREAMS, maxStreamsValue } from '../events/open-streams';
 import { seededUsernames } from '../users/credentials';
 import { MIN_PASSWORD_LENGTH, weakPassword } from '../users/passwords';
@@ -96,6 +99,30 @@ export function checkEnv(env: NodeJS.ProcessEnv): EnvProblems {
   }
   if (maxStreamsValue(env) === null) {
     errors.push(`Corrige EVENTS_MAX_STREAMS en el archivo .env: debe ser un número entero de 1 o más (sin definirla, vale ${DEFAULT_MAX_STREAMS}).`);
+  }
+
+  for (const name of Object.keys(ALERT_ENV) as AlertVariable[]) {
+    if (alertEnvValue(env, name) === null) {
+      const { fallback, min } = ALERT_ENV[name];
+      errors.push(`Corrige ${name} en el archivo .env: debe ser un número entero de ${min} o más (sin definirla, vale ${fallback}).`);
+    }
+  }
+
+  // Never with its value: the address of a webhook has a secret in it.
+  const webhook = webhookUrl(env);
+  if (webhook === null) {
+    errors.push('Corrige ALERT_WEBHOOK_URL en el archivo .env: debe ser una dirección completa, que empiece con https:// o http://, sin usuario ni contraseña.');
+  } else if (webhook && isInternalUrl(webhook, 'ALERT_WEBHOOK_ALLOWED_HOSTS', env)) {
+    warnings.push(
+      'ALERT_WEBHOOK_URL es de la red interna del servidor, y las alertas no se van a enviar: si es ahí donde van, agrega ese servidor a ALERT_WEBHOOK_ALLOWED_HOSTS en el archivo .env.',
+    );
+  }
+  // Nor with what is wrong here, for the same reason: what somebody pastes by mistake is that address.
+  if (allowedHosts(env, 'ALERT_WEBHOOK_ALLOWED_HOSTS').invalid.length) {
+    errors.push(
+      'Corrige ALERT_WEBHOOK_ALLOWED_HOSTS en el archivo .env: tiene algo que no es un nombre ni una dirección IP, y que no se repite aquí porque puede llevar una clave. ' +
+        'Escribe cada servidor con su puerto y sin http:// ni ruta, como avisos.interna:8080.',
+    );
   }
 
   // It would let nothing through, and the AI of that host would fail with no hint of why.

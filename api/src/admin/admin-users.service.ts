@@ -15,6 +15,7 @@ import type { ScopedTx } from '../spaces/tenant-prisma';
 import { createUser } from '../users/accounts';
 import { lockSuperadmins, refuseLastSuperadmin } from '../users/admins';
 import { hashPassword, loginName, seededUsernames } from '../users/credentials';
+import { lockRoles } from '../users/managers';
 import { refuseWeakPassword } from '../users/passwords';
 import { auditRole, auditTarget, roleOf } from '../users/users.service';
 import { spaceOf } from './admin-spaces.service';
@@ -225,9 +226,10 @@ async function accountOf(tx: ScopedTx, id: number) {
   return user;
 }
 
-/** The role `roleId` of the space `spaceId`, the one of `tx`: 404 for a space that is not there, 400 for a role it does not have. */
+/** The role `roleId` of the space `spaceId`, the one of `tx`, which nobody deletes until it ends: 404 for a space that is not there, 400 for a role it does not have. */
 async function roleIn(tx: ScopedTx, spaceId: number, roleId: number) {
   await spaceOf(tx, spaceId);
+  await lockRoles(tx, spaceId, { hold: [roleId] });
   return roleOf(tx, roleId);
 }
 

@@ -1,9 +1,11 @@
 import type { BrowserContextOptions, Page } from '@playwright/test';
 import { expectAccessible } from '../support/a11y';
 import { Api } from '../support/api';
+import type { TestUser } from '../support/api';
 import { makeConsoleShowcase, openChangePassword, walkConsole, watchConsole } from '../support/console';
 import { ADMIN_STATE, BASE_URL } from '../support/env';
 import { expect, test } from '../support/fixtures';
+import { makeRolesShowcase, walkRoles } from '../support/roles';
 import {
   OPEN_LIST,
   closeSelect,
@@ -169,6 +171,25 @@ for (const theme of THEMES) {
           await openChangePassword(page);
           await expectTheme(page, theme.colorScheme);
           await expectAccessible(page, `el cambio de la contraseña con campos que faltan${where}`);
+        });
+      });
+    }
+
+    for (const [where, size] of [['', SCREEN], [' en un teléfono', PHONE]] as const) {
+      test(`los roles del equipo, lo que ve quien tiene uno y las alertas no tienen fallas graves de accesibilidad${where}`, async ({ uid, newSpace, newUser, pageAs }) => {
+        test.slow();
+        const showcase = await makeRolesShowcase(uid, newSpace, newUser);
+        const browse = async (user: TestUser): Promise<Page> => {
+          const page = await pageAs(user, { colorScheme: theme.colorScheme, ...size });
+          await trackApi(page);
+          return page;
+        };
+        await walkRoles(showcase, browse, async (page, screen, { parts, open, close } = {}) => {
+          await expectTheme(page, theme.colorScheme);
+          await settled(page);
+          await open?.();
+          await expectAccessible(page, `${screen}${where}`, parts);
+          await close?.();
         });
       });
     }

@@ -25,10 +25,22 @@ const STEP_TIMEOUT_MS = 30_000;
  */
 export const ENV_ASSISTANT_SETTING = 'envAssistantId';
 
+/**
+ * The key of `InstanceSetting` that the first start with somebody to administer the installation leaves for the
+ * next ones. From then on, who a start makes a superadmin is to be told of (`inUse` of the audit, `AlertService`):
+ * it is the access somebody lost, or one that nobody should have.
+ */
+export const IN_USE_SETTING = 'inUse';
+
 /** The user `ENV_ASSISTANT_SETTING` names, null without it. */
 async function formerAssistant(db: Pick<ScopedClient, 'instanceSetting'>): Promise<number | null> {
   const value = (await db.instanceSetting.findUnique({ where: { key: ENV_ASSISTANT_SETTING }, select: { value: true } }))?.value;
   return typeof value === 'number' ? value : null;
+}
+
+/** Whether somebody who can log in administers the installation, or its space `spaceId`, the default one. */
+async function isAdministered(tx: ScopedTx, spaceId: number): Promise<boolean> {
+  return (await tx.user.count({ where: WORKING_SUPERADMIN })) > 0 || (await tx.membership.count({ where: workingSpaceAdmin(spaceId) })) > 0;
 }
 
 /**
@@ -81,7 +93,15 @@ export class SeedService implements OnApplicationBootstrap {
       await this.step(
         'el superadministrador (ADMIN_USERNAME)',
         () => spaceId,
-        (tx, id) => this.seedSuperadmin(tx, id),
+        async (tx, id) => {
+          const inUse = (await tx.instanceSetting.findUnique({ where: { key: IN_USE_SETTING }, select: { key: true } })) !== null;
+          const ended = await this.seedSuperadmin(tx, id, inUse);
+          // A new one without ADMIN_PASSWORD has nobody yet: the next start is as good as the first.
+          if (!inUse && (await isAdministered(tx, id))) {
+            await tx.instanceSetting.upsert({ where: { key: IN_USE_SETTING }, create: { key: IN_USE_SETTING, value: true }, update: { value: true } });
+          }
+          return ended;
+        },
       );
     });
   }
@@ -232,6 +252,10 @@ export class SeedService implements OnApplicationBootstrap {
         details: { username, passwordReset: !samePassword, madeAgent: demoted, adopted: !user.isAssistant },
       });
     }
+    // On its own too, as when the console takes it away: the superadmins are told of it.
+    if (user.isSuperadmin) {
+      await this.audit.record(tx, { action: 'superadmin.revoked', actor: SYSTEM_ACTOR, target: { type: 'user', id: user.id }, details: { username } });
+    }
     // The assistant of v1 is adopted too, on the first start after the update: nothing of it changes.
     if (ends && !user.isAssistant) {
       this.logger.warn(
@@ -285,12 +309,14 @@ export class SeedService implements OnApplicationBootstrap {
    * A user who is also in another space is never made superadmin here: whoever manages that space could
    * have made it with that name, and knows its password. Each superadmin made here stays in the audit.
    * One who can log in is never touched, nor put in the default space when that is another one.
+   * `inUse`, whether an earlier start found the installation with somebody to administer it (`IN_USE_SETTING`).
    */
-  private async seedSuperadmin(tx: ScopedTx, spaceId: number): Promise<number | null> {
+  private async seedSuperadmin(tx: ScopedTx, spaceId: number, inUse: boolean): Promise<number | null> {
     if ((await tx.user.count({ where: WORKING_SUPERADMIN })) > 0) return null;
 
     const username = seededUsernames(process.env).admin;
     const password = process.env.ADMIN_PASSWORD;
+    const later = inUse ? { inUse } : {};
     const administrator = await this.roleId(tx, spaceId, SystemRole.ADMIN);
     const user = await tx.user.findUnique({ where: { username }, select: { id: true, passwordHash: true, isSuperadmin: true } });
     const administrators = await tx.membership.findMany({ where: workingSpaceAdmin(spaceId), select: { userId: true } });
@@ -305,7 +331,7 @@ export class SeedService implements OnApplicationBootstrap {
 
     if (user && administrators.some(({ userId }) => userId === user.id)) {
       await tx.user.update({ where: { id: user.id }, data: { isSuperadmin: true, isAssistant: false } });
-      await this.recordSuperadmin(tx, user.id, { username, how: 'marked' });
+      await this.recordSuperadmin(tx, user.id, { username, how: 'marked', ...later });
       this.logger.log(`El usuario "${username}" de ADMIN_USERNAME es ahora superadministrador.`);
       return null;
     }
@@ -323,7 +349,7 @@ export class SeedService implements OnApplicationBootstrap {
     const fromEnv = password && !user?.passwordHash ? { name: process.env.ADMIN_NAME ?? 'Administrador', passwordHash: await hashPassword(password) } : null;
     if (!user && fromEnv) {
       const id = await createAccount(tx, spaceId, { username, ...fromEnv, isSuperadmin: true }, administrator);
-      await this.recordSuperadmin(tx, id, { username, how: 'created' });
+      await this.recordSuperadmin(tx, id, { username, how: 'created', ...later });
       this.logger.log(`Usuario inicial "${username}" creado como superadministrador, con la contraseña de ADMIN_PASSWORD.`);
       return null;
     }
@@ -345,7 +371,7 @@ export class SeedService implements OnApplicationBootstrap {
     });
     const data = { isSuperadmin: true, isAssistant: false, active: true, ...fromEnv, ...END_SESSIONS };
     await tx.user.update({ where: { id: user.id }, data });
-    await this.recordSuperadmin(tx, user.id, { username, how: 'restored' });
+    await this.recordSuperadmin(tx, user.id, { username, how: 'restored', ...later });
     this.logger.log(
       `No quedaba ningún administrador: el usuario "${username}" vuelve a serlo, como superadministrador y con ` +
         (fromEnv ? 'la contraseña de ADMIN_PASSWORD.' : 'su contraseña de siempre.'),

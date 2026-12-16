@@ -11,7 +11,7 @@ import { httpTestBed } from '../../testing/http';
 import { isDisabled, screenOf, toasts } from '../../testing/screen';
 import { CONFLICT } from '../../testing/spaces';
 import { textOf } from '../../testing/text';
-import { withoutSpace } from '../../testing/users';
+import { SPACE_ROLES, withoutSpace } from '../../testing/users';
 import { ConsoleUsersPage } from './users-page';
 
 const DOWN = { status: 503, statusText: 'Service Unavailable' };
@@ -354,6 +354,8 @@ describe('ConsoleUsersPage', () => {
       spaces.focus();
       click(spaces);
       spacesRead();
+      http.expectOne('/api/admin/spaces/11/roles').flush(SPACE_ROLES);
+      render();
       expect(textOf(dialog())).toContain('Espacios de Luis Mora');
 
       click(dialog()!.querySelector('button[aria-label="Quitar de Equipo Norte"]')!);

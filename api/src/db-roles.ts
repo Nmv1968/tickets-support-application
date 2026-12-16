@@ -60,17 +60,18 @@ const ROLE_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 /** The history of the migrations of Prisma: only the owner of the tables reads it. */
 const MIGRATIONS_TABLE = '_prisma_migrations';
 
-/** The audit (docs/multi-tenant.md, 1E): its rows are written once. A trigger refuses to change them to any role; the role of the app does not even have the privilege. */
-const AUDIT_TABLE = 'AuditLog';
+/** The audit (docs/multi-tenant.md, 1E) and the alerts (10.9): their rows are written once. A trigger refuses to change them to any role; the role of the app does not even have the privilege. */
+const APPEND_ONLY_TABLES = ['AuditLog', 'Alert'];
 
-/** What the role of the app may do: exactly this on every table but the history of the migrations and the audit, and on every sequence (nextval, no setval). */
+/** What the role of the app may do: exactly this on every table but the history of the migrations, the audit and the alerts, and on every sequence (nextval, no setval). */
 const APP_TABLE_PRIVILEGES = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'];
-const APP_AUDIT_PRIVILEGES = ['SELECT', 'INSERT'];
+const APP_APPEND_ONLY_PRIVILEGES = ['SELECT', 'INSERT'];
 const APP_SEQUENCE_PRIVILEGES = ['USAGE', 'SELECT'];
 
 /**
  * The functions the role of the app may call, by their name: the ones the policies of row-level
- * security are made of (`app_…`, 1F) and the only way in of an audit row without a space. The rest are
+ * security are made of (`app_…`, 1F), the only way in of an audit row or of an alert (`app_alert_insert`)
+ * without a space, and the only way out of the alerts of a deleted one (`app_alert_purge`). The rest are
  * the ones of the triggers, which nobody calls: PostgreSQL asks for no privilege to fire them.
  */
 const APP_FUNCTIONS = '^(app_|audit_insert_global$)';
@@ -646,9 +647,12 @@ async function prepareRole(owner: PrismaClient, schema: string, app: Exclude<App
           IF to_regclass(format('%I.%I', app_schema, '_prisma_migrations')) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON %I.%I FROM %I', app_schema, '_prisma_migrations', app_role);
           END IF;
-          -- The audit is only read and added to.
+          -- The audit and the alerts are only read and added to.
           IF to_regclass(format('%I.%I', app_schema, 'AuditLog')) IS NOT NULL THEN
             EXECUTE format('REVOKE UPDATE, DELETE, TRUNCATE ON %I.%I FROM %I', app_schema, 'AuditLog', app_role);
+          END IF;
+          IF to_regclass(format('%I.%I', app_schema, 'Alert')) IS NOT NULL THEN
+            EXECUTE format('REVOKE UPDATE, DELETE, TRUNCATE ON %I.%I FROM %I', app_schema, 'Alert', app_role);
           END IF;
           -- The functions: only its own (closeFunctions takes them away from every other role). Those of
           -- an extension someone installed in this schema are not of this application.
@@ -704,7 +708,7 @@ async function prepareRole(owner: PrismaClient, schema: string, app: Exclude<App
                (SELECT count(*) FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace
                 WHERE s.nspname = ${schema} AND p.proname ~ ${APP_FUNCTIONS})::int AS functions
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = ${schema} AND c.relname NOT IN (${MIGRATIONS_TABLE}, ${AUDIT_TABLE})`;
+        WHERE n.nspname = ${schema} AND c.relname <> ALL (${[MIGRATIONS_TABLE, ...APPEND_ONLY_TABLES]}::text[])`;
       // Whoever else may read or write these tables: the REVOKEs above are for the role of the app
       // only. The role this installation used before (another APP_DB_USER, or the one of a
       // DATABASE_URL) keeps its grants and its default privileges until someone takes them away,
@@ -804,8 +808,8 @@ export interface FunctionPrivileges {
 
 /**
  * What the role of the app lacks and has beyond its grants, each as «privileges en «relation»»: on
- * every table but the history of the migrations and the audit, exactly SELECT, INSERT, UPDATE and
- * DELETE; on that history, nothing; on the audit, SELECT and INSERT; on every sequence, USAGE and
+ * every table but the history of the migrations, the audit and the alerts, exactly SELECT, INSERT, UPDATE
+ * and DELETE; on that history, nothing; on the audit and the alerts, SELECT and INSERT; on every sequence, USAGE and
  * SELECT; on the functions, EXECUTE on its own ones, and on none for every role of the server; on the
  * schema, USAGE and not CREATE; on the database, not CREATE (CONNECT and TEMPORARY, which PUBLIC has,
  * are not looked at).
@@ -819,7 +823,8 @@ export function privilegeProblems(
   const missing = schema.usage ? [] : ['USAGE en el esquema'];
   const extra = [...(database.create ? ['CREATE en la base de datos'] : []), ...(schema.create ? ['CREATE en el esquema'] : [])];
   for (const { name, sequence, granted } of relations) {
-    const wanted = sequence ? APP_SEQUENCE_PRIVILEGES : name === MIGRATIONS_TABLE ? [] : name === AUDIT_TABLE ? APP_AUDIT_PRIVILEGES : APP_TABLE_PRIVILEGES;
+    const ofTable = APPEND_ONLY_TABLES.includes(name) ? APP_APPEND_ONLY_PRIVILEGES : APP_TABLE_PRIVILEGES;
+    const wanted = sequence ? APP_SEQUENCE_PRIVILEGES : name === MIGRATIONS_TABLE ? [] : ofTable;
     const lacking = wanted.filter((privilege) => !granted.includes(privilege));
     const beyond = granted.filter((privilege) => !wanted.includes(privilege));
     if (lacking.length) missing.push(`${lacking.join(', ')} en «${name}»`);
@@ -984,7 +989,7 @@ export async function ensureDbRoles(env: NodeJS.ProcessEnv = process.env, log: (
       );
     }
     log(
-      `Permisos aplicados en el esquema «${schema}»: SELECT, INSERT, UPDATE y DELETE en ${prepared.tables} tablas, SELECT e INSERT en AuditLog (la auditoría), ` +
+      `Permisos aplicados en el esquema «${schema}»: SELECT, INSERT, UPDATE y DELETE en ${prepared.tables} tablas, SELECT e INSERT en AuditLog (la auditoría) y en Alert (las alertas), ` +
         `USAGE en ${prepared.sequences} secuencias y EXECUTE en ${prepared.functions} ${prepared.functions === 1 ? 'función' : 'funciones'}; ` +
         'sin TRUNCATE, REFERENCES ni TRIGGER, y sin acceso a _prisma_migrations.',
     );

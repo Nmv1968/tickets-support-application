@@ -109,6 +109,7 @@ model Space {
   aiProviders        AiProviderConfig[]
   spaceRoles         SpaceRole[]
   memberships        Membership[]
+  alerts             Alert[]
 
   @@index([logoHash])
 }
@@ -137,6 +138,9 @@ model User {
   isAssistant        Boolean  @default(false)
   /// The console gave them their password: until they change it, their sessions do nothing else (`JwtGuard`).
   mustChangePassword Boolean  @default(false)
+  /// A superadmin has read the alerts of the console up to this one (`Alert.id`). The ones of a space
+  /// are in `UserPreference`, as each person reads them in each space (src/alerts/).
+  alertsReadId       Int?
   /// Goes in every login token, and the token is refused once it no longer matches (`JwtGuard`). One
   /// more when the password, the role or the active state changes: the sessions open before end.
   tokenVersion       Int      @default(0)
@@ -505,6 +509,31 @@ model AuditLog {
   /// For an event that must be written once, however many times it is told.
   dedupeKey     String?  @unique
 
+  /// A page of the viewer of a space: its rows before an id, the newest first.
+  @@index([spaceId, id])
   @@index([spaceId, createdAt])
   @@index([createdAt])
+}
+
+/// What somebody should look at (docs/multi-tenant.md 10.9): a superadmin in a space that is not
+/// theirs, a lot of failed logins. Written by AlertService (src/alerts/) next to the row of the audit
+/// it comes from, and never changed. The role of the API only reads and adds them: the ones of a space
+/// go with it, once it is deleted, through the function app_alert_purge of the database.
+model Alert {
+  id            Int      @id @default(autoincrement())
+  createdAt     DateTime @default(now())
+  /// The space whose administrators see it. Null: one of the whole installation, for the superadmins.
+  /// Such a row enters only through the function app_alert_insert of the database.
+  spaceId       Int?
+  space         Space?   @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  /// What it tells of: a key of `AlertDetails` (src/alerts/alerts.ts), which says what `details` holds.
+  kind          String
+  /// Who did it, as in AuditLog. Null for what nobody who had logged in did.
+  actorUserId   Int?
+  actorUsername String?
+  details       Json
+  /// One alert for each subject and window of time, however many times it is told.
+  dedupeKey     String?  @unique
+
+  @@index([spaceId, id])
 }

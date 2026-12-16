@@ -1,7 +1,7 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { TEST_SPACE, catalogTable, fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
+import { ADMIN_USER, TEST_SPACE, catalogTable, fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
 import { AssigneesController } from './assignees.controller';
 import { AssigneeInput, AssigneesService, meansNobody } from './assignees.service';
 
@@ -29,7 +29,7 @@ describe('responsibles catalog', () => {
   };
 
   it('lists everyone with the cases they have: the active first, then by name', () => inSpace(TEST_SPACE, async () => {
-    expect(await setup().controller.list()).toEqual([
+    expect(await setup().controller.list(ADMIN_USER)).toEqual([
       { id: 1, name: 'Ana', active: true, tickets: 3 },
       { id: 2, name: 'José Pérez', active: true, tickets: 0 },
       { id: 3, name: 'Zoe', active: false, tickets: 1 },

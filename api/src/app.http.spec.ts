@@ -72,6 +72,10 @@ function fakeDatabase(...spaces: ReturnType<typeof storedSpace>[]) {
   ];
   const find = (where: { id?: number; username?: string }): StoredUser | undefined =>
     users.find((user) => (where.id !== undefined ? user.id === where.id : user.username === where.username));
+  const membershipOf = (userId: number) => {
+    const member = find({ id: userId })?.memberships[0];
+    return member ? { ...member, roleId: member.role.id } : null;
+  };
   const notFound = () => new Prisma.PrismaClientKnownRequestError('Record not found', { code: 'P2025', clientVersion: Prisma.prismaVersion.client });
 
   return fakeTenantPrisma({
@@ -99,13 +103,18 @@ function fakeDatabase(...spaces: ReturnType<typeof storedSpace>[]) {
       // Their passwords have a lower cost than the ones of now: each login stores them again.
       updateMany: jest.fn(() => Promise.resolve({ count: 1 })),
     },
-    // The same memberships from the other side, as the edits of the users read them.
+    // The roles of those memberships, as the edits of the users read them, and those memberships from the other side.
+    spaceRole: {
+      findUnique: jest.fn(({ where }: { where: { id: number } }) =>
+        Promise.resolve(users.flatMap(({ memberships }) => memberships.map(({ role }) => role)).find(({ id }) => id === where.id) ?? null),
+      ),
+    },
     membership: {
       // Who asks for the edit, read again in its transaction.
-      findUnique: jest.fn(({ where }: { where: { userId_spaceId: { userId: number } } }) => Promise.resolve(find({ id: where.userId_spaceId.userId })?.memberships[0] ?? null)),
+      findUnique: jest.fn(({ where }: { where: { userId_spaceId: { userId: number } } }) => Promise.resolve(membershipOf(where.userId_spaceId.userId))),
       findUniqueOrThrow: jest.fn(({ where }: { where: { userId_spaceId: { userId: number } } }) => {
         const user = find({ id: where.userId_spaceId.userId });
-        return user ? Promise.resolve({ ...user.memberships[0], user: { ...user, isAssistant: false } }) : Promise.reject(notFound());
+        return user ? Promise.resolve({ ...membershipOf(user.id), user: { ...user, isAssistant: false } }) : Promise.reject(notFound());
       }),
       // The spaces of who failed a login, for the copies of it in the audit.
       findMany: jest.fn(() => Promise.resolve([{ spaceId: 1 }])),
@@ -119,9 +128,9 @@ function fakeDatabase(...spaces: ReturnType<typeof storedSpace>[]) {
     setting: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn().mockResolvedValue({}) },
     company: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn().mockResolvedValue(null), create: jest.fn(), update: jest.fn(() => Promise.reject(notFound())) },
     ticket: { findMany: jest.fn().mockResolvedValue([]) },
-    // The query of the health check, which only looks at whether there is an answer, and the count of
-    // the other spaces of a user, which are none.
-    $queryRaw: jest.fn().mockResolvedValue([{ count: 0 }]),
+    // The query of the health check, which only looks at whether there is an answer, and the one for which users
+    // are in no other space (`editableAccounts`): Ana.
+    $queryRaw: jest.fn().mockResolvedValue([{ id: 2 }]),
   });
 }
 

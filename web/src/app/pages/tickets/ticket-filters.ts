@@ -1,13 +1,13 @@
 import { ChangeDetectionStrategy, Component, computed, inject, input, model, output } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import type { Priority, TicketFilters, TicketStatus } from '../../core/api';
-import { Auth } from '../../core/auth';
 import { AssigneeSelect, CompanySelect, ModuleSelect, PrioritySelect, StatusSelect, SupportTypeSelect } from '../../core/case-selects';
 import { Catalogs } from '../../core/catalogs';
 import { Hint } from '../../core/hint';
 import { Icon } from '../../core/icon';
 import { SELECT } from '../../core/select';
 import { SoftDisabled } from '../../core/soft-disabled';
+import { SpaceSession } from '../../core/space';
 
 /** Delivery promise filter: any promise, or the open cases whose promise stands at that point. */
 export type PromiseFilter = 'any' | 'due' | 'overdue' | 'today' | 'soon';
@@ -238,7 +238,7 @@ export function activeFilters(filters: ListFilters): number {
 })
 export class TicketFiltersPanel {
   protected readonly catalogs = inject(Catalogs);
-  private readonly auth = inject(Auth);
+  private readonly space = inject(SpaceSession);
 
   readonly filters = model.required<ListFilters>();
   /** There is something to clear: a filter of the panel, or a text in the search box, which "Limpiar filtros" empties too. */
@@ -250,7 +250,7 @@ export class TicketFiltersPanel {
   protected readonly archivedOptions = ARCHIVED_OPTIONS;
   /** What "Olvidados" means. An agent does not have the tab where its time is set, Configuración > Recordatorios. */
   protected readonly staleHint = computed(() =>
-    this.auth.can('config.sla')
+    this.space.can('config.sla')
       ? 'Abiertos y sin movimiento desde hace más del tiempo configurado en Configuración > Recordatorios'
       : 'Abiertos y sin movimiento desde hace más del tiempo que un administrador fija en Configuración > Recordatorios',
   );

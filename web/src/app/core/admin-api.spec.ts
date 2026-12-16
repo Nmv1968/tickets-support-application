@@ -65,16 +65,12 @@ describe('AdminApi', () => {
     expect(await sent(api.removeAssistant(12), assistantEntry('sur'))).toEqual(['DELETE', '/api/admin/spaces/12/assistant', null]);
   });
 
-  it('reads the id a role has in a space, without going in to it', async () => {
-    const asked = api.roleId(12, 'AGENT');
+  it('reads the roles of a space, without going in to it', async () => {
+    const asked = api.roles(12);
     const read = http.expectOne({ method: 'GET', url: '/api/admin/spaces/12/roles' });
     expect(read.request.headers.has('X-Space')).toBeFalse();
     read.flush(SPACE_ROLES);
-    expect(await asked).toBe(42);
-
-    const missing = api.roleId(12, 'AGENT');
-    http.expectOne('/api/admin/spaces/12/roles').flush([]);
-    await expectAsync(missing).toBeRejectedWithError('No se encontró el rol Agente en ese espacio. Recarga la página.');
+    expect(await asked).toEqual(SPACE_ROLES);
   });
 
   it('asks for nothing once nobody waits for the answer', async () => {

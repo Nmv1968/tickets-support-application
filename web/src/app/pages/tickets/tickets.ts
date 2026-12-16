@@ -1,10 +1,11 @@
 import { NgTemplateOutlet } from '@angular/common';
 import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, Injector, computed, effect, inject, linkedSignal, signal, untracked, viewChild } from '@angular/core';
-import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
+import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 import { Api } from '../../core/api';
 import type { Ticket, TicketFilters, TicketPage } from '../../core/api';
+import { caseEvents } from '../../core/case-events';
 import { Catalogs } from '../../core/catalogs';
 import { DialogPending } from '../../core/dialog-pending';
 import { focusAfterRender } from '../../core/focus';
@@ -13,9 +14,9 @@ import { Icon } from '../../core/icon';
 import { latest, liveResource } from '../../core/loading';
 import { popoverSide } from '../../core/popover-side';
 import { SoftDisabled } from '../../core/soft-disabled';
+import { SpaceSession } from '../../core/space';
 import { Status } from '../../core/status';
 import { StatusBadge } from '../../core/status-badge';
-import { TicketEvents } from '../../core/ticket-events';
 import type { TicketEvent } from '../../core/ticket-events';
 import { TicketFlags, TicketFlagsLegend } from '../../core/ticket-flags';
 import { Toast } from '../../core/toast';
@@ -85,6 +86,11 @@ export class TicketsPage {
   private readonly injector = inject(Injector);
   private readonly query = toSignal(inject(ActivatedRoute).queryParamMap);
   protected readonly catalogs = inject(Catalogs);
+  private readonly space = inject(SpaceSession);
+  protected readonly canCreate = computed(() => this.space.can('casos.editar'));
+  /** A sheet registers its rows as new cases: it takes both. */
+  protected readonly canImport = computed(() => this.canCreate() && this.space.can('importar'));
+  protected readonly canExport = computed(() => this.space.can('exportar'));
   /** A wide screen shows the list as a table, a narrow one (a phone) as cards. Only one of them is drawn. */
   protected readonly wide = wideScreen();
 
@@ -184,7 +190,7 @@ export class TicketsPage {
   /** The export button together with its menu. */
   private readonly exportMenu = viewChild<ElementRef<HTMLElement>>('exportMenu');
   private readonly exportButton = viewChild<ElementRef<HTMLButtonElement>>('exportButton');
-  private readonly newCaseButton = viewChild.required<ElementRef<HTMLButtonElement>>('newCaseButton');
+  private readonly newCaseButton = viewChild<ElementRef<HTMLButtonElement>>('newCaseButton');
   /** Where the focus goes when what had it leaves the screen and nothing closer is left. */
   private readonly searchBox = viewChild.required<ElementRef<HTMLInputElement>>('searchBox');
 
@@ -196,9 +202,7 @@ export class TicketsPage {
 
   constructor() {
     // Changes to cases, made on this screen, in the case panel or elsewhere (see TicketEvents).
-    inject(TicketEvents)
-      .events.pipe(takeUntilDestroyed())
-      .subscribe((event) => this.onTicketEvent(event));
+    caseEvents().subscribe((event) => this.onTicketEvent(event));
     // A search typed just before leaving the screen has no list left to filter.
     inject(DestroyRef).onDestroy(() => clearTimeout(this.searchTimer));
 
@@ -312,7 +316,7 @@ export class TicketsPage {
   /** The "×" of "Nuevo caso": the form goes, and the focus to the button that opens it. */
   protected closeNewTicket(): void {
     this.newOpen.set(false);
-    focusAfterRender(this.injector, this.newCaseButton().nativeElement);
+    focusAfterRender(this.injector, this.newCaseButton()?.nativeElement, this.searchBox().nativeElement);
   }
 
   /** The "Filtros" button. The person opening or closing the panel is what is kept for them. */
@@ -380,9 +384,9 @@ export class TicketsPage {
     this.aiOpen.set(true);
   }
 
-  /** Pasting a screenshot anywhere on this screen starts a new case from it. */
+  /** Pasting a screenshot anywhere on this screen starts a new case from it, for who may register one. */
   protected onPaste(event: ClipboardEvent): void {
-    if (this.aiOpen() || this.importOpen() || this.openId() !== null) return;
+    if (!this.canCreate() || this.aiOpen() || this.importOpen() || this.openId() !== null) return;
     const images = pastedImages(event);
     if (!images.length) return;
     event.preventDefault();

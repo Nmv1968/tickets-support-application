@@ -8,7 +8,7 @@ import type { ChangeEvent } from './events.service';
 
 const SCOPES: { pattern: RegExp; scope: ChangeEvent['scope'] }[] = [
   { pattern: /^\/api\/(tickets|attachments|import|ai\/reply)(\/|$)/, scope: 'tickets' },
-  { pattern: /^\/api\/(modules|users|assignees|companies|support-types|sla|ai\/config)(\/|$)/, scope: 'catalogs' },
+  { pattern: /^\/api\/(modules|users|roles|assignees|companies|support-types|sla|ai\/config)(\/|$)/, scope: 'catalogs' },
   { pattern: /^\/api\/(settings|branding)(\/|$)/, scope: 'settings' },
 ];
 

@@ -484,7 +484,8 @@ describeDatabase(__filename, 'the accounts of the console', () => {
 
     const asManager = <T>(me: Manager, work: () => Promise<T>): Promise<T> => inSpace(spaceId, work, { ...requestSpace(me), spaceId });
     /** Makes an administrator of the space. */
-    const makeAdmin = (me: Manager, username: string) => asManager(me, () => members.create({ username, name: 'Otra', password: 'clave-de-prueba', role: 'ADMIN' }, me, me));
+    const makeAdmin = (me: Manager, username: string) =>
+      asManager(me, async () => members.create({ username, name: 'Otra', password: 'clave-de-prueba', roleId: await roleOf(spaceId, 'ADMIN') }, me, me));
     const giveSuperadmin = async (): Promise<Manager> => superadminSession({ id: await newUser({ isSuperadmin: true }), username: 'segundo', viaSuperadmin: true });
     const giveAdmin = async (): Promise<Manager> => {
       const user = testUser({ id: await newUser(), username: 'jefa' });

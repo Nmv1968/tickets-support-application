@@ -1,15 +1,17 @@
-import { ChangeDetectionStrategy, Component, ElementRef, Injector, computed, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, Injector, computed, inject, linkedSignal, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Api } from '../../core/api';
-import type { Role, SpaceRole, User } from '../../core/api';
+import type { User } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { Catalogs } from '../../core/catalogs';
+import { Confirm } from '../../core/confirm';
 import { focusAfterRender, focusProblem } from '../../core/focus';
 import { Icon } from '../../core/icon';
+import { rolesResource, withinReach } from '../../core/roles';
 import { SELECT } from '../../core/select';
 import { SoftDisabled } from '../../core/soft-disabled';
 import { Toast } from '../../core/toast';
-import { PASSWORD_MIN, ROLE_LABEL, ROLE_OPTIONS } from '../../core/ui';
+import { PASSWORD_MIN } from '../../core/ui';
 
 /** The shortest username a new user can have: what the API asks for. */
 const USERNAME_MIN = 3;
@@ -75,7 +77,21 @@ const USERNAME_MIN = 3;
         </div>
         <div>
           <label class="label" for="user-role">Rol</label>
-          <ng-select labelForId="user-role" name="role" bindValue="id" bindLabel="label" [items]="roles" [clearable]="false" [searchable]="false" [(ngModel)]="role" />
+          <ng-select
+            labelForId="user-role"
+            name="role"
+            placeholder="Elige uno"
+            bindValue="id"
+            bindLabel="name"
+            [items]="offered()"
+            [loading]="!roles.value() && roles.loading()"
+            [clearable]="false"
+            [searchable]="false"
+            [(ngModel)]="role"
+          />
+          @if (problems().role; as problem) {
+            <p class="field-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
+          }
         </div>
         <!-- Never disabled for a field left short: pressed, it says which one. While it waits it keeps the focus. -->
         <button type="submit" class="btn btn-primary lg:mt-5" [appSoftDisabled]="creating()">
@@ -103,7 +119,7 @@ const USERNAME_MIN = 3;
                     Room for a name of some 24 characters, and the username under it rather than in a column of its own: the
                     row fits the card of a 1024 px screen, its buttons in two lines (see below). A phone scrolls the table sideways.
                   -->
-                  @if (editable) {
+                  @if (editable && user.accountEditable) {
                     <input class="cell-control min-w-[25ch] cursor-text font-medium" [class.text-muted]="!user.active" [value]="user.name" [attr.aria-label]="'Nombre de ' + user.username" (change)="rename(user, $event)" />
                   } @else {
                     <!-- In the place the field would give it. -->
@@ -111,7 +127,26 @@ const USERNAME_MIN = 3;
                   }
                   <div class="px-1.5 pb-0.5 text-xs wrap-anywhere text-muted">{{ user.username }}</div>
                 </td>
-                <td class="px-3 py-2 whitespace-nowrap">{{ user.spaceRole.name }}</td>
+                @if (editable && user.id !== auth.user()?.id && !user.assistant) {
+                  <td class="px-3 py-1.5">
+                    <!-- Stored as it is chosen. Refused, it goes back to the one they have. -->
+                    <ng-select
+                      class="w-44"
+                      bindValue="id"
+                      bindLabel="name"
+                      appendTo="body"
+                      [ariaLabel]="'Rol de ' + user.name"
+                      [items]="roles.value() ? offered() : [user.spaceRole]"
+                      [clearable]="false"
+                      [searchable]="false"
+                      [ngModel]="changing().get(user.id) ?? user.spaceRole.id"
+                      (ngModelChange)="changeRole(user, $event)"
+                    />
+                  </td>
+                } @else {
+                  <!-- As wide as the select of the others: a long name takes no room from the buttons. -->
+                  <td class="px-3 py-2"><div class="w-44 wrap-anywhere">{{ user.spaceRole.name }}</div></td>
+                }
                 <td class="px-3 py-2">
                   @if (!user.active) {
                     <span class="badge bg-elevated text-muted">Inactivo</span>
@@ -144,22 +179,23 @@ const USERNAME_MIN = 3;
                            password is changed in Mi cuenta, with the current one: reset here, it would end this very session. -->
                       <span class="px-2 py-1 text-xs whitespace-nowrap text-muted">Tu contraseña, en Mi cuenta</span>
                     } @else {
-                      <button type="button" class="btn btn-soft px-2 py-1 text-xs" [attr.data-password-of]="user.id" [attr.aria-label]="'Contraseña de ' + user.name" (click)="askPassword(user)">
-                        <app-icon name="key-outline" /> Contraseña
-                      </button>
-                      @if (!user.assistant) {
-                        <button
-                          type="button"
-                          class="btn btn-soft px-2 py-1 text-xs whitespace-nowrap"
-                          [attr.aria-label]="(user.role === 'ADMIN' ? 'Hacer agente a ' : 'Hacer administrador a ') + user.name"
-                          (click)="switchRole(user)"
-                        >
-                          {{ user.role === 'ADMIN' ? 'Hacer agente' : 'Hacer administrador' }}
+                      <!-- The account of somebody who is in other spaces too is a superadmin's to change: the API would refuse the
+                           password, and "Activar" where the account itself is deactivated. Their role and their state here stay. -->
+                      @if (user.accountEditable) {
+                        <button type="button" class="btn btn-soft px-2 py-1 text-xs" [attr.data-password-of]="user.id" [attr.aria-label]="'Contraseña de ' + user.name" (click)="askPassword(user)">
+                          <app-icon name="key-outline" /> Contraseña
                         </button>
                       }
-                      <button type="button" class="btn btn-soft px-2 py-1 text-xs" [attr.aria-label]="(user.active ? 'Desactivar a ' : 'Activar a ') + user.name" (click)="toggle(user)">
-                        {{ user.active ? 'Desactivar' : 'Activar' }}
-                      </button>
+                      @if (user.accountEditable || user.accountActive) {
+                        <button type="button" class="btn btn-soft px-2 py-1 text-xs" [attr.aria-label]="(user.active ? 'Desactivar a ' : 'Activar a ') + user.name" (click)="toggle(user)">
+                          {{ user.active ? 'Desactivar' : 'Activar' }}
+                        </button>
+                      }
+                      @if (manySpaces()) {
+                        <button type="button" class="btn btn-ghost px-2 py-1 text-xs whitespace-nowrap text-danger" [attr.aria-label]="'Quitar del espacio a ' + user.name" (click)="remove(user)">
+                          Quitar del espacio
+                        </button>
+                      }
                     }
                   </div>
                 </td>
@@ -169,10 +205,16 @@ const USERNAME_MIN = 3;
         </table>
       </div>
       <p class="text-xs text-muted">
-        Un agente trabaja los casos y agrega responsables, empresas, tipos de soporte y módulos. Un administrador, además, maneja los usuarios, el SLA, los
-        recordatorios, la IA y el logo. Un usuario inactivo no puede ingresar, ni uno «Sin contraseña» hasta que le asignes una con «Contraseña». Una
-        contraseña nueva cierra las sesiones que tenga abiertas. Otro rol, o desactivar a alguien, vale al momento, pero no las cierra: si lo vuelves a activar,
-        siguen sirviendo. Quienes atienden los casos se administran aparte, en la pestaña Responsables.
+        Un agente trabaja los casos y agrega responsables, empresas, tipos de soporte y módulos. Un administrador, además, maneja los usuarios y sus roles, el SLA,
+        los recordatorios, la IA y el logo. Lo que hace cada uno de los demás roles está en la pestaña Roles. Un usuario inactivo no puede ingresar, ni uno «Sin
+        contraseña» hasta que le asignes una con «Contraseña». Una contraseña nueva cierra las sesiones que tenga abiertas. Otro rol, o desactivar a alguien, vale
+        al momento, pero no las cierra: si lo vuelves a activar, siguen sirviendo. Quienes atienden los casos se administran aparte, en la pestaña Responsables.
+        @if (manySpaces() && !auth.user()?.superadmin) {
+          Si alguien trabaja también en otro espacio, su nombre y su contraseña son los mismos en todos: solo un superadmin los cambia.
+        }
+        @if (!auth.isSpaceAdmin()) {
+          A quien tiene permisos que tú no tienes solo lo cambia un administrador.
+        }
       </p>
     </div>
   `,
@@ -182,16 +224,23 @@ export class UsersTab {
   private readonly toast = inject(Toast);
   protected readonly auth = inject(Auth);
   private readonly catalogs = inject(Catalogs);
+  private readonly confirm = inject(Confirm);
+  private readonly destroyRef = inject(DestroyRef);
 
   /** The users, whole: the catalogs have only their names when they were read for someone who does not manage them. */
   protected readonly users = computed(() => this.catalogs.users().filter((user): user is User => 'username' in user));
-  protected readonly roles = ROLE_OPTIONS;
-  /** The roles of the space, read for the first write that needs the id of one (see roleId). */
-  private spaceRoles: SpaceRole[] = [];
+  protected readonly roles = rolesResource();
+  /** The ones that whoever manages the users may give. */
+  protected readonly offered = computed(() => (this.roles.value() ?? []).filter((role) => withinReach(this.auth, role)));
+  /** A person may be in one space and not in another: only then is there one to be taken out of. With a single one, they are deactivated. */
+  protected readonly manySpaces = computed(() => !!this.auth.user()?.multiSpace);
   protected readonly name = signal('');
   protected readonly username = signal('');
   protected readonly password = signal('');
-  protected readonly role = signal<Role>('AGENT');
+  /** Agente until another one is chosen. Nothing for who may not give it: they choose. */
+  protected readonly role = linkedSignal(() => this.offered().find((role) => role.systemKey === 'AGENT')?.id ?? null);
+  /** The roles being stored, by the id of their user: each select shows the one chosen until the list has it. */
+  protected readonly changing = signal<ReadonlyMap<number, number>>(new Map());
   protected readonly passwordFor = signal<number | null>(null);
   protected readonly newPassword = signal('');
   protected readonly usernameMin = USERNAME_MIN;
@@ -199,12 +248,14 @@ export class UsersTab {
   protected readonly creating = signal(false);
   /** "Agregar" was pressed with a field missing or short: from then on each one says so, until it is right. */
   private readonly tried = signal(false);
-  protected readonly problems = computed((): { name?: string; username?: string; password?: string } => {
+  protected readonly problems = computed((): { name?: string; username?: string; password?: string; role?: string } => {
     if (!this.tried()) return {};
     return {
       name: this.name().trim() ? undefined : 'Escribe el nombre.',
       username: this.username().trim().length >= USERNAME_MIN ? undefined : `El usuario necesita al menos ${USERNAME_MIN} caracteres.`,
       password: this.password().length >= PASSWORD_MIN ? undefined : `La contraseña necesita al menos ${PASSWORD_MIN} caracteres.`,
+      // Before the roles arrive there is nothing to choose: sent without one, the user is an agent.
+      role: this.role() !== null || !this.roles.value() ? undefined : 'Elige el rol.',
     };
   });
 
@@ -218,21 +269,16 @@ export class UsersTab {
   }
 
   /**
-   * Whether the session may change `user`: only a superadmin changes a superadmin, and the API
-   * refuses it to an administrator. Their own row says it of a superadmin whose session was stored
-   * before the update, and does not say it yet.
+   * Whether the session may change `user`, as the API answers: only a superadmin changes a superadmin, and
+   * who manages the users with a role of the team changes only who may do no more than them (see
+   * `withinReach`). Their own row says it of a superadmin whose session was stored before the update,
+   * and does not say it yet.
    */
   protected canEdit(user: User): boolean {
     const me = this.auth.user();
-    return !user.superadmin || user.id === me?.id || !!me?.superadmin;
-  }
-
-  /** The id this space gives to one of the roles every space has: a user is given a role by its id. */
-  private async roleId(key: Role): Promise<number> {
-    if (!this.spaceRoles.length) this.spaceRoles = await this.api.roles();
-    const role = this.spaceRoles.find((candidate) => candidate.systemKey === key);
-    if (!role) throw new Error(`No se encontró el rol ${ROLE_LABEL[key]}. Recarga la página.`);
-    return role.id;
+    if (user.id === me?.id) return true;
+    if (user.superadmin && !me?.superadmin) return false;
+    return this.auth.isSpaceAdmin() || this.offered().some((role) => role.id === user.spaceRole.id);
   }
 
   private async run(action: () => Promise<unknown>, done: string): Promise<void> {
@@ -249,20 +295,17 @@ export class UsersTab {
     if (this.creating()) return;
     this.tried.set(true);
     const problems = this.problems();
-    if (problems.name || problems.username || problems.password) {
-      // To the first field that is missing or short, which says what it needs (see focusProblem).
-      const [field, message] = problems.name ? ['user-name', problems.name] : problems.username ? ['user-username', problems.username] : ['user-password', problems.password ?? ''];
-      focusProblem(this.injector, () => this.host.querySelector(`#${field}`), message);
-      return;
-    }
+    // To the first field that is missing or short, which says what it needs (see focusProblem).
+    const wrong = (['name', 'username', 'password', 'role'] as const).find((field) => problems[field]);
+    if (wrong) return focusProblem(this.injector, () => this.host.querySelector(`#user-${wrong}`), problems[wrong] ?? '');
     this.creating.set(true);
     try {
       await this.run(async () => {
-        await this.api.createUser({ name: this.name().trim(), username: this.username().trim(), password: this.password(), roleId: await this.roleId(this.role()) });
+        await this.api.createUser({ name: this.name().trim(), username: this.username().trim(), password: this.password(), roleId: this.role() ?? undefined });
         this.name.set('');
         this.username.set('');
         this.password.set('');
-        this.role.set('AGENT');
+        this.role.set(this.offered().find((role) => role.systemKey === 'AGENT')?.id ?? null);
         // Empty again, and not yet missing: nothing was pressed for the next user.
         this.tried.set(false);
       }, 'Usuario creado');
@@ -271,9 +314,26 @@ export class UsersTab {
     }
   }
 
-  protected switchRole(user: User): void {
-    const role: Role = user.role === 'ADMIN' ? 'AGENT' : 'ADMIN';
-    void this.run(async () => this.api.updateUser(user.id, { roleId: await this.roleId(role) }), `Rol de ${user.name}: ${ROLE_LABEL[role]}`);
+  protected async changeRole(user: User, roleId: number): Promise<void> {
+    const role = this.offered().find(({ id }) => id === roleId);
+    if (!role || roleId === user.spaceRole.id) return;
+    this.changing.update((changing) => new Map(changing).set(user.id, roleId));
+    await this.run(() => this.api.updateUser(user.id, { roleId }), `Rol de ${user.name}: ${role.name}`);
+    this.changing.update((changing) => new Map([...changing].filter(([id]) => id !== user.id)));
+  }
+
+  /** Out of the space, and not only deactivated in it: they leave its list of users. */
+  protected async remove(user: User): Promise<void> {
+    const question = {
+      title: `¿Quitar a ${user.name} de este espacio?`,
+      message: 'Deja de ver sus casos y sale de esta lista. Lo que registró se conserva con su nombre. Solo un superadmin puede volver a agregar a esta persona.',
+      confirmLabel: 'Quitar',
+      danger: true,
+    };
+    if (!(await this.confirm.ask(question, this.destroyRef))) return;
+    await this.run(() => this.api.removeMembership(user.id), `${user.name} ya no está en este espacio`);
+    // Its row leaves the screen with the button that had the focus: to the tab (see SettingsPage).
+    focusAfterRender(this.injector, () => this.host.closest('[role=tabpanel]'));
   }
 
   protected rename(user: User, event: Event): void {

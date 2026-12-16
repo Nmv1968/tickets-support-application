@@ -1,8 +1,10 @@
 import type { BrowserContextOptions, Locator, Page } from '@playwright/test';
 import { Api } from '../support/api';
+import type { TestUser } from '../support/api';
 import { makeConsoleShowcase, openChangePassword, walkConsole, watchConsole } from '../support/console';
 import { expect, test } from '../support/fixtures';
 import { SCREENS, expectLayout, layoutProblems } from '../support/layout';
+import { makeRolesShowcase, walkRoles } from '../support/roles';
 import { selectBox } from '../support/ui';
 import {
   OPEN_LIST,
@@ -191,6 +193,17 @@ test('la consola, sus diálogos y el cambio de la contraseña caben en cada tama
     await openChangePassword(page);
     await atEverySize(page, 'el cambio de la contraseña con campos que faltan');
   });
+});
+
+test('los roles del equipo, lo que ve quien tiene uno y las alertas caben en cada tamaño', async ({ uid, newSpace, newUser, pageAs }) => {
+  test.slow();
+  const showcase = await makeRolesShowcase(uid, newSpace, newUser);
+  const browse = async (user: TestUser): Promise<Page> => {
+    const page = await pageAs(user, OPTIONS);
+    await trackApi(page);
+    return page;
+  };
+  await walkRoles(showcase, browse, (page, screen, { open, close } = {}) => atEverySize(page, screen, open, close));
 });
 
 test('las pantallas principales caben en cada tamaño y se llega a cada control', async ({ api, uid, newUser, pageAs }) => {

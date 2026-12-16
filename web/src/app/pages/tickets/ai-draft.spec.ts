@@ -4,10 +4,12 @@ import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing
 import { provideRouter } from '@angular/router';
 import { Announcer, SAID_MS } from '../../core/announcer';
 import type { Company, TicketDraft } from '../../core/api';
+import { Auth } from '../../core/auth';
 import { Catalogs } from '../../core/catalogs';
 import { httpTestBed } from '../../testing/http';
 import { clearSelect, closeSelect, openSelect, typeInSelect } from '../../testing/ng-select';
 import { heardOnFocus, isDisabled, paste, said, screenOf, toasts } from '../../testing/screen';
+import { provideActiveSpace, sessionWith } from '../../testing/space';
 import { textOf } from '../../testing/text';
 import { AiDraftDialog } from './ai-draft';
 
@@ -19,7 +21,7 @@ describe('AiDraftDialog, a paste', () => {
   let el: HTMLElement;
 
   beforeEach(() => {
-    http = httpTestBed(provideRouter([]));
+    http = httpTestBed(provideRouter([]), provideActiveSpace());
   });
 
   afterEach(() => http.verify());
@@ -106,7 +108,7 @@ describe('AiDraftDialog, the case under review', () => {
   }
 
   beforeEach(() => {
-    http = httpTestBed(provideRouter([]));
+    http = httpTestBed(provideRouter([]), provideActiveSpace());
     // One entry of each catalog is deactivated: it keeps its cases and takes no new ones.
     catalogs = TestBed.inject(Catalogs);
     catalogs.companies.set([TORNILLO, { id: 4, name: 'Bodega Sur', active: false, tickets: 1 }]);
@@ -421,6 +423,16 @@ describe('AiDraftDialog, the case under review', () => {
       expect(sent(save)).toEqual(jasmine.objectContaining({ companyId: 9 }));
       save.flush({ id: 8, code: 'SOP-00008' });
       settle();
+    }));
+
+    it('the AI read that is not in the catalog is for an administrator to add, when the person may not', fakeAsync(() => {
+      TestBed.inject(Auth).user.set(sessionWith(['casos.ver', 'casos.editar']));
+      analyzed({ company: 'Acme del Sur' });
+      expect(textOf(hint())).toBe('La IA leyó «Acme del Sur», que no está registrada. Elige otra empresa, o pide a un administrador que la registre.');
+      expect(hint()!.querySelector('button')).toBeNull();
+      // Nor is a case registered as solved by who may not solve one.
+      expect(offers('ai-status')).toEqual(['Sin resolver', 'Pendiente']);
+      tick(SAID_MS);
     }));
 
     it('the AI read and the server refuses to create: says why, chooses nothing and can be tried again', fakeAsync(() => {

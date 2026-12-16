@@ -1,6 +1,7 @@
 import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed, fakeAsync, flushMicrotasks } from '@angular/core/testing';
 import type { TicketDetail } from '../../core/api';
+import { formatDateTime } from '../../core/ui';
 import { ticket } from '../../testing/fixtures';
 import { isDisabled, screenOf } from '../../testing/screen';
 import { NO_NOT_NUMBER } from './ticket-form';
@@ -26,6 +27,7 @@ describe('TicketTimes', () => {
 
   function create(stored: Partial<TicketDetail> = {}, minutes: { estimated: number | null; spent: number | null } = { estimated: 30, spent: 15 }): void {
     fixture = TestBed.createComponent(TicketTimes);
+    fixture.componentRef.setInput('canEdit', true);
     el = fixture.nativeElement as HTMLElement;
     fixture.componentRef.setInput('ticket', ticket({ spentMinutes: 15, ...stored }));
     fixture.componentRef.setInput('estimated', minutes.estimated);
@@ -218,4 +220,17 @@ describe('TicketTimes', () => {
       expect(find(`#${stop.getAttribute('aria-describedby')}`).textContent).toContain('Actualiza o descarta el cambio en «Real (minutos)» para detenerlo.');
     }));
   });
+
+  it('reads the times of the case, the timer that runs too, for who may not edit it', fakeAsync(() => {
+    const read = (): string[] => Array.from(el.querySelectorAll('dt')).map((term) => `${term.textContent?.trim()}: ${term.nextElementSibling?.textContent?.trim()}`);
+    create({ estimatedMinutes: 90, spentMinutes: 15 });
+    fixture.componentRef.setInput('canEdit', false);
+    render();
+    expect(el.querySelectorAll('button, input').length).toBe(0);
+    expect(read().slice(0, 2)).toEqual(['Estimado: 1 h 30 min', 'Real: 15 min']);
+
+    fixture.componentRef.setInput('ticket', ticket(RUNNING));
+    render();
+    expect(read().slice(0, 3)).toEqual(['Estimado: Sin estimar', 'Real: 0 min', `Cronómetro: En marcha desde ${formatDateTime(RUNNING.timerStartedAt)}`]);
+  }));
 });

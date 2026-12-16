@@ -5,12 +5,13 @@ import { SystemRole } from '@prisma/client';
 import type { Request } from 'express';
 import type { AuditEventOf } from '../audit/actions';
 import { AuditService } from '../audit/audit.service';
-import { SESSION_USER, spaceAccess, spaceSummaries } from '../spaces/access';
+import { SESSION_USER, hasSeveralSpaces, spaceAccess, spaceSummaries } from '../spaces/access';
 import type { SessionUser, SpaceAccess, SpaceSummary } from '../spaces/access';
 import { fillRequestStore, forUser } from '../spaces/space-context';
 import type { RequestSpace, RequestWithStore } from '../spaces/space-context';
 import { SpaceRequiredException } from '../spaces/space-errors';
 import { TenantPrisma } from '../spaces/tenant-prisma';
+import type { ScopedClient } from '../spaces/tenant-prisma';
 import { changesSomething, requireOwnSite } from './own-site';
 import { PasswordChangeRequiredException } from './password-change';
 import type { PermissionKey } from './permissions';
@@ -84,11 +85,34 @@ export function userSpaces(prisma: TenantPrisma, userId: number): Promise<SpaceS
 
 type AuthedRequest = Request & RequestWithStore & { user?: AuthUser; session?: RequestSession };
 
-/** What somebody without the permission of a route reads. The same text as v1: the MCP guide and the tests quote it. */
+/** What somebody with a system role reads when theirs does not let them do something. The same text as v1: the tests quote it. */
 export const ADMIN_ONLY_MESSAGE = 'Solo un administrador puede hacer esto.';
+
+/**
+ * The same for a role the team made, where it is not only an administrator who may: some other role can have the
+ * permission. The space is named only where there is more than one.
+ */
+export const NO_PERMISSION_MESSAGE = 'No tienes permiso para hacer esto.';
+export const NO_PERMISSION_IN_SPACE_MESSAGE = 'No tienes permiso para hacer esto en este espacio.';
 
 /** The same, on a route of the console: the administrator of a space is told who may, not that they are not one. */
 export const SUPERADMIN_ONLY_MESSAGE = 'Solo un superadministrador puede hacer esto.';
+
+type RoleKind = { systemKey: SystemRole | null } | null;
+
+/** Whether `role` is one the team made: neither Administrador nor Agente, nor none. */
+export const isTeamRole = (role: RoleKind): boolean => role !== null && role.systemKey === null;
+
+/** The 403 of who lacks a permission of the space and has `role` there. The one text of the guard and of what checks again later. */
+export async function noPermission(db: Pick<ScopedClient, 'space'>, role: RoleKind): Promise<ForbiddenException> {
+  if (!isTeamRole(role)) return new ForbiddenException(ADMIN_ONLY_MESSAGE);
+  return new ForbiddenException((await hasSeveralSpaces(db)) ? NO_PERMISSION_IN_SPACE_MESSAGE : NO_PERMISSION_MESSAGE);
+}
+
+/** Refuses, with the 403 of the guard, what asks for a permission of `needed` that `user` lacks: for what the decorator of a route cannot say. */
+export async function requirePermissions(db: Pick<ScopedClient, 'space'>, user: Pick<AuthUser, 'permissions' | 'spaceRole'>, needed: readonly PermissionKey[]): Promise<void> {
+  if (!needed.every((key) => user.permissions.includes(key))) throw await noPermission(db, user.spaceRole);
+}
 
 /**
  * The 401 of a request without a session that stands: no token, one this API did not sign, one
@@ -145,7 +169,8 @@ export const AnyPermission = (...permissions: [PermissionKey, ...PermissionKey[]
 
 /**
  * A route for the administrators of the space (the system role) and the superadmins. For what none of
- * the 11 permissions covers, and a role the team makes never gives: the logo (docs/multi-tenant.md, Q3).
+ * the 11 permissions covers, and a role the team makes never gives: the logo, the audit and the alerts of
+ * the space (docs/multi-tenant.md, Q3).
  */
 export const SpaceAdmin = () => access({ for: 'spaceAdmin' });
 
@@ -316,9 +341,12 @@ function allowed(required: RouteAccess, user: AuthUser): boolean {
 export class PermissionsGuard implements CanActivate {
   private readonly logger = new Logger(PermissionsGuard.name);
 
-  constructor(private readonly reflector: Reflector) {}
+  constructor(
+    private readonly reflector: Reflector,
+    private readonly prisma: TenantPrisma,
+  ) {}
 
-  canActivate(ctx: ExecutionContext): boolean {
+  async canActivate(ctx: ExecutionContext): Promise<boolean> {
     const required = routeAccess(this.reflector, ctx);
     if (required?.for === 'public') return true;
     const user = ctx.switchToHttp().getRequest<AuthedRequest>().user;
@@ -328,7 +356,7 @@ export class PermissionsGuard implements CanActivate {
         `${ctx.getClass().name}.${ctx.getHandler().name} no dice quién puede usarla, y se rechaza a todos: le falta un decorador de acceso (common/auth.ts).`,
       );
     }
-    if (!required || !allowed(required, user)) throw new ForbiddenException(required?.for === 'superadmin' ? SUPERADMIN_ONLY_MESSAGE : ADMIN_ONLY_MESSAGE);
-    return true;
+    if (required && allowed(required, user)) return true;
+    throw required?.for === 'superadmin' ? new ForbiddenException(SUPERADMIN_ONLY_MESSAGE) : await noPermission(this.prisma, user.spaceRole);
   }
 }

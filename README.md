@@ -67,6 +67,10 @@ Se instala en tu propia máquina o servidor con un comando. Tus datos no salen d
 - **Tablero Kanban.** Una columna por estado; arrastrar una tarjeta cambia el estado.
 - **Avisos.** La campana lista los casos olvidados (abiertos y sin movimiento durante el tiempo que
   configures), los vencidos por SLA y las promesas de entrega que vencen hoy o están por vencer.
+- **Usuarios y roles.** Administrador y Agente, y los roles que el equipo necesite, cada uno con sus
+  permisos: uno que solo lee los casos, uno que los cierra, uno que maneja los usuarios.
+- **Auditoría y alertas.** Quién hizo qué y cuándo, en una lista que nadie puede cambiar ni borrar, y un
+  aviso a quien administra cuando alguien prueba contraseñas o entra a un espacio que no es suyo.
 - **Dashboard.** Casos por mes, responsable, empresa, módulo, prioridad y tipo de soporte; tiempo de
   resolución y cumplimiento de SLA. El reporte se descarga en Excel, con una hoja de datos lista
   para tablas dinámicas o Power BI, y en PDF.
@@ -279,12 +283,15 @@ pon en `ADMIN_USERNAME` el usuario de un administrador activo y vuelve a crear e
 `docker compose up -d`. No lo dejes para después: mientras no haya superadministrador, cualquier
 administrador puede, en **Configuración > Usuarios**, activar la cuenta que nombra `ADMIN_USERNAME`,
 ponerle una contraseña y pasarla a administrador, y el siguiente arranque la hace superadministrador.
-Mientras un superadministrador pueda ingresar, los demás arranques no cambian a nadie por esto,
-aunque cambies `ADMIN_USERNAME`.
+De eso queda una fila en la [auditoría](#auditoría) y, si no es el primer arranque después de actualizar,
+una [alerta](#alertas) para los superadministradores. Mientras un superadministrador pueda ingresar, los
+demás arranques no cambian a nadie por esto, aunque cambies `ADMIN_USERNAME`.
 
-Al actualizar desde una versión sin auditoría, como la v1.0.0, en la aplicación no cambia nada. La
-migración `20261215140000_audit_log` crea la tabla de la [auditoría](#auditoría), que empieza
-vacía: guarda lo que pasa desde ese arranque, y lo de antes sigue solo en el historial de cada caso.
+La v1.0.0 no tenía auditoría ni alertas. Para un agente, tenerlas no cambia nada en la aplicación. Los
+administradores tienen **Configuración > Auditoría** y, en la campana, las [alertas](#alertas), que solo
+se ven cuando hay alguna; el superadministrador tiene además **Consola > Auditoría**. La migración
+`20261215140000_audit_log` crea la tabla de la [auditoría](#auditoría), que empieza vacía: guarda lo que
+pasa desde ese arranque, y lo de antes sigue solo en el historial de cada caso.
 La migración `20261215160000_row_level_security` activa la seguridad por filas de PostgreSQL (ver
 [Base de datos](#base-de-datos)). Si otro usuario de PostgreSQL lee las tablas, por ejemplo para
 informes, deja de poder leerlas hasta que le des BYPASSRLS, como dice esa sección.
@@ -436,16 +443,18 @@ comprobando que el navegador no informe ninguna infracción de su política de c
 los límites de las subidas: el envío más grande de adjuntos, uno que nginx rechaza, y la hoja más
 pesada que el API lee dentro de la memoria de su contenedor, además de que el API explique en
 español, campo por campo, lo que no acepta de una solicitud, y vigilan la accesibilidad y que cada
-pantalla quepa en un teléfono (ver [Accesibilidad](#accesibilidad)). Y leen en la base de datos lo
-que deja cada acción en la auditoría. Y comprueban que nada de un espacio se vea, se encuentre ni se
-cambie desde otro: casos, catálogos, usuarios, exportaciones, configuración y avisos en vivo. Recorren
-también la consola de superadmin, desde crear un espacio hasta eliminarlo, y el cambio obligatorio de
-una contraseña temporal. Corren
-contra una instalación desechable que se construye con Docker Compose desde el código del
-repositorio, con su propio proyecto (`support-e2e`), sus propios volúmenes y su propio puerto
-(4321). No tocan la instalación con Docker de la máquina ni sus respaldos: el servicio `backup` de
-esa pila solo lo corre `npm run stack:backup-check`, mientras comprueba lo que deja, hacia una
-carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que borra al terminar.
+pantalla quepa en un teléfono (ver [Accesibilidad](#accesibilidad)). Prueban qué ve y qué puede
+hacer cada rol, por la pantalla y por el API, y que otro rol vale sin volver a ingresar. Leen en la
+base de datos lo que deja cada acción en la auditoría, y en la aplicación, quién la ve y a quién le
+llega una alerta, también en el servidor de `ALERT_WEBHOOK_URL`, que en esa pila es uno de mentira.
+Y comprueban que nada de un espacio se vea, se encuentre ni se cambie desde otro: casos, catálogos,
+usuarios, roles, auditoría, alertas, exportaciones, configuración y avisos en vivo. Recorren también
+la consola de superadmin, desde crear un espacio hasta eliminarlo, y el cambio obligatorio de una
+contraseña temporal. Corren contra una instalación desechable que se construye con Docker Compose
+desde el código del repositorio, con su propio proyecto (`support-e2e`), sus propios volúmenes y su
+propio puerto (4321). No tocan la instalación con Docker de la máquina ni sus respaldos: el servicio
+`backup` de esa pila solo lo corre `npm run stack:backup-check`, mientras comprueba lo que deja,
+hacia una carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que borra al terminar.
 
 ```bash
 cd e2e
@@ -646,6 +655,10 @@ Todo va en el archivo `.env` de la raíz, que nunca se sube al repositorio.
 | `NGINX_LOGIN_RATE_LIMIT` | Ingresos por minuto desde una misma dirección IP, correctos o no, que cuenta el nginx de la web. | `120` |
 | `NGINX_MAX_CONNECTIONS` | Solicitudes en curso a la vez desde una misma dirección IP, entre ellas cada flujo de la actualización en vivo. | `500` |
 | `AI_ALLOWED_HOSTS` | Servidores de la red interna a los que puede llamar el proveedor de IA compatible, separados por comas, cada uno con su puerto: `host.docker.internal:11434,192.168.1.20:8000`. Vacía (`AI_ALLOWED_HOSTS=`), ninguno. Ver [Inteligencia artificial](#inteligencia-artificial). | `host.docker.internal:11434` |
+| `ALERT_USER_FAILURES`, `ALERT_ADDRESS_FAILURES` | Ingresos fallidos de un mismo usuario, o desde una misma dirección IP, que generan una [alerta](#alertas). Números enteros desde 1. | `10`, `10` |
+| `ALERT_WINDOW_MINUTES` | Minutos en los que se cuentan, y los que pasan como mínimo entre dos alertas de un mismo usuario, dirección o entrada. Un número entero desde 1. | `15` |
+| `ALERT_WEBHOOK_URL` | Dirección a la que se envía además cada alerta, con un POST (ver [Alertas](#alertas)). Completa, con `https://` o `http://` y sin usuario ni contraseña. | vacía: a ninguna |
+| `ALERT_WEBHOOK_ALLOWED_HOSTS` | Servidores de la red interna a los que puede ir ese POST, como en `AI_ALLOWED_HOSTS`: `avisos.interna:8080`. | vacía: ninguno |
 | `TRUST_PROXY_HOPS` | Proxies delante del API cuyo `X-Forwarded-For` se cree para saber la dirección de cada cliente. `1` es el nginx de la web; `2` si hay otro proxy delante (ver [Acceso desde otras máquinas](#acceso-desde-otras-máquinas)). | `1` |
 | `TZ` | Zona horaria. Define qué día es "hoy" para fechas, avisos y respaldos. | `America/Guayaquil` |
 | `BACKUP_DIR` | Carpeta de la máquina que recibe los respaldos. | `./backups` |
@@ -671,12 +684,14 @@ entero desde 1 (lo comprueba antes de aplicar las migraciones); o si, en producc
 contraseña del usuario (`APP_DB_PASSWORD`, o `APP_SECRET` cuando de él sale) sigue en `change-me` o
 tiene menos de 32 caracteres. Lo dice una línea `[db-roles] ERROR: …` de `docker compose logs api`.
 
-El API tampoco inicia si `EVENTS_MAX_STREAMS` no es un número entero desde 1, o si algo de
-`AI_ALLOWED_HOSTS` no es un nombre o una dirección IP, con su puerto o sin él (no lleva `http://` ni
-ruta). Y el contenedor de la web no arranca si uno de los tres límites de nginx no es un número
-entero: lo dice `docker compose logs web`. Sus valores alcanzan para unas 30 personas con varias
-pestañas cada una detrás de una misma dirección, que es lo que pasa en una oficina o con Docker
-Desktop; para un equipo más grande, súbelos.
+El API tampoco inicia si `EVENTS_MAX_STREAMS`, `ALERT_USER_FAILURES`, `ALERT_ADDRESS_FAILURES` o
+`ALERT_WINDOW_MINUTES` no son un número entero desde 1, si algo de `AI_ALLOWED_HOSTS` o de
+`ALERT_WEBHOOK_ALLOWED_HOSTS` no es un nombre o una dirección IP, con su puerto o sin él (no lleva
+`http://` ni ruta), o si `ALERT_WEBHOOK_URL` no es una dirección completa. Y el contenedor de la web
+no arranca si uno de los tres límites de nginx no es un número entero: lo dice
+`docker compose logs web`. Sus valores alcanzan para unas 30 personas con varias pestañas cada una
+detrás de una misma dirección, que es lo que pasa en una oficina o con Docker Desktop; para un
+equipo más grande, súbelos.
 
 Dos cosas más detienen al API, y las dos tienen que ver con [tener varios espacios](#espacios-y-superadmin):
 más de un espacio con un usuario de PostgreSQL al que no alcanza la seguridad por filas (superusuario o
@@ -684,9 +699,11 @@ con BYPASSRLS), y archivos en la carpeta de adjuntos de un espacio que no está 
 que pasa al restaurar un respaldo hecho antes de crear ese espacio.
 
 Lo demás se configura desde la aplicación, en **Configuración**, que tiene una pestaña para cada
-cosa: Usuarios, Responsables, Empresas, Tipos de soporte, Módulos, SLA (horas por prioridad),
-Recordatorios, IA (el proveedor), Logo y Mi cuenta. Usuarios, SLA, Recordatorios, IA y Logo son
-solo para administradores: un agente no ve esas pestañas, y donde la aplicación habla de una de
+cosa: Usuarios, Roles, Responsables, Empresas, Tipos de soporte, Módulos, SLA (horas por prioridad),
+Recordatorios, IA (el proveedor), Logo, [Auditoría](#auditoría) y Mi cuenta. Usuarios, Roles, SLA,
+Recordatorios e IA son para los administradores y para quien tenga un
+[rol propio del espacio](#usuarios-y-roles) con ese permiso; Logo y Auditoría, solo para los
+administradores. Un agente no ve esas pestañas, y donde la aplicación habla de una de
 ellas (la IA apagada, los recordatorios apagados) le dice que eso lo activa un administrador.
 Eliminar una empresa, un responsable o un tipo de soporte pide confirmación antes de borrarlo.
 
@@ -724,7 +741,7 @@ nada a mano. `docker compose logs api` cuenta lo que hizo el paso 2, sin contras
 ```text
 [db-roles] Rol «support_app»: ya existía, contraseña aplicada (derivada de APP_SECRET).
 [db-roles] Tiempos límite de «support_app» en la base «support»: statement_timeout 30s, idle_in_transaction_session_timeout 60s.
-[db-roles] Permisos aplicados en el esquema «public»: SELECT, INSERT, UPDATE y DELETE en … tablas, SELECT e INSERT en AuditLog (la auditoría), USAGE en … secuencias y EXECUTE en … funciones; sin TRUNCATE, REFERENCES ni TRIGGER, y sin acceso a _prisma_migrations.
+[db-roles] Permisos aplicados en el esquema «public»: SELECT, INSERT, UPDATE y DELETE en … tablas, SELECT e INSERT en AuditLog (la auditoría) y en Alert (las alertas), USAGE en … secuencias y EXECUTE en … funciones; sin TRUNCATE, REFERENCES ni TRIGGER, y sin acceso a _prisma_migrations.
 [db-roles] Verificado: la API se conecta como «support_app», sin SUPERUSER ni BYPASSRLS, sin ser dueño de nada y con exactamente esos permisos.
 ```
 
@@ -1448,8 +1465,9 @@ periodo; nunca entrega un archivo incompleto.
 - **Agente.** Trabaja los casos (registrar, editar, archivar, eliminar, importar, exportar, usar la
   IA) y agrega o edita responsables, empresas, tipos de soporte y módulos. Un usuario nuevo es agente,
   salvo que quien lo crea elija otro rol.
-- **Administrador.** Además, crea y edita usuarios (sus contraseñas y su rol incluidos) y cambia el
-  SLA, los recordatorios, la IA y el logo.
+- **Administrador.** Además, crea y edita usuarios (sus contraseñas y su rol incluidos), define los
+  demás roles, cambia el SLA, los recordatorios, la IA y el logo, y lee la [auditoría](#auditoría) y las
+  [alertas](#alertas).
 - **Superadministrador.** Es el administrador de `ADMIN_USERNAME`, el de quien instala. Trabaja como
   cualquier administrador y además tiene la **Consola**, en el menú de su cuenta, para los espacios y
   los usuarios de toda la instalación (ver [Espacios y superadmin](#espacios-y-superadmin)). Ahí puede
@@ -1458,9 +1476,11 @@ periodo; nunca entrega un archivo incompleto.
   **Configuración > Usuarios**, los demás administradores ven su fila sin botones, y el API responde
   «Solo un superadministrador puede cambiar esta cuenta.». Así, nadie toma desde la aplicación la
   cuenta de quien administra la instalación.
+- **Roles propios del espacio.** Los que el equipo hace con los permisos que necesita cada quien (ver
+  [Roles y permisos](#roles-y-permisos)).
 - **Siempre queda un administrador.** Nadie cambia su propio rol ni se desactiva a sí mismo, y el API
-  no deja pasar a agente ni desactivar al último administrador activo. El rol se cambia en
-  **Configuración > Usuarios**.
+  no deja darle otro rol, desactivar ni quitar del espacio al último administrador activo. El rol se
+  cambia en **Configuración > Usuarios**.
 - **El usuario asistente** del MCP es siempre un agente: en Usuarios no se le puede dar otro rol, y en
   cada arranque el API lo deja así. Es el de `MCP_USERNAME`: si cambias ese nombre, el nuevo toma el
   lugar del de antes, en su mismo espacio, y el de antes queda como un agente más. Los demás espacios
@@ -1533,6 +1553,57 @@ arranque no toca a nadie, y la marca se quita en la base de datos, como arriba:
 UPDATE "User" SET "isAssistant" = false WHERE username = 'persona';
 ```
 
+### Roles y permisos
+
+Un rol es una lista de permisos, de estos 11. En **Configuración > Roles** tienen el mismo nombre; el
+código es el que usa el API.
+
+| Permiso | Qué deja hacer | Administrador | Agente |
+| --- | --- | --- | --- |
+| **Ver los casos** (`casos.ver`) | La lista, el tablero, cada caso con sus adjuntos y su historial, y los avisos. Sin otro permiso, solo se leen. | Sí | Sí |
+| **Registrar y editar casos** (`casos.editar`) | Crear casos, a mano o con IA, cambiar sus datos, y agregar o quitar observaciones, adjuntos y tiempo. No alcanza para resolverlos. | Sí | Sí |
+| **Resolver y reabrir casos** (`casos.cerrar`) | Pasar un caso a Resuelto, con su respuesta para el cliente, y volver a abrirlo. | Sí | Sí |
+| **Archivar y eliminar casos** (`casos.archivar`) | Archivar un caso, desarchivarlo y eliminarlo. | Sí | Sí |
+| **Ver el dashboard** (`dashboard.ver`) | Los totales, los tiempos y los gráficos del equipo. No abre los casos. | Sí | Sí |
+| **Importar casos** (`importar`) | Registrar casos desde una hoja de cálculo. Necesita también «Registrar y editar casos». | Sí | Sí |
+| **Exportar** (`exportar`) | Descargar en Excel o PDF los casos y el dashboard que la persona puede ver. | Sí | Sí |
+| **Editar los catálogos** (`catalogos.editar`) | Agregar y cambiar responsables, empresas, tipos de soporte y módulos. | Sí | Sí |
+| **Configurar el SLA y los recordatorios** (`config.sla`) | Las horas de cada prioridad y cuándo avisa la campana. | Sí | No |
+| **Configurar la IA** (`config.ia`) | Los proveedores de IA, sus claves, su modelo y su dirección. | Sí | No |
+| **Gestionar usuarios y roles** (`usuarios.gestionar`) | Crear usuarios, cambiar sus contraseñas, darles un rol y definir los roles. | Sí | No |
+
+El logo, la auditoría y las alertas no son de ningún permiso: son del rol Administrador, y otro rol no los
+da aunque tenga los once.
+
+Administrador y Agente están en todos los espacios, y nadie los cambia ni los elimina. Un equipo puede
+tener además los suyos, hasta 50 con esos dos:
+
+- **Crear uno.** **Configuración > Roles > Nuevo rol** pide un nombre, que no se repite en el espacio, y
+  sus permisos. Se puede empezar por los de otro rol. Registrar, resolver, archivar e importar casos
+  necesitan verlos: ese permiso se marca solo, y la pantalla dice por qué.
+- **Darlo.** En **Configuración > Usuarios**, en la columna Rol de cada persona, o al crearla.
+- **Cambiarlo.** Vale al momento para quienes lo tienen, sin que vuelvan a ingresar: las pantallas que
+  tengan abiertas muestran u ocultan lo que cambió.
+- **Eliminarlo.** Solo el que nadie tiene. Un usuario inactivo también cuenta.
+
+Todo eso lo hace un administrador, o quien tenga **Gestionar usuarios y roles** en un rol propio, con un
+límite: nadie da lo que no tiene. No puede crear, cambiar ni dar un rol con un permiso que el suyo no tiene,
+ni cambiar a alguien que lo tenga. Tampoco a un administrador.
+
+Lo que un rol no deja hacer no aparece en la pantalla, y el API lo rechaza con un 403. Quien no ve los
+casos no los recibe por ningún lado: ni al buscarlos, ni en los avisos, ni con el enlace de uno, ni en las
+descargas, ni en la actualización en vivo. Todos leen los catálogos, con los nombres que hay en ellos, pero
+cuántos casos tiene cada empresa, cada responsable y cada tipo solo lo recibe quien ve los casos o el
+dashboard, o edita los catálogos. El Excel del dashboard trae una fila por caso, así que también
+los necesita; el PDF, que solo tiene los totales, no.
+
+Con varios espacios, la fila de cada persona tiene además **Quitar del espacio**: deja de ver sus casos y
+sale de la lista de usuarios, y lo que registró conserva su nombre. Sigue en los demás espacios donde esté,
+y solo un superadministrador la vuelve a agregar, en la [consola](#crear-un-espacio-y-darle-usuarios). El
+nombre y la contraseña de quien está en más de un espacio son los mismos en todos: en la fila de esa persona
+solo un superadministrador los cambia, y los administradores del espacio, su rol y si puede entrar ahí. Con un
+solo espacio ese botón no está: a quien deja el equipo se lo desactiva.
+
 ### Espacios y superadmin
 
 Una instalación puede tener varios espacios, uno por equipo: cada uno con sus casos, sus catálogos,
@@ -1553,7 +1624,8 @@ espacios. Desde el segundo:
   menú. El menú dice en cuál está.
 - Un superadministrador puede entrar a todos, también a los que no son suyos, y mientras está en uno
   lo dice un aviso sobre la pantalla, con **Salir del espacio**. Cada entrada queda en la
-  [auditoría](#auditoría).
+  [auditoría](#auditoría), y la de uno que no es suyo deja además una [alerta](#alertas) a quienes
+  administran ese espacio.
 - A quien se saca de un espacio, o está en uno que se suspende o se elimina, se le cierra la pantalla
   que tenga abierta. Si está en otro, lo elige, y su sesión sigue. Si era el único, vuelve a la pantalla
   de ingreso, y no puede entrar hasta que lo agreguen a un espacio o el suyo se vuelva a abrir: el
@@ -1674,7 +1746,7 @@ volver a iniciar, y si algo falla, el log lo dice y el API lo intenta de nuevo.
 | Los casos, con sus observaciones, su historial, sus tiempos y sus archivos adjuntos | Las cuentas de las personas, que siguen en sus demás espacios. Quien no está en otro ya no puede ingresar hasta que lo agreguen a uno. |
 | Sus empresas, responsables, tipos de soporte y módulos | La [auditoría](#auditoría) de lo que pasó en él, con el nombre y el identificador que tenía |
 | Su configuración: SLA, recordatorios, logo y la IA, con sus API keys | Los demás espacios, en los que nada cambia |
-| Sus roles, el acceso de sus miembros y lo que cada uno eligió para su vista | Los [respaldos](#respaldos) de antes, con todos sus datos. La carpeta `backups/adjuntos/<número>/` no se borra sola: si tienes que deshacerte de ellos, bórrala a mano. |
+| Sus roles, el acceso de sus miembros, lo que cada uno eligió para su vista y las [alertas](#alertas) del espacio | Los [respaldos](#respaldos) de antes, con todos sus datos. La carpeta `backups/adjuntos/<número>/` no se borra sola: si tienes que deshacerte de ellos, bórrala a mano. |
 
 Para recuperarlo solo queda uno de esos respaldos, y restaurarlo devuelve la instalación entera a ese
 día. «Espacio 1» se puede eliminar como cualquier otro, si antes otro es el predeterminado.
@@ -1786,12 +1858,14 @@ docker-compose.yml
   vez que la persona trabaja. El id de un caso, un adjunto o una entrada de un catálogo de otro
   espacio responde lo mismo que uno que no existe, y la base de datos separa los datos por su cuenta
   (ver **Base de datos**, más abajo).
-- **Roles.** Los usuarios, las contraseñas de los demás, el SLA, los recordatorios, el proveedor de
-  IA (sus keys y sus URL) y el logo son solo de los administradores (ver
-  [Usuarios y roles](#usuarios-y-roles)). Cada ruta del API dice qué permiso pide, y una que no lo
-  dijera se rechaza a todos. El API responde 403 a un agente en esas rutas, con el rol que el usuario
-  tiene guardado en ese momento y no con el que tenía al iniciar sesión; la web, además, le oculta
-  esas pestañas y botones. El usuario asistente del MCP es un agente.
+- **Roles.** Los usuarios, las contraseñas de los demás, el SLA, los recordatorios y el proveedor de
+  IA (sus keys y sus URL) son solo de los administradores, y de quien tenga un rol propio del espacio con
+  ese permiso; el logo, solo de los administradores (ver [Usuarios y roles](#usuarios-y-roles)). Cada ruta
+  del API dice qué permiso pide, y una que no lo dijera se rechaza a todos. El API responde 403 a un
+  agente en esas rutas, con el rol que el usuario tiene guardado en ese momento y no con el que tenía al
+  iniciar sesión; la web, además, le oculta esas pestañas y botones. El usuario asistente del MCP es un
+  agente. Administrar a los usuarios no alcanza para darse lo demás: nadie crea ni asigna un rol con un
+  permiso que no tiene, ni le pone otra contraseña a quien lo tiene.
 - **La cuenta de un superadministrador** solo la cambian él u otro superadministrador: con su
   contraseña, su nombre, su rol o su estado en manos de un administrador, ese administrador podría
   tomarla (ver [Usuarios y roles](#usuarios-y-roles)). Las rutas de la consola (`/api/admin`) responden
@@ -1908,33 +1982,47 @@ docker-compose.yml
   puesta en la casilla equivocada. Las filas no se cambian ni se borran: la base de datos lo rechaza,
   también al dueño de la tabla. Tiene dos límites: quien entra a PostgreSQL como superusuario puede
   quitar esa protección, y restaurar un respaldo deja la auditoría que traía el respaldo. No se borra
-  sola con el tiempo. Cómo leerla, abajo, en [Auditoría](#auditoría).
+  sola con el tiempo. Quién la ve y cómo, abajo, en [Auditoría](#auditoría).
+- **Alertas.** Muchos ingresos fallidos seguidos, un superadministrador en un espacio que no es suyo, un
+  superadministrador nuevo o un espacio que se suspende o se elimina avisan a quien administra, en la
+  aplicación y, si quieres, en otro sistema (ver [Alertas](#alertas)).
 - **Contenedores.** El API corre sin privilegios de administrador y la base de datos no publica su
   puerto fuera de Docker.
 - **Base de datos.** El API se conecta a PostgreSQL con un usuario propio, `support_app`, que no es
-  superusuario ni dueño de ninguna tabla: lee y escribe filas (las de la auditoría solo las lee y las
-  agrega), y nada más (ni TRUNCATE, ni tablas
-  nuevas en el esquema de la aplicación, ni el historial de las migraciones; las tablas temporales de
-  su propia conexión, como todo usuario de PostgreSQL, sí). Cada arranque comprueba, conectado como
-  ese usuario, que sus permisos son exactamente esos. Las migraciones las aplica el arranque del contenedor
-  como `support`, cuya URL el proceso del API nunca recibe; `docker exec` y `docker inspect` sí la
+  superusuario ni dueño de ninguna tabla: lee y escribe filas (las de la auditoría y las alertas
+  solo las lee y las agrega), y nada más (ni TRUNCATE, ni tablas nuevas en el esquema de la
+  aplicación, ni el historial de las migraciones; las tablas temporales de su propia conexión, como
+  todo usuario de PostgreSQL, sí). Cada arranque comprueba, conectado como ese usuario, que sus
+  permisos son exactamente esos. Las migraciones las aplica el arranque del contenedor como
+  `support`, cuya URL el proceso del API nunca recibe; `docker exec` y `docker inspect` sí la
   muestran, porque es la configuración del contenedor. Además, la seguridad por filas de PostgreSQL
   le deja ver y escribir solo los datos del espacio en el que trabaja cada solicitud, y reserva al
-  arranque la marca de superadministrador. Una consulta del API se corta a los 30
-  segundos, y una transacción abierta sin actividad, a los 60. Si la base de datos le niega un
-  permiso al API, la respuesta es el mismo 404 de un registro que no existe, que no dice si la fila
-  está ahí, y el log del API lo registra como error, con la ruta. Si el API se conectara como
-  superusuario o con BYPASSRLS, que se saltan la seguridad por filas, su log lo avisa. Ver [Base de
-  datos](#base-de-datos).
+  arranque la marca de superadministrador. Una consulta del API se corta a los 30 segundos, y una
+  transacción abierta sin actividad, a los 60. Si la base de datos le niega un permiso al API, la
+  respuesta es el mismo 404 de un registro que no existe, que no dice si la fila está ahí, y el log
+  del API lo registra como error, con la ruta. Si el API se conectara como superusuario o con
+  BYPASSRLS, que se saltan la seguridad por filas, su log lo avisa. Ver
+  [Base de datos](#base-de-datos).
 
 Si encuentras una vulnerabilidad, repórtala en privado con **Security > Report a vulnerability** en
 el repositorio de GitHub, no en un issue público.
 
 ### Auditoría
 
-Todavía no hay una pantalla para ver la auditoría. Mientras tanto, la lee en la base de datos quien
-tiene acceso al servidor: `docker compose exec db psql -U support -d support`, y ahí una consulta
-como estas.
+Los administradores de un espacio ven la suya en **Configuración > Auditoría**: lo que pasó en ese
+espacio, y nada de los demás ni de la instalación. Es del rol Administrador, no de un permiso: un rol
+propio del espacio no la da, aunque tenga los once. Los superadministradores ven la de todos los espacios
+y la de la instalación en **Consola > Auditoría**, que dice además en qué espacio pasó cada cosa y cuánto
+ocupa la tabla en la base de datos.
+
+La lista empieza por lo más nuevo. Cada línea dice quién hizo qué y cuándo, y al abrirla, lo demás: los
+datos del cambio, la dirección IP, el navegador, el código del evento y su número. Se filtra por fechas (los
+días completos, en la hora de tu navegador), por persona y por lo que hizo. **Cargar más** trae los
+eventos anteriores. Los nombres de las empresas, los responsables y los demás catálogos son los de ahora.
+
+Solo se lee: ni la aplicación ni el API tienen cómo cambiar o borrar un evento, tampoco para un
+superadministrador. Para una consulta que los filtros no hacen, quien tiene acceso al servidor la lee en la
+base de datos: `docker compose exec db psql -U support -d support`, y ahí algo como esto.
 
 ```sql
 -- Lo último que pasó
@@ -1961,14 +2049,15 @@ lo que cambió, antes y después.
 | `action` | Qué guarda |
 | --- | --- |
 | `auth.…` | Los ingresos, los fallidos y los cambios de la propia contraseña, los bloqueos de un usuario o de una dirección, y las entradas a un espacio (`auth.space_entered`): al ingresar o al elegirlo, y de un superadministrador, una por sesión y espacio. Si hay más de 30 de una misma clase en un minuto, el resto solo se cuenta, en una fila `auth.login_failed_summary`. |
-| `users.…` y `memberships.…` | Un usuario creado, su nombre, otra contraseña (no cuál), su rol, si se desactivó o se volvió a activar, y cuándo un superadministrador lo puso en un espacio o lo sacó de él. `users.create_conflict`, un usuario que alguien quiso crear y ya existía. |
+| `users.…` y `memberships.…` | Un usuario creado, su nombre, otra contraseña (no cuál), su rol, si se desactivó o se volvió a activar, cuándo lo quitaron del espacio, y cuándo un superadministrador lo puso en uno o lo sacó de él. `users.create_conflict`, un usuario que alguien quiso crear y ya existía. |
+| `roles.…` | Un rol del espacio creado, cambiado (su nombre y los permisos que ganó o perdió) o eliminado. |
 | `user.…` y `superadmin.…` | Lo que un superadministrador hace con una cuenta de la instalación, que no es de un solo espacio. Una contraseña nueva (no cuál) queda además en cada espacio de esa persona. |
 | `space.…` | Un espacio creado, renombrado, suspendido, vuelto a abrir, hecho el predeterminado o eliminado: dos filas, una de toda la instalación y otra del espacio. `space.purged`, solo de la instalación, dice cuándo terminó de borrarse lo que tenía uno eliminado. |
 | `catalog.…` | Lo que se agrega, se edita o se elimina en las empresas, los responsables, los tipos de soporte y los módulos. |
 | `config.…` | Los cambios del SLA, de los recordatorios, del logo y de la IA (de una API key, solo si se puso o se quitó). |
 | `import.completed` y `export.…` | Las hojas importadas, con cuántos casos, y los archivos de casos y del dashboard que alguien descargó, con sus filtros. |
 | `ticket.deleted` | Un caso eliminado, con su código: su historial se va con él. |
-| `seed.…` | Lo que el arranque hizo con los usuarios de `ADMIN_USERNAME` y `MCP_USERNAME`. |
+| `seed.…` | Lo que el arranque hizo con los usuarios de `ADMIN_USERNAME` y `MCP_USERNAME`. En `seed.superadmin_restored`, `"inUse": true` dice que no fue el primer arranque, ni el primero después de actualizar. Si el arranque hace asistente a un superadministrador, queda también una fila `superadmin.revoked`. |
 
 `spaceId` es el espacio donde pasó. Va vacío en lo que es de toda la instalación, como los ingresos;
 un ingreso fallido de un usuario que existe queda dos veces, ahí y en su espacio.
@@ -1998,6 +2087,71 @@ cálculo con todas las columnas como texto (en Excel, **Datos > Desde texto/CSV*
 
 El servicio de respaldos no borra ese archivo. Hazlo antes de restaurar un respaldo: la restauración
 reemplaza la tabla por la que traía.
+
+### Alertas
+
+Lo que conviene saber sin ir a buscarlo en la auditoría. No hay que activar nada, y un espacio no puede
+apagarlas.
+
+| Cuándo | Quién la ve |
+| --- | --- |
+| 10 ingresos fallidos en 15 minutos con un mismo usuario | Los superadministradores, y los administradores de cada espacio donde está esa persona. Si nadie tiene ese nombre, solo los superadministradores, y la alerta dice cuántos caracteres tenía, no cuál era. |
+| 10 ingresos fallidos en 15 minutos desde una misma dirección, con cualquier usuario | Los superadministradores |
+| Más de 5 usuarios, o más de 5 direcciones, llegan a esos 10 a la vez, como en un ataque desde muchos equipos | Los superadministradores, en una sola alerta que dice cuántos van |
+| Un superadministrador entra a un espacio del que no es miembro | Los administradores de ese espacio y los superadministradores |
+| Alguien recibe o pierde el superadmin, también cuando es el arranque quien se lo da, se lo devuelve o se lo quita. No cuenta el que crea una instalación nueva, ni el que nombra el primer arranque después de actualizar desde la v1 | Los superadministradores |
+| Un espacio se suspende | Los superadministradores, y los administradores de ese espacio cuando se reactiva |
+| Un espacio se elimina | Los superadministradores |
+
+**Dónde.** Los administradores de un espacio las tienen en la campana, en una sección propia que solo
+aparece cuando hay alguna, y el número de la campana cuenta también las que no han leído. Llegan solas,
+sin un aviso que interrumpa. Los superadministradores las tienen en **Consola > Auditoría**, con cuántas hay
+sin leer junto al nombre de la pantalla, que se pone al día cada dos minutos. Ahí están las 20 más nuevas de
+los últimos 30 días y, aparte, las 10 más nuevas de ingresos fallidos: esas las puede provocar cualquiera,
+también sin una cuenta, y no tapan a las demás. **Marcar como leídas** vale para esa persona, en cualquier
+navegador, y las suyas no le cuentan como nuevas: quien entró a un espacio ya lo sabe.
+
+**Qué cuenta como ingreso fallido.** Cada uno, también los que la auditoría solo resume por ser muchos en un
+minuto, y la contraseña actual equivocada de quien cambia la suya en **Mi cuenta**. No cuentan los intentos
+que se rechazan durante un bloqueo, ni el ingreso con la contraseña correcta de quien no está en ningún
+espacio.
+
+**Sin repetirse.** Un mismo usuario, una misma dirección o una misma persona que entra a un mismo espacio
+da una alerta y no otra hasta que pasan 15 minutos. Si en ese tiempo son más de 5 los usuarios, o las
+direcciones, con muchos ingresos fallidos, solo los 5 primeros tienen una alerta propia y otra dice cuántos
+son; los nombres que nadie tiene se cuentan aparte, y los administradores de un espacio siempre ven la de
+cada persona de su equipo. Los números de ingresos y de minutos se cambian en el `.env`, para toda la
+instalación, con `ALERT_USER_FAILURES`, `ALERT_ADDRESS_FAILURES` y `ALERT_WINDOW_MINUTES` (ver
+[Configuración](#configuración)). Si varias personas salen a internet por una misma dirección, como en una
+oficina, súbele el límite a la dirección. La cuenta de los ingresos fallidos empieza de cero cuando el API
+se reinicia.
+
+**En otro sistema.** Con `ALERT_WEBHOOK_URL`, cada alerta de los superadministradores se envía además a esa
+dirección, en un POST con este JSON:
+
+```json
+{
+  "id": 42,
+  "kind": "space.entered",
+  "createdAt": "2026-12-16T15:04:05.000Z",
+  "text": "«admin» entró como superadmin al espacio «Equipo Norte», del que no es miembro.",
+  "space": { "id": 2, "slug": "equipo-norte", "name": "Equipo Norte" },
+  "details": {}
+}
+```
+
+`text` es lo mismo que dice la aplicación. `space` es `null` en lo que es de toda la instalación.
+`kind` es `login.user_failures`, `login.address_failures`, `login.many_failures`, `space.entered`,
+`superadmin.granted`, `superadmin.revoked`, `space.suspended` o `space.deleted`, y `details` trae sus
+datos: cuántos ingresos fallidos y en cuántos minutos, el usuario o la dirección, o cuántos son. Nunca una contraseña, ni lo que alguien escribió
+como un usuario que no existe.
+
+El envío va aparte: nadie lo espera, y si ese servidor no responde, la aplicación sigue igual. Espera 5
+segundos, hace hasta tres intentos, no sigue redirecciones y, si no puede, lo dice el log del API una vez
+por minuto como máximo, sin la dirección, que suele llevar una clave. Guarda hasta 100 alertas en espera, y
+de ingresos fallidos solo mientras haya menos de 50. La alerta queda siempre en la consola.
+Si ese servidor está en tu red interna, ponlo también en `ALERT_WEBHOOK_ALLOWED_HOSTS`, con su puerto: sin
+eso, el API solo llama a direcciones de internet, como con la [IA](#inteligencia-artificial).
 
 ## Contribuir
 

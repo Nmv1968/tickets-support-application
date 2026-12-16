@@ -192,6 +192,15 @@ for (const c of CASES) {
       expect(nameOf(rows()[0]).getAttribute('aria-label')).toBe(`${c.nameLabel} ${first.name}`);
     }));
 
+    // Read for a role that may not know it, before another one came to the session.
+    it('says no number where the catalogs have none, until it is read', fakeAsync(() => {
+      open(c.entries.map(({ id, name, active }) => ({ id, name, active })));
+
+      expect(el.textContent).not.toContain('undefined');
+      expect([...el.querySelectorAll('.card.divide-y span.text-xs')]).toEqual([]);
+      expect(rows().map((row) => isDisabled(trash(row)))).toEqual([false, false, false]);
+    }));
+
     // An inactive row was drawn at 60 % opacity: its badge, its count and its enabled "Activar" fell
     // under the contrast text needs. It says so in its badge, with its name in the softer colour.
     it('draws an inactive entry as readable as the others, and names each button with its entry', fakeAsync(() => {

@@ -1,7 +1,8 @@
 import { Logger } from '@nestjs/common';
 import { compareSync, hashSync } from 'bcryptjs';
 import { fakeAudit } from './common/testing';
-import { ENV_ASSISTANT_SETTING, SeedService } from './seed.service';
+import { ENV_ASSISTANT_SETTING, IN_USE_SETTING, SeedService } from './seed.service';
+import { WORKING_SUPERADMIN } from './users/admins';
 import { DEFAULT_SPACE_SETTING } from './spaces/default-space';
 import { spaceContext } from './spaces/space-context';
 import type { SpaceProvisioner } from './spaces/space-provisioner';
@@ -201,6 +202,50 @@ describe('the superadmin', () => {
     expect(user('jefa')?.isSuperadmin).toBe(false);
   });
 
+  // While there is none, whoever administers the team may take the account of ADMIN_USERNAME, and the next start
+  // makes it a superadmin: the superadmins are told (AlertService). Of the first start there is nothing to tell.
+  describe('is told of when another start than the first one makes it', () => {
+    const jefa: AccountRow = { username: 'jefa', passwordHash: 'x', role: 'ADMIN' };
+    const agent: AccountRow = { username: 'admin', passwordHash: 'y', role: 'AGENT' };
+
+    it.each([
+      ['marked', 'jefa'],
+      ['created', 'nueva'],
+    ])('as %s, after an update that found nobody', async (how, username) => {
+      const { user, audit, settings, start } = setup([jefa, agent, CLAUDE]);
+      await start();
+      expect([audit.events, settings.has(IN_USE_SETTING)]).toEqual([[], true]);
+
+      // As the log asks for: another ADMIN_USERNAME.
+      process.env.ADMIN_USERNAME = username;
+      await start();
+
+      expect(audit.events).toEqual([byTheSystem('seed.superadmin_restored', user(username)!.id, { username, how, inUse: true })]);
+    });
+
+    it('as one opened again, which lost the access it had', async () => {
+      const { audit, settings, start } = setup([{ ...agent, role: 'ADMIN', active: false, isSuperadmin: true }, CLAUDE]);
+      settings.set(IN_USE_SETTING, 1);
+
+      await start();
+
+      expect(audit.events).toMatchObject([{ details: { username: 'admin', how: 'restored', inUse: true } }]);
+    });
+
+    it('and not while the installation has nobody yet: without ADMIN_PASSWORD, the start that has it is the first one', async () => {
+      delete process.env.ADMIN_PASSWORD;
+      const { user, audit, settings, start } = setup([]);
+      await start();
+      expect(settings.has(IN_USE_SETTING)).toBe(false);
+
+      process.env.ADMIN_PASSWORD = 'clave-admin';
+      await start();
+
+      expect(audit.events).toEqual([byTheSystem('seed.superadmin_restored', user('admin')!.id, { username: 'admin', how: 'created' })]);
+      expect(settings.has(IN_USE_SETTING)).toBe(true);
+    });
+  });
+
   // Nobody opens again an account that an administrator closed.
   it.each([
     ['deactivated by the team', { role: 'ADMIN', passwordHash: 'x', member: { active: false } }],
@@ -346,7 +391,11 @@ describe('the assistant', () => {
       expect(member('claude')?.role).toBe('Agente');
       expect(ended).toEqual(['claude 4']);
       const details = { username: 'claude', passwordReset: false, madeAgent: true, adopted: false };
-      expect(audit.events).toEqual([byTheSystem('seed.assistant_reset', user('claude')!.id, details)]);
+      expect(audit.events).toEqual([
+        byTheSystem('seed.assistant_reset', user('claude')!.id, details),
+        // With the event of who loses it, as from the console: the superadmins are told of it.
+        ...(made.isSuperadmin ? [byTheSystem('superadmin.revoked', user('claude')!.id, { username: 'claude' })] : []),
+      ]);
     }
   });
 
@@ -550,7 +599,8 @@ describe('a step that fails', () => {
         expect.stringContaining('the database went away'),
       ],
     ]);
-    expect(db.user.count).toHaveBeenCalledTimes(2);
+    // The step of the superadmin looks for one, as on any start.
+    expect(db.user.count).toHaveBeenCalledWith({ where: WORKING_SUPERADMIN });
   });
 
   it('is undone as well when its row of the audit cannot be written, and leaves none', async () => {

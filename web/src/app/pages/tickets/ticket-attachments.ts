@@ -11,7 +11,8 @@ import { downloadBlob, formatBytes, pastedImages } from '../../core/ui';
 /**
  * The "Adjuntos" block of the case panel: the files of one case with a thumbnail for each
  * image, upload (by button, by pasting a screenshot, or files the panel hands over when they
- * are dropped on it), the enlarged view and delete.
+ * are dropped on it), the enlarged view and delete. For who may not edit the case, the files to
+ * see and to download.
  * It only writes through Api; the new list of files comes back through `attachments`.
  */
 @Component({
@@ -23,10 +24,12 @@ import { downloadBlob, formatBytes, pastedImages } from '../../core/ui';
     <section>
       <div class="mb-2 flex items-center gap-2">
         <h2 class="section-title">Adjuntos</h2>
-        <label class="btn btn-soft ml-auto cursor-pointer px-2 py-1 text-xs">
-          <app-icon name="paperclip" /> Adjuntar
-          <input type="file" class="sr-only" multiple (change)="onFiles($event)" />
-        </label>
+        @if (canEdit()) {
+          <label class="btn btn-soft ml-auto cursor-pointer px-2 py-1 text-xs">
+            <app-icon name="paperclip" /> Adjuntar
+            <input type="file" class="sr-only" multiple (change)="onFiles($event)" />
+          </label>
+        }
       </div>
       <div class="grid grid-cols-3 gap-2">
         @for (a of attachments(); track a.id) {
@@ -46,18 +49,24 @@ import { downloadBlob, formatBytes, pastedImages } from '../../core/ui';
               <span class="block" [title]="a.filename">{{ a.filename }}</span>
               <div class="flex items-center gap-1">
                 <span class="flex-1 text-muted">{{ formatBytes(a.size) }}</span>
-                <!-- 24 px a side (WCAG 2.5.8), 44 on a phone (.btn-icon): the margins take back part of it from the line. -->
-                <button type="button" class="btn-icon -m-1 grid size-6 shrink-0 place-items-center hover:text-danger" (click)="removeAttachment(a)" [attr.aria-label]="'Eliminar ' + a.filename">
-                  <app-icon name="close" />
-                </button>
+                @if (canEdit()) {
+                  <!-- 24 px a side (WCAG 2.5.8), 44 on a phone (.btn-icon): the margins take back part of it from the line. -->
+                  <button type="button" class="btn-icon -m-1 grid size-6 shrink-0 place-items-center hover:text-danger" (click)="removeAttachment(a)" [attr.aria-label]="'Eliminar ' + a.filename">
+                    <app-icon name="close" />
+                  </button>
+                }
               </div>
             </div>
           </div>
         }
       </div>
-      <p class="mt-2 text-2xs text-muted">
-        {{ uploading() ? 'Subiendo…' : 'Arrastra archivos aquí o pega una captura (Ctrl+V).' }}
-      </p>
+      @if (canEdit()) {
+        <p class="mt-2 text-2xs text-muted">
+          {{ uploading() ? 'Subiendo…' : 'Arrastra archivos aquí o pega una captura (Ctrl+V).' }}
+        </p>
+      } @else if (!attachments().length) {
+        <p class="text-xs text-muted">Sin adjuntos.</p>
+      }
     </section>
 
     <!--
@@ -91,6 +100,8 @@ export class TicketAttachments {
 
   readonly ticketId = input.required<number>();
   readonly attachments = input.required<Attachment[]>();
+  /** The person may add files and delete them. */
+  readonly canEdit = input.required<boolean>();
 
   protected readonly uploading = signal(false);
   /** The image enlarged: its address and the name of its file. */
@@ -140,6 +151,7 @@ export class TicketAttachments {
   }
 
   protected onPaste(event: ClipboardEvent): void {
+    if (!this.canEdit()) return;
     const images = pastedImages(event);
     if (!images.length) return;
     event.preventDefault();
@@ -148,7 +160,7 @@ export class TicketAttachments {
 
   /** Also called by the panel, which takes files dropped anywhere on it. */
   async upload(files: File[]): Promise<void> {
-    if (!files.length) return;
+    if (!files.length || !this.canEdit()) return;
     this.uploading.set(true);
     try {
       await this.api.uploadAttachments(this.ticketId(), files);

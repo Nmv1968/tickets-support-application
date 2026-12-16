@@ -139,8 +139,8 @@ export class Auth {
   }
 
   /**
-   * Whether the user may do what `permission` names. The screens hide what a person may not use,
-   * not just disable it. The API answers 403 anyway; this only spares them the buttons.
+   * Whether the user may do what `permission` names, in the space they are in. The screens ask it of
+   * `SpaceSession`, which says where that is.
    */
   can(permission: Permission): boolean {
     return this.user()?.permissions.includes(permission) ?? false;

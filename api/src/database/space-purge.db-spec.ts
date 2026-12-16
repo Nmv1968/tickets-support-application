@@ -26,6 +26,9 @@ import type { TestDatabase } from './testing';
 /** Creating the database and applying every migration can take a while. */
 const SLOW_MS = 300_000;
 
+/** What goes with a space: its tables, and its alerts, which the database itself deletes (docs/multi-tenant.md 10.9). */
+const PURGED_TABLES = [...SPACE_TABLES, 'Alert'] as const;
+
 describeDatabase(__filename, 'the deletion of a space', () => {
   let db: TestDatabase | undefined;
   /** The owner of the tables, a superuser: prepares the data, and reads past any filter. */
@@ -65,6 +68,7 @@ describeDatabase(__filename, 'the deletion of a space', () => {
     const { id } = await owner.space.create({ data: { id: 100 + made, slug, name: `Espacio lleno ${made}`, lastTicketNumber: 0 } });
     const rows = await baseRows(owner, id);
     for (const table of SPACE_TABLES) await owner.$transaction([setSpace(owner, String(id)), NEW_ROWS[table](owner, rows)]);
+    await owner.alert.create({ data: { spaceId: id, kind: 'space.entered', details: {} } });
     await new SpaceProvisioner(prisma).provision(id, { modules: true });
     let parentId = (await owner.systemModule.findFirstOrThrow({ where: { spaceId: id } })).id;
     for (const name of ['nivel dos', 'nivel tres']) parentId = (await owner.systemModule.create({ data: { spaceId: id, parentId, name, nameKey: name } })).id;
@@ -85,7 +89,7 @@ describeDatabase(__filename, 'the deletion of a space', () => {
   /** How many rows of the space each table has, without the ones that have none. */
   const left = async (spaceId: number): Promise<Record<string, number>> => {
     const counts: [string, number][] = [];
-    for (const table of SPACE_TABLES) {
+    for (const table of PURGED_TABLES) {
       const [{ rows }] = await owner.$queryRaw<{ rows: number }[]>`
         SELECT (xpath('/row/n/text()', query_to_xml(format('SELECT count(*) AS n FROM %I WHERE "spaceId" = %s', ${table}::text, ${spaceId}::int), false, true, '')))[1]::text::int AS rows`;
       if (rows > 0) counts.push([table, rows]);
@@ -96,7 +100,7 @@ describeDatabase(__filename, 'the deletion of a space', () => {
   /** Everything the database has of a space but its audit: every column of every row, and the transaction that wrote it (`xmin`). */
   const everythingOf = async (spaceId: number): Promise<Record<string, string>> => {
     const all: Record<string, string> = {};
-    for (const table of SPACE_TABLES) {
+    for (const table of PURGED_TABLES) {
       const [{ rows }] = await owner.$queryRaw<{ rows: string }[]>`
         SELECT query_to_xml(format('SELECT xmin, t.* FROM %I t WHERE "spaceId" = %s ORDER BY t::text', ${table}::text, ${spaceId}::int), true, false, '')::text AS rows`;
       all[table] = rows;
@@ -156,12 +160,12 @@ describeDatabase(__filename, 'the deletion of a space', () => {
     const tables = await owner.$queryRaw<{ name: string }[]>`
       SELECT c.relname::text AS name FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'spaceId' AND NOT a.attisdropped
       WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p') AND c.relname <> 'AuditLog'`;
-    expect(tables.map(({ name }) => name).sort()).toEqual([...SPACE_TABLES].sort());
+    expect(tables.map(({ name }) => name).sort()).toEqual([...PURGED_TABLES].sort());
   });
 
   it('takes everything of the space, its system roles and its files too, and nothing of another one', async () => {
     const space = await filledSpace();
-    expect(Object.keys(await left(space.id)).sort()).toEqual([...SPACE_TABLES].sort());
+    expect(Object.keys(await left(space.id)).sort()).toEqual([...PURGED_TABLES].sort());
     const other = await filledSpace();
     const before = { first: await everythingOf(1), other: await everythingOf(other.id) };
     const on = api();

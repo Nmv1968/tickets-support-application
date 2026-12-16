@@ -1,11 +1,12 @@
-import { ChangeDetectionStrategy, Component, booleanAttribute, computed, input, model, viewChild } from '@angular/core';
+import { ChangeDetectionStrategy, Component, booleanAttribute, computed, inject, input, model, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { NgSelectComponent } from '@ng-select/ng-select';
 import type { Priority, TicketAssignee, TicketStatus, TicketSupportType } from './api';
 import { NAME_MAX, companyCreator } from './catalogs';
 import { SELECT } from './select';
+import { SpaceSession } from './space';
 import { TypeChip } from './type-chip';
-import { PRIORITY_OPTIONS, STATUS_OPTIONS } from './ui';
+import { PRIORITY_OPTIONS, STATUSES, STATUS_OPTIONS } from './ui';
 
 /*
  * The selects of the fields of a case, the same in every screen that has them: the form of a
@@ -18,7 +19,7 @@ import { PRIORITY_OPTIONS, STATUS_OPTIONS } from './ui';
  * one says what it empties ("Quitar empresa"): a form has several, and "Quitar" alone said none.
  */
 
-/** A client company. `creatable` offers "Crear empresa «X»" for a name the list does not have. */
+/** A client company. `creatable` offers "Crear empresa «X»" for a name the list does not have, to who may add one to the catalog. */
 @Component({
   selector: 'app-company-select',
   imports: [FormsModule, ...SELECT],
@@ -34,7 +35,7 @@ import { PRIORITY_OPTIONS, STATUS_OPTIONS } from './ui';
       clearAllText="Quitar empresa"
       [items]="items()"
       [clearable]="clearable()"
-      [addTag]="creatable() ? create : false"
+      [addTag]="mayCreate() ? create : false"
       [inputAttrs]="inputAttrs()"
       [ngModel]="value()"
       (ngModelChange)="value.set($event)"
@@ -51,6 +52,8 @@ export class CompanySelect<V extends number | null> {
   /** Off for a case, which always has a company: the select cannot be emptied. */
   readonly clearable = input(true, { transform: booleanAttribute });
   readonly creatable = input(false, { transform: booleanAttribute });
+  private readonly space = inject(SpaceSession);
+  protected readonly mayCreate = computed(() => this.creatable() && this.space.can('catalogos.editar'));
   /** Tells who hears the form that it cannot be sent without a company. */
   readonly required = input(false, { transform: booleanAttribute });
   /** The form was sent without a company: the select is marked (see styles.css), and says why through `describedBy`. */
@@ -64,7 +67,7 @@ export class CompanySelect<V extends number | null> {
    * one away: each is always given, with the value that says nothing when there is nothing to say.
    */
   protected readonly inputAttrs = computed(() => ({
-    ...(this.creatable() ? { maxlength: String(NAME_MAX.company) } : {}),
+    ...(this.mayCreate() ? { maxlength: String(NAME_MAX.company) } : {}),
     ...(this.required() ? { 'aria-required': 'true' } : {}),
     'aria-invalid': this.invalid() ? 'true' : 'false',
     'aria-describedby': this.describedBy() ?? '',
@@ -98,7 +101,7 @@ export class CompanySelect<V extends number | null> {
       appendTo="body"
       [placeholder]="placeholder()"
       clearAllText="Quitar estado"
-      [items]="options"
+      [items]="options()"
       [clearable]="clearable()"
       [searchable]="false"
       [ngModel]="value()"
@@ -111,8 +114,10 @@ export class StatusSelect<V extends TicketStatus | null> {
   readonly value = model.required<V>();
   readonly placeholder = input('');
   readonly clearable = input(false, { transform: booleanAttribute });
+  /** The ones to choose from, with the one it has: for a case, the ones the person may give it (see `caseRights`). */
+  readonly offered = input<readonly TicketStatus[]>(STATUSES);
 
-  protected readonly options = STATUS_OPTIONS;
+  protected readonly options = computed(() => STATUS_OPTIONS.filter(({ id }) => this.offered().includes(id) || id === this.value()));
 }
 
 /** The priority of a case. Emptied, the case has none, and so no deadline. */

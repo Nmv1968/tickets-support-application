@@ -32,11 +32,12 @@ export class UnsavedChanges {
 
 /**
  * Keeps a screen from being left while the person would rather go on with what it holds unsaved.
- * Not once the session has ended, the space is not there for them any more or they have to change
- * their password first: nothing can be saved, and the way to the login, to another space or to the
- * new password stays open.
+ * Not once the session has ended, the space is not there for them any more, their role no longer lets
+ * them see the cases or they have to change their password first: nothing can be saved, and the way to
+ * the login, to another space, to the screens they have or to the new password stays open.
  */
 export const unsavedChangesGuard: CanDeactivateFn<unknown> = () => {
-  const user = inject(Auth).user();
-  return !user || needsSpace(user) || user.mustChangePassword || inject(UnsavedChanges).mayLeave();
+  const auth = inject(Auth);
+  const user = auth.user();
+  return !user || needsSpace(user) || !auth.can('casos.ver') || user.mustChangePassword || inject(UnsavedChanges).mayLeave();
 };

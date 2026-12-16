@@ -86,7 +86,9 @@ describe('AppModule', () => {
       [
         'admin',
         'ai',
+        'alerts',
         'assignees',
+        'audit',
         'auth',
         'branding',
         'catalog',

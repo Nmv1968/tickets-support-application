@@ -11,7 +11,8 @@ const REFRESH_MS = 120_000;
  * Cases that need attention, for the bell: delivery promises due, forgotten cases (no activity
  * for the time set in Configuración > Recordatorios) and cases past their SLA deadline.
  * A reminder goes away by itself when the case is attended or resolved; there is nothing to dismiss.
- * Everyone sees the same ones: a case belongs to a responsible, and the responsibles are not users.
+ * Everyone who may see the cases sees the same ones: a case belongs to a responsible, and the
+ * responsibles are not users. Who may not see them has no reminders, and none are asked for.
  */
 @Injectable({ providedIn: 'root' })
 export class Reminders {
@@ -52,7 +53,7 @@ export class Reminders {
   }
 
   async refresh(): Promise<void> {
-    if (!this.auth.user()) return;
+    if (!this.auth.can('casos.ver')) return this.data.set(null);
     try {
       this.data.set(await this.api.reminders());
     } catch {

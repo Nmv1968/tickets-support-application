@@ -5,6 +5,8 @@ import { resolve } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import type { AiSettings } from '../audit/actions';
 import { AuditService } from '../audit/audit.service';
+import { isTeamRole } from '../common/auth';
+import type { AuthUser } from '../common/auth';
 import { changedFields } from '../common/changed-fields';
 import { decryptSecret, encryptSecret } from '../common/crypto';
 import {
@@ -217,8 +219,8 @@ export class AiService {
   }
 
   /** Drafts a ticket from screenshots, photos and/or pasted text. A person reviews it before saving. */
-  async analyze(text: string, images: AiImage[]): Promise<TicketDraft> {
-    const { provider, cred, model } = await this.activeProvider();
+  async analyze(text: string, images: AiImage[], user: AuthUser): Promise<TicketDraft> {
+    const { provider, cred, model } = await this.activeProvider(user);
 
     const modules = await this.prisma.systemModule.findMany({
       where: { spaceId: currentSpaceId(), active: true },
@@ -250,7 +252,7 @@ export class AiService {
    * Writes the message that tells the client what happened with their case, from the case
    * and its notes, and stores it on the ticket. A person reads it before sending it.
    */
-  async reply(ticketId: number): Promise<void> {
+  async reply(ticketId: number, user: AuthUser): Promise<void> {
     const ticket = await this.prisma.ticket.findUnique({
       // A case of another space is not there, as one that does not exist.
       where: { id: ticketId, spaceId: currentSpaceId() },
@@ -262,7 +264,7 @@ export class AiService {
     });
     // Not an AiError, which answers 422: a case that is not there is a 404 in the rest of the API.
     if (!ticket) throw new NotFoundException(TICKET_NOT_FOUND);
-    const { provider, cred, model } = await this.activeProvider();
+    const { provider, cred, model } = await this.activeProvider(user);
 
     const caseText = [
       `Código: ${ticketCode(ticket.number)}`,
@@ -299,13 +301,15 @@ export class AiService {
     await this.tickets.saveCustomerReply(ticketId, message);
   }
 
-  private async activeProvider(): Promise<{ provider: ProviderId; cred: AiCredentials; model: string }> {
+  private async activeProvider(user: AuthUser): Promise<{ provider: ProviderId; cred: AiCredentials; model: string }> {
     const active = await this.prisma.aiProviderConfig.findFirst({ where: { spaceId: currentSpaceId(), active: true } });
-    // Agents reach this too, and Configuración > IA is a tab of administrators: the texts say who does it.
-    if (!active) throw new AiError('La IA no está configurada. Un administrador debe guardar una API key y activar un proveedor en Configuración > IA.');
+    // Who asks for a draft may not be who sets the AI up: the texts say who does. With a role of the team, who
+    // has the permission, which is not only an administrator.
+    const who = isTeamRole(user.spaceRole) ? 'Alguien con permiso de configuración de IA' : 'Un administrador';
+    if (!active) throw new AiError(`La IA no está configurada. ${who} debe guardar una API key y activar un proveedor en Configuración > IA.`);
     const provider = active.provider as ProviderId;
     const { cred, model } = await this.credentials(provider);
-    if (!model) throw new AiError('Falta elegir el modelo de la IA. Un administrador debe elegirlo en Configuración > IA.');
+    if (!model) throw new AiError(`Falta elegir el modelo de la IA. ${who} debe elegirlo en Configuración > IA.`);
     return { provider, cred, model };
   }
 

@@ -1,17 +1,17 @@
-import { ChangeDetectionStrategy, Component, ElementRef, Injector, computed, inject, output, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, Injector, computed, inject, linkedSignal, output, signal } from '@angular/core';
 import type { WritableSignal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Say } from '../../core/announcer';
 import { AdminApi } from '../../core/admin-api';
-import type { Role } from '../../core/api';
 import { focusProblem } from '../../core/focus';
 import { Icon } from '../../core/icon';
 import { liveResource } from '../../core/loading';
 import { SELECT } from '../../core/select';
 import { SoftDisabled } from '../../core/soft-disabled';
 import { Toast } from '../../core/toast';
-import { PASSWORD_MIN, ROLE_OPTIONS, errorMessage } from '../../core/ui';
+import { PASSWORD_MIN, errorMessage } from '../../core/ui';
 import { ConsoleDialog } from './console-dialog';
+import { spaceRoles } from './space-roles';
 
 /** The shape of a username: the rule of the API (api/src/users/users.service.ts). */
 const USERNAME = /^[a-z0-9._-]{3,40}$/i;
@@ -86,7 +86,18 @@ interface TextField {
             @if (spaceId() !== null) {
               <div>
                 <label class="label" for="new-role">Rol en ese espacio</label>
-                <ng-select labelForId="new-role" name="role" bindValue="id" bindLabel="label" appendTo="body" [items]="roles" [clearable]="false" [searchable]="false" [(ngModel)]="role" />
+                <ng-select
+                  labelForId="new-role"
+                  name="role"
+                  bindValue="id"
+                  bindLabel="name"
+                  appendTo="body"
+                  [items]="roles.of(spaceId()) ?? []"
+                  [loading]="!roles.of(spaceId())"
+                  [clearable]="false"
+                  [searchable]="false"
+                  [(ngModel)]="role"
+                />
               </div>
             }
           </div>
@@ -132,8 +143,9 @@ export class NewUserDialog {
     { id: 'password', label: `Contraseña temporal (mínimo ${PASSWORD_MIN} caracteres)`, type: 'password', placeholder: '', autocomplete: 'new-password', max: 200, value: this.password },
   ];
   protected readonly spaceId = signal<number | null>(null);
-  protected readonly role = signal<Role>('AGENT');
-  protected readonly roles = ROLE_OPTIONS;
+  protected readonly roles = spaceRoles(() => (this.spaceId() === null ? [] : [this.spaceId()!]));
+  /** Agente until another one is chosen. */
+  protected readonly role = linkedSignal(() => this.roles.agent(this.spaceId()));
   protected readonly superadmin = signal(false);
 
   protected readonly spaces = liveResource({
@@ -168,7 +180,7 @@ export class NewUserDialog {
         username: this.username().trim(),
         password: this.password(),
         superadmin: this.superadmin(),
-        ...(space && { membership: { spaceId: space.id, roleId: await this.api.roleId(space.id, this.role()) } }),
+        ...(space && { membership: { spaceId: space.id, roleId: this.role() ?? (await this.roles.readAgent(space.id)) } }),
       });
       this.toast.ok('Usuario creado');
       this.created.emit();

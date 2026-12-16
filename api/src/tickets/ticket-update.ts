@@ -4,6 +4,7 @@ import { PRIORITY_LABEL, STATUS_LABEL, formatDateEs, formatDateOnly, parseDateOn
 import type { TicketInput } from './ticket-input';
 import { moduleName } from './ticket-mappers';
 import type { StoredTicket } from './ticket-mappers';
+import { requiredTicketPermissions } from './ticket-permissions';
 
 // What a write of a case stores: the plan of an edit by a person, and the rules every write of a
 // case follows (its last activity, the deadline of its SLA, its date, its reply and its timer).
@@ -52,11 +53,11 @@ export interface TicketUpdatePlan {
  */
 export function planTicketUpdate(before: StoredTicket, dto: TicketInput, context: TicketUpdateContext): TicketUpdatePlan {
   const { now } = context;
-  // An edit by a person is activity on the case, whichever field it touches. The archive switch is
-  // the exception: putting a case away, or bringing it back, is not working on it. Sent alone, it
-  // leaves the last activity where it was.
-  const archiveAlone = dto.archived != null && Object.entries(dto).every(([field, value]) => field === 'archived' || value === undefined);
-  const data: Prisma.TicketUncheckedUpdateInput = archiveAlone ? {} : { ...activityStamp(now) };
+  // An edit by a person is activity on the case, whichever field it touches. The archive is the
+  // exception: putting a case away, or bringing it back, is not working on it. And what asks for no
+  // permission moves nothing: whoever may only archive would keep every case from being forgotten.
+  const worked = requiredTicketPermissions(before, dto).some((key) => key !== 'casos.archivar');
+  const data: Prisma.TicketUncheckedUpdateInput = worked ? { ...activityStamp(now) } : {};
   const history: TicketChange[] = [];
   const track = (field: string, oldValue: string | null, newValue: string | null): void => {
     if (oldValue !== newValue) history.push({ field, oldValue, newValue });

@@ -331,6 +331,8 @@ export interface FakeAudit {
   readonly events: RecordedEvent[];
   readonly record: jest.Mock<Promise<void>, [tx: ScopedTx, event: AuditEvent, copies?: readonly number[]]>;
   readonly recordDetached: jest.Mock<void, [event: AuditEvent, copies?: () => Promise<readonly number[]>, lost?: () => void]>;
+  /** Not in `events`: it leaves no row. */
+  readonly withoutRow: jest.Mock<void, [event: AuditEvent, copies?: () => Promise<readonly number[]>]>;
 }
 
 /**
@@ -355,13 +357,15 @@ export function fakeAudit(): FakeAudit {
     return Promise.resolve();
   });
   const recordDetached: FakeAudit['recordDetached'] = jest.fn((event) => keep(event, { detached: true }));
+  const withoutRow: FakeAudit['withoutRow'] = jest.fn<void, [AuditEvent, (() => Promise<readonly number[]>)?]>();
   return {
-    service: { record, recordDetached } as unknown as AuditService,
+    service: { record, recordDetached, withoutRow } as unknown as AuditService,
     get events() {
       return kept.filter(({ store }) => !undone.has(store)).map(({ event }) => event);
     },
     record,
     recordDetached,
+    withoutRow,
   };
 }
 

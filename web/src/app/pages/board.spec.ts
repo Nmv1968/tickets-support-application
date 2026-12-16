@@ -6,7 +6,8 @@ import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { SAID_MS } from '../core/announcer';
-import type { Ticket, TicketStatus } from '../core/api';
+import type { Permission, Ticket, TicketStatus } from '../core/api';
+import { Auth } from '../core/auth';
 import { Catalogs } from '../core/catalogs';
 import { STATUS_DELAY_MS } from '../core/status';
 import { TicketEvents } from '../core/ticket-events';
@@ -15,6 +16,7 @@ import { httpTestBed } from '../testing/http';
 import { chooseOption, clearSelect, closeSelect, ngSelect, optionTexts, selectedTexts } from '../testing/ng-select';
 import { reduceMotion } from '../testing/reduced-motion';
 import { said, toasts } from '../testing/screen';
+import { provideActiveSpace, sessionWith } from '../testing/space';
 import { resizeScreen } from '../testing/viewport';
 import { textOf } from '../testing/text';
 import { BoardPage } from './board';
@@ -50,7 +52,7 @@ describe('BoardPage', () => {
   let el: HTMLElement;
 
   beforeEach(() => {
-    http = httpTestBed();
+    http = httpTestBed(provideActiveSpace());
     events = TestBed.inject(TicketEvents);
     TestBed.inject(Catalogs).assignees.set(ASSIGNEES);
   });
@@ -114,10 +116,8 @@ describe('BoardPage', () => {
    * dropped on the column of this status. The drag itself (pointer events) is the library's.
    */
   function drop(code: string, status: TicketStatus): void {
-    const directives = <T>(type: new (...args: never[]) => T): T[] => fixture.debugElement.queryAll(By.directive(type)).map((found) => found.injector.get(type));
-    const item = directives<CdkDrag<Ticket>>(CdkDrag).find((card) => card.data.code === code);
-    const container = directives<CdkDropList<TicketStatus>>(CdkDropList).find((list) => list.data === status);
-    if (!item || !container) throw new Error(`No card ${code} or no column ${status} on screen`);
+    const item = card(code);
+    const container = list(status);
     const dropped: CdkDragDrop<TicketStatus, TicketStatus, Ticket> = {
       item,
       container,
@@ -131,6 +131,20 @@ describe('BoardPage', () => {
     };
     container.dropped.emit(dropped);
     render();
+  }
+
+  const directives = <T>(type: new (...args: never[]) => T): T[] => fixture.debugElement.queryAll(By.directive(type)).map((found) => found.injector.get(type));
+
+  function card(code: string): CdkDrag<Ticket> {
+    const found = directives<CdkDrag<Ticket>>(CdkDrag).find(({ data }) => data.code === code);
+    if (!found) throw new Error(`No card ${code} on screen`);
+    return found;
+  }
+
+  function list(status: TicketStatus): CdkDropList<TicketStatus> {
+    const found = directives<CdkDropList<TicketStatus>>(CdkDropList).find(({ data }) => data === status);
+    if (!found) throw new Error(`No column ${status} on screen`);
+    return found;
   }
 
   /** The codes of the cards on the board, column after column. */
@@ -488,6 +502,46 @@ describe('BoardPage', () => {
     it('saves nothing when it is dropped on the column it was in', fakeAsync(() => {
       open();
       drop('SOP-00007', 'PENDING');
+      http.expectNone((request) => request.method === 'PATCH');
+      expect(column('Pendiente')).toContain('SOP-00007');
+    }));
+  });
+
+  // A column that does not take a card lets it go back to its own: nothing is asked that the API refuses.
+  describe('for who may not change every status', () => {
+    const as = (...permissions: Permission[]): void => TestBed.inject(Auth).user.set(sessionWith(['casos.ver', ...permissions]));
+    const solved = ticket({ id: 9, code: 'SOP-00009', status: 'RESOLVED' });
+    /** The columns that take a card dragged over them. */
+    const goesTo = (code: string): TicketStatus[] => (['UNRESOLVED', 'PENDING', 'RESOLVED'] as const).filter((status) => list(status).enterPredicate(card(code), list(status)));
+    const hint = (): string => textOf(el.querySelector('#board-hint'));
+
+    it('takes a card only to the columns the person may, and fixes the one they may take nowhere', fakeAsync(() => {
+      for (const [permissions, pending, resolved, says] of [
+        [['casos.editar', 'casos.cerrar'], ['UNRESOLVED', 'PENDING', 'RESOLVED'], ['UNRESOLVED', 'PENDING', 'RESOLVED'], 'Arrastra una tarjeta a otra columna, o ábrela con Enter y cambia su Estado.'],
+        [['casos.editar'], ['UNRESOLVED', 'PENDING'], ['RESOLVED'], 'Arrastra una tarjeta entre Sin resolver y Pendiente, o ábrela con Enter y cambia su Estado.'],
+        [
+          ['casos.cerrar'],
+          ['PENDING', 'RESOLVED'],
+          ['UNRESOLVED', 'PENDING', 'RESOLVED'],
+          'Arrastra una tarjeta a Resuelto, o sácala de ahí para volver a abrir el caso. También puedes abrirla con Enter y cambiar su Estado.',
+        ],
+        [[], ['PENDING'], ['RESOLVED'], 'Abre una tarjeta para ver todo el caso.'],
+      ] as [Permission[], TicketStatus[], TicketStatus[], string][]) {
+        as(...permissions);
+        open([ticket(), solved]);
+        expect(goesTo('SOP-00007')).withContext(permissions.join()).toEqual(pending);
+        expect(goesTo('SOP-00009')).withContext(permissions.join()).toEqual(resolved);
+        expect([card('SOP-00007').disabled, card('SOP-00009').disabled]).withContext(permissions.join()).toEqual([pending.length < 2, resolved.length < 2]);
+        expect(hint()).toBe(says);
+        fixture.destroy();
+      }
+    }));
+
+    // Their role changed with the card in the air.
+    it('leaves a card where it was when it is dropped where it may no longer go', fakeAsync(() => {
+      open();
+      as('casos.editar');
+      drop('SOP-00007', 'RESOLVED');
       http.expectNone((request) => request.method === 'PATCH');
       expect(column('Pendiente')).toContain('SOP-00007');
     }));

@@ -1,18 +1,18 @@
 import { ChangeDetectionStrategy, Component, computed, inject, linkedSignal, signal } from '@angular/core';
-import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import type { ChartConfiguration, Scale } from 'chart.js';
 import { Say } from '../core/announcer';
 import { Api } from '../core/api';
+import { caseEvents } from '../core/case-events';
 import { ChartView } from '../core/chart-view';
 import { Hint } from '../core/hint';
 import { Icon } from '../core/icon';
 import type { IconName } from '../core/icons';
 import { liveResource } from '../core/loading';
 import { SoftDisabled } from '../core/soft-disabled';
+import { SpaceSession } from '../core/space';
 import { Status } from '../core/status';
 import { Theme } from '../core/theme';
-import { TicketEvents } from '../core/ticket-events';
 import { Toast } from '../core/toast';
 import { PRIORITY_LABEL, downloadBlob, formatMinutes, todayIso } from '../core/ui';
 
@@ -139,26 +139,32 @@ function caseBars(rows: readonly { name: string; total: number }[], color: strin
           </label>
           <app-hint class="text-xs text-muted" textId="dashboard-archived-hint" about="Incluir archivados" text="Cuenta también los casos archivados. Sin marcar, solo los que siguen en las listas" />
         </span>
-        <!--
-          The report of what is on screen: the same period, with the archived cases or without them. What each
-          format holds is behind the "?" (see Hint): it was only in the titles of the buttons.
-        -->
-        <div class="flex items-center gap-2" role="group" aria-label="Descargar el reporte" aria-describedby="dashboard-report-hint">
-          <button type="button" class="btn btn-soft" [appSoftDisabled]="exporting() !== null" (click)="export('xlsx')" title="Reporte en Excel, con una hoja de datos para tablas dinámicas o Power BI">
-            <app-icon [name]="exporting() === 'xlsx' ? 'loading' : 'file-excel-outline'" class="text-base" [class.text-success]="exporting() !== 'xlsx'" />
-            {{ exporting() === 'xlsx' ? 'Generando…' : 'Excel' }}
-          </button>
-          <button type="button" class="btn btn-soft" [appSoftDisabled]="exporting() !== null" (click)="export('pdf')" title="Reporte en PDF, para leer o imprimir">
-            <app-icon [name]="exporting() === 'pdf' ? 'loading' : 'file-pdf-box'" class="text-base" [class.text-danger]="exporting() !== 'pdf'" />
-            {{ exporting() === 'pdf' ? 'Generando…' : 'PDF' }}
-          </button>
-          <app-hint
-            class="-ml-1 text-xs text-muted"
-            textId="dashboard-report-hint"
-            about="Descargar el reporte"
-            text="Excel: el reporte con una hoja de datos para tablas dinámicas o Power BI. PDF: el reporte para leer o imprimir."
-          />
-        </div>
+        @if (space.can('exportar')) {
+          <!--
+            The report of what is on screen: the same period, with the archived cases or without them. What each
+            format holds is behind the "?" (see Hint): it was only in the titles of the buttons. The one in Excel
+            lists the cases one by one: it is for who may see them.
+          -->
+          @let withCases = space.can('casos.ver');
+          <div class="flex items-center gap-2" role="group" aria-label="Descargar el reporte" aria-describedby="dashboard-report-hint">
+            @if (withCases) {
+              <button type="button" class="btn btn-soft" [appSoftDisabled]="exporting() !== null" (click)="export('xlsx')" title="Reporte en Excel, con una hoja de datos para tablas dinámicas o Power BI">
+                <app-icon [name]="exporting() === 'xlsx' ? 'loading' : 'file-excel-outline'" class="text-base" [class.text-success]="exporting() !== 'xlsx'" />
+                {{ exporting() === 'xlsx' ? 'Generando…' : 'Excel' }}
+              </button>
+            }
+            <button type="button" class="btn btn-soft" [appSoftDisabled]="exporting() !== null" (click)="export('pdf')" title="Reporte en PDF, para leer o imprimir">
+              <app-icon [name]="exporting() === 'pdf' ? 'loading' : 'file-pdf-box'" class="text-base" [class.text-danger]="exporting() !== 'pdf'" />
+              {{ exporting() === 'pdf' ? 'Generando…' : 'PDF' }}
+            </button>
+            <app-hint
+              class="-ml-1 text-xs text-muted"
+              textId="dashboard-report-hint"
+              about="Descargar el reporte"
+              [text]="(withCases ? 'Excel: el reporte con una hoja de datos para tablas dinámicas o Power BI. ' : '') + 'PDF: el reporte para leer o imprimir.'"
+            />
+          </div>
+        }
         @if (rangeReversed()) {
           <!-- On a line of its own, under the period. Said at once as it comes (see Say), as an error. -->
           <p class="field-error mt-0 basis-full" id="dashboard-range-error" appSay sayAs="assertive">
@@ -238,6 +244,7 @@ function caseBars(rows: readonly { name: string; total: number }[], color: strin
 })
 export class DashboardPage {
   private readonly api = inject(Api);
+  protected readonly space = inject(SpaceSession);
   private readonly toast = inject(Toast);
   /** The charts take their colours from the theme, and are drawn again when it switches. */
   private readonly theme = inject(Theme);
@@ -383,9 +390,7 @@ export class DashboardPage {
 
   constructor() {
     // Any change to cases, here or elsewhere (see TicketEvents), can change the numbers.
-    inject(TicketEvents)
-      .events.pipe(takeUntilDestroyed())
-      .subscribe(() => this.numbers.reread());
+    caseEvents('dashboard.ver').subscribe(() => this.numbers.reread());
   }
 
   protected applyPreset(preset: 'all' | 'year' | 'month'): void {

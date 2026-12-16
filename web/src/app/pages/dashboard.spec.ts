@@ -5,13 +5,15 @@ import { Chart } from 'chart.js';
 import type { CartesianScaleOptions, FontSpec } from 'chart.js';
 import { toFont } from 'chart.js/helpers';
 import { Announcer } from '../core/announcer';
-import type { Dashboard } from '../core/api';
+import type { Dashboard, Permission } from '../core/api';
+import { Auth } from '../core/auth';
 import { STATUS_DELAY_MS } from '../core/status';
 import { Theme } from '../core/theme';
 import { TicketEvents } from '../core/ticket-events';
 import { todayIso } from '../core/ui';
 import { httpTestBed } from '../testing/http';
 import { buttonIn, isDisabled, nextTask, said, toasts } from '../testing/screen';
+import { provideActiveSpace, sessionWith } from '../testing/space';
 import { resizeScreen } from '../testing/viewport';
 import { DashboardPage } from './dashboard';
 
@@ -43,7 +45,7 @@ describe('DashboardPage', () => {
   beforeEach(() => {
     // The light theme, whatever the machine that runs the tests prefers.
     localStorage.setItem('st.theme', 'light');
-    http = httpTestBed();
+    http = httpTestBed(provideActiveSpace());
     theme = TestBed.inject(Theme);
   });
 
@@ -112,6 +114,22 @@ describe('DashboardPage', () => {
     const text = el.querySelector<HTMLElement>(`#${group.getAttribute('aria-describedby')}`)!;
     expect(help.getAttribute('aria-describedby')).toBe(text.id);
     expect(text.textContent?.trim()).toBe('Excel: el reporte con una hoja de datos para tablas dinámicas o Power BI. PDF: el reporte para leer o imprimir.');
+  });
+
+  // The one in Excel has a sheet with every case.
+  it('has the report for who may export, and the one in Excel for who may see the cases too', async () => {
+    const reports = async (...permissions: Permission[]): Promise<string[]> => {
+      TestBed.inject(Auth).user.set(sessionWith(['dashboard.ver', ...permissions]));
+      await open();
+      const names = Array.from(el.querySelectorAll('[role=group][aria-label="Descargar el reporte"] button.btn'), (item) => item.textContent!.trim());
+      const help = el.querySelector('#dashboard-report-hint')?.textContent?.trim() ?? '';
+      fixture.destroy();
+      return [...names, help];
+    };
+    expect(await reports()).toEqual(['']);
+    expect(await reports('exportar')).toEqual(['PDF', 'PDF: el reporte para leer o imprimir.']);
+    expect(await reports('casos.ver', 'exportar')).toEqual(['Excel', 'PDF', 'Excel: el reporte con una hoja de datos para tablas dinámicas o Power BI. PDF: el reporte para leer o imprimir.']);
+    expect(await reports('casos.ver')).toEqual(['']);
   });
 
   describe('"Casos por prioridad"', () => {

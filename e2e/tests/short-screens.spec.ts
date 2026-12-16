@@ -2,9 +2,11 @@ import type { Locator, Page } from '@playwright/test';
 import { expect, test } from '../support/fixtures';
 import { FIRST_SPACE } from '../support/accounts';
 import { Api } from '../support/api';
+import type { TestUser } from '../support/api';
 import { consoleLink, makeConsoleShowcase, openConsole, walkConsole, watchConsole } from '../support/console';
 import { layoutProblems } from '../support/layout';
-import { OPEN_LIST, closeSelect, makeShowcase, openFullCase, settled, watchShowcase } from '../support/screens';
+import { makeRolesShowcase, walkRoles } from '../support/roles';
+import { OPEN_LIST, closeSelect, makeShowcase, openFullCase, settled, trackApi, watchShowcase } from '../support/screens';
 import { SHORT_SCREENS, ZOOMED_400, expectShortMenu } from '../support/short-menu';
 import { enterSpace, selectorTitle, spaceEntry, spaceStrip } from '../support/spaces';
 import { selectBox } from '../support/ui';
@@ -19,7 +21,9 @@ import { selectBox } from '../support/ui';
  * - The list of every select of the case panel is whole on the screen, wherever the select is: a
  *   select of several lines (the support types of a case) left room for it on neither side, and
  *   it went past the top.
- * - The console, whose three screens fit in a bar, has it over the content there.
+ * - The console, whose four screens fit in a bar, has it over the content there.
+ * - Every control of the roles of a team, of a case as who may only read it sees it and of the alerts
+ *   can be reached at 400 %.
  */
 
 /** The selects of the case panel, by their label. */
@@ -61,7 +65,7 @@ test.describe('en una pantalla baja', () => {
     });
   }
 
-  test('la consola tiene sus tres pantallas antes del contenido, y a 400 % se llega a cada control de ella y de sus diálogos', async ({ uid, newSpace, newSuperadmin, pageAs }) => {
+  test('la consola tiene sus cuatro pantallas antes del contenido, y a 400 % se llega a cada control de ella y de sus diálogos', async ({ uid, newSpace, newSuperadmin, pageAs }) => {
     test.slow();
     const root = await newSuperadmin();
     const asRoot = await Api.loggedIn(root);
@@ -74,11 +78,13 @@ test.describe('en una pantalla baja', () => {
       await openConsole(page, 'Espacios');
       // From the top of the page with the keyboard: the skip link, the way out of the console, the theme, "Salir", and the screens.
       const stops: string[] = [];
-      for (let stop = 0; stop < 8; stop++) {
+      for (let stop = 0; stop < 9; stop++) {
         await page.keyboard.press('Tab');
         stops.push(await page.evaluate(() => document.activeElement!.getAttribute('aria-label') ?? (document.activeElement as HTMLElement).innerText.trim()));
       }
       expect(stops.slice(0, 7)).toEqual(['Saltar al contenido', 'Elegir un espacio', 'Tema oscuro', 'Salir', 'Espacios', 'Usuarios', 'Asistentes']);
+      // With how many alerts are new, when there are.
+      expect(stops[7]).toMatch(/^(\d+\s+)?Auditoría/);
       await expect(page.locator('#space-name')).toBeFocused();
       await consoleLink(page, 'Usuarios').click();
       await expect(page).toHaveURL('/consola/usuarios');
@@ -88,6 +94,22 @@ test.describe('en una pantalla baja', () => {
     await walkConsole(page, showcase, async (screen) => {
       await settled(page);
       expect.soft(await layoutProblems(page), `${screen} a 400 %`).toEqual([]);
+    });
+  });
+
+  test('a 400 % se llega a cada control de los roles del equipo, de lo que ve quien tiene uno y de las alertas', async ({ uid, newSpace, newUser, pageAs }) => {
+    test.slow();
+    const showcase = await makeRolesShowcase(uid, newSpace, newUser);
+    const browse = async (user: TestUser): Promise<Page> => {
+      const page = await pageAs(user, { viewport: ZOOMED_400, reducedMotion: 'reduce' });
+      await trackApi(page);
+      return page;
+    };
+    await walkRoles(showcase, browse, async (page, screen, { open, close } = {}) => {
+      await settled(page);
+      await open?.();
+      expect.soft(await layoutProblems(page), `${screen} a 400 %`).toEqual([]);
+      await close?.();
     });
   });
 

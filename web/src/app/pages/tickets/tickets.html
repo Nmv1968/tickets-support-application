@@ -4,52 +4,58 @@
   <div class="flex flex-wrap items-center gap-2">
     <h1 class="mr-auto basis-full text-lg font-semibold sm:basis-auto">Casos de soporte</h1>
 
-    <button #newCaseButton type="button" class="btn btn-primary" aria-controls="new-ticket" [attr.aria-expanded]="newOpen()" (click)="newOpen.set(!newOpen())">
-      <app-icon name="plus" class="text-base" />
-      Nuevo caso
-    </button>
-    <button type="button" class="btn btn-soft mr-auto sm:mr-0" (click)="openAi([])" title="Crear un caso desde una foto, captura o texto">
-      <app-icon name="creation-outline" class="text-base" />
-      <!-- Shorter on a phone, where the four buttons share one line. -->
-      <span class="sm:hidden">Con IA</span>
-      <span class="hidden sm:inline">Nuevo con IA</span>
-    </button>
-    <!-- On phones these two show only their icon, so each carries its name apart from the text. -->
-    <button type="button" class="btn btn-soft btn-icon" (click)="importOpen.set(true)" aria-label="Importar">
-      <app-icon name="file-import-outline" class="text-base" />
-      <span class="hidden sm:inline">Importar</span>
-    </button>
-    <!-- A button that shows and hides its two choices: they close as the focus leaves them, or with Escape. -->
-    <div #exportMenu class="relative" (focusout)="onExportFocusOut($event)">
-      @let exportLabel = exporting() ? 'Generando…' : 'Exportar';
-      <button
-        #exportButton
-        type="button"
-        class="btn btn-soft btn-icon"
-        [appSoftDisabled]="exporting()"
-        (click)="toggleExport()"
-        aria-controls="export-menu"
-        [attr.aria-expanded]="exportOpen()"
-        [attr.aria-label]="exportLabel"
-      >
-        <app-icon name="download-outline" class="text-base" />
-        <span class="hidden sm:inline">{{ exportLabel }}</span>
+    @if (canCreate()) {
+      <button #newCaseButton type="button" class="btn btn-primary" aria-controls="new-ticket" [attr.aria-expanded]="newOpen()" (click)="newOpen.set(!newOpen())">
+        <app-icon name="plus" class="text-base" />
+        Nuevo caso
       </button>
-      @if (exportOpen()) {
-        <!-- Right after its button, in the order of the page, and on the side of it where it fits (see toggleExport). -->
-        <div id="export-menu" class="card absolute z-30 mt-1 w-48 max-w-[calc(100vw-2rem)] p-1" [class.left-0]="exportSide() === 'left'" [class.right-0]="exportSide() === 'right'">
-          <button type="button" class="nav-link w-full" (click)="export('xlsx')">
-            <app-icon name="file-excel-outline" class="text-lg leading-none text-success" />
-            Excel (.xlsx)
-          </button>
-          <button type="button" class="nav-link w-full" (click)="export('pdf')">
-            <app-icon name="file-pdf-box" class="text-lg leading-none text-danger" />
-            PDF
-          </button>
-          <p class="px-3 pt-1 pb-1.5 text-2xs text-muted">Exporta los casos con los filtros actuales.</p>
-        </div>
-      }
-    </div>
+      <button type="button" class="btn btn-soft mr-auto sm:mr-0" (click)="openAi([])" title="Crear un caso desde una foto, captura o texto">
+        <app-icon name="creation-outline" class="text-base" />
+        <!-- Shorter on a phone, where the four buttons share one line. -->
+        <span class="sm:hidden">Con IA</span>
+        <span class="hidden sm:inline">Nuevo con IA</span>
+      </button>
+    }
+    <!-- On phones these two show only their icon, so each carries its name apart from the text. -->
+    @if (canImport()) {
+      <button type="button" class="btn btn-soft btn-icon" (click)="importOpen.set(true)" aria-label="Importar">
+        <app-icon name="file-import-outline" class="text-base" />
+        <span class="hidden sm:inline">Importar</span>
+      </button>
+    }
+    @if (canExport()) {
+      <!-- A button that shows and hides its two choices: they close as the focus leaves them, or with Escape. -->
+      <div #exportMenu class="relative" (focusout)="onExportFocusOut($event)">
+        @let exportLabel = exporting() ? 'Generando…' : 'Exportar';
+        <button
+          #exportButton
+          type="button"
+          class="btn btn-soft btn-icon"
+          [appSoftDisabled]="exporting()"
+          (click)="toggleExport()"
+          aria-controls="export-menu"
+          [attr.aria-expanded]="exportOpen()"
+          [attr.aria-label]="exportLabel"
+        >
+          <app-icon name="download-outline" class="text-base" />
+          <span class="hidden sm:inline">{{ exportLabel }}</span>
+        </button>
+        @if (exportOpen()) {
+          <!-- Right after its button, in the order of the page, and on the side of it where it fits (see toggleExport). -->
+          <div id="export-menu" class="card absolute z-30 mt-1 w-48 max-w-[calc(100vw-2rem)] p-1" [class.left-0]="exportSide() === 'left'" [class.right-0]="exportSide() === 'right'">
+            <button type="button" class="nav-link w-full" (click)="export('xlsx')">
+              <app-icon name="file-excel-outline" class="text-lg leading-none text-success" />
+              Excel (.xlsx)
+            </button>
+            <button type="button" class="nav-link w-full" (click)="export('pdf')">
+              <app-icon name="file-pdf-box" class="text-lg leading-none text-danger" />
+              PDF
+            </button>
+            <p class="px-3 pt-1 pb-1.5 text-2xs text-muted">Exporta los casos con los filtros actuales.</p>
+          </div>
+        }
+      </div>
+    }
   </div>
 
   <!-- Search, filters and columns -->
@@ -91,7 +97,8 @@
     }
   </div>
 
-  @if (newOpen()) {
+  <!-- This and the two dialogs go with what let the person open them: their role may change meanwhile. -->
+  @if (newOpen() && canCreate()) {
     <app-new-ticket (registered)="onRegistered()" (closed)="closeNewTicket()" />
   }
 
@@ -158,7 +165,7 @@
         <tbody>
           @for (row of rows(); track row.ticket.id) {
             @let t = row.ticket;
-            <!-- Read only: the case is changed in its form, which the row opens. -->
+            <!-- Only to read: the case is changed in its form, which the row opens. -->
             <tr class="group cursor-pointer border-b border-line align-top hover:bg-elevated/60" (click)="openRow(t)">
               @for (column of columns(); track column.id) {
                 @switch (column.id) {
@@ -369,7 +376,13 @@
       Ningún caso coincide con los filtros.
       <button type="button" class="font-medium text-primary underline underline-offset-2" (click)="clearFilters()">Limpiar filtros</button>
     } @else {
-      Todavía no hay casos. Usa «Nuevo caso», pega una captura (Ctrl+V) o importa tu hoja de Excel.
+      <!-- With the ways there are for who reads it. -->
+      Todavía no hay casos.
+      @if (canImport()) {
+        Usa «Nuevo caso», pega una captura (Ctrl+V) o importa tu hoja de Excel.
+      } @else if (canCreate()) {
+        Usa «Nuevo caso» o pega una captura (Ctrl+V).
+      }
     }
   </ng-template>
 
@@ -402,7 +415,9 @@
         <span> Ninguno coincide con los filtros.</span>
       }
     </app-status>
-    <span class="hidden lg:inline">Consejo: pega una captura con Ctrl+V para crear un caso con IA.</span>
+    @if (canCreate()) {
+      <span class="hidden lg:inline">Consejo: pega una captura con Ctrl+V para crear un caso con IA.</span>
+    }
     @if (pageCount() > 1) {
       <div class="ml-auto flex items-center gap-1">
         <!-- A finger's size on a phone (44 px), small next to the table. -->
@@ -429,7 +444,7 @@
   is said too (see DialogPending).
 -->
 @defer (when aiOpen(); prefetch on idle) {
-  @if (aiOpen()) {
+  @if (aiOpen() && canCreate()) {
     <app-ai-draft [initialImages]="aiImages()" (closed)="aiOpen.set(false)" (created)="onCreated()" />
   }
 } @loading (after 150ms; minimum 300ms) {
@@ -442,7 +457,7 @@
   }
 }
 @defer (when importOpen(); prefetch on idle) {
-  @if (importOpen()) {
+  @if (importOpen() && canImport()) {
     <app-import-dialog (closed)="importOpen.set(false)" (imported)="onImported()" />
   }
 } @loading (after 150ms; minimum 300ms) {
