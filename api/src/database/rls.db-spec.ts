@@ -571,7 +571,7 @@ describeDatabase(__filename, 'row-level security', () => {
       const me = testUser({ id: ids.dos, username: 'dos' });
 
       await expect(inRequest(() => auth.login({ username: 'dos', password: 'clave-de-antes' }, '198.51.100.7'))).resolves.toBeDefined();
-      await inSpace(2, () => auth.changePassword(me, 'clave-de-antes', 'clave-de-ahora', '198.51.100.7'), { userId: me.id, actor: { id: me.id, username: 'dos', asSuperadmin: false } });
+      await inSpace(2, () => auth.changePassword(me, { sub: me.id, ver: 0, token: 'x' }, 'clave-de-antes', 'clave-de-ahora', '198.51.100.7'), { userId: me.id, actor: { id: me.id, username: 'dos', asSuperadmin: false } });
 
       const { passwordHash, tokenVersion } = await owner.user.findUniqueOrThrow({ where: { id: me.id } });
       expect({ password: compareSync('clave-de-ahora', passwordHash!), tokenVersion }).toEqual({ password: true, tokenVersion: 1 });

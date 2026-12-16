@@ -1,6 +1,6 @@
 import { expect, request as playwrightRequest } from '@playwright/test';
 import type { APIRequestContext, APIResponse } from '@playwright/test';
-import type { SessionUser, SpaceRole } from './accounts';
+import type { SessionUser, UserRole } from './accounts';
 import { BASE_URL } from './env';
 
 export type Role = 'ADMIN' | 'AGENT';
@@ -245,7 +245,7 @@ export class Api {
     return body<User[]>(await this.http.get('/api/users'));
   }
 
-  /** The spaces of the installation. For a superadmin, as the three that follow. */
+  /** The spaces of the installation. For a superadmin, as those that follow: the routes of the console (tests/superadmin-console.spec.ts). */
   async spaces(): Promise<Space[]> {
     return body<Space[]>(await this.http.get('/api/admin/spaces'));
   }
@@ -263,13 +263,17 @@ export class Api {
 
   /** Puts a user in the space with that role, or gives them that role if they are in it already. */
   async addMember(space: Space, user: { id: number }, role: Role = 'AGENT'): Promise<void> {
-    const roles = await body<SpaceRole[]>(await this.http.get('/api/roles', { headers: { 'X-Space': space.slug } }));
+    const roles = await this.get<UserRole[]>(`/api/admin/spaces/${space.id}/roles`);
     const roleId = roles.find((item) => item.systemKey === role)?.id;
     await succeeded(await this.http.put(`/api/admin/spaces/${space.id}/members/${user.id}`, { data: { roleId } }));
   }
 
   async removeMember(space: Space, user: { id: number }): Promise<void> {
     await succeeded(await this.http.delete(`/api/admin/spaces/${space.id}/members/${user.id}`));
+  }
+
+  async makeSuperadmin(user: { id: number }): Promise<void> {
+    await this.send('PATCH', `/api/admin/users/${user.id}`, { superadmin: true });
   }
 
   /** What a GET answers, for a test that looks at it whole. */

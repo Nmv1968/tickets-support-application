@@ -1,4 +1,6 @@
 import type { BrowserContextOptions, Locator, Page } from '@playwright/test';
+import { Api } from '../support/api';
+import { makeConsoleShowcase, openChangePassword, walkConsole, watchConsole } from '../support/console';
 import { expect, test } from '../support/fixtures';
 import { SCREENS, expectLayout, layoutProblems } from '../support/layout';
 import { selectBox } from '../support/ui';
@@ -168,6 +170,26 @@ test.describe('con varios espacios', () => {
       await expect(ofTheAdmin.getByRole('heading', { name: 'Tablero' })).toBeVisible();
       await atEverySize(ofTheAdmin, 'el tablero con el aviso del superadmin');
     });
+  });
+});
+
+test('la consola, sus diálogos y el cambio de la contraseña caben en cada tamaño', async ({ uid, newSpace, newSuperadmin, pageAs }) => {
+  test.slow();
+  const root = await newSuperadmin();
+  const asRoot = await Api.loggedIn(root);
+  const showcase = await makeConsoleShowcase(asRoot, uid, newSpace).finally(() => asRoot.dispose());
+
+  await test.step('la consola', async () => {
+    const page = await pageAs(root, OPTIONS);
+    await watchConsole(page, showcase);
+    await walkConsole(page, showcase, (screen) => atEverySize(page, screen));
+  });
+
+  await test.step('el cambio de la contraseña que le dieron a alguien', async () => {
+    const page = await pageAs(showcase.user, OPTIONS);
+    await trackApi(page);
+    await openChangePassword(page);
+    await atEverySize(page, 'el cambio de la contraseña con campos que faltan');
   });
 });
 

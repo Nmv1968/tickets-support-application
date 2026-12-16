@@ -86,6 +86,9 @@ const INSUFFICIENT_PRIVILEGE = '42501';
 /** SQLSTATE `query_canceled`: a statement cut by its `statement_timeout`, the 30 s of the role or the time of its transaction. */
 const QUERY_CANCELED = '57014';
 
+/** SQLSTATE `deadlock_detected`: two transactions waited for each other, and the database undid this one. */
+const DEADLOCK_DETECTED = '40P01';
+
 /**
  * The SQLSTATE of a failure that PostgreSQL raised and Prisma has no code of its own for, null for
  * any other error. Prisma 6 says it in one of two ways: a raw query fails with P2010 and the
@@ -118,7 +121,16 @@ function postgresMessage(error: PrismaRequestError): string {
  * ways Prisma says it (`sqlState`).
  */
 export function canceledStatement(error: unknown): boolean {
-  return (error instanceof Prisma.PrismaClientKnownRequestError || error instanceof Prisma.PrismaClientUnknownRequestError) && sqlState(error) === QUERY_CANCELED;
+  return failedWith(error, QUERY_CANCELED);
+}
+
+/** True for a transaction PostgreSQL undid to let another one go on (SQLSTATE 40P01): the same work may be tried again. */
+export function undoneByDeadlock(error: unknown): boolean {
+  return failedWith(error, DEADLOCK_DETECTED);
+}
+
+function failedWith(error: unknown, state: string): boolean {
+  return (error instanceof Prisma.PrismaClientKnownRequestError || error instanceof Prisma.PrismaClientUnknownRequestError) && sqlState(error) === state;
 }
 
 /**

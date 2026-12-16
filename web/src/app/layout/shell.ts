@@ -8,10 +8,11 @@ import { ConfirmDialog } from '../core/confirm';
 import { Hint } from '../core/hint';
 import { Icon } from '../core/icon';
 import type { IconName } from '../core/icons';
+import { SkipLink } from '../core/skip-link';
 import { Live } from '../core/live';
 import { Reminders } from '../core/reminders';
 import { RemindersPanel } from './reminders-panel';
-import { SPACES_URL, SpaceSession } from '../core/space';
+import { CONSOLE_URL, SPACES_URL, SpaceSession } from '../core/space';
 import { Theme } from '../core/theme';
 import { Toast } from '../core/toast';
 
@@ -25,19 +26,10 @@ const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
 
 @Component({
   selector: 'app-shell',
-  imports: [RouterOutlet, RouterLink, RouterLinkActive, RemindersPanel, AppLogo, ConfirmDialog, Hint, Icon],
+  imports: [RouterOutlet, RouterLink, RouterLinkActive, RemindersPanel, AppLogo, ConfirmDialog, Hint, Icon, SkipLink],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <!--
-      The first stop of the Tab key: past the menu (seven stops) or the bar of a phone, to the
-      screen itself. Hidden until it has the focus.
-    -->
-    <a
-      href="#contenido"
-      class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-100 focus:rounded-control focus:bg-primary-fill focus:px-3 focus:py-2 focus:font-medium focus:text-white"
-      (click)="skipToContent($event)"
-      >Saltar al contenido</a
-    >
+    <app-skip-link [to]="main" />
     <!--
       As high as the screen, with the bars of a phone above and below the content, which scrolls
       between them. On a short screen they would leave it a strip: the page scrolls, bars and all.
@@ -90,6 +82,12 @@ const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
               Cambiar de espacio
             </a>
           }
+          @if (auth.user()?.superadmin) {
+            <a class="nav-link" [routerLink]="consoleUrl">
+              <app-icon name="shield-account-outline" class="text-lg leading-none" />
+              Consola
+            </a>
+          }
           <button type="button" class="nav-link w-full" (click)="theme.toggle()">
             <app-icon [name]="theme.dark() ? 'white-balance-sunny' : 'weather-night'" class="text-lg leading-none" />
             {{ theme.dark() ? 'Tema claro' : 'Tema oscuro' }}
@@ -102,10 +100,20 @@ const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
       </aside>
 
       <div class="flex min-w-0 flex-1 flex-col">
-        <!-- Closer together on a short screen, with the button of the menu too: at 320 px "Soporte" was left two lines. -->
-        <header class="flex items-center gap-2 border-b border-line bg-surface px-3 py-2 short:gap-1 md:hidden">
+        <!--
+          Closer together on a short screen, with the button of the menu too: at 320 px "Soporte" was left two
+          lines. And for a superadmin, with the one of the console, which a short screen has in the menu and who is
+          told their space (under this) has there.
+        -->
+        @let withConsole = auth.user()?.superadmin && !space.asSuperadmin();
+        <header class="flex items-center border-b border-line bg-surface px-3 py-2 short:gap-1 md:hidden" [class]="withConsole ? 'gap-1' : 'gap-2'">
           <app-logo size="sm" />
           <span class="flex-1 font-semibold">Soporte</span>
+          @if (withConsole) {
+            <a class="btn btn-ghost btn-icon px-2 short:hidden" [routerLink]="consoleUrl" aria-label="Consola">
+              <app-icon name="shield-account-outline" class="text-lg" />
+            </a>
+          }
           <button type="button" class="btn btn-ghost btn-icon relative px-2" (click)="remindersOpen.set(true)" [attr.aria-label]="'Avisos: ' + reminders.count() + ' casos'">
             <app-icon [name]="reminders.count() ? 'bell-ring-outline' : 'bell-outline'" class="text-lg" />
             @if (reminders.count()) {
@@ -159,6 +167,12 @@ const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
               {{ link.label }}
             </a>
           }
+          @if (withConsole) {
+            <a class="tab-link" [routerLink]="consoleUrl" (keydown.escape)="closeMenu($event)">
+              <app-icon name="shield-account-outline" class="text-xl leading-none" />
+              Consola
+            </a>
+          }
         </nav>
 
         <!--
@@ -174,7 +188,10 @@ const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
                 <app-icon name="shield-account-outline" class="text-lg leading-none text-warning" />
                 <span>Estás en <strong class="font-semibold">{{ space.active()?.name }}</strong> como superadmin</span>
               </p>
-              <a class="btn btn-soft ml-auto py-1.5" [routerLink]="spacesUrl">Salir del espacio</a>
+              <div class="ml-auto flex flex-wrap gap-2">
+                <a class="btn btn-soft py-1.5" [routerLink]="consoleUrl">Ir a la consola</a>
+                <a class="btn btn-soft py-1.5" [routerLink]="spacesUrl">Salir del espacio</a>
+              </div>
             </div>
           </section>
         } @else if (space.slug()) {
@@ -229,7 +246,6 @@ export class Shell {
   private readonly toast = inject(Toast);
   private readonly branding = inject(Branding);
   private readonly router = inject(Router);
-  private readonly main = viewChild.required<ElementRef<HTMLElement>>('main');
   private readonly menuButton = viewChild.required<ElementRef<HTMLButtonElement>>('menuButton');
   /** The four screens, behind the button of the header on a short screen. */
   protected readonly menuOpen = signal(false);
@@ -237,6 +253,7 @@ export class Shell {
   /** The screens, at their addresses in the space of this tab. */
   protected readonly links = computed(() => SCREENS.map((screen) => ({ ...screen, path: this.space.link(screen.path) })));
   protected readonly spacesUrl = SPACES_URL;
+  protected readonly consoleUrl = CONSOLE_URL;
 
   constructor() {
     void this.readUser();
@@ -291,14 +308,5 @@ export class Shell {
     const within = document.activeElement instanceof Node && (button === document.activeElement || document.getElementById('short-menu')?.contains(document.activeElement));
     this.menuOpen.set(false);
     if (within) button.focus();
-  }
-
-  /**
-   * "Saltar al contenido": the focus goes to the screen, and the next Tab to its first control.
-   * Without following the link, which would put `#contenido` in the address of the screen.
-   */
-  protected skipToContent(event: MouseEvent): void {
-    event.preventDefault();
-    this.main().nativeElement.focus();
   }
 }

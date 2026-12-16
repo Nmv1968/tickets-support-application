@@ -1,11 +1,12 @@
-import { HttpClient, provideHttpClient, withInterceptors } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse, provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { nextTask, toasts } from '../testing/screen';
+import { CHANGE_FIRST } from '../testing/spaces';
 import { SPACE_ROLES, memberOf, sessionAnswer, sessionUser, withoutSpace } from '../testing/users';
 import type { Permission, SessionUser } from './api';
-import { Auth, RELOAD_TAB, needsSpace } from './auth';
+import { Auth, RELOAD_TAB, needsSpace, passwordPending } from './auth';
 import { authInterceptor } from './auth-interceptor';
 
 const ana = sessionUser({ name: 'Ana Torres' });
@@ -491,5 +492,76 @@ describe('Auth, the change of password', () => {
     await expectAsync(change).toBeRejected();
     expect(auth.renewals()).toBe(before);
     expect(auth.user()).toEqual(ana);
+  });
+});
+
+// A superadmin gave them the one they have, in the console.
+describe('Auth, with a password to change', () => {
+  afterEach(forget);
+
+  const pending = { ...ana, mustChangePassword: true };
+
+  it('goes to change it once, whatever was on screen, and comes back to it', () => {
+    store(ana);
+    const { auth, navigate } = open();
+    spyOnProperty(TestBed.inject(Router), 'url').and.returnValue('/casos?caso=SOP-00012');
+
+    auth.mustChange();
+    auth.mustChange();
+
+    expect(navigate).toHaveBeenCalledOnceWith('/cambiar-contrasena', { state: { returnUrl: '/casos?caso=SOP-00012', userId: 1 } });
+    // For the next load too: it lands there again.
+    expect(auth.user()).toEqual(pending);
+    expect(stored()).toEqual(pending);
+  });
+
+  // That tab logged in with it, or was told by the API.
+  it('goes to change it when another tab knows it is due, and stays there', () => {
+    store(ana);
+    const { auth, navigate } = open();
+    store(pending);
+    window.dispatchEvent(new StorageEvent('storage', { key: 'st.user', storageArea: localStorage }));
+    expect(navigate).toHaveBeenCalledOnceWith('/cambiar-contrasena', jasmine.anything());
+
+    navigate.calls.reset();
+    spyOnProperty(TestBed.inject(Router), 'url').and.returnValue('/cambiar-contrasena');
+    auth.mustChange();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('has nothing to change without a session', () => {
+    const { auth, navigate } = open();
+    auth.mustChange();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(auth.user()).toBeNull();
+  });
+
+  it('is done once they change it, and not when it is refused', async () => {
+    store(pending);
+    const { auth, http } = open();
+    const refused = auth.changePassword('otra', 'clave-nueva-1');
+    http.expectOne('/api/auth/password').flush({ message: 'La contraseña actual no es correcta' }, { status: 400, statusText: 'Bad Request' });
+    await expectAsync(refused).toBeRejected();
+    expect(auth.user()).toEqual(pending);
+
+    const change = auth.changePassword('clave-dada', 'clave-nueva-1');
+    http.expectOne('/api/auth/password').flush({});
+    await change;
+    expect(auth.user()).toEqual(ana);
+    expect(stored()).toEqual(ana);
+  });
+
+  it('is not asked of a session stored before there was such a thing', () => {
+    store({ ...ana, mustChangePassword: undefined });
+    expect(open().auth.user()?.mustChangePassword).toBeFalse();
+  });
+});
+
+describe('passwordPending', () => {
+  it('is what the API says of it, and nothing for any other refusal', () => {
+    expect(passwordPending(new HttpErrorResponse({ status: 403, error: CHANGE_FIRST }))).toBeTrue();
+    expect(passwordPending(new HttpErrorResponse({ status: 403, error: { message: 'No tienes permiso para hacer esto' } }))).toBeFalse();
+    expect(passwordPending(new HttpErrorResponse({ status: 403, error: null }))).toBeFalse();
+    expect(passwordPending(new Error('403'))).toBeFalse();
   });
 });

@@ -13,6 +13,8 @@ export interface LiveStream {
   retryAfter: string | null;
   /** What came, in order, without the heartbeats. */
   messages: LiveMessage[];
+  /** The server ended it. */
+  ended: () => boolean;
   close: () => void;
 }
 
@@ -22,6 +24,7 @@ export async function openLive(token: string, space?: string): Promise<LiveStrea
   const headers = { Authorization: `Bearer ${token}`, Accept: 'text/event-stream', ...(space && { 'X-Space': space }) };
   const response = await fetch(`${BASE_URL}/api/events`, { headers, signal: abort.signal });
   const messages: LiveMessage[] = [];
+  let ended = false;
   const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
   void (async () => {
     let text = '';
@@ -35,8 +38,9 @@ export async function openLive(token: string, space?: string): Promise<LiveStrea
         }
       }
     } catch {
-      // Closed by the test.
+      // Cut, or closed by the test.
     }
+    ended = !abort.signal.aborted;
   })();
-  return { status: response.status, retryAfter: response.headers.get('retry-after'), messages, close: () => abort.abort() };
+  return { status: response.status, retryAfter: response.headers.get('retry-after'), messages, ended: () => ended, close: () => abort.abort() };
 }

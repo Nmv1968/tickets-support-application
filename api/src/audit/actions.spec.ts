@@ -19,6 +19,8 @@ describe('the events of the audit', () => {
     event({ action: 'ticket.deleted' });
     // @ts-expect-error details for an action that has none
     event({ action: 'auth.password_changed', details: { password: 'x' } });
+    // @ts-expect-error nor the password the console gave a user
+    event({ action: 'user.password_reset', details: { username: 'ana', password: 'x' } });
     // @ts-expect-error nothing of a key of an AI provider
     event({ action: 'config.ai.updated', details: { provider: 'openai', before: {}, after: {}, keyChange: 'set', deactivatedProvider: null, keyHint: '…abcd' } });
   });
@@ -31,15 +33,26 @@ describe('the events of the audit', () => {
     expect(deleted('company').action).toBe('catalog.company.deleted');
   });
 
-  it('go to the space of the work, but those of the sessions and of the start-up, which are of the whole installation', () => {
+  it('go to the space of the work, but those of the sessions, of the start-up and of the accounts, which are of the whole installation', () => {
     const global = Object.entries(AUDIT_SCOPES).filter(([, scope]) => scope === 'global');
 
-    expect(global.map(([action]) => action.split('.')[0]).filter((area) => area !== 'auth' && area !== 'seed')).toEqual([]);
+    const others = global.map(([action]) => action).filter((action) => !/^(auth|seed)\./.test(action));
+    expect(others).toEqual([
+      'user.created',
+      'user.updated',
+      'user.password_reset',
+      'user.deactivated',
+      'user.reactivated',
+      'superadmin.granted',
+      'superadmin.revoked',
+      // Its space is gone by then.
+      'space.purged',
+    ]);
     // Who goes in a space is for the administrators of that space to see.
     const ofASpace = Object.keys(AUDIT_SCOPES).filter((action) => /^(auth|seed)\./.test(action) && AUDIT_SCOPES[action as keyof typeof AUDIT_SCOPES] === 'space');
     expect(ofASpace).toEqual(['auth.space_entered']);
     // What is done to a space from the console is of the installation, and its administrators see it too.
     const both = Object.entries(AUDIT_SCOPES).filter(([, scope]) => scope === 'both');
-    expect(both.map(([action]) => action)).toEqual(['space.created', 'space.suspended', 'space.reactivated']);
+    expect(both.map(([action]) => action)).toEqual(['space.created', 'space.renamed', 'space.suspended', 'space.reactivated', 'space.default_changed', 'space.deleted']);
   });
 });

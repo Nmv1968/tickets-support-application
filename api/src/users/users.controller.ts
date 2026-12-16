@@ -1,7 +1,8 @@
 import { Body, Controller, Get, Param, Patch, Post } from '@nestjs/common';
-import { CurrentUser, Member, Permission } from '../common/auth';
+import { CurrentSession, CurrentUser, Member, Permission } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
+import type { RequestSession } from '../common/session-token';
 import { CreateUserDto, UpdateUserDto, UsersService } from './users.service';
 import type { UserDto, UserName } from './users.service';
 
@@ -22,13 +23,13 @@ export class UsersController {
 
   @Permission('usuarios.gestionar')
   @Post()
-  create(@Body() dto: CreateUserDto, @CurrentUser() me: AuthUser): Promise<UserDto> {
-    return this.users.create(dto, me);
+  create(@Body() dto: CreateUserDto, @CurrentUser() me: AuthUser, @CurrentSession() session: RequestSession): Promise<UserDto> {
+    return this.users.create(dto, me, session);
   }
 
   @Permission('usuarios.gestionar')
   @Patch(':id')
-  update(@Param('id', IdPipe) id: number, @Body() dto: UpdateUserDto, @CurrentUser() me: AuthUser): Promise<UserDto> {
-    return this.users.update(id, dto, me);
+  update(@Param('id', IdPipe) id: number, @Body() dto: UpdateUserDto, @CurrentUser() me: AuthUser, @CurrentSession() session: RequestSession): Promise<UserDto> {
+    return this.users.update(id, dto, me, session);
   }
 }

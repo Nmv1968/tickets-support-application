@@ -6,14 +6,17 @@ import { JwtService } from '@nestjs/jwt';
 import { PrismaClient } from '@prisma/client';
 import type { SystemRole } from '@prisma/client';
 import { AdminSpacesService, NO_ROW_SECURITY_MESSAGE } from '../admin/admin-spaces.service';
-import type { AdminSpaceDto } from '../admin/admin-spaces.service';
+import type { AdminSpaceDto } from '../admin/admin.dto';
+import type { SpacePurge } from '../admin/space-purge.service';
 import { AuditService } from '../audit/audit.service';
 import { AuthService } from '../auth/auth.service';
 import { sessionUser } from '../common/auth';
-import { ADMIN_USER, inRequest, inSpace, testUser } from '../common/testing';
+import { searchKey } from '../common/labels';
+import { ADMIN_USER, inRequest, inSpace, superadminSession, testUser } from '../common/testing';
 import { EventsService } from '../events/events.service';
 import type { SettingsService } from '../settings/settings.service';
 import { bootProblems } from '../spaces/boot-checks';
+import { readDefaultSpaceId } from '../spaces/default-space';
 import { SpaceProvisioner } from '../spaces/space-provisioner';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
@@ -25,8 +28,9 @@ import type { TestDatabase } from './testing';
 
 // The spaces as a superadmin manages them (docs/multi-tenant.md, phase 2) on a real PostgreSQL, as the
 // role the API connects as: making one, with the change of the others to a counter while cases are being
-// registered (3.9), suspending it, and putting people in it and out. And what keeps the API from starting
-// with several. Run with `npm run test:db` (see database/testing.ts).
+// registered (3.9), renaming and suspending it, which one is the default, and putting people in it and out.
+// And what keeps the API from starting with several. What a deletion takes is in space-purge.db-spec.ts.
+// Run with `npm run test:db` (see database/testing.ts).
 
 /** Creating the database and applying every migration can take a while. */
 const SLOW_MS = 300_000;
@@ -42,7 +46,7 @@ describeDatabase(__filename, 'the spaces of the console', () => {
   let tickets: TicketsService;
   /** What the open streams were told, in order. */
   const told: string[] = [];
-  const superadmin = testUser({ id: 900, username: 'raiz', superadmin: true });
+  const superadmin = superadminSession({ id: 900, username: 'raiz' });
   const ids: Record<string, number> = {};
 
   /** A request of the superadmin to the console, from no space. */
@@ -50,10 +54,13 @@ describeDatabase(__filename, 'the spaces of the console', () => {
     inSpace(null, work, { userId: superadmin.id, superadmin: true, actor: { id: superadmin.id, username: superadmin.username, asSuperadmin: true }, ip: '198.51.100.7' });
 
   let made = 0;
-  const create = (slug = `espacio-hecho-${++made}`): Promise<AdminSpaceDto> => asRoot(() => spaces.create({ slug, name: `Espacio ${slug}` }));
+  const create = (slug = `espacio-hecho-${++made}`): Promise<AdminSpaceDto> => asRoot(() => spaces.create({ slug, name: `Espacio ${slug}` }, superadmin));
 
   const roleOf = async (spaceId: number, systemKey: SystemRole): Promise<number> =>
     (await owner.spaceRole.findUniqueOrThrow({ where: { spaceId_systemKey: { spaceId, systemKey } } })).id;
+
+  /** Every space that the list of the console has with `isDefault`. */
+  const defaults = async (): Promise<number[]> => (await asRoot(() => spaces.list())).filter(({ isDefault }) => isDefault).map(({ id }) => id);
 
   const counterOf = async (id: number): Promise<number | null> => (await owner.space.findUniqueOrThrow({ where: { id } })).lastTicketNumber;
 
@@ -105,13 +112,16 @@ describeDatabase(__filename, 'the spaces of the console', () => {
     events.membershipEnded$.subscribe(({ userId, spaceId }) => told.push(`${userId} out of ${spaceId}`));
     events.spaceClosed$.subscribe((id) => told.push(`${id} closed`));
     events.sessionsEnded$.subscribe((id) => told.push(`sessions of ${id} ended`));
-    spaces = new AdminSpacesService(prisma, new SpaceProvisioner(prisma), events, audit);
+    // A deletion says so here, and nothing of the space goes.
+    const purge = { start: (id: number) => told.push(`${id} purged`) };
+    spaces = new AdminSpacesService(prisma, new SpaceProvisioner(prisma), events, audit, purge as unknown as SpacePurge);
     const settings: Pick<SettingsService, 'staleHours' | 'reminderRules'> = {
       staleHours: () => Promise.resolve(0),
       reminderRules: () => Promise.resolve({ staleBefore: null, promiseSoonDays: 0 }),
     };
     tickets = new TicketsService(prisma, settings as SettingsService, audit);
 
+    await owner.user.create({ data: { id: superadmin.id, username: superadmin.username, name: 'Raíz', isSuperadmin: true } });
     const agent = await roleOf(1, 'AGENT');
     for (const username of ['ana', 'claude']) {
       const { id } = await owner.user.create({ data: { username, name: username === 'ana' ? 'Ana' : 'Asistente', isAssistant: username === 'claude' } });
@@ -136,10 +146,21 @@ describeDatabase(__filename, 'the spaces of the console', () => {
     it('has its roles and its SLA, no module and no member, and leaves a row of the installation and one of its own', async () => {
       let space!: AdminSpaceDto;
       const rows = await audited(async () => {
-        space = await asRoot(() => spaces.create({ slug: 'equipo-norte', name: '  Equipo  Norte ' }));
+        space = await asRoot(() => spaces.create({ slug: 'equipo-norte', name: '  Equipo  Norte ' }, superadmin));
       });
 
-      expect(space).toEqual({ id: expect.any(Number) as unknown, slug: 'equipo-norte', name: 'Equipo Norte', status: 'ACTIVE', createdAt: expect.any(Date) as unknown, suspendedAt: null });
+      expect(space).toEqual({
+        id: expect.any(Number) as unknown,
+        slug: 'equipo-norte',
+        name: 'Equipo Norte',
+        status: 'ACTIVE',
+        createdAt: expect.any(Date) as unknown,
+        suspendedAt: null,
+        isDefault: false,
+        deleting: false,
+        members: 0,
+        cases: 0,
+      });
       const { id } = space;
       const own = { where: { spaceId: id } };
       expect((await owner.spaceRole.findMany({ ...own, orderBy: { id: 'asc' } })).map(({ systemKey, name }) => [systemKey, name])).toEqual([
@@ -175,7 +196,8 @@ describeDatabase(__filename, 'the spaces of the console', () => {
       await expect(create(taken.slug)).rejects.toMatchObject({ status: 409, message: 'Ya existe un espacio con ese identificador.' });
 
       expect([await owner.space.count(), await counterOf(1)]).toEqual([before, null]);
-      expect((await asRoot(() => spaces.list())).map(({ id }) => id)).not.toContain(taken.id);
+      // It is there until it is gone, for the console to say why.
+      expect((await asRoot(() => spaces.list())).find(({ id }) => id === taken.id)).toMatchObject({ slug: taken.slug, deleting: true });
     });
 
     // Only the code would keep the data of one team from another.
@@ -183,9 +205,9 @@ describeDatabase(__filename, 'the spaces of the console', () => {
       await numberById();
       const before = await owner.space.count();
       const asOwner = createTenantPrisma(owner, createScopedPrisma(owner));
-      const unheld = new AdminSpacesService(asOwner, new SpaceProvisioner(asOwner), new EventsService(), new AuditService(asOwner));
+      const unheld = new AdminSpacesService(asOwner, new SpaceProvisioner(asOwner), new EventsService(), new AuditService(asOwner), {} as SpacePurge);
 
-      await expect(asRoot(() => unheld.create({ slug: 'equipo-sur', name: 'Equipo Sur' }))).rejects.toMatchObject({ status: 409, message: NO_ROW_SECURITY_MESSAGE });
+      await expect(asRoot(() => unheld.create({ slug: 'equipo-sur', name: 'Equipo Sur' }, superadmin))).rejects.toMatchObject({ status: 409, message: NO_ROW_SECURITY_MESSAGE });
 
       expect([await owner.space.count(), await counterOf(1)]).toEqual([before, null]);
     });
@@ -194,7 +216,8 @@ describeDatabase(__filename, 'the spaces of the console', () => {
       await numberById();
       const slugs = ['a-la-vez', 'a-la-vez', 'otro-a-la-vez', 'tercero-a-la-vez'];
 
-      const results = await Promise.allSettled(slugs.map((slug) => create(slug)));
+      // Each one with a name of its own.
+      const results = await Promise.allSettled(slugs.map((slug, i) => asRoot(() => spaces.create({ slug, name: `A la vez ${i}` }, superadmin))));
 
       const spacesMade = results.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []));
       expect(spacesMade.map(({ slug }) => slug).sort()).toEqual(['a-la-vez', 'otro-a-la-vez', 'tercero-a-la-vez']);
@@ -282,16 +305,16 @@ describeDatabase(__filename, 'the spaces of the console', () => {
 
   it('closes a space for its members and opens it again, with a row for each time that changes something', async () => {
     const { id, slug, name } = await create();
-    await asRoot(async () => spaces.putMember(id, ids.ana, await roleOf(id, 'AGENT')));
+    await asRoot(async () => spaces.putMember(id, ids.ana, await roleOf(id, 'AGENT'), superadmin));
     const enters = (userId: number): Promise<unknown> => inRequest(() => sessionUser(prisma, { sub: userId, ver: 0 }, slug));
     told.length = 0;
 
     const rows = await audited(async () => {
       // At the same moment: only one of them has something to change.
-      const both = await Promise.all([1, 2].map(() => asRoot(() => spaces.setStatus(id, 'SUSPENDED'))));
+      const both = await Promise.all([1, 2].map(() => asRoot(() => spaces.update(id, { status: 'SUSPENDED' }, superadmin))));
       for (const space of both) expect(space).toMatchObject({ status: 'SUSPENDED', suspendedAt: expect.any(Date) as unknown });
       await expect(enters(ids.ana)).rejects.toMatchObject({ status: 404 });
-      expect(await asRoot(() => spaces.setStatus(id, 'ACTIVE'))).toMatchObject({ status: 'ACTIVE', suspendedAt: null });
+      expect(await asRoot(() => spaces.update(id, { status: 'ACTIVE' }, superadmin))).toMatchObject({ status: 'ACTIVE', suspendedAt: null });
       expect(await enters(ids.ana)).toMatchObject({ space: { id } });
     });
 
@@ -305,14 +328,172 @@ describeDatabase(__filename, 'the spaces of the console', () => {
     expect(told).toEqual([`${id} closed`]);
 
     await owner.space.update({ where: { id }, data: { deletedAt: new Date() } });
-    for (const gone of [id, 999_999]) await expect(asRoot(() => spaces.setStatus(gone, 'SUSPENDED'))).rejects.toMatchObject({ status: 404, message: 'El espacio no existe' });
+    for (const gone of [id, 999_999]) {
+      for (const change of [() => spaces.update(gone, { status: 'SUSPENDED' }, superadmin), () => spaces.setDefault(gone, superadmin), () => spaces.remove(gone, name, superadmin)]) {
+        await expect(asRoot(change)).rejects.toMatchObject({ status: 404, message: 'El espacio no existe' });
+      }
+    }
+  });
+
+  it('lists every space with who and what is in it, as the role of the API sees them', async () => {
+    const { id } = await create();
+    await company(id);
+    const agent = await roleOf(id, 'AGENT');
+    await asRoot(() => spaces.putMember(id, ids.ana, agent, superadmin));
+    const gone = await owner.user.create({ data: { username: 'elisa', name: 'Elisa' } });
+    await asRoot(() => spaces.putMember(id, gone.id, agent, superadmin));
+    await asRoot(() => spaces.removeMember(id, gone.id, superadmin));
+    await owner.membership.update({ where: { userId_spaceId: { userId: ids.ana, spaceId: id } }, data: { active: false } });
+    const [first] = [await register(id), await register(id), await register(id)];
+    await owner.ticket.update({ where: { id: first.id }, data: { archivedAt: new Date() } });
+
+    const listed = await asRoot(() => spaces.list());
+
+    const row = listed.find((space) => space.id === id);
+    expect(row).toMatchObject({ members: 1, cases: 3, deleting: false, isDefault: false });
+    // As each change of it answers it.
+    expect(await asRoot(() => spaces.update(id, {}, superadmin))).toEqual(row);
+    expect(listed.map((space) => space.id)).toEqual((await owner.space.findMany({ orderBy: { id: 'asc' } })).map((space) => space.id));
+    expect(listed.find((space) => space.id === 1)?.cases).toBe(await owner.ticket.count({ where: { spaceId: 1 } }));
+  });
+
+  // The dialogs and the selector name a space by it.
+  it('gives no two spaces the same name, also when they ask for it at once, until one is deleted', async () => {
+    const taken = { status: 409, message: 'Ya existe un espacio con ese nombre.' };
+    const [first, second] = [await create(), await create()];
+    const rename = (id: number, name: string) => asRoot(() => spaces.update(id, { name }, superadmin));
+
+    const results = await Promise.allSettled([rename(first.id, 'Equipo Único'), rename(second.id, 'equipo  unico'), asRoot(() => spaces.create({ slug: 'equipo-unico', name: 'EQUIPO ÚNICO' }, superadmin))]);
+    expect(results.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected', 'rejected']);
+    for (const result of results) if (result.status === 'rejected') expect(result.reason).toMatchObject(taken);
+
+    const { id, name } = (await asRoot(() => spaces.list())).find((space) => searchKey(space.name) === 'equipo unico')!;
+    const other = [first.id, second.id].find((one) => one !== id)!;
+    await expect(rename(other, 'Equipo unico')).rejects.toMatchObject(taken);
+    await asRoot(() => spaces.remove(id, name, superadmin));
+    expect(await rename(other, 'Equipo unico')).toMatchObject({ name: 'Equipo unico' });
+  });
+
+  it('changes the name of a space, and nothing else of it, with a row for the installation and one for the space', async () => {
+    const { id, slug, name } = await create();
+    const rename = (to: string) => asRoot(() => spaces.update(id, { name: to }, superadmin));
+
+    const rows = await audited(async () => {
+      // Three at the same moment: each one sees what the one before left, and the repeated one changes nothing.
+      const renamed = await Promise.all(['Equipo Sur', ' Equipo  Sur ', 'Equipo Sur'].map(rename));
+      expect(renamed.map((space) => space.name)).toEqual(Array(3).fill('Equipo Sur'));
+      await rename('Equipo del Sur');
+    });
+
+    const row = { action: 'space.renamed', by: ['raiz', true], target: ['space', String(id)] };
+    expect(rows).toEqual(
+      [
+        [name, 'Equipo Sur'],
+        ['Equipo Sur', 'Equipo del Sur'],
+      ].flatMap(([before, after]) => {
+        const details = { slug, before: { name: before }, after: { name: after } };
+        return [
+          { ...row, spaceId: null, spaceSlug: null, details },
+          { ...row, spaceId: id, spaceSlug: slug, details },
+        ];
+      }),
+    );
+    expect(await owner.space.findUnique({ where: { id } })).toMatchObject({ slug, name: 'Equipo del Sur', status: 'ACTIVE', deletedAt: null });
+    expect(told).toEqual([]);
+  });
+
+  describe('the default space', () => {
+    afterEach(() => asRoot(() => spaces.setDefault(1, superadmin)));
+
+    it('changes to another one, with nobody moved and a row in the new one', async () => {
+      const { id, slug, name } = await create();
+      const members = () => owner.membership.findMany({ orderBy: [{ spaceId: 'asc' }, { userId: 'asc' }] });
+      const before = await members();
+      expect(await defaults()).toEqual([1]);
+
+      const rows = await audited(async () => {
+        for (let i = 0; i < 2; i++) expect(await asRoot(() => spaces.setDefault(id, superadmin))).toMatchObject({ id, isDefault: true });
+      });
+
+      expect(await defaults()).toEqual([id]);
+      expect(await readDefaultSpaceId(prisma)).toBe(id);
+      expect(await members()).toEqual(before);
+      const row = { action: 'space.default_changed', by: ['raiz', true], target: ['space', String(id)], details: { slug, name } };
+      expect(rows).toEqual([
+        { ...row, spaceId: null, spaceSlug: null },
+        { ...row, spaceId: id, spaceSlug: slug },
+      ]);
+      expect(told).toEqual([]);
+    });
+
+    it('is never suspended nor deleted, also when it becomes the default at that very moment', async () => {
+      for (let round = 0; round < 8; round++) {
+        await asRoot(() => spaces.setDefault(1, superadmin));
+        const { id, name } = await create();
+        const closing = round % 2 ? () => spaces.remove(id, name, superadmin) : () => spaces.update(id, { status: 'SUSPENDED' }, superadmin);
+
+        const results = await Promise.allSettled([asRoot(() => spaces.setDefault(id, superadmin)), asRoot(closing)]);
+
+        // One of the two, whichever came first.
+        expect(results.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected']);
+        const space = await owner.space.findUniqueOrThrow({ where: { id } });
+        const open = space.status === 'ACTIVE' && space.deletedAt === null;
+        expect(await defaults()).toEqual([open ? id : 1]);
+      }
+    });
+  });
+
+  it('marks a deleted space at once, with what it had, and leaves the rest for later', async () => {
+    const { id, slug, name } = await create();
+    await company(id);
+    await asRoot(async () => spaces.putMember(id, ids.ana, await roleOf(id, 'AGENT'), superadmin));
+    await register(id);
+    told.length = 0;
+
+    const rows = await audited(async () => {
+      await expect(asRoot(() => spaces.remove(id, 'Otro espacio', superadmin))).rejects.toMatchObject({ status: 400 });
+      // Twice at the same moment: the second one finds it deleted.
+      const results = await Promise.allSettled([1, 2].map(() => asRoot(() => spaces.remove(id, name, superadmin))));
+      expect(results.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected']);
+      expect(results.find(({ status }) => status === 'fulfilled')).toMatchObject({ value: { id, deleting: true, members: 1, cases: 1 } });
+    });
+
+    const row = { action: 'space.deleted', by: ['raiz', true], target: ['space', String(id)], details: { slug, name, members: 1, cases: 1 } };
+    expect(rows).toEqual([
+      { ...row, spaceId: null, spaceSlug: null },
+      { ...row, spaceId: id, spaceSlug: slug },
+    ]);
+    expect(told).toEqual([`${id} closed`, `${id} purged`]);
+    await expect(inRequest(() => sessionUser(prisma, { sub: ids.ana, ver: 0 }, slug))).rejects.toMatchObject({ status: 404 });
+    // Their session goes on, in the space they have left.
+    expect(await inRequest(() => sessionUser(prisma, { sub: ids.ana, ver: 0 }))).toMatchObject({ space: { id: 1 } });
   });
 
   describe('the members of a space', () => {
+    // A superadmin who is in no space reads them: the policies hide them from a request of another one.
+    it('have the roles of that space and no other, read without a row, and none of one being deleted', async () => {
+      const { id, name } = await create();
+      const [admin, agent] = [await roleOf(id, 'ADMIN'), await roleOf(id, 'AGENT')];
+      const own = await owner.spaceRole.create({ data: { spaceId: id, name: 'Auditor', nameKey: 'auditor', permissions: ['CASOS_VER'] } });
+
+      const rows = await audited(async () => {
+        expect(await asRoot(() => spaces.roles(id))).toEqual([
+          { id: admin, name: 'Administrador', systemKey: 'ADMIN' },
+          { id: agent, name: 'Agente', systemKey: 'AGENT' },
+          { id: own.id, name: 'Auditor', systemKey: null },
+        ]);
+        await expect(asRoot(() => spaces.roles(999_999))).rejects.toMatchObject({ status: 404, message: 'El espacio no existe' });
+      });
+      expect(rows).toEqual([]);
+
+      await asRoot(() => spaces.remove(id, name, superadmin));
+      await expect(asRoot(() => spaces.roles(id))).rejects.toMatchObject({ status: 404 });
+    });
+
     it('come from another one, change their role and leave, with a row each time, and their sessions go on', async () => {
       const { id, slug } = await create();
       const [admin, agent] = [await roleOf(id, 'ADMIN'), await roleOf(id, 'AGENT')];
-      const put = (roleId: number) => asRoot(() => spaces.putMember(id, ids.ana, roleId));
+      const put = (roleId: number) => asRoot(() => spaces.putMember(id, ids.ana, roleId, superadmin));
 
       const rows = await audited(async () => {
         expect(await put(agent)).toEqual({
@@ -329,8 +510,8 @@ describeDatabase(__filename, 'the spaces of the console', () => {
         await put(agent);
         // At the same moment: one of them finds it done.
         await Promise.all([put(admin), put(admin)]);
-        await asRoot(() => spaces.removeMember(id, ids.ana));
-        await expect(asRoot(() => spaces.removeMember(id, ids.ana))).rejects.toMatchObject({ code: 'P2025' });
+        await asRoot(() => spaces.removeMember(id, ids.ana, superadmin));
+        await expect(asRoot(() => spaces.removeMember(id, ids.ana, superadmin))).rejects.toMatchObject({ code: 'P2025' });
         // Back in the same membership.
         expect(await put(agent)).toMatchObject({ role: 'AGENT', active: true });
       });
@@ -349,19 +530,24 @@ describeDatabase(__filename, 'the spaces of the console', () => {
       expect(await owner.membership.count({ where: { userId: ids.ana, spaceId: 1, active: true, removedAt: null } })).toBe(1);
     });
 
-    it('are none with a role of another space, nobody who does not exist, and the assistant only as an agent', async () => {
+    it('are none with a role of another space, nobody who does not exist, and the assistant only as an agent and of one space', async () => {
       const { id } = await create();
-      const put = (userId: number, roleId: number, spaceId = id) => asRoot(() => spaces.putMember(spaceId, userId, roleId));
+      const put = (userId: number, roleId: number, spaceId = id) => asRoot(() => spaces.putMember(spaceId, userId, roleId, superadmin));
 
       await expect(put(ids.ana, await roleOf(1, 'AGENT'))).rejects.toMatchObject({ status: 400, message: 'El rol no existe' });
       await expect(put(999_999, await roleOf(id, 'AGENT'))).rejects.toMatchObject({ status: 404, message: 'El usuario no existe' });
       await expect(put(ids.ana, 1, 999_999)).rejects.toMatchObject({ status: 404, message: 'El espacio no existe' });
       await expect(put(ids.claude, await roleOf(id, 'ADMIN'))).rejects.toMatchObject({ status: 409, message: 'El usuario del asistente siempre tiene el rol Agente.' });
+      await expect(put(ids.claude, await roleOf(id, 'AGENT'))).rejects.toMatchObject({
+        status: 409,
+        message: 'El usuario del asistente es de otro espacio, y solo puede estar en uno. Crea el de este en Asistentes.',
+      });
       expect(await owner.membership.count({ where: { spaceId: id } })).toBe(0);
       expect(told).toEqual([]);
 
-      expect(await put(ids.claude, await roleOf(id, 'AGENT'))).toMatchObject({ assistant: true, role: 'AGENT' });
-      await asRoot(() => spaces.removeMember(id, ids.claude));
+      // Back in its own, as anybody.
+      await asRoot(() => spaces.removeMember(1, ids.claude, superadmin));
+      expect(await put(ids.claude, await roleOf(1, 'AGENT'), 1)).toMatchObject({ assistant: true, role: 'AGENT', active: true });
     });
 
     // The list of cases says who registered each one without the list of users, which no longer has them.
@@ -369,9 +555,9 @@ describeDatabase(__filename, 'the spaces of the console', () => {
       const { id } = await create();
       await company(id);
       const agent = await roleOf(id, 'AGENT');
-      await asRoot(() => spaces.putMember(id, ids.ana, agent));
+      await asRoot(() => spaces.putMember(id, ids.ana, agent, superadmin));
       await register(id);
-      await asRoot(() => spaces.removeMember(id, ids.ana));
+      await asRoot(() => spaces.removeMember(id, ids.ana, superadmin));
 
       const { items } = await inSpace(id, () => tickets.list({}));
 
@@ -388,9 +574,9 @@ describeDatabase(__filename, 'the spaces of the console', () => {
     const summary = async (): Promise<string[]> =>
       (await inRequest(() => auth.spaces(testUser({ id: beto.id, username: 'beto', superadmin: false })))).map(({ slug, role }) => `${slug}: ${role}`);
 
-    await asRoot(async () => spaces.putMember(1, beto.id, await roleOf(1, 'ADMIN')));
+    await asRoot(async () => spaces.putMember(1, beto.id, await roleOf(1, 'ADMIN'), superadmin));
     expect(await inRequest(() => sessionUser(prisma, { sub: beto.id, ver: 0 }))).toMatchObject({ space: { id: 1 }, role: 'ADMIN' });
-    await asRoot(async () => spaces.putMember(here.id, beto.id, await roleOf(here.id, 'AGENT')));
+    await asRoot(async () => spaces.putMember(here.id, beto.id, await roleOf(here.id, 'AGENT'), superadmin));
 
     expect(await inRequest(() => sessionUser(prisma, { sub: beto.id, ver: 0 }))).toMatchObject({ space: null });
     expect((await summary()).sort()).toEqual(['espacio-1: Administrador', `${here.slug}: Agente`].sort());

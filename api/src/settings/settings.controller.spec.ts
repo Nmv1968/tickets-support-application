@@ -1,4 +1,5 @@
 import { fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
+import { EventsService } from '../events/events.service';
 import { SettingsController } from './settings.controller';
 import { SettingsService } from './settings.service';
 
@@ -9,7 +10,7 @@ describe('reminder settings', () => {
   const setup = () => {
     const db = fakeTenantPrisma({ setting: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn().mockResolvedValue({}) } });
     const audit = fakeAudit();
-    return { db, audit, controller: new SettingsController(new SettingsService(db.client, audit.service)) };
+    return { db, audit, controller: new SettingsController(new SettingsService(db.client, audit.service, new EventsService())) };
   };
 
   // The checks of the request body let a null through. Stored, it turned the reminder off until the API restarted.
@@ -65,7 +66,7 @@ describe('reminder settings', () => {
         }),
       },
     };
-    const controller = new SettingsController(new SettingsService(fakeTenantPrisma(db).client, fakeAudit().service));
+    const controller = new SettingsController(new SettingsService(fakeTenantPrisma(db).client, fakeAudit().service, new EventsService()));
 
     await inSpace(1, async () => {
       expect(await controller.reminders()).toEqual({ staleHours: 48, promiseSoonDays: 0 });
@@ -76,6 +77,22 @@ describe('reminder settings', () => {
 
     expect(await inSpace(1, () => controller.reminders())).toEqual({ staleHours: 48, promiseSoonDays: 5 });
     expect([...rows.keys()].sort()).toEqual(['1/reminders.promiseSoonDays', '2/reminders.staleHours']);
+  });
+
+  it('keeps nothing in memory of a space that was deleted', async () => {
+    const events = new EventsService();
+    const { db, audit } = setup();
+    const service = new SettingsService(db.client, audit.service, events);
+    const read = async (): Promise<number> => {
+      db.setting.findUnique.mockClear();
+      for (const spaceId of [1, 2]) await inSpace(spaceId, () => service.staleHours());
+      return db.setting.findUnique.mock.calls.length;
+    };
+    expect([await read(), await read()]).toEqual([2, 0]);
+
+    events.spaceClosed(2);
+
+    expect([await read(), await read()]).toEqual([1, 0]);
   });
 
   // Saved apart, a failure between the two left one reminder of the form changed and the other not.

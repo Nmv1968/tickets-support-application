@@ -15,18 +15,26 @@ export interface NewAccount {
   passwordHash: string;
   isSuperadmin?: boolean;
   isAssistant?: boolean;
+  /** They have to change the password they were given: only for one the console gave them, and never for an assistant. */
+  mustChangePassword?: boolean;
 }
 
 /**
- * Makes a user and their membership of the space `spaceId` with the role `roleId`, and answers the id.
- * The id is taken from the sequence first, and the user goes in without being read back
- * (`createMany`): until the membership exists, the policies of the database show a new user to no space,
- * and an INSERT … RETURNING of a row one may not see fails (docs/multi-tenant.md 3.5). The flags
- * `isSuperadmin` and `isAssistant` need the console (`withSpace` with `{ console: true }`).
+ * Makes a user in no space, and answers the id. It is taken from the sequence first, and the user goes in
+ * without being read back (`createMany`): until they have a membership, the policies of the database show
+ * a new user to no space, and an INSERT … RETURNING of a row one may not see fails (docs/multi-tenant.md
+ * 3.5). The flags `isSuperadmin` and `isAssistant` need the console (`asConsole`, or `withSpace` with
+ * `{ console: true }`).
  */
-export async function createAccount(tx: ScopedTx, spaceId: number, account: NewAccount, roleId: number): Promise<number> {
+export async function createUser(tx: ScopedTx, account: NewAccount): Promise<number> {
   const [{ id }] = await tx.$queryRaw<{ id: number }[]>`SELECT nextval(pg_get_serial_sequence('"User"', 'id'))::int AS id`;
   await tx.user.createMany({ data: [{ ...account, id }] });
+  return id;
+}
+
+/** Makes a user (`createUser`) and their membership of the space `spaceId` with the role `roleId`, and answers the id. */
+export async function createAccount(tx: ScopedTx, spaceId: number, account: NewAccount, roleId: number): Promise<number> {
+  const id = await createUser(tx, account);
   await tx.membership.create({ data: { userId: id, spaceId, roleId } });
   return id;
 }
@@ -66,7 +74,7 @@ export interface AccountEdit {
  * their state in this space are still of its administrators. The whole rule is in this function, and it
  * goes for one's own account as well.
  */
-export async function refuseProtectedAccount(tx: ScopedTx, spaceId: number, user: { id: number; isSuperadmin: boolean }, edit: AccountEdit, me: AuthUser): Promise<void> {
+export async function refuseProtectedAccount(tx: ScopedTx, spaceId: number, user: { id: number; isSuperadmin: boolean }, edit: AccountEdit, me: Pick<AuthUser, 'superadmin'>): Promise<void> {
   if (me.superadmin) return;
   const refused = user.isSuperadmin ? edit.account || edit.membership : edit.account && (await otherSpacesOf(tx, user.id, spaceId)) > 0;
   if (refused) throw new ForbiddenException(PROTECTED_ACCOUNT_MESSAGE);

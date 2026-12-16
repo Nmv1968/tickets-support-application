@@ -4,6 +4,7 @@ import { AuditService } from '../audit/audit.service';
 import { SlaService } from '../catalog/sla.service';
 import { inSpace } from '../common/testing';
 import { DashboardService } from '../dashboard/dashboard.service';
+import { EventsService } from '../events/events.service';
 import { SettingsService } from '../settings/settings.service';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
@@ -68,7 +69,7 @@ describeDatabase(__filename, 'the settings of a space, in the audit', () => {
   }, SLOW_MS);
 
   it('leaves the reminders that changed', async () => {
-    const settings = new SettingsService(prisma, audit);
+    const settings = new SettingsService(prisma, audit, new EventsService());
 
     const rows = await rowsOf(async () => {
       await asAna(() => settings.saveReminders({ staleHours: 24, promiseSoonDays: 0 }));
@@ -131,7 +132,7 @@ describeDatabase(__filename, 'the settings of a space, in the audit', () => {
 
     const rows = await rowsOf(async () => {
       const changes = [
-        () => new SettingsService(prisma, audit).saveReminders({ staleHours: 1, promiseSoonDays: 9 }),
+        () => new SettingsService(prisma, audit, new EventsService()).saveReminders({ staleHours: 1, promiseSoonDays: 9 }),
         () => new SlaService(prisma, audit).save([{ priority: 'CRITICAL', hours: 1 }]),
         () => new AiService(prisma, {} as TicketsService, audit).save('gemini', { apiKey: '', active: true }),
       ];

@@ -6,11 +6,12 @@ import { AuditService } from '../audit/audit.service';
 import { inASpace, requestSpace, sessionOver, sessionUser, spaceEntered, userSpaces } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { TooManyAttemptsException } from '../common/retry-after';
-import { END_SESSIONS, signedSession, tokenLifetime, tokenPayload } from '../common/session-token';
+import { END_SESSIONS, sessionStands, signedSession, tokenLifetime, tokenPayload } from '../common/session-token';
 import type { RequestSession } from '../common/session-token';
 import { clientAddress, failedLoginLimit } from '../common/throttle';
 import { EventsService } from '../events/events.service';
 import { hasSeveralSpaces } from '../spaces/access';
+import { lockEdit } from '../spaces/edit-lock';
 import { allSpaces, fillStore, forUser } from '../spaces/space-context';
 import { SpaceNotFoundException } from '../spaces/space-errors';
 import { TenantPrisma } from '../spaces/tenant-prisma';
@@ -37,6 +38,9 @@ export const ADDRESS_LIMIT_MESSAGE = 'Demasiados intentos de ingreso desde este 
 
 /** What a login, or a change of the own password, answers while the username is locked. */
 export const LOCKED_MESSAGE = 'Demasiados intentos fallidos con este usuario. Espera un minuto y vuelve a intentarlo.';
+
+/** The 400 of who has to change the password the console gave them, and writes the same one again. */
+export const SAME_PASSWORD_MESSAGE = 'La contraseña nueva debe ser distinta de la que te dieron.';
 
 /** The columns of a user the login looks at before it knows that the password is theirs. */
 const ACCOUNT = { id: true, active: true, passwordHash: true, tokenVersion: true };
@@ -237,16 +241,21 @@ export class AuthService implements OnApplicationShutdown {
   }
 
   /**
-   * Changes the password of the session's user. Every session they had open ends, this one too
+   * Changes the password of `user`, the one of `session`. Every session they had open ends, this one too
    * (`END_SESSIONS`), and so do their open streams of events: whoever knew the old password is out.
    * The answer is a new token for this session, in place of the one it had, so the person stays logged
-   * in.
+   * in. From then on the password is theirs, and no longer one the console gave them
+   * (`AuthUser.mustChangePassword`): for that, it cannot be the same one.
+   *
+   * Nothing changes, and the answer is the 401 of a session that is over, when somebody else gave them
+   * another password (or took them out) while this one was compared and hashed: what they did stays, or
+   * whoever knows the old password would undo it.
    *
    * A wrong current password counts as a failed login of the username from that address, so that a
    * session left open cannot be used to guess it: five in a row, here or in the login, lock both routes
    * for a minute. Counted before the comparison, as in the login; a right one starts the count again.
    */
-  async changePassword(user: AuthUser, current: string, next: string, ip: string | undefined): Promise<RequestSession> {
+  async changePassword(user: AuthUser, session: RequestSession, current: string, next: string, ip: string | undefined): Promise<RequestSession> {
     const username = loginName(user.username);
     const address = clientAddress(ip);
     refuseWeakPassword(next, username);
@@ -260,10 +269,14 @@ export class AuthService implements OnApplicationShutdown {
     }
 
     failure.takeBack();
+    if (row.mustChangePassword && next === current) throw new BadRequestException(SAME_PASSWORD_MESSAGE);
     // Before the transaction, which would hold its connection meanwhile.
     const passwordHash = await hashPassword(next);
     const updated = await this.prisma.tenantTransaction(async (tx) => {
-      const stored = await tx.user.update({ where: { id: user.id }, data: { passwordHash, ...END_SESSIONS } });
+      // The lock that every other change of an account takes: what is read here is so until the commit.
+      await lockEdit(tx, 'user', user.id);
+      if (!sessionStands(await tx.user.findUnique({ where: { id: user.id }, select: { active: true, tokenVersion: true } }), session)) throw sessionOver();
+      const stored = await tx.user.update({ where: { id: user.id }, data: { passwordHash, mustChangePassword: false, ...END_SESSIONS } });
       await this.audit.record(tx, { action: 'auth.password_changed' });
       return stored;
     });

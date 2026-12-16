@@ -54,6 +54,7 @@ export interface SessionUser {
   username: string;
   name: string;
   superadmin: boolean;
+  mustChangePassword: boolean;
   space: { id: number; slug: string; name: string } | null;
   role: Role | null;
   spaceRole: UserRole | null;
@@ -77,6 +78,7 @@ export function sessionOf(user: { username: string; name: string; role: Role; su
     username,
     name,
     superadmin,
+    mustChangePassword: false,
     space: FIRST_SPACE,
     role,
     spaceRole: { id: expect.any(Number), name: SYSTEM_ROLES[role], systemKey: role },
@@ -149,10 +151,11 @@ export function oneTeam(users: { username: string; role: Role; active: boolean; 
 }
 
 /**
- * Makes a user of a test a superadmin, or the assistant of the MCP server. In the database, because
- * no route does it: the start of the API marks those of the .env and nobody else, and they are the
- * ones the rest of the tests work with. A test that tries to take an account over tries it on one of
- * its own.
+ * Makes a user of a test a superadmin, or the assistant of the MCP server, with the password and the
+ * spaces it has. In the database: the console makes an assistant only with a user and a password of its
+ * own, and what a test of the rest of the API needs is no business of the console (`newSuperadmin` of
+ * the fixtures goes through it). The ones of the .env are the ones the rest of the tests work with: a
+ * test that tries to take an account over tries it on one of its own.
  */
 export async function markUser(id: number, as: 'isSuperadmin' | 'isAssistant'): Promise<void> {
   const marked = await queryJson<number[]>(`WITH marked AS (UPDATE "User" SET "${as}" = true WHERE id = ${sqlInt(id)} RETURNING id) SELECT json_agg(id) FROM marked`);

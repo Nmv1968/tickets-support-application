@@ -70,6 +70,7 @@ describe('SpaceSelectorPage', () => {
     Array.from(element.querySelectorAll<HTMLElement>('div, p, span'))
       .filter((part) => !part.childElementCount)
       .map(textOf);
+  const toConsole = (): HTMLAnchorElement | null => el.querySelector('a[href="/consola"]');
   const status = (): string => textOf(el.querySelector('[role=status]'));
   function click(target: HTMLElement): void {
     target.click();
@@ -174,16 +175,28 @@ describe('SpaceSelectorPage', () => {
   });
 
   describe('with no space', () => {
-    it('tells a superadmin that there is none yet', fakeAsync(() => {
+    it('tells a superadmin that there is none yet, and has the way to make the first one', fakeAsync(() => {
       open([], withoutSpace({ superadmin: true }));
-      expect(el.textContent).toContain('Todavía no hay espacios.');
+      expect(el.textContent).toContain('Todavía no hay espacios. Crea el primero en la consola.');
+      expect(toConsole()?.classList).toContain('btn-primary');
     }));
 
     it('tells anyone else that they are in none, and who can help', fakeAsync(() => {
       open([]);
       expect(el.textContent).toContain('Tu usuario no pertenece a ningún espacio. Pide a un administrador que te agregue a uno.');
+      expect(toConsole()).toBeNull();
     }));
   });
+
+  it('has the way to the console for a superadmin, whatever spaces there are, and for nobody else', fakeAsync(() => {
+    open([listedSpace('norte')], withoutSpace({ superadmin: true }));
+    expect(textOf(toConsole())).toBe('Consola de superadmin');
+    expect(toConsole()?.getAttribute('href')).toBe('/consola');
+
+    TestBed.inject(Auth).user.set(withoutSpace());
+    render();
+    expect(toConsole()).toBeNull();
+  }));
 
   it('offers to try again when the list cannot be read, and keeps the focus on the way', fakeAsync(() => {
     create();

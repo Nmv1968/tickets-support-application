@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { nextTask } from '../testing/screen';
-import { GONE, REQUIRED } from '../testing/spaces';
+import { CHANGE_FIRST, GONE, REQUIRED } from '../testing/spaces';
 import { Auth } from './auth';
 import { CLIENT_ID } from './client-id';
 import { Live, parseSse } from './live';
@@ -21,7 +21,7 @@ const SESSION = 'event: session\nid: 9\ndata: \n\n';
 
 /** The session and the space of a tab, as Live asks for them. */
 interface Tab {
-  auth: { opened: jasmine.Spy; renewals: () => number; renewed: jasmine.Spy<(before: number) => Promise<boolean>>; ended: jasmine.Spy };
+  auth: { opened: jasmine.Spy; renewals: () => number; renewed: jasmine.Spy<(before: number) => Promise<boolean>>; ended: jasmine.Spy; mustChange: jasmine.Spy };
   space: { slug: () => string | null; refresh: jasmine.Spy; lost: jasmine.Spy; name: jasmine.Spy<() => Promise<boolean>> };
 }
 
@@ -32,6 +32,7 @@ function liveIn(slug: string | null): Tab & { live: Live } {
     renewals: () => 3,
     renewed: jasmine.createSpy<(before: number) => Promise<boolean>>('renewed').and.resolveTo(false),
     ended: jasmine.createSpy('ended'),
+    mustChange: jasmine.createSpy('mustChange'),
   };
   const space: Tab['space'] = {
     slug: () => slug,
@@ -317,6 +318,15 @@ describe('Live, when the API refuses the stream', () => {
     expect(auth.ended).not.toHaveBeenCalled();
     expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(live.connected()).toBeTrue();
+  });
+
+  it('goes to change the password the console gave, when that comes first, and does not try again', async () => {
+    const fetchSpy = await start(null, answer(403, CHANGE_FIRST));
+
+    expect(auth.mustChange).toHaveBeenCalledTimes(1);
+    expect(auth.ended).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(live.connected()).toBeFalse();
   });
 
   it('names the space of the tab where there is more than one', async () => {

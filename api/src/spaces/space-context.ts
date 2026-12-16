@@ -239,8 +239,8 @@ export function asConsole<T>(work: () => T | Promise<T>): Promise<T> {
 /**
  * Runs `work` on its own, apart from the request and from the transaction it was started in, which may
  * end before it does: in the space `spaceId`, or in none. Nothing of them stays, the actor neither.
- * Only for `AuditService`, whose rows of what is not a change (a login, an export) are written after
- * the answer.
+ * Only for what goes on after the answer: the rows of the audit of what is not a change (`AuditService`),
+ * and the purge of a deleted space (`SpacePurge`).
  */
 export function detached<T>(spaceId: number | null, work: () => T | Promise<T>): Promise<T> {
   const id = spaceId === null ? null : checkedId('detached', spaceId);

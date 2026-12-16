@@ -6,6 +6,7 @@ import type { Response } from 'express';
 import { isPublicRoute } from '../common/auth';
 import { fakeAudit, fakeTenantPrisma, inRequest, inSpace } from '../common/testing';
 import type { FakeAudit, FakeTenantPrisma } from '../common/testing';
+import { EventsService } from '../events/events.service';
 import { spaceContext } from '../spaces/space-context';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { BrandingController } from './branding.controller';
@@ -38,7 +39,7 @@ function calledWithin<T extends object>(target: T, context: (method: string) => 
 }
 
 /** A BrandingService over `prisma`, with the audit a test looks at, if it does. */
-const serviceOn = (prisma: TenantPrisma, audit: FakeAudit = fakeAudit()): BrandingService => new BrandingService(prisma, audit.service);
+const serviceOn = (prisma: TenantPrisma, audit: FakeAudit = fakeAudit(), events = new EventsService()): BrandingService => new BrandingService(prisma, audit.service, events);
 
 /** The same, each call made from a request of `requestSpace`. */
 const inRequests = (prisma: TenantPrisma, audit?: FakeAudit): BrandingService => calledWithin(serviceOn(prisma, audit), () => asRequest);
@@ -362,6 +363,25 @@ describe('BrandingService, the hash of the logo', () => {
     expect(spaceReads()).toBe(2);
     expect(await service.logoByHash(other.version)).toEqual(other);
     expect(spaceReads()).toBe(2);
+  });
+
+  // What the memory has of it would go on being served by the address of its logo, to anybody.
+  it('forgets the logo of a space that is deleted, and no other', async () => {
+    const { prisma, rows, spaces } = database();
+    const events = new EventsService();
+    const service = calledWithin(serviceOn(prisma, undefined, events), () => asRequest);
+    const own = await service.setLogo(PNG);
+    requestSpace = 2;
+    const other = await service.setLogo(JPEG);
+    expect(await service.logoByHash(other.version)).toEqual(other);
+
+    spaces.set(2, { ...spaces.get(2)!, deletedAt: new Date() });
+    rows.delete('2/logo');
+    events.spaceClosed(2);
+
+    expect(await service.logo(2)).toBeNull();
+    // The one of the login page, which is of the only space left.
+    expect(await service.logoByHash(other.version)).toEqual(own);
   });
 
   // An address from before a change of the logo, or none: the logo of the login page.

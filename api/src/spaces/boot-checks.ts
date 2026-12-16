@@ -1,5 +1,6 @@
 import { spaceFolders } from '../tickets/upload-dir';
 import { OWN_ROLE_HINT, readDatabaseRole, skipsRowSecurity } from './database-role';
+import { purgedFolders } from './purged-folders';
 import { asConsole } from './space-context';
 import type { TenantPrisma } from './tenant-prisma';
 
@@ -7,7 +8,8 @@ import type { TenantPrisma } from './tenant-prisma';
  * What keeps the API from starting, as the log says it, none when it may (docs/multi-tenant.md, phase 2).
  * Asked before the application starts, so nothing has moved a file nor written a row yet:
  * - folders of attachments of spaces the database does not have. Somebody restored a backup of the
- *   database from before those spaces, and the next ones made would take their ids, and their files.
+ *   database from before those spaces, and the next ones made would take their ids, and their files. The
+ *   folder of a space that was deleted is not one of those, though its row goes first (purged-folders.ts).
  * - more than one space with a role that row-level security does not hold.
  */
 export function bootProblems(prisma: TenantPrisma): Promise<string[]> {
@@ -16,7 +18,7 @@ export function bootProblems(prisma: TenantPrisma): Promise<string[]> {
     // The deleted ones too: a space whose files are not gone yet is still there.
     const spaces = await prisma.space.findMany({ select: { id: true, deletedAt: true } });
 
-    const known = new Set(spaces.map(({ id }) => id));
+    const known = new Set([...spaces.map(({ id }) => id), ...(await purgedFolders(prisma))]);
     const unknown = (await spaceFolders()).filter((id) => !known.has(id));
     if (unknown.length > 0) {
       problems.push(

@@ -20,6 +20,15 @@ export const UNSUPPORTED_CHARSET = 'Los datos enviados están en una codificaci�
 export const UNSUPPORTED_ENCODING = 'Los datos enviados están comprimidos de una forma que el sistema no lee.';
 export const UNREADABLE_BODY = 'No se pudieron leer los datos enviados.';
 
+/**
+ * A text PostgreSQL can hold: without the NUL character nor half of a surrogate pair, with which a query
+ * fails and the answer would be a 500. `@Matches(STORABLE, notStorable('El nombre'))`.
+ */
+export const STORABLE = /^[^\0\p{Cs}]*$/u;
+
+/** The message of a field that is not `STORABLE`, by the name a person knows it by. */
+export const notStorable = (field: string): { message: string } => ({ message: `${field} tiene caracteres que no se admiten` });
+
 /** The message of `@MaxLength(max, tooLong(...))` for a field the person knows by name: "La descripción no puede tener más de 5000 caracteres". */
 export const tooLong = (field: string, max: number): { message: string } => ({ message: `${field} no puede tener más de ${max} caracteres` });
 

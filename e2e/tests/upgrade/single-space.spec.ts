@@ -6,10 +6,10 @@ import { expectSingleSpace } from '../../support/single-space';
 import { accountsAfterStart, snapshotFixture, upgradeSnapshot } from '../../support/upgrade';
 
 // The suite "upgrade", what an installation of the v1 notices of the spaces once it is updated: nothing
-// (docs/multi-tenant.md, Q16). Only reads.
+// (docs/multi-tenant.md, Q16), but the way of its superadmin to the console. Only reads.
 
 /** One person of each role who can still log in after the update, with their password of before; none without a fixture. */
-function people(): { who: string; username: string; password: string; name: string }[] {
+function people(): { who: string; username: string; password: string; name: string; superadmin: boolean }[] {
   const snapshot = upgradeSnapshot();
   const { users, superadmins } = accountsAfterStart(snapshot.invariants.users);
   const passwords = new Map((snapshotFixture(snapshot)?.users ?? []).map((user) => [user.username, user.password]));
@@ -21,7 +21,7 @@ function people(): { who: string; username: string; password: string; name: stri
     { who: 'el superadmin', person: able.find((user) => user.superadmin) },
     { who: 'un administrador', person: able.find((user) => user.role === 'ADMIN' && !user.superadmin) },
     { who: 'un agente', person: able.find((user) => user.role === 'AGENT') },
-  ].flatMap(({ who, person }) => (person ? [{ who, username: person.username, password: person.password, name: person.name }] : []));
+  ].flatMap(({ who, person }) => (person ? [{ who, username: person.username, password: person.password, name: person.name, superadmin: person.superadmin }] : []));
 }
 
 test.describe('con un solo espacio', () => {
@@ -47,7 +47,7 @@ test.describe('con un solo espacio', () => {
       test.skip(!people().length, 'Copia de una instalación real: sin contraseñas.');
       for (const { who, ...person } of people()) {
         await test.step(who, async () => {
-          await expectShortMenu(await pageAs(person, { viewport: size, reducedMotion: 'reduce' }), size);
+          await expectShortMenu(await pageAs(person, { viewport: size, reducedMotion: 'reduce' }), size, person.superadmin);
         });
       }
     });

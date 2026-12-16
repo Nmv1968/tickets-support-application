@@ -46,6 +46,8 @@ export interface AuthUser {
   name: string;
   /** Has every permission, in every space. */
   superadmin: boolean;
+  /** The console gave them the password they have: until they change it, the API lets them do nothing else (see `Auth.mustChange`). */
+  mustChangePassword: boolean;
   /** The space the session works in. */
   space: { id: number; slug: string; name: string } | null;
   /** The role in that space when it is one every space has. A superadmin who is not a member of it is an administrator there. */
@@ -442,7 +444,7 @@ export async function withReadableBody(error: unknown): Promise<unknown> {
  * the reason of the abort (an `AbortError`), which nobody shows, since whoever aborted no longer
  * wants the answer.
  */
-function answer<T>(request: Observable<T>, abort?: AbortSignal): Promise<T> {
+export function answer<T>(request: Observable<T>, abort?: AbortSignal): Promise<T> {
   if (!abort) return firstValueFrom(request);
   if (abort.aborted) return Promise.reject(abort.reason);
   return firstValueFrom(request.pipe(takeUntil(fromEvent(abort, 'abort')))).catch((error: unknown) => {

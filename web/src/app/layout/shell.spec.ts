@@ -408,7 +408,7 @@ describe('Shell, the space it is in', () => {
       providers: [
         provideHttpClient(),
         provideHttpClientTesting(),
-        provideRouter([...screens, { path: 'espacios', component: Blank }, { path: 'o/:slug', children: screens }]),
+        provideRouter([...screens, { path: 'espacios', component: Blank }, { path: 'consola', component: Blank }, { path: 'o/:slug', children: screens }]),
         { provide: Live, useValue: live },
         { provide: Reminders, useValue: reminders },
       ],
@@ -456,11 +456,19 @@ describe('Shell, the space it is in', () => {
         await open('/casos', user);
         const theme = TestBed.inject(Theme).dark() ? 'Tema claro' : 'Tema oscuro';
         const screens = ['Casos', 'Tablero', 'Dashboard', 'Configuración'];
+        // All there is of the spaces for a team alone: only its superadmin has it.
+        const console = user.superadmin ? ['Consola'] : [];
 
         resizeScreen(1280, 720);
-        expect(stops()).toEqual(['Saltar al contenido', ...screens, 'Avisos: 0 casos', 'Ayuda sobre En vivo', theme, 'Salir']);
+        expect(stops()).toEqual(['Saltar al contenido', ...screens, 'Avisos: 0 casos', 'Ayuda sobre En vivo', ...console, theme, 'Salir']);
         resizeScreen(390, 844);
-        expect(stops()).toEqual(['Saltar al contenido', 'Avisos: 0 casos', theme, 'Salir', ...screens]);
+        expect(stops()).toEqual(['Saltar al contenido', ...console, 'Avisos: 0 casos', theme, 'Salir', ...screens]);
+        // On its side the header has no room for it: it is with the screens, in the menu.
+        resizeScreen(740, 360);
+        expect(stops()).toEqual(['Saltar al contenido', 'Avisos: 0 casos', theme, 'Salir', 'Menú']);
+        el.querySelector<HTMLButtonElement>('header button[aria-label="Menú"]')!.click();
+        await show();
+        expect(Array.from(el.querySelectorAll('#short-menu a'), textOf)).toEqual([...screens, ...console]);
       });
     }
 
@@ -512,22 +520,35 @@ describe('Shell, the space it is in', () => {
   describe('for a superadmin', () => {
     const superadmin = memberOf('sur', { superadmin: true, viaSuperadmin: true, role: 'ADMIN', spaceRole: null });
 
+    it('has the way to the console in the menu, and once on a phone, where it is said they are there as one', async () => {
+      await open('/o/sur/casos', superadmin);
+      const links = (): HTMLAnchorElement[] => Array.from(el.querySelectorAll<HTMLAnchorElement>('a[href="/consola"]')).filter(seen);
+
+      resizeScreen(1280, 720);
+      expect(links().map(textOf)).toEqual(['Consola', 'Ir a la consola']);
+      resizeScreen(390, 844);
+      expect(links().map(textOf)).toEqual(['Ir a la consola']);
+      links()[0].click();
+      await show();
+      expect(TestBed.inject(Router).url).toBe('/consola');
+    });
+
     for (const width of [320, 1280]) {
       it(`says where they are, and the way out, on a screen of ${width} px`, async () => {
         await open('/o/sur/casos', superadmin);
         resizeScreen(width, 844);
 
         expect(seen(banner()!)).toBeTrue();
-        expect(bannerSays()).toEqual(['Estás en Equipo Sur como superadmin', 'Salir del espacio']);
-        const out = banner()!.querySelector('a')!;
-        expect(out.getAttribute('href')).toBe('/espacios');
-        expect(out.offsetHeight).toBeGreaterThanOrEqual(24);
+        expect(bannerSays()).toEqual(['Estás en Equipo Sur como superadmin', 'Ir a la consola', 'Salir del espacio']);
+        const out = Array.from(banner()!.querySelectorAll('a'));
+        expect(out.map((link) => link.getAttribute('href'))).toEqual(['/consola', '/espacios']);
+        for (const link of out) expect(link.offsetHeight).toBeGreaterThanOrEqual(24);
       });
     }
 
     it('also in the only space of the installation, when they are not a member of it', async () => {
       await open('/o/espacio-1/casos', sessionUser({ superadmin: true, viaSuperadmin: true, role: 'ADMIN', spaceRole: null }));
-      expect(bannerSays()).toEqual(['Estás en Espacio 1 como superadmin', 'Salir del espacio']);
+      expect(bannerSays()).toEqual(['Estás en Espacio 1 como superadmin', 'Ir a la consola', 'Salir del espacio']);
       expect(addresses()[0]).toBe('/o/espacio-1/casos');
     });
   });
