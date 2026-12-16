@@ -3,6 +3,7 @@ import type { OnApplicationBootstrap } from '@nestjs/common';
 import { SpaceStatus } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { AuditService } from '../audit/audit.service';
+import { EventsService } from '../events/events.service';
 import { currentSpaceId } from '../spaces/current-space';
 import { lockEdit } from '../spaces/edit-lock';
 import { withSpace } from '../spaces/space-context';
@@ -74,7 +75,11 @@ export class BrandingService implements OnApplicationBootstrap {
   constructor(
     private readonly prisma: TenantPrisma,
     private readonly audit: AuditService,
-  ) {}
+    events: EventsService,
+  ) {
+    // Of a deleted space nothing stays: its logo would go on being served by its address.
+    events.spaceClosed$.subscribe((spaceId) => this.cached.delete(spaceId));
+  }
 
   /**
    * The logo of the space `spaceId`, read in that space (`withSpace`) whatever space the caller is

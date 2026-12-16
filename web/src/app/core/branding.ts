@@ -1,6 +1,7 @@
 import { DOCUMENT } from '@angular/common';
-import { Injectable, inject, signal } from '@angular/core';
+import { Injectable, computed, inject, signal } from '@angular/core';
 import { Api } from './api';
+import { Auth } from './auth';
 import { Latest } from './loading';
 import { SpaceSession } from './space';
 
@@ -14,9 +15,13 @@ import { SpaceSession } from './space';
 export class Branding {
   private readonly api = inject(Api);
   private readonly document = inject(DOCUMENT);
+  private readonly auth = inject(Auth);
   private readonly space = inject(SpaceSession);
   /** An answer about the space before is not about this one. */
   private readonly loads = new Latest();
+
+  /** The space whose logo is shown: the one the addresses name. None for who has to change their password first, whom the API answers nothing of a space. */
+  readonly of = computed(() => (this.auth.user()?.mustChangePassword ? null : this.space.slug()));
 
   /** Address of the company logo. Null: the default icon is used. */
   readonly logoUrl = signal<string | null>(null);
@@ -28,7 +33,7 @@ export class Branding {
   async load(): Promise<void> {
     const turn = this.loads.next();
     try {
-      const { logoVersion } = await (this.space.slug() ? this.api.spaceBranding() : this.api.branding());
+      const { logoVersion } = await (this.of() ? this.api.spaceBranding() : this.api.branding());
       if (turn.current()) this.use(logoVersion);
     } catch {
       // Without an answer the look stays as it is; the next load tries again.

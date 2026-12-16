@@ -1,3 +1,4 @@
+import { Location } from '@angular/common';
 import { HttpErrorResponse, provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
@@ -338,6 +339,16 @@ describe('SpaceSession', () => {
       expect(localStorage.getItem('st.user')).toBeNull();
     });
 
+    it('goes to change the password the console gave them', async () => {
+      open(sessionUser());
+      space.show('/casos');
+      const read = space.refresh();
+      userRead(null).flush(sessionUser({ mustChangePassword: true }));
+      await read;
+
+      expect(navigate).toHaveBeenCalledOnceWith('/cambiar-contrasena', jasmine.anything());
+    });
+
     it('asks nothing without a session', async () => {
       open(sessionUser());
       auth.user.set(null);
@@ -368,6 +379,44 @@ describe('SpaceSession', () => {
       expect(toasts()).toEqual([GONE.message]);
       expect(space.lastUsed()).toBeNull();
       expect((JSON.parse(localStorage.getItem('st.user')!) as SessionUser).space).toBeNull();
+    });
+
+    // The console is of no space, whether it is reached from a screen of one or is what this load opens.
+    describe('a superadmin goes to the console', () => {
+      const boss = memberOf('norte', { superadmin: true, role: 'ADMIN' });
+      const at = (path: string): void => {
+        TestBed.overrideProvider(Location, { useValue: { path: () => path } });
+      };
+
+      it('and leaves the one that has to be named, only in this tab', () => {
+        open(boss);
+        expect(space.active()?.slug).toBe('norte');
+        space.toConsole();
+
+        expect(space.active()).toBeNull();
+        expect(auth.user()?.superadmin).toBeTrue();
+        expect(JSON.parse(localStorage.getItem('st.user')!)).toEqual(boss);
+      });
+
+      it('and stays in the only one, which nothing names, for the way back', () => {
+        open(sessionUser({ superadmin: true, role: 'ADMIN' }));
+        space.toConsole();
+        expect(space.active()?.slug).toBe('espacio-1');
+      });
+
+      it('in no space from the start, when the page loads there', () => {
+        for (const [path, slug] of [['/consola/usuarios', null], ['/consola', null], ['/consolas', 'norte'], ['/o/norte/casos', 'norte']] as const) {
+          at(path);
+          open(boss);
+          expect(space.slug()).withContext(path).toBe(slug);
+          http.verify();
+          TestBed.resetTestingModule();
+        }
+        // Nobody else is let in (see superadminGuard): they go back to where they were.
+        at('/consola');
+        open(memberOf('norte'));
+        expect(space.slug()).toBe('norte');
+      });
     });
 
     // An answer to a request of the space the tab was in before.

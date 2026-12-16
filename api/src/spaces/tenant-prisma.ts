@@ -192,6 +192,29 @@ export async function runTenantTransaction<T>(open: TransactionOpener, fn: (tx: 
   return open(store, (tx) => spaceContext.run({ ...store, tx }, async () => await fn(tx)), options);
 }
 
+/**
+ * Runs `work` in the space `spaceId` inside the transaction `tx` in progress, which then goes on in the
+ * space it had, or in none. Only for the copies of the audit (`AuditService.record`), which have to be
+ * written with a change that is of no space: anything else has a transaction for each space
+ * (`withSpace`). context-callers.spec.ts has the list of who may call it.
+ */
+export async function inOtherSpace<T>(tx: ScopedTx, spaceId: number, work: () => Promise<T>): Promise<T> {
+  const store = requireStore('inOtherSpace');
+  if (store.tx !== tx) throw new Error('inOtherSpace va dentro de la tenantTransaction en curso, con su tx.');
+  const there = { ...store, spaceId };
+  await setConfigStatement(tx, there);
+  let result: T;
+  try {
+    result = await spaceContext.run(there, async () => await work());
+  } catch (error) {
+    // After a statement that failed PostgreSQL takes no other, and undoes the transaction: the failure to tell is that one.
+    await setConfigStatement(tx, store).catch(() => undefined);
+    throw error;
+  }
+  await setConfigStatement(tx, store);
+  return result;
+}
+
 /** The message of a `$transaction` on TenantPrisma. */
 export const NO_TRANSACTION_MESSAGE =
   'TenantPrisma no tiene $transaction: sobre este cliente, la forma interactiva correría en otra conexión y la de lote no sería atómica. Usa tenantTransaction.';

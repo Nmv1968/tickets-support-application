@@ -3,9 +3,11 @@ import { HTTP_CODE_METADATA } from '@nestjs/common/constants';
 import { compare, compareSync, getRounds, hash, hashSync } from 'bcryptjs';
 import type { JwtService } from '@nestjs/jwt';
 import type { Request, Response } from 'express';
+import { sessionOver } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { TooManyAttemptsException } from '../common/retry-after';
 import { sessionCookieName } from '../common/session-cookie';
+import type { RequestSession } from '../common/session-token';
 import {
   ADMIN_USER,
   AGENT_USER,
@@ -68,6 +70,9 @@ const ADDRESS_LIMIT = THROTTLE_ENV.LOGIN_RATE_LIMIT.fallback;
 /** The answer of a request, as far as the cookie of the session goes. */
 const fakeResponse = () => ({ cookie: jest.fn(), clearCookie: jest.fn() });
 
+/** The session of somebody whose password was never changed. */
+const sessionOf = (user: AuthUser): RequestSession => ({ sub: user.id, ver: 0, token: 'token-de-antes' });
+
 /** The routes as the MCP server or another program calls them: with no header of the web. Each call in the context of a request that has no space yet. */
 function client(controller: AuthController) {
   const req = { headers: {} } as Request;
@@ -75,7 +80,7 @@ function client(controller: AuthController) {
   return inRequests(
     {
       login: (dto: { username: string; password: string; space?: string }, ip: string) => controller.login(dto, ip, req, res),
-      changePassword: (user: AuthUser, dto: { current: string; next: string }, ip = IP) => controller.changePassword(user, dto, ip, req, res),
+      changePassword: (user: AuthUser, dto: { current: string; next: string }, ip = IP) => controller.changePassword(user, sessionOf(user), dto, ip, req, res),
     },
     null,
   );
@@ -180,6 +185,7 @@ describe('login', () => {
         username: 'ana',
         name: 'Ana',
         superadmin: false,
+        mustChangePassword: false,
         space: { id: 1, slug: 'espacio-1', name: 'Espacio 1' },
         role: 'AGENT',
         spaceRole: { id: 2, name: 'Agente', systemKey: 'AGENT' },
@@ -189,6 +195,14 @@ describe('login', () => {
       space: { id: 1, slug: 'espacio-1', name: 'Espacio 1' },
       multiSpace: false,
     });
+  });
+
+  // The web goes straight to the screen that asks for a new password.
+  it('says whether the password is one the console gave them', async () => {
+    const { db, controller } = setup();
+    db.user.findUnique.mockImplementation(() => Promise.resolve({ ...users.ana, mustChangePassword: true }));
+
+    expect((await controller.login({ username: 'ana', password: 'secreto1' }, IP)).user).toMatchObject({ id: 5, mustChangePassword: true });
   });
 
   // The web shows what the permissions allow from the answer; the API reads them again in each request
@@ -255,7 +269,7 @@ describe('login', () => {
       const { routes } = setup();
       const res = fakeResponse();
 
-      const answer = await inSpace(1, () => routes.changePassword(ana, { current: 'secreto1', next: 'secreto9' }, IP, web, res as unknown as Response));
+      const answer = await inSpace(1, () => routes.changePassword(ana, sessionOf(ana), { current: 'secreto1', next: 'secreto9' }, IP, web, res as unknown as Response));
 
       expect(answer).toEqual({});
       expect(res.cookie).toHaveBeenCalledWith(COOKIE, 'token-firmado', expect.objectContaining({ httpOnly: true, maxAge: LIFETIME }));
@@ -319,7 +333,7 @@ describe('login', () => {
 
       expect(await controller.login({ username: 'varias', password: 'secreto1' }, IP)).toEqual({
         token: 'token-firmado',
-        user: { id: 15, username: 'varias', name: 'Varias', superadmin: false, ...NO_SPACE },
+        user: { id: 15, username: 'varias', name: 'Varias', superadmin: false, mustChangePassword: false, ...NO_SPACE },
         space: null,
         spaces: [summary(1, 'Administrador'), summary(2, 'Agente')],
         multiSpace: true,
@@ -561,6 +575,8 @@ describe('login', () => {
       const db = fakeTenantPrisma({
         user: {
           findUniqueOrThrow: jest.fn().mockResolvedValue(users.ana),
+          // Read again in the transaction that stores the new one.
+          findUnique: jest.fn<Promise<Row | null>, [object]>().mockResolvedValue(users.ana),
           update: jest.fn(({ data }: { data: { passwordHash: string } }) => Promise.resolve({ ...users.ana, passwordHash: data.passwordHash, tokenVersion: 1 })),
         },
       });
@@ -581,8 +597,25 @@ describe('login', () => {
       expect(db.user.update).toHaveBeenCalledTimes(1);
       const [{ where, data }] = db.user.update.mock.calls[0] as [{ where: unknown; data: { passwordHash: string; tokenVersion: unknown } }];
       expect(where).toEqual({ id: 5 });
-      expect(data).toEqual({ passwordHash: expect.any(String) as string, tokenVersion: { increment: 1 } });
+      expect(data).toEqual({ passwordHash: expect.any(String) as string, mustChangePassword: false, tokenVersion: { increment: 1 } });
       expect(compareSync('secreto9', data.passwordHash)).toBe(true);
+    });
+
+    // Otherwise whoever gave it to them would go on knowing it.
+    it('wants another password than the one the console gave, once the current one is right', async () => {
+      const { db, ended, controller } = passwordSetup();
+      const same = { current: 'secreto1', next: 'secreto1' };
+      db.user.findUniqueOrThrow.mockResolvedValue({ ...users.ana, mustChangePassword: true });
+
+      const refused = await refusal(controller.changePassword(ana, same));
+      expect([refused.getStatus(), refused.message]).toEqual([400, 'La contraseña nueva debe ser distinta de la que te dieron.']);
+      expect(db.user.update).not.toHaveBeenCalled();
+      expect(ended).toEqual([]);
+
+      await expect(controller.changePassword(ana, { ...same, next: 'secreto9' })).resolves.toEqual({ token: 'token-nuevo' });
+      // As v1 did, of any other password.
+      db.user.findUniqueOrThrow.mockResolvedValue(users.ana);
+      await expect(controller.changePassword(ana, same)).resolves.toEqual({ token: 'token-nuevo' });
     });
 
     // An open stream is not asked again for its token: it has to hear that the session is over.
@@ -633,6 +666,24 @@ describe('login', () => {
       await expect(controller.changePassword(ana, { current: 'secreto1', next: 'secreto9' })).rejects.toThrow('la auditoría no responde');
       expect(ended).toEqual([5]);
       expect(jwt.signAsync).not.toHaveBeenCalled();
+    });
+
+    // A superadmin resets it because somebody else knows it: that somebody must not put it back from a session of before.
+    it.each([
+      ['another password was given to them', { tokenVersion: 1, mustChangePassword: true }],
+      ['they were deactivated', { active: false }],
+    ])('changes nothing when %s while the current one was compared, and says that the session is over', async (_case, changed) => {
+      const { db, jwt, ended, audit, controller } = passwordSetup();
+      db.user.findUnique.mockResolvedValue({ ...users.ana, ...changed });
+
+      const refused = await refusal(controller.changePassword(ana, { current: 'secreto1', next: 'secreto9' }));
+
+      expect([refused.getStatus(), refused.message]).toEqual([401, sessionOver().message]);
+      expect([db.user.update.mock.calls, jwt.signAsync.mock.calls, ended, audit.events]).toEqual([[], [], [], []]);
+      // They knew the current password: it counts for no lock.
+      db.user.findUnique.mockResolvedValue(users.ana);
+      for (let i = 0; i < MAX_FAILURES - 1; i++) await refusal(controller.changePassword(ana, { current: 'mal', next: 'secreto9' }));
+      await expect(controller.changePassword(ana, { current: 'secreto1', next: 'secreto9' })).resolves.toEqual({ token: 'token-nuevo' });
     });
 
     // The web keeps it in place of the one it sent, which is refused from now on.

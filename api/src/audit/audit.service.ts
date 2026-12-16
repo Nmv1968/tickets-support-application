@@ -2,7 +2,7 @@ import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { currentSpaceId } from '../spaces/current-space';
 import { detached, requireStore } from '../spaces/space-context';
-import { TenantPrisma } from '../spaces/tenant-prisma';
+import { TenantPrisma, inOtherSpace } from '../spaces/tenant-prisma';
 import type { ScopedTx } from '../spaces/tenant-prisma';
 import { AUDIT_SCOPES } from './actions';
 import type { AuditActor, AuditEvent } from './actions';
@@ -67,11 +67,16 @@ export class AuditService implements OnApplicationShutdown {
    * Writes the row of a change in its transaction: `tx` is the one `tenantTransaction` gave. Call it
    * after the writes of the change, which may still fail. An event of a space goes to the space of the
    * context; one of the whole installation (`AUDIT_SCOPES`) to none, and one of both to each.
+   *
+   * `copies`, the spaces that get a copy of the row, for an event of the whole installation that the
+   * administrators of a space should see too: a superadmin who gives a user another password. In the same
+   * transaction, whatever space it is of, or none.
    */
-  async record(tx: ScopedTx, event: AuditEvent): Promise<void> {
+  async record(tx: ScopedTx, event: AuditEvent, copies: readonly number[] = []): Promise<void> {
     const row = this.rowOf(event);
     await this.write(tx, row);
     if (AUDIT_SCOPES[event.action] === 'both') await this.write(tx, { ...row, spaceId: currentSpaceId() });
+    for (const spaceId of copies) await inOtherSpace(tx, spaceId, () => this.write(tx, { ...row, spaceId }));
   }
 
   /**

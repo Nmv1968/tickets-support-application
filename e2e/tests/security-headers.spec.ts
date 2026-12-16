@@ -1,5 +1,7 @@
 import ExcelJS from 'exceljs';
 import type { APIResponse } from '@playwright/test';
+import { Api } from '../support/api';
+import { makeConsoleShowcase, openChangePassword, walkConsole, watchConsole } from '../support/console';
 import { repoFile } from '../support/env';
 import { expect, test } from '../support/fixtures';
 import { settle, watchPolicies } from '../support/policies';
@@ -146,6 +148,26 @@ test('el navegador aplica las políticas: no corre un script en línea ni da la 
     return Object.fromEntries(['camera', 'microphone', 'geolocation', 'clipboard-read', 'clipboard-write'].map((feature) => [feature, policy.allowsFeature(feature)]));
   });
   expect(allowed).toEqual({ camera: false, microphone: false, geolocation: false, 'clipboard-read': true, 'clipboard-write': true });
+});
+
+test('tampoco la consola ni el cambio de la contraseña infringen esas políticas', async ({ uid, newSpace, newSuperadmin, pageAs }) => {
+  test.slow();
+  const root = await newSuperadmin();
+  const asRoot = await Api.loggedIn(root);
+  const showcase = await makeConsoleShowcase(asRoot, uid, newSpace).finally(() => asRoot.dispose());
+  const page = await pageAs(root);
+  const reports = await watchPolicies(page);
+  await watchConsole(page, showcase);
+  await walkConsole(page, showcase, async (screen) => {
+    await settle(page);
+    expect(reports, screen).toEqual({ violations: [], console: [] });
+  });
+
+  const ofTheUser = await pageAs(showcase.user);
+  const theirs = await watchPolicies(ofTheUser);
+  await openChangePassword(ofTheUser);
+  await settle(ofTheUser);
+  expect(theirs, 'el cambio de la contraseña').toEqual({ violations: [], console: [] });
 });
 
 test.describe('con la sesión desde la pantalla de ingreso', () => {

@@ -1,5 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import type { Prisma } from '@prisma/client';
+import { AdminSpacesService } from '../admin/admin-spaces.service';
+import { SpacePurge } from '../admin/space-purge.service';
 import { AiService } from '../ai/ai.service';
 import { AssigneesService } from '../assignees/assignees.service';
 import type { AuditEvent } from '../audit/actions';
@@ -8,10 +10,11 @@ import { BrandingService } from '../branding/branding.service';
 import { ModulesService } from '../catalog/modules.service';
 import { SlaService } from '../catalog/sla.service';
 import { requestSpace } from '../common/auth';
-import { inSpace, testUser } from '../common/testing';
+import { inSpace, superadminSession } from '../common/testing';
 import { CompaniesService } from '../companies/companies.service';
 import { EventsService } from '../events/events.service';
 import { SettingsService } from '../settings/settings.service';
+import { SpaceProvisioner } from '../spaces/space-provisioner';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { SupportTypesService } from '../support-types/support-types.service';
@@ -59,7 +62,7 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
   let audit: AuditService;
   let edited: Edited[];
 
-  const me = testUser({ id: 900, username: 'jefa', superadmin: true });
+  const me = superadminSession({ id: 900, username: 'jefa' });
   const asMe = <T>(work: () => T | Promise<T>): Promise<T> => inSpace(SPACE, work, requestSpace(me));
 
   beforeAll(async () => {
@@ -78,6 +81,7 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
     const module = await owner.systemModule.create({ data: { spaceId: SPACE, name: 'Bodega', nameKey: 'bodega' }, ...only });
     const role = await owner.spaceRole.findUniqueOrThrow({ where: { spaceId_systemKey: { spaceId: SPACE, systemKey: 'AGENT' } }, ...only });
     const user = await owner.user.create({ data: { username: 'ana', name: 'Ana' }, ...only });
+    await owner.user.create({ data: { id: me.id, username: me.username, name: 'Jefa', isSuperadmin: true } });
     await owner.membership.create({ data: { userId: user.id, spaceId: SPACE, roleId: role.id } });
     await owner.setting.create({ data: { spaceId: SPACE, key: 'reminders.staleHours', value: '24' } });
     await owner.slaPolicy.upsert({
@@ -92,9 +96,11 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
     const types = new SupportTypesService(prisma, audit);
     const modules = new ModulesService(prisma, audit);
     const users = new UsersService(prisma, new EventsService(), audit);
-    const settings = new SettingsService(prisma, audit);
+    const settings = new SettingsService(prisma, audit, new EventsService());
     const sla = new SlaService(prisma, audit);
     const ai = new AiService(prisma, {} as TicketsService, audit);
+    const events = new EventsService();
+    const spaces = new AdminSpacesService(prisma, new SpaceProvisioner(prisma), events, audit, new SpacePurge(prisma, events, audit));
     edited = [
       {
         what: 'the name of a company',
@@ -142,7 +148,7 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
         action: 'users.updated',
         from: 'Ana',
         to: 'Ana María',
-        edit: (name: string) => users.update(user.id, { name }, me),
+        edit: (name: string) => users.update(user.id, { name }, me, me),
         hold: (tx) => tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" = ${user.id} FOR UPDATE`,
         stored: async () => (await owner.user.findUniqueOrThrow({ where: { id: user.id } })).name,
         field: 'name',
@@ -176,6 +182,16 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
         hold: (tx) => tx.$queryRaw`SELECT 1 FROM "AiProviderConfig" WHERE "spaceId" = ${SPACE} FOR UPDATE`,
         stored: async () => (await owner.aiProviderConfig.findUniqueOrThrow({ where: { spaceId_provider: { spaceId: SPACE, provider: 'gemini' } } })).model,
         field: 'model',
+      },
+      {
+        what: 'the name of the space',
+        action: 'space.renamed',
+        from: 'Espacio 1',
+        to: 'Equipo Norte',
+        edit: (name: string) => spaces.update(SPACE, { name }, me),
+        hold: (tx) => tx.$queryRaw`SELECT 1 FROM "Space" WHERE "id" = ${SPACE} FOR UPDATE`,
+        stored: async () => (await owner.space.findUniqueOrThrow({ where: { id: SPACE } })).name,
+        field: 'name',
       },
     ];
   }, SLOW_MS);
@@ -215,11 +231,11 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
     await Promise.all(edits);
   }
 
-  /** The rows `work` leaves in the audit, in order. */
+  /** The rows `work` leaves in the audit of the space, in order. */
   async function rowsOf(work: () => Promise<unknown>): Promise<{ action: string; details: unknown }[]> {
     const last = await owner.auditLog.findFirst({ orderBy: { id: 'desc' }, select: { id: true } });
     await work();
-    return owner.auditLog.findMany({ where: { id: { gt: last?.id ?? 0 } }, select: { action: true, details: true }, orderBy: { id: 'asc' } });
+    return owner.auditLog.findMany({ where: { id: { gt: last?.id ?? 0 }, spaceId: SPACE }, select: { action: true, details: true }, orderBy: { id: 'asc' } });
   }
 
   it('leave a row each, and the last one says what the database has', async () => {
@@ -248,7 +264,7 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
 
   // A logo that was never saved has no row to lock, and a delete finds nothing to wait for.
   it('take away the logo that the other one has just saved, with the row of each', async () => {
-    const branding = new BrandingService(prisma, audit);
+    const branding = new BrandingService(prisma, audit, new EventsService());
 
     const rows = await rowsOf(() =>
       overlapped(

@@ -2,7 +2,6 @@ import { ChangeDetectionStrategy, Component, effect, inject, untracked } from '@
 import { RouterOutlet } from '@angular/router';
 import { Announcements } from './core/announcer';
 import { Branding } from './core/branding';
-import { SpaceSession } from './core/space';
 import { Theme } from './core/theme';
 import { Toasts } from './core/toast';
 
@@ -26,9 +25,8 @@ export class App {
     // so it is asked for before anyone has a session. And again for the logo of the space the
     // person goes into, or leaves: with a single space, which nothing names, that never happens.
     const branding = inject(Branding);
-    const space = inject(SpaceSession);
     effect(() => {
-      space.slug();
+      branding.of();
       untracked(() => void branding.load());
     });
   }

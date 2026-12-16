@@ -4,11 +4,12 @@ import { parseSource, readSource, sources } from './testing';
 // Who may leave the space of the context (docs/multi-tenant.md 3.5). `allSpaces` reads every space,
 // `forUser` the memberships of a user anywhere, `asConsole` and `withSpace(…, { console: true })` change
 // any user and who is a superadmin: the policies of the database open for whoever says one of them, so
-// what keeps them to their few uses is this list. `detached` leaves the request behind. A new caller is a
-// decision: it goes here with its reason, or it runs in the space it has.
+// what keeps them to their few uses is this list. `detached` leaves the request behind, and `inOtherSpace`
+// the space of a transaction. A new caller is a decision: it goes here with its reason, or it runs in the
+// space it has.
 
-/** The helpers of space-context.ts that are counted, and `withSpace` when it asks for the console. */
-const HELPERS = ['allSpaces', 'asConsole', 'forUser', 'detached'] as const;
+/** The helpers of space-context.ts and of tenant-prisma.ts that are counted, and `withSpace` when it asks for the console. */
+const HELPERS = ['allSpaces', 'asConsole', 'forUser', 'detached', 'inOtherSpace'] as const;
 type Use = (typeof HELPERS)[number] | 'withSpace console' | 'spaceContext.run';
 
 /** The files that may use each one, relative to src, with why. The tests are not counted. */
@@ -16,10 +17,14 @@ const CALLERS: Record<Use, Record<string, string>> = {
   allSpaces: {
     'auth/auth.service.ts': 'the login looks for a user by name before it knows who it is',
     'tickets/upload-dir.ts': 'the mover of the attachments finds which space each file is of',
+    'admin/admin-spaces.service.ts': 'the list of the console counts the members and the cases of each space',
+    'admin/admin-users.service.ts': 'the list of the console has every user, with the spaces they are in, and the audit of a new password goes to each of them',
+    'admin/admin-assistants.service.ts': 'the list of the console has the assistant of each space',
   },
   asConsole: {
     'seed.service.ts': 'the start looks at the spaces, and at whether there are users',
     'spaces/boot-checks.ts': 'the start looks at the spaces, and at the role the API connects as, before anything else',
+    'admin/admin-users.service.ts': 'the console changes the account of a user, which is of no space, and who is a superadmin',
   },
   forUser: {
     'auth/auth.service.ts': 'the spaces of who logs in, to tell the audit of each',
@@ -28,21 +33,28 @@ const CALLERS: Record<Use, Record<string, string>> = {
   detached: {
     'audit/audit.service.ts': 'the rows of what is not a change, written after the answer',
     'auth/login-audit.ts': 'the summary of a minute of failed logins, written by a timer',
+    'admin/space-purge.service.ts': 'what a deleted space had goes after the answer, with nothing of the request that deleted it',
+  },
+  inOtherSpace: {
+    'audit/audit.service.ts': 'the copies, in the spaces of a user, of what the console does to their account',
   },
   'withSpace console': {
     'seed.service.ts': 'the superadmin and the assistant are marked with their memberships, in one transaction',
     'admin/admin-spaces.service.ts': 'the console writes in the space it manages, and puts in it users who are in none of its own',
+    'admin/space-purge.service.ts': 'the purge empties a deleted space, its memberships of users of other spaces too',
+    'admin/admin-users.service.ts': 'the console makes a user and puts them in a space, in one transaction',
+    'admin/admin-assistants.service.ts': 'the assistant of a space is marked as it goes in to it, in one transaction',
   },
   'spaceContext.run': {
     'spaces/space-context.ts': 'the middleware and the helpers',
-    'spaces/tenant-prisma.ts': 'the same store with its transaction (tenantTransaction)',
+    'spaces/tenant-prisma.ts': 'the same store with its transaction (tenantTransaction), and that transaction in another space (inOtherSpace)',
     'spaces/space-context.interceptor.ts': 'the store of the request again, after multer',
   },
 };
 
 const isTest = (file: string): boolean => /(\.spec|\.db-spec|(^|\/)testing)\.ts$/.test(file);
 
-const namesHelpers = (from: ts.Expression | undefined): boolean => !!from && ts.isStringLiteral(from) && /(^|\/)space-context$/.test(from.text);
+const namesHelpers = (from: ts.Expression | undefined): boolean => !!from && ts.isStringLiteral(from) && /(^|\/)(space-context|tenant-prisma)$/.test(from.text);
 
 /**
  * What the code of `text` uses of them, each once. A helper is used where it is imported, or exported
@@ -106,6 +118,7 @@ describe('who may leave the space of the context', () => {
     expect(found("import { allSpaces as everything, withSpace } from './spaces/space-context';")).toEqual(['allSpaces']);
     expect(found("import { forUser, asConsole } from '../spaces/space-context';")).toEqual(['asConsole', 'forUser']);
     expect(found("export { detached as apart } from './space-context';")).toEqual(['detached']);
+    expect(found("import { TenantPrisma, inOtherSpace } from '../spaces/tenant-prisma';")).toEqual(['inOtherSpace']);
     expect(found("import * as context from './space-context';")).toEqual([...HELPERS].sort());
     expect(found('await withSpace(id, work, { console: true });')).toEqual(['withSpace console']);
     expect(found('await withSpace(id, work, options);')).toEqual(['withSpace console']);

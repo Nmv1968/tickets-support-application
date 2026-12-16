@@ -1,5 +1,5 @@
 import type { Dirent, Stats } from 'node:fs';
-import { lstat, mkdir, open, readdir, rename, stat, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, rm, stat, unlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { allSpaces } from '../spaces/space-context';
 import type { ScopedClient } from '../spaces/tenant-prisma';
@@ -116,6 +116,12 @@ export async function removeStoredFiles(files: { spaceId: number; storedName: st
     .filter((file) => isStoredName(file.storedName))
     .flatMap((file) => [flatFilePath(file.storedName), ...(isSpaceId(file.spaceId) ? [storedFilePath(file.spaceId, file.storedName)] : [])]);
   await removeFiles(paths);
+}
+
+/** Removes the folder of the attachments of the space `spaceId` with everything in it. One that is not there is no failure. For a space that is gone. */
+export async function removeSpaceFolder(spaceId: number): Promise<void> {
+  // Again a few times for a file somebody has open, which Windows does not let go.
+  await rm(spaceUploadDir(spaceId), { recursive: true, force: true, maxRetries: 3 });
 }
 
 // ---------------------------------------------------------------------------------------------

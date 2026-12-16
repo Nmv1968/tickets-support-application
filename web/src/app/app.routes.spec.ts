@@ -1,5 +1,6 @@
 import type { Route } from '@angular/router';
 import { routes } from './app.routes';
+import { superadminGuard } from './core/space-guards';
 import { unsavedChangesGuard } from './core/unsaved-changes';
 
 // The case form opens on two screens. The Back button of the browser does not close the form:
@@ -24,6 +25,20 @@ describe('The routes of the app', () => {
         .map((route) => route.path);
     expect(paths('')).toEqual(['casos', 'tablero', 'dashboard', 'configuracion']);
     expect(paths('o/:slug')).toEqual(paths(''));
+  });
+
+  // Of no space: the same address in an installation with one and with several.
+  it('have the console at one address, with its three screens, all loaded with it and only for superadmins', () => {
+    const [found, ...more] = routes.filter((route) => route.path === 'consola');
+    expect(more).toEqual([]);
+    expect(found.canActivate).toEqual([superadminGuard]);
+    expect(found.loadComponent).toBeDefined();
+    expect(found.children?.filter((route) => route.loadComponent).map(({ path, title }) => [path, title])).toEqual([
+      ['espacios', 'Espacios · Consola · Soporte'],
+      ['usuarios', 'Usuarios · Consola · Soporte'],
+      ['asistentes', 'Asistentes · Consola · Soporte'],
+    ]);
+    expect(found.children?.find((route) => route.path === '')?.redirectTo).toBe('espacios');
   });
 
   // Only the login is for anyone. What each guard does is in space-guards.spec.ts.

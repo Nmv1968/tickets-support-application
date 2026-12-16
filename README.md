@@ -83,7 +83,7 @@ Se instala en tu propia máquina o servidor con un comando. Tus datos no salen d
 - **Tu logo.** Sube el logo de tu empresa y reemplaza el icono del menú, de la pantalla de ingreso y
   de la pestaña del navegador.
 - **Varios equipos, si hace falta.** Una instalación puede tener varios espacios, uno por equipo, sin
-  que ninguno vea nada de los demás (ver [Varios espacios](#varios-espacios)). Con un solo equipo no hay
+  que ninguno vea nada de los demás (ver [Espacios y superadmin](#espacios-y-superadmin)). Con un solo equipo no hay
   nada que configurar ni que elegir.
 - **Respaldos automáticos** de la base de datos y los adjuntos, con restauración documentada.
 - **Tema claro y oscuro**, y diseño que se adapta al teléfono.
@@ -243,7 +243,7 @@ migraciones a mano, sin iniciar el API, el comando es `sh docker-entrypoint.sh -
 
 Al actualizar desde una versión sin espacios, como la v1.0.0, la migración
 `20261209120000_spaces` prepara la base de datos para que una instalación pueda tener [varios
-espacios](#varios-espacios) de trabajo, cada uno con sus casos, sus catálogos y su configuración.
+espacios](#espacios-y-superadmin) de trabajo, cada uno con sus casos, sus catálogos y su configuración.
 Después de actualizar hay uno solo, «Espacio 1», con todos los datos, y en la aplicación nada
 cambia: las direcciones y las pantallas son las de siempre, quien tenía la sesión abierta sigue en
 ella, cada caso conserva su código (`SOP-00012`) y el siguiente sigue la numeración. La migración
@@ -252,7 +252,7 @@ casos, la actualización entera tomó unos segundos). Al arrancar, el API pasa l
 carpeta del espacio dentro del volumen, `/data/uploads/1/`, y lo dice en su log; desde entonces el
 servicio de respaldos los copia a `backups/adjuntos/1/` (ver [Respaldos](#respaldos)). Un servidor
 MCP de una versión anterior sigue funcionando con este API mientras haya un solo espacio (ver
-[Varios espacios](#varios-espacios)).
+[Espacios y superadmin](#espacios-y-superadmin)).
 
 Si la IA de tu equipo es un servidor compatible de la propia red que no es un Ollama en esta misma
 máquina, agrégalo a `AI_ALLOWED_HOSTS` en `.env`: sin eso, el API ya no lo llama (ver [Inteligencia
@@ -422,7 +422,9 @@ arranque con el superadministrador y el asistente. Y que el API nunca lea ni esc
 espacio sin saber en cuál trabaja: una fila sin espacio se rechaza, y todo lo de una transacción va
 por su misma conexión y se deshace junto. Y lo que la base de datos cuida por sí misma: que la
 seguridad por filas alcance a cada tabla con datos de un espacio, también a una que agregue una
-migración nueva, y que nadie cambie ni borre una fila de la auditoría. Necesita un PostgreSQL 17
+migración nueva, y que nadie cambie ni borre una fila de la auditoría. Y lo que hace la consola de
+superadmin: que eliminar un espacio borre todo lo suyo, también cortado a la mitad y retomado, y nada de
+los demás, y que siempre quede un superadministrador que pueda ingresar. Necesita un PostgreSQL 17
 desechable que pida contraseña, y Docker; cómo levantarlo está en
 [CONTRIBUTING.md](CONTRIBUTING.md#api-api).
 
@@ -436,7 +438,9 @@ pesada que el API lee dentro de la memoria de su contenedor, además de que el A
 español, campo por campo, lo que no acepta de una solicitud, y vigilan la accesibilidad y que cada
 pantalla quepa en un teléfono (ver [Accesibilidad](#accesibilidad)). Y leen en la base de datos lo
 que deja cada acción en la auditoría. Y comprueban que nada de un espacio se vea, se encuentre ni se
-cambie desde otro: casos, catálogos, usuarios, exportaciones, configuración y avisos en vivo. Corren
+cambie desde otro: casos, catálogos, usuarios, exportaciones, configuración y avisos en vivo. Recorren
+también la consola de superadmin, desde crear un espacio hasta eliminarlo, y el cambio obligatorio de
+una contraseña temporal. Corren
 contra una instalación desechable que se construye con Docker Compose desde el código del
 repositorio, con su propio proyecto (`support-e2e`), sus propios volúmenes y su propio puerto
 (4321). No tocan la instalación con Docker de la máquina ni sus respaldos: el servicio `backup` de
@@ -507,7 +511,8 @@ entradas inactivas):
   campo vacío, el aviso de un cambio hecho en otra pantalla, sus dos preguntas y la imagen ampliada,
   un aviso de la aplicación, la importación con filas rechazadas, los dos pasos del caso con IA, la
   campana, el tablero, el dashboard y cada pestaña de Configuración, con un desplegable abierto en
-  la lista y en el panel. En un teléfono de 375 × 812 (emulado como tal: táctil, sin pasar el
+  la lista y en el panel. La consola de superadmin, con sus diálogos, y «Cambia tu contraseña» pasan por
+  axe en el escritorio y en el teléfono. En un teléfono de 375 × 812 (emulado como tal: táctil, sin pasar el
   puntero por encima) pasa otra vez por lo que solo un teléfono muestra: la lista en tarjetas con el
   encabezado y la barra de pestañas, el enlace "Saltar al contenido" con el foco, el panel del caso
   y la campana. Falla con cada infracción grave o crítica, y dice el elemento y lo que encontró axe.
@@ -552,7 +557,8 @@ En una pantalla baja (un teléfono de lado, el zoom al 400 %) las cuatro pantall
 como ese lado permite (una opción como mínimo) y, si ni eso cabe, sobre el select. Por debajo de
 416 px de ancho (`xs:`) los formularios de dos columnas pasan a una, y el valor elegido de un select y los chips de los tipos de
 soporte se escriben enteros. Lo que explica una etiqueta o una columna está en un "?" a su lado, que
-se abre con un clic, un toque o el teclado. `e2e/tests/short-screens.spec.ts` lo comprueba en el
+se abre con un clic, un toque o el teclado. La consola de superadmin, que tiene tres pantallas, las
+muestra en una barra sobre el contenido. `e2e/tests/short-screens.spec.ts` lo comprueba en el
 navegador.
 
 ### Cambios en la base de datos
@@ -672,7 +678,7 @@ entero: lo dice `docker compose logs web`. Sus valores alcanzan para unas 30 per
 pestañas cada una detrás de una misma dirección, que es lo que pasa en una oficina o con Docker
 Desktop; para un equipo más grande, súbelos.
 
-Dos cosas más detienen al API, y las dos tienen que ver con [tener varios espacios](#varios-espacios):
+Dos cosas más detienen al API, y las dos tienen que ver con [tener varios espacios](#espacios-y-superadmin):
 más de un espacio con un usuario de PostgreSQL al que no alcanza la seguridad por filas (superusuario o
 con BYPASSRLS), y archivos en la carpeta de adjuntos de un espacio que no está en la base de datos, lo
 que pasa al restaurar un respaldo hecho antes de crear ese espacio.
@@ -684,7 +690,7 @@ solo para administradores: un agente no ve esas pestañas, y donde la aplicació
 ellas (la IA apagada, los recordatorios apagados) le dice que eso lo activa un administrador.
 Eliminar una empresa, un responsable o un tipo de soporte pide confirmación antes de borrarlo.
 
-Esa configuración es de todo el equipo, y cada [espacio](#varios-espacios) tiene la suya. Lo que
+Esa configuración es de todo el equipo, y cada [espacio](#espacios-y-superadmin) tiene la suya. Lo que
 cada persona elige para su propia vista (las columnas de la lista de casos y si tiene los filtros a
 la vista) no está ahí: se guarda con su usuario, así que no cambia lo que ven los demás.
 
@@ -946,7 +952,7 @@ anteriores, enlazados desde las copias sueltas de `adjuntos/` (ver [Respaldos](#
 copia `./backups/adjuntos/.` en su lugar: el API pasa a `/data/uploads/1/` los adjuntos que
 encuentre sueltos al arrancar.
 
-Si la instalación tiene [varios espacios](#varios-espacios), repite el paso 3 con la carpeta de cada uno.
+Si la instalación tiene [varios espacios](#espacios-y-superadmin), repite el paso 3 con la carpeta de cada uno.
 Un respaldo hecho antes de crear un espacio no lo trae, y el API no arranca mientras el volumen tenga
 archivos suyos: su log dice cuáles, y qué hacer con ellos.
 
@@ -1042,7 +1048,7 @@ Qué hace:
 Sobre las API keys y la privacidad:
 
 - La key se guarda cifrada en la base de datos (AES-256-GCM con `APP_SECRET`) y nunca vuelve al
-  navegador.
+  navegador. Queda ligada a su espacio: copiada en la base de datos al de otro equipo, no se puede leer.
 - Una key guardada solo se envía al servidor con el que se guardó. En un servidor compatible queda
   ligada a su URL: si cambias la URL, hay que escribir la key de nuevo.
 - Las imágenes y los textos de "Nuevo con IA", y los datos del caso al redactar una respuesta, se
@@ -1128,18 +1134,19 @@ El servidor se configura con variables de entorno, todas opcionales:
 | --- | --- | --- |
 | `SUPPORT_API_URL` | Dirección del API. | `http://localhost:4300/api`, la instalación con Docker en la misma máquina |
 | `SUPPORT_USERNAME`, `SUPPORT_PASSWORD` | Usuario asistente. | `MCP_USERNAME` y `MCP_PASSWORD` del `.env` del proyecto |
-| `SUPPORT_ENV_FILE` | Archivo `.env` de donde leer ese usuario. | `../.env` |
+| `SUPPORT_ENV_FILE` | Archivo de donde leer ese usuario: el `.env` del proyecto, o el que descarga la consola para el asistente de [otro espacio](#un-asistente-por-espacio). | `../.env` |
 | `SUPPORT_ATTACH_DIRS` | Las únicas carpetas de donde el asistente puede adjuntar archivos, con sus subcarpetas. Rutas completas separadas por `;` en Windows y por `:` en Linux y macOS. | vacía: cualquier carpeta que no esté oculta |
 
 En desarrollo, el API está en `http://localhost:3300/api`. Si la aplicación corre en otra máquina,
 pon su dirección en `SUPPORT_API_URL` y el usuario asistente en `SUPPORT_USERNAME` y
-`SUPPORT_PASSWORD`. En una instalación con [varios espacios](#varios-espacios), ese usuario tiene que
-estar en uno solo.
+`SUPPORT_PASSWORD`. En una instalación con [varios espacios](#espacios-y-superadmin), cada uno tiene su
+propio usuario asistente, y el servidor trabaja en el espacio del suyo. Con el usuario de una persona,
+tiene que ser una que esté en un solo espacio: el servidor todavía no puede decir en cuál trabaja.
 
 Cuando el asistente nombra un caso por su código, el servidor lo busca por ese código
 (`GET /api/tickets/by-code/SOP-00012`) y, si el API responde con otro caso, no hace nada y lo
 dice. En cada solicitud, también al ingresar, se identifica con la cabecera
-`X-Soporte-Client: mcp/2`: en una instalación con [varios espacios](#varios-espacios), el API no
+`X-Soporte-Client: mcp/2`: en una instalación con [varios espacios](#espacios-y-superadmin), el API no
 atiende sin ella lo que el usuario asistente pida de un caso. Funciona también con el API de la v1.0.0,
 que no tiene esa ruta: ahí lee el caso por el número de su código.
 
@@ -1444,17 +1451,20 @@ periodo; nunca entrega un archivo incompleto.
 - **Administrador.** Además, crea y edita usuarios (sus contraseñas y su rol incluidos) y cambia el
   SLA, los recordatorios, la IA y el logo.
 - **Superadministrador.** Es el administrador de `ADMIN_USERNAME`, el de quien instala. Trabaja como
-  cualquier administrador, pero su cuenta solo la cambia él: otro administrador no puede ponerle otro
-  nombre u otra contraseña, desactivarlo ni cambiarle el rol. En **Configuración > Usuarios**, los
-  demás administradores ven su fila sin botones, y el API responde «Solo un superadministrador puede
-  cambiar esta cuenta.». Así, nadie toma desde la aplicación la cuenta de quien administra la
-  instalación.
+  cualquier administrador y además tiene la **Consola**, en el menú de su cuenta, para los espacios y
+  los usuarios de toda la instalación (ver [Espacios y superadmin](#espacios-y-superadmin)). Ahí puede
+  hacer superadministrador a alguien más. Su cuenta solo la cambian él u otro superadministrador: un
+  administrador no puede ponerle otro nombre u otra contraseña, desactivarlo ni cambiarle el rol. En
+  **Configuración > Usuarios**, los demás administradores ven su fila sin botones, y el API responde
+  «Solo un superadministrador puede cambiar esta cuenta.». Así, nadie toma desde la aplicación la
+  cuenta de quien administra la instalación.
 - **Siempre queda un administrador.** Nadie cambia su propio rol ni se desactiva a sí mismo, y el API
   no deja pasar a agente ni desactivar al último administrador activo. El rol se cambia en
   **Configuración > Usuarios**.
 - **El usuario asistente** del MCP es siempre un agente: en Usuarios no se le puede dar otro rol, y en
-  cada arranque el API lo deja así. Es el de `MCP_USERNAME`: si cambias ese nombre, el de antes queda
-  como un agente más.
+  cada arranque el API lo deja así. Es el de `MCP_USERNAME`: si cambias ese nombre, el nuevo toma el
+  lugar del de antes, en su mismo espacio, y el de antes queda como un agente más. Los demás espacios
+  tienen el suyo, que se crea en la [consola](#un-asistente-por-espacio).
 - **Lo que ve un agente de los demás.** Solo los nombres, para saber quién registró cada caso. El
   nombre de usuario, el rol y el estado de cada uno los ve quien administra los usuarios.
 - **Sesiones.** Una sesión dura 12 horas (`JWT_EXPIRES_IN`); después, la web vuelve a la pantalla de
@@ -1468,32 +1478,49 @@ periodo; nunca entrega un archivo incompleto.
   ingreso, sin esperar a que la persona haga algo. Cada uno cambia su propia contraseña en
   **Configuración > Mi cuenta**, con la actual, y sigue en la sesión desde la que la cambió; en
   Usuarios, un administrador cambia la de los demás, salvo la de un superadministrador, que solo la
-  cambia otro superadministrador. Cinco intentos seguidos con una contraseña actual incorrecta
-  bloquean un minuto a ese usuario desde ese equipo, como cinco ingresos fallidos.
+  cambia otro superadministrador, ahí o, con una temporal, en la consola. Cinco intentos seguidos con
+  una contraseña actual incorrecta bloquean un minuto a ese usuario desde ese equipo, como cinco
+  ingresos fallidos.
 - **Contraseñas.** Una contraseña nueva tiene al menos 10 caracteres, no es de las más usadas
   («contraseña123») ni igual al nombre de usuario. Las de antes siguen sirviendo para ingresar. Las de
   `ADMIN_PASSWORD` y `MCP_PASSWORD` no se rechazan: el log del API avisa si son fáciles de adivinar.
+  Quien ingresa con una que le puso un superadministrador en la consola tiene que cambiarla por una
+  suya antes de hacer otra cosa.
 
-Si el superadministrador olvida su contraseña, ningún administrador puede ponerle otra desde la
-aplicación: la recupera quien tiene acceso al servidor, en la base de datos
-(`docker compose exec db psql -U support -d support`), con el nombre de su usuario en lugar de
-`admin`.
+**Si alguien olvida su contraseña**, un administrador de su espacio le pone otra en **Configuración >
+Usuarios**, o un superadministrador, una temporal en **Consola > Usuarios** con **Restablecer
+contraseña**. Así se recupera también la de un superadministrador si hay otro que pueda ingresar.
 
-- Si otro administrador puede ingresar, esto lo deja como un administrador más:
+Si ningún superadministrador puede ingresar, sea uno solo o sean varios, ningún administrador puede
+ponerles otra contraseña desde la aplicación: se recupera en el servidor, en la base de datos
+(`docker compose exec db psql -U support -d support`). El arranque le da entonces el superadmin al
+usuario de `ADMIN_USERNAME`, aunque quien olvidó la contraseña sea otro, y él se ocupa de los demás
+en **Consola > Usuarios**.
 
-  ```sql
-  UPDATE "User" SET "isSuperadmin" = false WHERE username = 'admin';
-  ```
-
-  El otro le pone una contraseña nueva en **Configuración > Usuarios**, y
-  `docker compose restart api` lo vuelve a hacer superadministrador. Esa contraseña la conoce
-  también quien la puso: al ingresar, cámbiala en **Configuración > Mi cuenta**.
-- Si no queda ningún otro, esto le quita la contraseña, y `docker compose restart api` le pone la de
-  `ADMIN_PASSWORD`:
+- Si otro administrador del espacio predeterminado puede ingresar, esto deja a todos los
+  superadministradores como usuarios corrientes:
 
   ```sql
-  UPDATE "User" SET "passwordHash" = NULL WHERE username = 'admin';
+  UPDATE "User" SET "isSuperadmin" = false WHERE "isSuperadmin";
   ```
+
+  Ese administrador le pone una contraseña nueva al usuario de `ADMIN_USERNAME` en **Configuración >
+  Usuarios**, y `docker compose restart api` lo hace superadministrador. Esa contraseña la conoce
+  también quien la puso: al ingresar, cámbiala en **Configuración > Mi cuenta**. Después, vuelve a
+  nombrar a los demás.
+- Si nadie puede, esto les quita la contraseña a todos los superadministradores, y
+  `docker compose restart api` le pone al usuario de `ADMIN_USERNAME` la de `ADMIN_PASSWORD`:
+
+  ```sql
+  UPDATE "User" SET "passwordHash" = NULL WHERE "isSuperadmin";
+  ```
+
+  Los demás siguen siendo superadministradores, sin contraseña: ponles una temporal.
+- Si el usuario de `ADMIN_USERNAME` no es administrador del espacio predeterminado, o está también en
+  otro espacio, el arranque puede dejarlo como está, y el log del API lo dice. Entonces pon en
+  `ADMIN_USERNAME` un nombre que no use nadie, revisa que `ADMIN_PASSWORD` tenga una contraseña,
+  ejecuta la segunda instrucción y vuelve a crear el contenedor con `docker compose up -d`: ese
+  superadministrador nuevo ingresa con ella y les pone una temporal a los demás.
 
 Si `MCP_USERNAME` nombró por error la cuenta de una persona, el arranque la convirtió en el usuario
 asistente, con la contraseña de `MCP_PASSWORD` y el rol Agente; el log del API lo avisa. Para
@@ -1506,14 +1533,16 @@ arranque no toca a nadie, y la marca se quita en la base de datos, como arriba:
 UPDATE "User" SET "isAssistant" = false WHERE username = 'persona';
 ```
 
-### Varios espacios
+### Espacios y superadmin
 
 Una instalación puede tener varios espacios, uno por equipo: cada uno con sus casos, sus catálogos,
-su configuración y sus usuarios, sin ver nada de los demás. Los crea y los administra un
-superadministrador, por ahora con el API, porque todavía no hay una pantalla para eso.
+su configuración y sus usuarios, sin ver nada de los demás. Los maneja un superadministrador en la
+**Consola**, en `/consola`, que abre desde el menú de su cuenta. Nadie más la ve ni puede usar sus rutas
+del API.
 
-**Con un solo espacio no se nota nada**: las direcciones son `/casos`, `/tablero`, `/dashboard` y
-`/configuracion`, y ninguna pantalla habla de espacios. Desde el segundo:
+**Con un solo espacio, lo único nuevo es esa entrada**, y solo en el menú del superadministrador: las
+direcciones son `/casos`, `/tablero`, `/dashboard` y `/configuracion`, y ninguna otra pantalla habla de
+espacios. Desde el segundo:
 
 - Las direcciones llevan el espacio: `/o/equipo-norte/casos`. Así, dos pestañas del mismo navegador
   pueden estar en dos espacios, y un enlace lleva siempre al suyo. Las de antes, sin espacio, siguen
@@ -1525,32 +1554,13 @@ superadministrador, por ahora con el API, porque todavía no hay una pantalla pa
 - Un superadministrador puede entrar a todos, también a los que no son suyos, y mientras está en uno
   lo dice un aviso sobre la pantalla, con **Salir del espacio**. Cada entrada queda en la
   [auditoría](#auditoría).
-- A quien se saca de un espacio, o está en uno que se suspende, se le cierra la pantalla que tenga
-  abierta. Si está en otro, lo elige, y su sesión sigue. Si era el único, vuelve a la pantalla de
-  ingreso, y no puede entrar hasta que lo agreguen a un espacio o el suyo se vuelva a abrir: el
+- A quien se saca de un espacio, o está en uno que se suspende o se elimina, se le cierra la pantalla
+  que tenga abierta. Si está en otro, lo elige, y su sesión sigue. Si era el único, vuelve a la pantalla
+  de ingreso, y no puede entrar hasta que lo agreguen a un espacio o el suyo se vuelva a abrir: el
   ingreso le responde lo mismo que a una contraseña incorrecta.
-- **Un servidor MCP trabaja por ahora en un solo espacio**, el único de su usuario, porque todavía no
-  puede decir en cuál. No agregues el usuario asistente a un segundo espacio: el API le respondería
-  409 en los dos. Para que otro equipo tenga el suyo, conéctalo con un usuario que esté solo en el
-  espacio de ese equipo.
 - La pantalla de ingreso, que es de todos, muestra el icono de la aplicación y no el logo de un equipo.
 
-Un espacio que no existe y uno donde la persona no trabaja responden lo mismo, también en el API.
-
-Las solicitudes llevan un token en `Authorization: Bearer`: es el campo `token` de lo que responde
-`POST /api/auth/login` con `{"username": "…", "password": "…"}`. Las de abajo son de toda la
-instalación. Las de los casos, los catálogos y la configuración son de un espacio: quien está en
-varios dice cuál con su `slug` en la cabecera `X-Space`, y sin ella recibe 409.
-
-| Solicitud | Qué hace |
-| --- | --- |
-| `GET /api/admin/spaces` | Lista los espacios. |
-| `POST /api/admin/spaces` con `{"slug": "equipo-norte", "name": "Equipo Norte"}` | Crea uno, con los roles Administrador y Agente y el SLA de siempre, sin módulos ni miembros. El `slug`, de 2 a 40 letras minúsculas sin tildes, números y guiones, no se puede cambiar después. |
-| `PATCH /api/admin/spaces/2` con `{"status": "SUSPENDED"}` o `{"status": "ACTIVE"}` | Lo suspende, y nadie más que un superadministrador puede entrar, o lo vuelve a abrir. |
-| `PUT /api/admin/spaces/2/members/5` con `{"roleId": 4}` | Pone al usuario 5 en el espacio, o le cambia el rol. Los roles de un espacio los da `GET /api/roles`, con su `slug` en la cabecera `X-Space`. |
-| `DELETE /api/admin/spaces/2/members/5` | Lo saca del espacio. Sus casos quedan, con su nombre. |
-
-Antes de crear el segundo espacio:
+#### Antes de crear el segundo
 
 - **Actualiza el servidor MCP** de cada persona que lo use a la versión que viene con esta
   aplicación. Desde que hay dos espacios, el número de un caso ya no es su id, y un servidor MCP de la
@@ -1558,14 +1568,156 @@ Antes de crear el segundo espacio:
   un caso, y dice que hay que actualizarlo. **A los demás usuarios no**: un servidor de la versión 1
   conectado con el de una persona cambiaría otro caso sin avisar, así que actualízalo o detenlo antes.
   Los casos que ya existen conservan su código, y cada espacio sigue su propia numeración; uno nuevo
-  empieza en `SOP-00001`.
+  empieza en `SOP-00001`. No hay vuelta atrás a la numeración de antes, tampoco al eliminar los demás
+  espacios.
 - **El API tiene que conectarse con su propio usuario** de PostgreSQL, como hace Docker Compose (ver
   [Base de datos](#base-de-datos)). Con un superusuario o un usuario con BYPASSRLS, la base de datos no
   separa los datos de un espacio de los de otro: el API no crea el segundo, y no arranca si ya lo hay.
 - **Espera a que termine cualquier importación** de casos. Mientras una está en curso, crear el segundo
   espacio responde 503 y no cambia nada.
 
-No hay vuelta atrás a la numeración de antes, ni todavía una forma de eliminar un espacio.
+#### Crear un espacio y darle usuarios
+
+1. En **Consola > Espacios**, escribe el nombre del equipo. La consola propone el identificador, que va
+   en las direcciones del espacio: de 2 a 40 letras minúsculas sin tildes, números y guiones. Revísalo
+   antes de crear, porque **no se puede cambiar después**; el nombre, sí, en su fila. Dos espacios no
+   pueden llamarse igual, tampoco si solo cambian las mayúsculas o las tildes.
+2. El espacio empieza con los roles Administrador y Agente y el SLA de siempre, sin casos, catálogos,
+   módulos ni usuarios. **Entrar** te lleva a él.
+3. En **Consola > Usuarios**, **Nuevo usuario** crea la cuenta de una persona con una contraseña
+   temporal, su espacio y su rol ahí. A quien ya tiene cuenta, **Espacios** la agrega a otro, le cambia
+   el rol en cada uno o la saca: es la misma cuenta, con la misma contraseña, en todos.
+
+Con el primer administrador basta: él crea los demás usuarios de su equipo en **Configuración >
+Usuarios** de su espacio, como siempre.
+
+**La contraseña que se pone en la consola es temporal.** Al ingresar con ella, la persona llega a
+«Cambia tu contraseña», y no puede hacer nada más hasta poner una suya, distinta. La que pone un
+administrador en **Configuración > Usuarios** no obliga a cambiarla.
+
+En la lista de usuarios están los de toda la instalación. **Desactivar** a alguien ahí lo deja fuera de
+todos sus espacios, y sacarlo de un espacio, solo de ese; lo que registró se conserva con su nombre. Si
+la persona está en un solo espacio, el administrador de ese espacio puede volver a activarla. Los
+nombres de `ADMIN_USERNAME` y `MCP_USERNAME` no se pueden crear en la consola: esas cuentas las prepara
+el arranque.
+
+#### Un asistente por espacio
+
+Cada espacio puede tener un usuario asistente, con el que su [servidor
+MCP](#asistentes-de-ia-mcp-y-skills) trabaja solo en ese espacio. El de `MCP_USERNAME` y `MCP_PASSWORD`
+del `.env`, si los pusiste, empieza en el espacio predeterminado y se cambia ahí. El de los demás se
+crea en **Consola > Asistentes**:
+
+1. **Crear asistente** propone el usuario, `asistente-equipo-norte`, y le pone una contraseña al azar.
+   **Se muestra una sola vez**, y nadie puede volver a leerla: si se pierde, **Nueva contraseña** pone
+   otra, y el servidor MCP que usaba la anterior deja de entrar.
+2. **Descargar archivo** la guarda en `soporte-equipo-norte.env`, con el usuario. Tu navegador lo
+   escribe con lo que hay en la pantalla: el servidor no guarda ninguna copia. Es la llave de ese
+   equipo: ponlo en una carpeta que solo lea quien usa el asistente, fuera del repositorio.
+3. En la configuración del asistente de IA, dile al servidor MCP que lo lea con `SUPPORT_ENV_FILE`. Si
+   la aplicación no está en `http://localhost:4300`, pon también su dirección en `SUPPORT_API_URL`:
+
+   ```json
+   {
+     "mcpServers": {
+       "soporte-norte": {
+         "command": "node",
+         "args": ["/ruta/al/proyecto/mcp/server.mjs"],
+         "env": {
+           "SUPPORT_ENV_FILE": "/ruta/privada/soporte-equipo-norte.env",
+           "SUPPORT_API_URL": "http://localhost:4300/api"
+         }
+       }
+     }
+   }
+   ```
+
+Quien atiende a dos equipos registra dos servidores, con nombres distintos y cada uno con su archivo.
+Un asistente es de un solo espacio: no se puede agregar a otro ni hacer superadministrador. **Quitar**
+cierra su cuenta; los casos que registró conservan su nombre. Los de un espacio eliminado quedan sin
+espacio y ya no pueden entrar, y su nombre de usuario sigue ocupado: el siguiente se llama
+`asistente-equipo-norte-2`. Siguen en **Consola > Usuarios**, donde **Desactivar** cierra su cuenta.
+
+El asistente del `.env` nunca toma el lugar de uno creado en la consola. Si eliminas el espacio donde
+trabaja, o lo sacas de él, el siguiente arranque lo pone en el predeterminado, salvo que ese ya tenga el
+suyo: entonces no cambia nada, el del `.env` se queda sin espacio y el log del API lo avisa. Para que
+tome su lugar, quita el otro en **Consola > Asistentes** y ejecuta `docker compose restart api`. Si ya no
+lo necesitas, deja `MCP_PASSWORD` vacía.
+
+La consola no tiene un botón para sacar de su espacio al asistente del `.env`: se hace [con el
+API](#con-el-api). Si el espacio es el 2 y el asistente es el usuario 5, con
+`DELETE /api/admin/spaces/2/members/5`; los dos números están en `GET /api/admin/assistants`.
+
+#### El espacio predeterminado
+
+Es el espacio donde el arranque pone a los usuarios del `.env` que todavía no están en ninguno, y al
+empezar es «Espacio 1». No se puede suspender ni eliminar: elige antes otro con **Hacer
+predeterminado**. Cambiarlo no mueve a nadie: el asistente de `MCP_USERNAME` sigue en el espacio donde
+está, también si después cambias ese nombre.
+
+#### Suspender un espacio
+
+**Suspender** lo cierra sin borrar nada: ni sus usuarios ni su asistente pueden entrar, y a quien esté
+dentro se le cierra la pantalla. Un superadministrador sí puede entrar. **Reactivar** lo abre como
+estaba.
+
+#### Eliminar un espacio
+
+**Eliminar** dice su identificador y cuántos casos y miembros tiene, y pide escribir su nombre. **No se
+puede deshacer.** Desde ese momento nadie entra en él, tampoco un superadministrador, y el API borra lo
+suyo en segundo plano. Con miles de casos tarda unos minutos: mientras tanto, la lista dice
+«Eliminando…», y su identificador sigue ocupado. Si el API se detiene a la mitad, sigue donde iba al
+volver a iniciar, y si algo falla, el log lo dice y el API lo intenta de nuevo.
+
+| Se borra | Se conserva |
+| --- | --- |
+| Los casos, con sus observaciones, su historial, sus tiempos y sus archivos adjuntos | Las cuentas de las personas, que siguen en sus demás espacios. Quien no está en otro ya no puede ingresar hasta que lo agreguen a uno. |
+| Sus empresas, responsables, tipos de soporte y módulos | La [auditoría](#auditoría) de lo que pasó en él, con el nombre y el identificador que tenía |
+| Su configuración: SLA, recordatorios, logo y la IA, con sus API keys | Los demás espacios, en los que nada cambia |
+| Sus roles, el acceso de sus miembros y lo que cada uno eligió para su vista | Los [respaldos](#respaldos) de antes, con todos sus datos. La carpeta `backups/adjuntos/<número>/` no se borra sola: si tienes que deshacerte de ellos, bórrala a mano. |
+
+Para recuperarlo solo queda uno de esos respaldos, y restaurarlo devuelve la instalación entera a ese
+día. «Espacio 1» se puede eliminar como cualquier otro, si antes otro es el predeterminado.
+
+#### Más de un superadministrador
+
+En **Consola > Usuarios**, el interruptor **Superadmin** se lo da a otra persona o se lo quita. Puede
+entrar a todos los espacios con todos los permisos, aunque no sea miembro de ninguno, y usar la consola:
+dáselo solo a quien administra la instalación. **Conviene que haya dos**: si uno olvida su contraseña,
+el otro le pone una temporal en la consola, sin tocar la base de datos. Quitárselo, desactivarlo o
+cambiarle la contraseña cierra sus sesiones.
+
+**Siempre queda uno.** El API responde 409 a lo que dejaría la instalación sin un superadministrador que
+pueda ingresar, lo pida quien lo pida. Si aun así ninguno puede, porque los dos olvidaron su contraseña,
+se recupera desde el servidor, como dice [Usuarios y roles](#usuarios-y-roles).
+
+#### Con el API
+
+Lo mismo que hace la consola, para un script. Las solicitudes llevan un token en
+`Authorization: Bearer`: es el campo `token` de lo que responde `POST /api/auth/login` con
+`{"username": "…", "password": "…"}`. Las de abajo son de toda la instalación y solo para un
+superadministrador. Las de los casos, los catálogos y la configuración son de un espacio: quien está en
+varios dice cuál con su `slug` en la cabecera `X-Space`, y sin ella recibe 409. Un espacio que no existe
+y uno donde la persona no trabaja responden lo mismo.
+
+| Solicitud | Qué hace |
+| --- | --- |
+| `GET /api/admin/spaces` | Lista los espacios, con cuántos miembros y casos tiene cada uno, cuál es el predeterminado (`isDefault`) y cuál se está eliminando (`deleting`). |
+| `POST /api/admin/spaces` con `{"slug": "equipo-norte", "name": "Equipo Norte"}` | Crea uno. El `slug` no se puede cambiar después. |
+| `PATCH /api/admin/spaces/2` con `{"status": "SUSPENDED"}`, `{"status": "ACTIVE"}` o `{"name": "Equipo Sur"}` | Lo suspende, lo vuelve a abrir o le cambia el nombre. |
+| `PUT /api/admin/default-space` con `{"spaceId": 2}` | Lo hace el predeterminado. |
+| `DELETE /api/admin/spaces/2` con `{"name": "Equipo Norte"}` | **Lo elimina para siempre**, si el nombre es el suyo. |
+| `GET /api/admin/spaces/2/roles` | Los roles del espacio, con su `id`. |
+| `PUT /api/admin/spaces/2/members/5` con `{"roleId": 4}` | Pone al usuario 5 en el espacio, o le cambia el rol. |
+| `DELETE /api/admin/spaces/2/members/5` | Lo saca del espacio. |
+| `GET /api/admin/users?q=ana&page=1` | Los usuarios de la instalación, de a 50 (`pageSize`, hasta 200), con los espacios de cada uno. |
+| `POST /api/admin/users` con `{"username": "ana", "name": "Ana Ruiz", "password": "…", "membership": {"spaceId": 2, "roleId": 4}}` | Crea uno, con una contraseña temporal. `membership` y `superadmin` son opcionales. |
+| `PATCH /api/admin/users/5` con `{"name": "…"}`, `{"active": false}` o `{"superadmin": true}` | Cambia su nombre, lo desactiva o lo activa, y lo hace superadministrador o deja de serlo. |
+| `POST /api/admin/users/5/password` con `{"password": "…"}` | Le pone una contraseña temporal. |
+| `GET /api/admin/assistants` | El asistente de cada espacio. |
+| `POST /api/admin/spaces/2/assistant` | Crea el del espacio, y responde su contraseña (`credentials`). |
+| `POST /api/admin/spaces/2/assistant/password` | Le pone otra, y la responde. |
+| `DELETE /api/admin/spaces/2/assistant` | Lo quita. |
 
 ## Arquitectura
 
@@ -1605,7 +1757,7 @@ api/
   src/transfer/            importación, plantilla y exportación (Excel, PDF)
   src/dashboard/           métricas y su reporte (Excel, PDF)
   src/users/               usuarios del espacio, sus roles y quién puede cambiar cada cuenta
-  src/admin/               los espacios de la instalación y sus miembros, para un superadministrador
+  src/admin/               la consola de superadmin: los espacios, sus miembros, los usuarios de la instalación y los asistentes, y lo que borra un espacio eliminado
   src/preferences/         preferencias de cada usuario (las columnas de la lista de casos…)
   src/settings/            recordatorios
   src/branding/            logo de la empresa
@@ -1616,7 +1768,7 @@ api/
 web/
   src/app/core/            cliente del API, sesión, tema, utilidades
   src/app/layout/          menú y campana de avisos
-  src/app/pages/           pantallas: casos, tablero, dashboard, configuración
+  src/app/pages/           pantallas: casos, tablero, dashboard, configuración, consola de superadmin
   src/styles.css           paleta de colores y componentes base
 mcp/                       servidor MCP y guía para asistentes
 skills/                    skill para asistentes de IA (formato Agent Skills)
@@ -1640,9 +1792,11 @@ docker-compose.yml
   dijera se rechaza a todos. El API responde 403 a un agente en esas rutas, con el rol que el usuario
   tiene guardado en ese momento y no con el que tenía al iniciar sesión; la web, además, le oculta
   esas pestañas y botones. El usuario asistente del MCP es un agente.
-- **La cuenta del superadministrador** solo la cambia él: con su contraseña, su nombre, su rol o su
-  estado en manos de otro administrador, ese administrador podría tomarla (ver
-  [Usuarios y roles](#usuarios-y-roles)). Los nombres de usuario de `ADMIN_USERNAME` y
+- **La cuenta de un superadministrador** solo la cambian él u otro superadministrador: con su
+  contraseña, su nombre, su rol o su estado en manos de un administrador, ese administrador podría
+  tomarla (ver [Usuarios y roles](#usuarios-y-roles)). Las rutas de la consola (`/api/admin`) responden
+  403 a todos los demás, cada cambio queda en la auditoría, y una misma cuenta pone ahí 20 contraseñas
+  por minuto como máximo. Los nombres de usuario de `ADMIN_USERNAME` y
   `MCP_USERNAME` no se pueden crear desde la aplicación: quien los creara sabría la contraseña de una
   cuenta que un arranque posterior toma como suya. Una instalación que quedó sin superadministrador
   no tiene esta protección hasta que haya uno (ver [Actualizar](#actualizar)).
@@ -1710,7 +1864,8 @@ docker-compose.yml
   [Acceso desde otras máquinas](#acceso-desde-otras-máquinas)), dan a cada equipo su dirección real.
 - **API keys de IA** cifradas en la base de datos con AES-256-GCM y una clave que sale de
   `APP_SECRET`: quien lee la base de datos o un respaldo no las ve, y una key alterada ahí no se
-  acepta. Una key solo se envía al servidor con el que se guardó.
+  acepta, ni una copiada de otro espacio o de otro proveedor. Una key solo se envía al servidor con el
+  que se guardó.
 - **El servidor de IA compatible**, cuya dirección escribe un administrador, no puede ser de la red
   interna: el API resuelve el nombre, rechaza las direcciones de la propia máquina, de la red
   privada, de los demás contenedores y de los metadatos de una nube, y se conecta a la misma que
@@ -1807,7 +1962,8 @@ lo que cambió, antes y después.
 | --- | --- |
 | `auth.…` | Los ingresos, los fallidos y los cambios de la propia contraseña, los bloqueos de un usuario o de una dirección, y las entradas a un espacio (`auth.space_entered`): al ingresar o al elegirlo, y de un superadministrador, una por sesión y espacio. Si hay más de 30 de una misma clase en un minuto, el resto solo se cuenta, en una fila `auth.login_failed_summary`. |
 | `users.…` y `memberships.…` | Un usuario creado, su nombre, otra contraseña (no cuál), su rol, si se desactivó o se volvió a activar, y cuándo un superadministrador lo puso en un espacio o lo sacó de él. `users.create_conflict`, un usuario que alguien quiso crear y ya existía. |
-| `space.…` | Un espacio creado, suspendido o vuelto a abrir: dos filas, una de toda la instalación y otra del espacio. |
+| `user.…` y `superadmin.…` | Lo que un superadministrador hace con una cuenta de la instalación, que no es de un solo espacio. Una contraseña nueva (no cuál) queda además en cada espacio de esa persona. |
+| `space.…` | Un espacio creado, renombrado, suspendido, vuelto a abrir, hecho el predeterminado o eliminado: dos filas, una de toda la instalación y otra del espacio. `space.purged`, solo de la instalación, dice cuándo terminó de borrarse lo que tenía uno eliminado. |
 | `catalog.…` | Lo que se agrega, se edita o se elimina en las empresas, los responsables, los tipos de soporte y los módulos. |
 | `config.…` | Los cambios del SLA, de los recordatorios, del logo y de la IA (de una API key, solo si se puso o se quitó). |
 | `import.completed` y `export.…` | Las hojas importadas, con cuántos casos, y los archivos de casos y del dashboard que alguien descargó, con sus filtros. |

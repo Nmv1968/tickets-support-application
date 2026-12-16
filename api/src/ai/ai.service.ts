@@ -24,6 +24,7 @@ import { lockEdit } from '../spaces/edit-lock';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import { TEXT_MAX } from '../tickets/ticket-input';
 import { TICKET_NOT_FOUND, TicketsService } from '../tickets/tickets.service';
+import { aiKeyPlace } from './ai-keys';
 import { anthropicAdapter } from './anthropic.adapter';
 import { geminiAdapter } from './gemini.adapter';
 import { openAiAdapter } from './openai.adapter';
@@ -98,13 +99,14 @@ export class AiService {
   ) {}
 
   async config(): Promise<ProviderConfigDto[]> {
-    const rows = await this.prisma.aiProviderConfig.findMany({ where: { spaceId: currentSpaceId() } });
+    const spaceId = currentSpaceId();
+    const rows = await this.prisma.aiProviderConfig.findMany({ where: { spaceId } });
     return PROVIDERS.map((info) => {
       const row = rows.find((r) => r.provider === info.id);
       let keyHint: string | null = null;
       if (row?.apiKeyEnc) {
         try {
-          keyHint = `…${decryptSecret(row.apiKeyEnc).slice(-4)}`;
+          keyHint = `…${decryptSecret(row.apiKeyEnc, aiKeyPlace(spaceId, row.provider)).slice(-4)}`;
         } catch {
           keyHint = null; // APP_SECRET changed: the key must be entered again.
         }
@@ -140,7 +142,7 @@ export class AiService {
       // An empty string removes the stored key and undefined keeps it, except when the URL changes:
       // the key was saved for the old URL, so it goes unless the new one comes in the same request.
       // Otherwise changing the URL would be a way to have the server send the key to any host.
-      const apiKeyEnc = apiKey ? encryptSecret(apiKey) : input.apiKey !== undefined || baseUrl !== storedUrl ? null : undefined;
+      const apiKeyEnc = apiKey ? encryptSecret(apiKey, aiKeyPlace(spaceId, provider)) : input.apiKey !== undefined || baseUrl !== storedUrl ? null : undefined;
       const data = {
         apiKeyEnc,
         // A URL is written only by a statement that also writes the key column, and a key is never
@@ -317,7 +319,8 @@ export class AiService {
    */
   private async credentials(provider: ProviderId, typed: TypedCredentials = {}): Promise<{ cred: AiCredentials; model: string | null }> {
     const info = providerInfo(provider);
-    const row = await this.prisma.aiProviderConfig.findUnique({ where: { spaceId_provider: { spaceId: currentSpaceId(), provider } } });
+    const spaceId = currentSpaceId();
+    const row = await this.prisma.aiProviderConfig.findUnique({ where: { spaceId_provider: { spaceId, provider } } });
 
     const storedUrl = storedBaseUrl(info, row);
     const baseUrl = info.needsBaseUrl && typed.baseUrl !== undefined ? cleanBaseUrl(typed.baseUrl) : storedUrl;
@@ -331,7 +334,7 @@ export class AiService {
         );
       }
       try {
-        apiKey = decryptSecret(row.apiKeyEnc);
+        apiKey = decryptSecret(row.apiKeyEnc, aiKeyPlace(spaceId, provider));
       } catch {
         throw new AiError('La API key guardada ya no se puede leer (cambió APP_SECRET). Ingrésala de nuevo.');
       }

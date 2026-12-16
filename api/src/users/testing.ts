@@ -1,5 +1,5 @@
 import type { SystemRole } from '@prisma/client';
-import { EDIT_LOCK, TEST_SPACE, fakeTenantPrisma, missingRow, sqlText, systemRole, uniqueViolation } from '../common/testing';
+import { EDIT_LOCK, HOLD_EDITS, TEST_SPACE, fakeTenantPrisma, missingRow, sqlText, systemRole, uniqueViolation } from '../common/testing';
 import { EventsService } from '../events/events.service';
 import { spaceContext } from '../spaces/space-context';
 import { WORKING_SUPERADMIN, workingSpaceAdmin } from './admins';
@@ -10,7 +10,7 @@ import { WORKING_SUPERADMIN, workingSpaceAdmin } from './admins';
 /** A role the team made, the id 7 of the space of the test. */
 export const CUSTOM_ROLE = { id: 7, name: 'Consulta', systemKey: null, permissions: ['CASOS_VER' as const] };
 
-/** A user as a test gives it. What it leaves out: active, without a password, an agent of the space of the test and of no other. */
+/** A user as a test gives it. What it leaves out: active, without a password nor one to change, an agent of the space of the test and of no other. */
 export interface AccountRow {
   id?: number;
   username: string;
@@ -19,6 +19,7 @@ export interface AccountRow {
   passwordHash?: string | null;
   isSuperadmin?: boolean;
   isAssistant?: boolean;
+  mustChangePassword?: boolean;
   tokenVersion?: number;
   /** Their system role in the space of the test, 'CUSTOM' for `CUSTOM_ROLE`, null for who has no membership of it. */
   role?: SystemRole | 'CUSTOM' | null;
@@ -37,6 +38,7 @@ export interface StoredAccount {
   passwordHash: string | null;
   isSuperadmin: boolean;
   isAssistant: boolean;
+  mustChangePassword: boolean;
   tokenVersion: number;
 }
 
@@ -47,6 +49,9 @@ interface StoredMember {
   active: boolean;
   removedAt: Date | null;
 }
+
+/** What a new user has when nothing else is said, as the database gives it. */
+const NEW_USER = { active: true, passwordHash: null, isSuperadmin: false, isAssistant: false, mustChangePassword: false, tokenVersion: 0 };
 
 type Data = Record<string, unknown>;
 
@@ -78,7 +83,7 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
   for (const { role = 'AGENT', member, otherSpaces = 0, ...user } of rows) {
     const id = user.id ?? lastId + 1;
     lastId = Math.max(lastId, id);
-    users.push({ name: user.username, active: true, passwordHash: null, isSuperadmin: false, isAssistant: false, tokenVersion: 0, ...user, id });
+    users.push({ name: user.username, ...NEW_USER, ...user, id });
     others.set(id, otherSpaces);
     if (role) members.push({ userId: id, spaceId, roleId: role === 'CUSTOM' ? CUSTOM_ROLE.id : systemRole(role).id, active: true, removedAt: null, ...member });
   }
@@ -96,7 +101,7 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
       const { role, user } = full(member);
       return role.systemKey === 'ADMIN' && member.active && !member.removedAt && user.active && !!user.passwordHash;
     });
-  type MemberKey = { userId_spaceId: { userId: number; spaceId: number }; removedAt?: null; active?: true; user?: { active: true } };
+  type MemberKey = { userId_spaceId: { userId: number; spaceId: number }; removedAt?: null; active?: true };
   const addMember = (data: Data): void => {
     const row = { active: true, removedAt: null, ...data } as StoredMember;
     if (memberAt(row)) throw uniqueViolation('Membership');
@@ -119,9 +124,9 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
           return users.filter((user) => user.isSuperadmin && user.active && user.passwordHash).length;
         }),
       ),
-      findUnique: jest.fn(({ where }: { where: { username: string } }) =>
+      findUnique: jest.fn(({ where }: { where: { username: string } | { id: number } }) =>
         query(() => {
-          const user = users.find((candidate) => candidate.username === where.username);
+          const user = users.find((candidate) => ('id' in where ? candidate.id === where.id : candidate.username === where.username));
           return user ? { ...user } : null;
         }),
       ),
@@ -130,7 +135,7 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
           for (const row of data) {
             say(`create user ${row.username}`);
             if (users.some((user) => user.username === row.username)) throw uniqueViolation('User');
-            const added = { active: true, passwordHash: null, isSuperadmin: false, isAssistant: false, tokenVersion: 0, ...row } as unknown as StoredAccount;
+            const added = { ...NEW_USER, ...row } as unknown as StoredAccount;
             checkFlags({ isSuperadmin: false, isAssistant: false }, added);
             users.push(added);
           }
@@ -167,11 +172,20 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
           return listed.sort((a, b) => a.user.name.localeCompare(b.user.name, 'es'));
         }),
       ),
+      // An assistant of the space who may log in, unless it is `not`: the one made in the console, for the seed.
+      findFirst: jest.fn(({ where }: { where: { user: { id?: { not: number } } } }) =>
+        query(() => {
+          const not = where.user.id?.not;
+          expect(where).toEqual({ spaceId, active: true, removedAt: null, user: { isAssistant: true, active: true, ...(not !== undefined && { id: { not } }) } });
+          const found = members.filter(({ active, removedAt, userId }) => active && !removedAt && userOf(userId).isAssistant && userOf(userId).active && userId !== not);
+          return found.length > 0 ? { ...full(found[0]), space: { name: `Espacio ${spaceId}` } } : null;
+        }),
+      ),
       findUnique: jest.fn(({ where }: { where: MemberKey }) =>
         query(() => {
           const member = memberAt(where.userId_spaceId);
           if (!member || (where.removedAt === null && member.removedAt)) return null;
-          return (where.active && !member.active) || (where.user?.active && !userOf(member.userId).active) ? null : full(member);
+          return where.active && !member.active ? null : full(member);
         }),
       ),
       findUniqueOrThrow: jest.fn(({ where }: { where: MemberKey }) =>
@@ -224,8 +238,8 @@ export function fakeAccounts(rows: AccountRow[], spaceId = TEST_SPACE) {
     $executeRaw: jest.fn((sql: TemplateStringsArray, ...values: unknown[]) =>
       query(() => {
         const text = sqlText(sql);
-        if (text !== EDIT_LOCK) expect(text).toBe('SELECT pg_advisory_xact_lock(?::int, ?::int)');
-        say(`lock ${values.join(' ')}`);
+        if (text !== EDIT_LOCK && text !== HOLD_EDITS) expect(text).toBe('SELECT pg_advisory_xact_lock(?::int, ?::int)');
+        say(`${text === HOLD_EDITS ? 'hold' : 'lock'} ${values.join(' ')}`);
         return 1;
       }),
     ),

@@ -20,6 +20,12 @@ interface Fixtures {
   uid: string;
   /** A user of its own for the test, for what is kept per user (columns, the filter panel), in the first space. An agent unless asked for an administrator. */
   newUser: (role?: TestUser['role']) => Promise<TestUser>;
+  /**
+   * A superadmin of its own for the test, who is also an administrator of the first space as the one of
+   * the .env is. For the console: the passwords a superadmin gives are limited by the minute, and the
+   * audit says who did each thing.
+   */
+  newSuperadmin: () => Promise<TestUser>;
   /** A space of its own for the test, empty and with nobody in it: `api.addMember` puts a user in it. Named after its number in the test unless given a name. */
   newSpace: (name?: string) => Promise<TestSpace>;
   /**
@@ -60,6 +66,14 @@ export const test = base.extend<Fixtures>({
       count++;
       const username = `e2e.${uid}.${count}`;
       return api.createUser({ username, name: `Usuario Demo ${count} ${uid}`, password: randomBytes(12).toString('hex'), role });
+    });
+  },
+
+  newSuperadmin: async ({ api, newUser }, use) => {
+    await use(async () => {
+      const user = await newUser('ADMIN');
+      await api.makeSuperadmin(user);
+      return user;
     });
   },
 

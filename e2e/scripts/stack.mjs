@@ -648,12 +648,17 @@ function upgradeEnv(port, appSecret, fixture, adminUsername) {
   };
 }
 
-/** The AI key as the API decrypts it (api/src/common/crypto.ts), or null when this APP_SECRET does not open it. */
-function decryptSecret(appSecret, stored) {
+/**
+ * The AI key as the API decrypts it (api/src/common/crypto.ts), or null when this APP_SECRET does not open
+ * it. `place` is the space and the provider it is of, which a key of the v1 (without `v2.`) does not say.
+ */
+function decryptSecret(appSecret, stored, place) {
   try {
     const key = scryptSync(appSecret, 'support-tickets-ai-keys', 32);
-    const [iv, tag, data] = stored.split('.').map((part) => Buffer.from(part, 'base64'));
+    const tied = stored.startsWith('v2.');
+    const [iv, tag, data] = (tied ? stored.slice(3) : stored).split('.').map((part) => Buffer.from(part, 'base64'));
     const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+    if (tied) decipher.setAAD(Buffer.from(place, 'utf8'));
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
   } catch {
@@ -807,9 +812,15 @@ async function upgrade(argv) {
   const missing = invariants.attachments.filter((attachment) => !(attachment.storedName in files));
   // A backup keeps the files of the attachments deleted after it copied them; a row without its file is another matter.
   if (missing.length) log(`AVISO: ${missing.length} adjunto(s) de la base sin su archivo en ${shownPath(uploads)}: ${missing.map((a) => a.storedName).join(', ')}.`);
-  const keys = JSON.parse(psqlQuery(values, `SELECT coalesce(json_agg(json_build_object('provider', provider, 'apiKeyEnc', "apiKeyEnc") ORDER BY provider), '[]') FROM "AiProviderConfig";`));
-  const ai = keys.map(({ provider, apiKeyEnc }) => {
-    const key = apiKeyEnc ? decryptSecret(appSecret, apiKeyEnc) : null;
+  // The space through to_jsonb, as the role below: the backup of a version without spaces gives a null.
+  const keys = JSON.parse(
+    psqlQuery(
+      values,
+      `SELECT coalesce(json_agg(json_build_object('provider', c.provider, 'spaceId', to_jsonb(c) ->> 'spaceId', 'apiKeyEnc', c."apiKeyEnc") ORDER BY c.provider), '[]') FROM "AiProviderConfig" c;`,
+    ),
+  );
+  const ai = keys.map(({ provider, spaceId, apiKeyEnc }) => {
+    const key = apiKeyEnc ? decryptSecret(appSecret, apiKeyEnc, `ai-key:${spaceId}:${provider}`) : null;
     // What Configuración > IA shows of a stored key (AiService.config): the API is read the same way after the upgrade.
     return { provider, keyHint: key === null ? null : `…${key.slice(-4)}` };
   });

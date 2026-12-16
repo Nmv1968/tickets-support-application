@@ -1,7 +1,8 @@
 import { Logger } from '@nestjs/common';
 import { compareSync, hashSync } from 'bcryptjs';
 import { fakeAudit } from './common/testing';
-import { SeedService } from './seed.service';
+import { ENV_ASSISTANT_SETTING, SeedService } from './seed.service';
+import { DEFAULT_SPACE_SETTING } from './spaces/default-space';
 import { spaceContext } from './spaces/space-context';
 import type { SpaceProvisioner } from './spaces/space-provisioner';
 import { ADMINS_LOCK } from './users/admins';
@@ -17,14 +18,27 @@ const DEFAULT_SPACE = 3;
  */
 function setup(rows: AccountRow[], defaultSpace: number | null = DEFAULT_SPACE) {
   const accounts = fakeAccounts(rows, DEFAULT_SPACE);
+  /** The settings of the installation. Read them after a start: what it keeps of the assistant is one. */
+  const settings = new Map<string, number>(defaultSpace === null ? [] : [[DEFAULT_SPACE_SETTING, defaultSpace]]);
+  const writes: string[] = [];
   const prisma = Object.assign(accounts.db.client, {
-    instanceSetting: { findUnique: () => Promise.resolve(defaultSpace === null ? null : { value: defaultSpace }) },
-    space: { findFirst: ({ where }: { where: { id: number } }) => Promise.resolve(where.id === defaultSpace ? { id: defaultSpace } : null) },
+    instanceSetting: {
+      findUnique: ({ where: { key } }: { where: { key: string } }) => Promise.resolve(settings.has(key) ? { value: settings.get(key) } : null),
+      upsert: ({ where: { key }, update }: { where: { key: string }; update: { value: number } }) => {
+        writes.push(key);
+        return Promise.resolve(settings.set(key, update.value));
+      },
+    },
+    space: {
+      findFirst: ({ where }: { where: { id: number } }) => Promise.resolve(where.id === defaultSpace ? { id: defaultSpace } : null),
+      // The only one: where the assistant stays when there are more is in database/space-purge.db-spec.ts.
+      findMany: () => Promise.resolve([]),
+    },
   });
   const spaces = { provisionAll: jest.fn().mockResolvedValue(undefined), provision: jest.fn().mockResolvedValue(undefined) };
   const audit = fakeAudit();
   const seed = new SeedService(prisma, accounts.events, spaces as unknown as SpaceProvisioner, audit.service);
-  return { ...accounts, spaces, audit, start: () => seed.onApplicationBootstrap() };
+  return { ...accounts, spaces, audit, settings, writes, start: () => seed.onApplicationBootstrap() };
 }
 
 const saved = { ...process.env };
@@ -110,14 +124,16 @@ describe('the first start', () => {
   });
 
   it('leaves a later start nothing to write', async () => {
-    const { stored, ended, audit, start } = setup([]);
+    const { stored, ended, audit, user, settings, writes, start } = setup([]);
     await start();
+    expect(settings.get(ENV_ASSISTANT_SETTING)).toBe(user('claude')!.id);
     const before = stored();
     const rows = audit.events.length;
+    writes.length = 0;
 
     await start();
 
-    expect(stored()).toEqual(before);
+    expect([stored(), writes]).toEqual([before, []]);
     expect(ended).toEqual([]);
     expect(audit.events).toHaveLength(rows);
     expect(warn).not.toHaveBeenCalled();
@@ -368,6 +384,28 @@ describe('the assistant', () => {
     expect(ended).toEqual([]);
   });
 
+  // The .env still asks for one. Deactivated is another thing: that an administrator does, and it stays.
+  it('is back in the default space when it was taken out of it, and of no other', async () => {
+    const { user, member, ended, start } = setup([JEFA, { ...CLAUDE, member: { active: false, removedAt: new Date(0) } }]);
+
+    await start();
+
+    expect(member('claude')).toEqual({ role: 'Agente', active: true, removedAt: null });
+    expect(user('claude')?.tokenVersion).toBe(3);
+    expect(ended).toEqual([]);
+  });
+
+  // Nobody is there to change it: its sessions would do nothing, on every start.
+  it('never has a password to change, also when it was a person the console gave one', async () => {
+    for (const given of [{}, { isAssistant: false }]) {
+      const { user, start } = setup([JEFA, { ...CLAUDE, ...given, mustChangePassword: true }]);
+
+      await start();
+
+      expect(user('claude')).toMatchObject({ isAssistant: true, mustChangePassword: false });
+    }
+  });
+
   it('is never made of somebody with a membership in another space, unless it was it already', async () => {
     const { stored, start } = setup([JEFA, { ...CLAUDE, isAssistant: false, passwordHash: 'la-suya', otherSpaces: 1 }]);
     const before = stored();
@@ -416,10 +454,13 @@ describe('the assistant', () => {
   // Otherwise nobody could give that person their role back: the API refuses another one to the assistant.
   it('is only the user of MCP_USERNAME: whoever was it before is an agent like any other', async () => {
     const persona: AccountRow = { username: 'persona', passwordHash: 'la-suya', isAssistant: true, tokenVersion: 5 };
-    const { user, member, ended, start } = setup([JEFA, persona, { ...persona, username: 'ajena', otherSpaces: 1 }]);
+    const { user, member, ended, settings, start } = setup([JEFA, persona, { ...persona, username: 'ajena', otherSpaces: 1, member: { active: false } }]);
+    // As the start before the change left it.
+    settings.set(ENV_ASSISTANT_SETTING, user('persona')!.id);
 
     await start();
 
+    expect(settings.get(ENV_ASSISTANT_SETTING)).toBe(user('claude')!.id);
     expect(user('claude')).toMatchObject({ isAssistant: true });
     expect(user('persona')).toMatchObject({ isAssistant: false, passwordHash: 'la-suya', active: true, tokenVersion: 5 });
     expect(member('persona')).toEqual({ role: 'Agente', active: true, removedAt: null });
@@ -431,6 +472,33 @@ describe('the assistant', () => {
         'El usuario "persona" ya no es el del asistente, que ahora es "claude" (MCP_USERNAME): sigue como Agente, y su rol se puede cambiar en Configuración > Usuarios.',
       ],
     ]);
+  });
+
+  // The MCP server of the space works with it, and the console answered its password only once.
+  it('takes the place of no assistant made in the console, whatever it was before, and says what to do', async () => {
+    const robot: AccountRow = { username: 'asistente-equipo', passwordHash: 'x', isAssistant: true, tokenVersion: 2 };
+    for (const claude of [[], [{ ...CLAUDE, role: null }], [{ ...CLAUDE, isAssistant: false }], [{ ...CLAUDE, member: { active: false, removedAt: new Date(0) } }]] as AccountRow[][]) {
+      warn.mockClear();
+      const { stored, ended, audit, settings, start } = setup([JEFA, robot, ...claude]);
+      const before = stored();
+
+      for (let i = 0; i < 2; i++) await start();
+
+      expect([stored(), ended, audit.events, settings.has(ENV_ASSISTANT_SETTING)]).toEqual([before, [], [], false]);
+      expect(warn.mock.calls).toEqual(
+        Array(2).fill([
+          'El espacio «Espacio 3» ya tiene un usuario asistente creado en la consola, "asistente-equipo", y se queda con él: el arranque no prepara ahí el de MCP_USERNAME ("claude"), ' +
+            'y un servidor MCP que use el .env de la instalación no puede ingresar. Para que el de MCP_USERNAME tome su lugar, quita el otro en Consola > Asistentes y reinicia el API.',
+        ]),
+      );
+    }
+
+    // Once it cannot log in, its place is free.
+    for (const out of [{ active: false }, { member: { active: false } }] as Partial<AccountRow>[]) {
+      const { user, start } = setup([JEFA, { ...robot, ...out }]);
+      await start();
+      expect([user('claude')?.isAssistant, user('asistente-equipo')?.isAssistant]).toEqual([true, false]);
+    }
   });
 
   // Without MCP_PASSWORD the .env names no assistant, and there is nobody to put in its place.

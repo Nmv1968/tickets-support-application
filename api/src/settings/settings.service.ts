@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { AuditService } from '../audit/audit.service';
 import { changedFields } from '../common/changed-fields';
+import { EventsService } from '../events/events.service';
 import { currentSpaceId } from '../spaces/current-space';
 import { lockEdit } from '../spaces/edit-lock';
 import { TenantPrisma } from '../spaces/tenant-prisma';
@@ -49,7 +50,11 @@ export class SettingsService {
   constructor(
     private readonly prisma: TenantPrisma,
     private readonly audit: AuditService,
-  ) {}
+    events: EventsService,
+  ) {
+    // Of a deleted space nothing stays.
+    events.spaceClosed$.subscribe((spaceId) => this.cache.delete(spaceId));
+  }
 
   /** See `Reminders.staleHours`. */
   staleHours(): Promise<number> {

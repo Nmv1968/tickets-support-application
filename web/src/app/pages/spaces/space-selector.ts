@@ -1,5 +1,5 @@
 import { ChangeDetectionStrategy, Component, ElementRef, Injector, inject, signal, viewChild } from '@angular/core';
-import { Router } from '@angular/router';
+import { Router, RouterLink } from '@angular/router';
 import { Say } from '../../core/announcer';
 import { Api } from '../../core/api';
 import type { SpaceSummary } from '../../core/api';
@@ -9,7 +9,7 @@ import { focusAfterRender } from '../../core/focus';
 import { Icon } from '../../core/icon';
 import { liveResource } from '../../core/loading';
 import { SoftDisabled } from '../../core/soft-disabled';
-import { SpaceSession } from '../../core/space';
+import { CONSOLE_URL, SpaceSession } from '../../core/space';
 import type { SpacesState } from '../../core/space-guards';
 import { Status } from '../../core/status';
 import { errorMessage } from '../../core/ui';
@@ -21,7 +21,7 @@ import { errorMessage } from '../../core/ui';
  */
 @Component({
   selector: 'app-space-selector',
-  imports: [AppLogo, Icon, Say, SoftDisabled, Status],
+  imports: [RouterLink, AppLogo, Icon, Say, SoftDisabled, Status],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <main class="grid min-h-dvh place-items-center p-4">
@@ -74,7 +74,7 @@ import { errorMessage } from '../../core/ui';
             </ul>
           } @else {
             <p class="rounded-control bg-elevated px-3 py-4 text-center text-muted">
-              {{ auth.user()?.superadmin ? 'Todavía no hay espacios.' : 'Tu usuario no pertenece a ningún espacio. Pide a un administrador que te agregue a uno.' }}
+              {{ auth.user()?.superadmin ? 'Todavía no hay espacios. Crea el primero en la consola.' : 'Tu usuario no pertenece a ningún espacio. Pide a un administrador que te agregue a uno.' }}
             </p>
           }
         } @else if (failed()) {
@@ -83,6 +83,9 @@ import { errorMessage } from '../../core/ui';
           <p class="py-4 text-center text-muted" aria-hidden="true">Cargando…</p>
         }
 
+        @if (auth.user()?.superadmin) {
+          <a class="btn w-full" [class]="spaces()?.length === 0 ? 'btn-primary' : 'btn-soft'" [routerLink]="consoleUrl"><app-icon name="shield-account-outline" /> Consola de superadmin</a>
+        }
         <button type="button" class="btn btn-ghost w-full" (click)="auth.logout()"><app-icon name="logout" /> Salir</button>
       </div>
     </main>
@@ -91,6 +94,7 @@ import { errorMessage } from '../../core/ui';
 export class SpaceSelectorPage {
   private readonly api = inject(Api);
   protected readonly auth = inject(Auth);
+  protected readonly consoleUrl = CONSOLE_URL;
   private readonly space = inject(SpaceSession);
   private readonly injector = inject(Injector);
   private readonly title = viewChild.required<ElementRef<HTMLElement>>('title');

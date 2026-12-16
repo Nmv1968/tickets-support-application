@@ -10,7 +10,7 @@ import { ensureDbRoles } from '../db-roles';
 import { spaceContext } from '../spaces/space-context';
 import type { SpaceStore } from '../spaces/space-context';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
-import type { TenantPrisma } from '../spaces/tenant-prisma';
+import type { ScopedTx, TenantPrisma } from '../spaces/tenant-prisma';
 import {
   SCHEMA,
   createTestDatabase,
@@ -293,6 +293,37 @@ describeDatabase(__filename, 'the audit', () => {
         { spaceId: 1, spaceSlug: (await owner.space.findUniqueOrThrow({ where: { id: 1 } })).slug, ip: '10.0.0.7' },
         { spaceId: 2, spaceSlug: 'espacio-2', ip: '10.0.0.7' },
       ]);
+    });
+
+    // What a superadmin does to a user from the console, from no space: the administrators of each of their spaces see it.
+    it('writes a change of no space with a copy in each space it is told, all of them or none, and goes on in none', async () => {
+      const before = await rows();
+      const console = testStore(null, { console: true, userId: 2, actor: { id: 2, username: 'ana', asSuperadmin: true }, ip: '10.0.0.7' });
+      const reset = (after: (tx: ScopedTx) => Promise<unknown>): Promise<unknown> =>
+        spaceContext.run(console, async () =>
+          prisma.tenantTransaction(async (tx) => {
+            await audit.record(tx, { action: 'user.password_reset', target: { type: 'user', id: 7 }, details: { username: 'beto' } }, [1, 2]);
+            return after(tx);
+          }),
+        );
+
+      const left = await reset(async (tx) => ({
+        store: spaceContext.getStore()?.spaceId,
+        database: await tx.$queryRaw`SELECT current_setting('app.space_id', true) AS space, current_setting('app.console', true) AS console`,
+      }));
+      expect(left).toEqual({ store: null, database: [{ space: '', console: 'on' }] });
+      expect(await rows()).toBe(before + 3);
+      const written = (await last(3)).reverse();
+      const row = { action: 'user.password_reset', actorUsername: 'ana', asSuperadmin: true, targetId: '7', details: { username: 'beto' }, ip: '10.0.0.7' };
+      for (const copy of written) expect(copy).toMatchObject(row);
+      expect(written.map(({ spaceId, spaceSlug }) => [spaceId, spaceSlug])).toEqual([
+        [null, null],
+        [1, (await owner.space.findUniqueOrThrow({ where: { id: 1 } })).slug],
+        [2, 'espacio-2'],
+      ]);
+
+      await expect(reset(() => Promise.reject(new Error('la cuenta no se guardó')))).rejects.toThrow('la cuenta no se guardó');
+      expect(await rows()).toBe(before + 3);
     });
 
     // TenantPrisma filters them like any table of a space (spaces/prisma-extension.ts).

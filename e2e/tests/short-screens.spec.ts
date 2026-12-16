@@ -1,6 +1,9 @@
 import type { Locator, Page } from '@playwright/test';
 import { expect, test } from '../support/fixtures';
 import { FIRST_SPACE } from '../support/accounts';
+import { Api } from '../support/api';
+import { consoleLink, makeConsoleShowcase, openConsole, walkConsole, watchConsole } from '../support/console';
+import { layoutProblems } from '../support/layout';
 import { OPEN_LIST, closeSelect, makeShowcase, openFullCase, settled, watchShowcase } from '../support/screens';
 import { SHORT_SCREENS, ZOOMED_400, expectShortMenu } from '../support/short-menu';
 import { enterSpace, selectorTitle, spaceEntry, spaceStrip } from '../support/spaces';
@@ -16,6 +19,7 @@ import { selectBox } from '../support/ui';
  * - The list of every select of the case panel is whole on the screen, wherever the select is: a
  *   select of several lines (the support types of a case) left room for it on neither side, and
  *   it went past the top.
+ * - The console, whose three screens fit in a bar, has it over the content there.
  */
 
 /** The selects of the case panel, by their label. */
@@ -56,6 +60,36 @@ test.describe('en una pantalla baja', () => {
       await enterSpace(page, FIRST_SPACE);
     });
   }
+
+  test('la consola tiene sus tres pantallas antes del contenido, y a 400 % se llega a cada control de ella y de sus diálogos', async ({ uid, newSpace, newSuperadmin, pageAs }) => {
+    test.slow();
+    const root = await newSuperadmin();
+    const asRoot = await Api.loggedIn(root);
+    const showcase = await makeConsoleShowcase(asRoot, uid, newSpace).finally(() => asRoot.dispose());
+    const page = await pageAs(root, { viewport: ZOOMED_400, reducedMotion: 'reduce' });
+    await watchConsole(page, showcase);
+
+    for (const size of SHORT_SCREENS) {
+      await page.setViewportSize(size);
+      await openConsole(page, 'Espacios');
+      // From the top of the page with the keyboard: the skip link, the way out of the console, the theme, "Salir", and the screens.
+      const stops: string[] = [];
+      for (let stop = 0; stop < 8; stop++) {
+        await page.keyboard.press('Tab');
+        stops.push(await page.evaluate(() => document.activeElement!.getAttribute('aria-label') ?? (document.activeElement as HTMLElement).innerText.trim()));
+      }
+      expect(stops.slice(0, 7)).toEqual(['Saltar al contenido', 'Elegir un espacio', 'Tema oscuro', 'Salir', 'Espacios', 'Usuarios', 'Asistentes']);
+      await expect(page.locator('#space-name')).toBeFocused();
+      await consoleLink(page, 'Usuarios').click();
+      await expect(page).toHaveURL('/consola/usuarios');
+    }
+
+    await page.setViewportSize(ZOOMED_400);
+    await walkConsole(page, showcase, async (screen) => {
+      await settled(page);
+      expect.soft(await layoutProblems(page), `${screen} a 400 %`).toEqual([]);
+    });
+  });
 
   test('en un teléfono de altura normal sigue la barra de pestañas, sin "Menú"', async ({ newUser, pageAs }) => {
     const page = await pageAs(await newUser(), { viewport: { width: 375, height: 812 } });
