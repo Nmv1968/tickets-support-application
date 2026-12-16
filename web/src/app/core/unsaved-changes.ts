@@ -32,10 +32,11 @@ export class UnsavedChanges {
 
 /**
  * Keeps a screen from being left while the person would rather go on with what it holds unsaved.
- * Not once the session has ended, or the space is not there for them any more: nothing can be saved,
- * and the way to the login, or to another space, stays open.
+ * Not once the session has ended, the space is not there for them any more or they have to change
+ * their password first: nothing can be saved, and the way to the login, to another space or to the
+ * new password stays open.
  */
 export const unsavedChangesGuard: CanDeactivateFn<unknown> = () => {
   const user = inject(Auth).user();
-  return !user || needsSpace(user) || inject(UnsavedChanges).mayLeave();
+  return !user || needsSpace(user) || user.mustChangePassword || inject(UnsavedChanges).mayLeave();
 };

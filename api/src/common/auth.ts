@@ -6,12 +6,13 @@ import type { Request } from 'express';
 import type { AuditEventOf } from '../audit/actions';
 import { AuditService } from '../audit/audit.service';
 import { SESSION_USER, spaceAccess, spaceSummaries } from '../spaces/access';
-import type { SpaceAccess, SpaceSummary } from '../spaces/access';
+import type { SessionUser, SpaceAccess, SpaceSummary } from '../spaces/access';
 import { fillRequestStore, forUser } from '../spaces/space-context';
 import type { RequestSpace, RequestWithStore } from '../spaces/space-context';
 import { SpaceRequiredException } from '../spaces/space-errors';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import { changesSomething, requireOwnSite } from './own-site';
+import { PasswordChangeRequiredException } from './password-change';
 import type { PermissionKey } from './permissions';
 import { credentialOf, sessionCookieName } from './session-cookie';
 import { sessionStands, verifiedPayload } from './session-token';
@@ -28,12 +29,30 @@ export interface AuthUser extends SpaceAccess {
   name: string;
   /** May enter any space, with every permission. */
   superadmin: boolean;
+  /**
+   * The console gave them the password they have: until they change it, their sessions do nothing else
+   * (`PasswordChangeRequiredException`).
+   */
+  mustChangePassword: boolean;
 }
 
+type StoredAccount = Pick<SessionUser, 'id' | 'username' | 'name' | 'isSuperadmin' | 'mustChangePassword'>;
+
 /** The user of a session, from the user as stored and where they work (`spaceAccess`). */
-export function authUser(user: { id: number; username: string; name: string; isSuperadmin: boolean }, access: SpaceAccess): AuthUser {
+export function authUser(user: StoredAccount, access: SpaceAccess): AuthUser {
   const { space, role, spaceRole, permissions, viaSuperadmin } = access;
-  return { id: user.id, username: user.username, name: user.name, superadmin: user.isSuperadmin, space, role, spaceRole, permissions, viaSuperadmin };
+  return {
+    id: user.id,
+    username: user.username,
+    name: user.name,
+    superadmin: user.isSuperadmin,
+    mustChangePassword: user.mustChangePassword,
+    space,
+    role,
+    spaceRole,
+    permissions,
+    viaSuperadmin,
+  };
 }
 
 /**
@@ -82,7 +101,9 @@ export const sessionOver = (): UnauthorizedException => new UnauthorizedExceptio
 
 /** Who may use a route (docs/multi-tenant.md 4), as its decorator says. */
 export type RouteAccess =
-  | { for: 'public' | 'noSpace' | 'member' | 'spaceAdmin' | 'superadmin' }
+  | { for: 'public' | 'member' | 'spaceAdmin' | 'superadmin' }
+  /** `passwordPending`: also for who has to change their password before anything else (`AuthUser.mustChangePassword`). */
+  | { for: 'noSpace'; passwordPending: boolean }
   /** `all` the permissions, or `any` of them. */
   | { for: 'all' | 'any'; permissions: readonly PermissionKey[] };
 
@@ -106,8 +127,12 @@ function access(requirement: RouteAccess): MethodDecorator & ClassDecorator {
 /** A route that does not need a login token. It gets no space either: one that reads a team's data names it (`withSpace`). */
 export const Public = () => access({ for: 'public' });
 
-/** A route for anybody logged in, about the user and not about a space: also while they have not chosen one. */
-export const NoSpace = () => access({ for: 'noSpace' });
+/**
+ * A route for anybody logged in, about the user and not about a space: also while they have not chosen
+ * one. With `{ passwordPending: true }`, also while they have to change the password the console gave
+ * them: only what that needs, the same list as docs/multi-tenant.md (phase 3).
+ */
+export const NoSpace = ({ passwordPending = false } = {}) => access({ for: 'noSpace', passwordPending });
 
 /** A route for everybody who works in the space, whatever their role. */
 export const Member = () => access({ for: 'member' });
@@ -174,6 +199,9 @@ export const inASpace = (user: AuthUser): user is AuthUser & { space: NonNullabl
 /** The routes that work without a space: the ones about the user and the ones of the console. One that says nothing is for nobody, and `PermissionsGuard` says so. */
 const worksWithoutSpace = (required: RouteAccess | undefined): boolean => !required || required.for === 'noSpace' || required.for === 'superadmin';
 
+/** The routes of who has to change their password before anything else. The public ones leave before. */
+const worksWithPasswordPending = (required: RouteAccess | undefined): boolean => required?.for === 'noSpace' && required.passwordPending;
+
 /** The space a request names in `X-Space`, undefined without the header. An empty one names none that exists. */
 function namedSpace(req: Request): string | undefined {
   const named = req.headers['x-space'];
@@ -190,6 +218,9 @@ export const MAX_ENTRIES = 5000;
  * API (`requireOwnSite`). It must also carry the `tokenVersion` the user has now: one signed before the
  * last change of their password is refused, and so is one signed before there were versions. Their
  * role, and whether they are active in the space, are read on each request: changing them ends nothing.
+ *
+ * Who has to change the password the console gave them gets a 403 (`PasswordChangeRequiredException`) of
+ * every route but the ones that takes (`@NoSpace({ passwordPending: true })`).
  *
  * Then it fills the context of the request (docs/multi-tenant.md 3.1) with the user, the space they
  * work in and what they may do there (`sessionUser`). The space is the one `X-Space` names, and nothing
@@ -227,6 +258,8 @@ export class JwtGuard implements CanActivate {
     const token = await verifiedPayload(this.jwt, credential.token);
     const user = token && (await sessionUser(this.prisma, token, namedSpace(req)));
     if (!user) throw sessionOver();
+    // Before the space: they have nothing to choose yet.
+    if (user.mustChangePassword && !worksWithPasswordPending(required)) throw new PasswordChangeRequiredException();
     if (!inASpace(user) && !worksWithoutSpace(required)) throw new SpaceRequiredException();
 
     req.user = user;

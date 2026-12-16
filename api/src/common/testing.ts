@@ -24,6 +24,7 @@ import type { NameKeyColumn } from './named-catalog';
 import { WEB_CLIENT } from './own-site';
 import { PERMISSION_KEYS, SYSTEM_PERMISSIONS } from './permissions';
 import { sessionCookieName } from './session-cookie';
+import type { RequestSession, TokenPayload } from './session-token';
 
 // What the tests of the API share, whatever part of it they are about. Only tests load this file:
 // the build leaves it out (tsconfig.build.json). What the tests of one folder share is in the
@@ -59,6 +60,7 @@ export function testUser(overrides: Partial<AuthUser> = {}): AuthUser {
     username: 'admin',
     name: 'Admin',
     superadmin,
+    mustChangePassword: false,
     space: spaceOf(TEST_SPACE),
     role,
     spaceRole,
@@ -73,6 +75,12 @@ export const NO_SPACE = { space: null, role: null, spaceRole: null, permissions:
 
 /** The administrator a test acts as when who acts is not what it is about. */
 export const ADMIN_USER: AuthUser = testUser();
+
+/** A superadmin with their session, as the services of the console ask for it: `ver` is their `User.tokenVersion` (`lockSuperadmins`). */
+export function superadminSession(overrides: Partial<AuthUser> = {}, ver = 0): AuthUser & TokenPayload {
+  const user = testUser({ ...overrides, superadmin: true });
+  return { ...user, sub: user.id, ver };
+}
 
 /** An agent, for what an agent may not do. */
 export const AGENT_USER: AuthUser = testUser({ id: 2, username: 'ana', name: 'Ana', role: 'AGENT' });
@@ -134,11 +142,21 @@ export function spaceTable(...rows: StoredSpace[]) {
 
 /**
  * The row of a user as the query of a session answers it (`SESSION_USER`), for the fake database of a
- * test that logs in or goes through `JwtGuard`: active, no superadmin, with the membership that
- * `storedMembership('ADMIN')` gives. `storedUser({ id: 2, memberships: [storedMembership('AGENT')] })`.
+ * test that logs in or goes through `JwtGuard`: active, no superadmin, with a password of their own and the
+ * membership that `storedMembership('ADMIN')` gives. `storedUser({ id: 2, memberships: [storedMembership('AGENT')] })`.
  */
 export function storedUser<More extends object>(overrides: Partial<SessionUser> & More = {} as More): SessionUser & More {
-  return { id: 1, username: 'admin', name: 'Admin', active: true, isSuperadmin: false, tokenVersion: 0, memberships: [storedMembership()], ...overrides };
+  return {
+    id: 1,
+    username: 'admin',
+    name: 'Admin',
+    active: true,
+    isSuperadmin: false,
+    mustChangePassword: false,
+    tokenVersion: 0,
+    memberships: [storedMembership()],
+    ...overrides,
+  };
 }
 
 /** A statement written by hand (`$executeRaw`) as a fake of it reads it: its text with a ? for each value, spaces collapsed. */
@@ -146,6 +164,9 @@ export const sqlText = (strings: TemplateStringsArray): string => strings.join('
 
 /** The text of the lock an edit takes before it reads what it changes (`lockEdit`), as `sqlText` gives it. */
 export const EDIT_LOCK = 'SELECT pg_advisory_xact_lock(?::int, hashtext(?))';
+
+/** The text of the lock that only holds the edits of something back (`holdEdits`). */
+export const HOLD_EDITS = 'SELECT pg_advisory_xact_lock_shared(?::int, hashtext(?))';
 
 /** The message of an error the API answered over HTTP. */
 export const said = (answer: request.Response): string => (answer.body as { message: string }).message;
@@ -212,15 +233,16 @@ export function inRequests<T extends object>(target: T, spaceId: number | null |
 
 /**
  * A stand-in of `JwtGuard` for an application of a test (`{ provide: APP_GUARD, useValue: spaceGuard() }`):
- * every request is `user`'s, in the space `spaceId`, with its store kept on the request as
+ * every request is `user`'s, with a session of version 0, in the space `spaceId`, with its store kept on the request as
  * `JwtGuard` keeps it (what `SpaceContextInterceptor` of the routes of files reads). Needs
  * `configureApp` (`startedApp`), whose middleware makes the context.
  */
 export function spaceGuard(spaceId: number = TEST_SPACE, user: AuthUser = ADMIN_USER): CanActivate {
   return {
     canActivate: (context: ExecutionContext): boolean => {
-      const req = context.switchToHttp().getRequest<RequestWithStore & { user?: AuthUser }>();
+      const req = context.switchToHttp().getRequest<RequestWithStore & { user?: AuthUser; session?: RequestSession }>();
       req.user = user;
+      req.session = { sub: user.id, ver: 0, token: 'un-token' };
       fillRequestStore(req, { ...requestSpace(user), spaceId });
       return true;
     },
@@ -307,7 +329,7 @@ export interface FakeAudit {
   readonly service: AuditService;
   /** What the audit holds, in order. An event of a transaction of `fakeTenantPrisma` that failed is not there, as in the database. */
   readonly events: RecordedEvent[];
-  readonly record: jest.Mock<Promise<void>, [tx: ScopedTx, event: AuditEvent]>;
+  readonly record: jest.Mock<Promise<void>, [tx: ScopedTx, event: AuditEvent, copies?: readonly number[]]>;
   readonly recordDetached: jest.Mock<void, [event: AuditEvent, copies?: () => Promise<readonly number[]>, lost?: () => void]>;
 }
 
@@ -326,9 +348,10 @@ export function fakeAudit(): FakeAudit {
     if (scope !== 'space') kept.push({ event: { ...event, spaceId: null, ...how }, store });
     if (scope !== 'global') kept.push({ event: { ...event, spaceId: currentSpaceId(), ...how }, store });
   };
-  const record: FakeAudit['record'] = jest.fn((tx, event) => {
+  const record: FakeAudit['record'] = jest.fn((tx, event, copies = []) => {
     if (spaceContext.getStore()?.tx !== tx) return Promise.reject(new Error(`${event.action}: record() va dentro de la tenantTransaction del cambio, con su tx.`));
     keep(event, {});
+    for (const spaceId of copies) kept.push({ event: { ...event, spaceId }, store: requireStore('fakeAudit') });
     return Promise.resolve();
   });
   const recordDetached: FakeAudit['recordDetached'] = jest.fn((event) => keep(event, { detached: true }));

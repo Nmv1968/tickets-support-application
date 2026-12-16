@@ -1,5 +1,5 @@
 import { Routes } from '@angular/router';
-import { homeRedirect, legacySpaceRedirect, spaceGuard, spacesGuard } from './core/space-guards';
+import { changePasswordGuard, homeRedirect, legacySpaceRedirect, spaceGuard, spacesGuard, superadminGuard } from './core/space-guards';
 import { unsavedChangesGuard } from './core/unsaved-changes';
 
 const loadShell = () => import('./layout/shell').then((m) => m.Shell);
@@ -34,6 +34,24 @@ export const routes: Routes = [
     title: 'Espacios · Soporte',
     canActivate: [spacesGuard],
     loadComponent: () => import('./pages/spaces/space-selector').then((m) => m.SpaceSelectorPage),
+  },
+  {
+    path: 'cambiar-contrasena',
+    title: 'Cambia tu contraseña · Soporte',
+    canActivate: [changePasswordGuard],
+    loadComponent: () => import('./pages/change-password').then((m) => m.ChangePasswordPage),
+  },
+  // Of no space, also in an installation with several.
+  {
+    path: 'consola',
+    canActivate: [superadminGuard],
+    loadComponent: () => import('./layout/console-shell').then((m) => m.ConsoleShell),
+    children: [
+      { path: '', pathMatch: 'full', redirectTo: 'espacios' },
+      { path: 'espacios', title: 'Espacios · Consola · Soporte', loadComponent: () => import('./pages/console/spaces-page').then((m) => m.ConsoleSpacesPage) },
+      { path: 'usuarios', title: 'Usuarios · Consola · Soporte', loadComponent: () => import('./pages/console/users-page').then((m) => m.ConsoleUsersPage) },
+      { path: 'asistentes', title: 'Asistentes · Consola · Soporte', loadComponent: () => import('./pages/console/assistants-page').then((m) => m.ConsoleAssistantsPage) },
+    ],
   },
   { path: 'o/:slug', canActivate: [spaceGuard], loadComponent: loadShell, children: [{ path: '', pathMatch: 'full', redirectTo: 'casos' }, ...screens] },
   { path: '', pathMatch: 'full', canActivate: [homeRedirect], children: [] },

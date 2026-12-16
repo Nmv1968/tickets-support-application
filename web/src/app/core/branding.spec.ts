@@ -100,6 +100,17 @@ describe('Branding, the company logo', () => {
       http.expectNone('/api/branding/space');
     });
 
+    it('is the one anyone can read until the person has a password of their own', async () => {
+      signIn(memberOf('norte', { mustChangePassword: true }));
+      expect(branding.of()).toBeNull();
+      const loading = branding.load();
+      http.expectOne('/api/branding').flush({ logoVersion: null });
+      await loading;
+
+      signIn(memberOf('norte'));
+      expect(branding.of()).toBe('norte');
+    });
+
     // The load of the start was still on its way when the space was known.
     it('is not changed by a late answer about the one before', async () => {
       const before = branding.load();

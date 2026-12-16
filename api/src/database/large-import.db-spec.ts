@@ -2,6 +2,7 @@ import { PrismaClient } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { requestSpace } from '../common/auth';
 import { inSpace, testUser } from '../common/testing';
+import { EventsService } from '../events/events.service';
 import { SettingsService } from '../settings/settings.service';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TicketListDto } from '../tickets/ticket-mappers';
@@ -42,7 +43,7 @@ describeDatabase(__filename, 'the cases right after a large import, without stat
 
     const prisma = createTenantPrisma(api, createScopedPrisma(api));
     const audit = new AuditService(prisma);
-    const settings = new SettingsService(prisma, audit);
+    const settings = new SettingsService(prisma, audit, new EventsService());
     tickets = new TicketsService(prisma, settings, audit);
     const { id } = await owner.user.create({ data: { username: 'ana', name: 'Ana' }, select: { id: true } });
     // Old enough for the bell to say that they are forgotten: the last activity is the day of the case.

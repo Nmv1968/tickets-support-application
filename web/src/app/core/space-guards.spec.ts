@@ -11,7 +11,7 @@ import type { SessionUser } from './api';
 import { RELOAD_TAB } from './auth';
 import { authInterceptor } from './auth-interceptor';
 import { OPEN_URL } from './space';
-import { homeRedirect, legacySpaceRedirect, spaceGuard, spacesGuard } from './space-guards';
+import { changePasswordGuard, homeRedirect, legacySpaceRedirect, spaceGuard, spacesGuard, superadminGuard } from './space-guards';
 
 @Component({ imports: [RouterOutlet], changeDetection: ChangeDetectionStrategy.OnPush, template: '<router-outlet />' })
 class Frame {}
@@ -40,6 +40,8 @@ describe('The guards of the spaces', () => {
         provideRouter([
           { path: 'login', component: Screen },
           { path: 'espacios', canActivate: [spacesGuard], component: Screen },
+          { path: 'cambiar-contrasena', canActivate: [changePasswordGuard], component: Screen },
+          { path: 'consola', canActivate: [superadminGuard], component: Frame, children: [{ path: 'usuarios', component: Screen }] },
           { path: 'o/:slug', canActivate: [spaceGuard], component: Frame, children: [{ path: '', pathMatch: 'full', redirectTo: 'casos' }, ...screens] },
           { path: '', pathMatch: 'full', canActivate: [homeRedirect], children: [] },
           { path: '', canActivate: [legacySpaceRedirect], component: Frame, children: screens },
@@ -177,8 +179,46 @@ describe('The guards of the spaces', () => {
     });
   });
 
+  describe('of the console', () => {
+    it('let a superadmin in, in a space, in the only one or in none, and ask nothing', async () => {
+      for (const user of [memberOf('norte', { superadmin: true }), sessionUser({ superadmin: true }), withoutSpace({ superadmin: true })]) {
+        await start(user);
+        expect(await goTo('/consola/usuarios')).toBe('/consola/usuarios');
+        http.verify();
+        TestBed.resetTestingModule();
+      }
+      await start(null);
+    });
+
+    it('send anybody else to where they work', async () => {
+      await start(memberOf('norte', { role: 'ADMIN' }));
+      expect(await goTo('/consola/usuarios')).toBe('/o/norte/casos');
+      TestBed.resetTestingModule();
+      await start(sessionUser());
+      expect(await goTo('/consola')).toBe('/casos');
+    });
+  });
+
+  // Until they do, the API answers nothing else to them.
+  describe('for who has to change the password the console gave them', () => {
+    for (const url of ['/casos?caso=SOP-00012', '/o/norte/tablero', '/espacios', '/', '/consola/usuarios']) {
+      it(`go to change it from ${url}, with nothing asked, and remember it`, async () => {
+        await start(memberOf('norte', { mustChangePassword: true, superadmin: true }));
+        expect(await goTo(url)).toBe('/cambiar-contrasena');
+        expect(carried()).toEqual({ returnUrl: url, userId: null });
+        // A reload lands there again.
+        expect(await goTo('/cambiar-contrasena')).toBe('/cambiar-contrasena');
+      });
+    }
+
+    it('have nobody else change it there', async () => {
+      await start(memberOf('norte'));
+      expect(await goTo('/cambiar-contrasena')).toBe('/o/norte/casos');
+    });
+  });
+
   describe('without a session', () => {
-    for (const url of ['/casos?caso=SOP-00012', '/o/norte/tablero', '/espacios', '/']) {
+    for (const url of ['/casos?caso=SOP-00012', '/o/norte/tablero', '/espacios', '/', '/consola/usuarios', '/cambiar-contrasena']) {
       it(`go to the login from ${url}, and remember it`, async () => {
         await start(null);
         expect(await goTo(url)).toBe('/login');

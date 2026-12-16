@@ -1,5 +1,7 @@
 import type { BrowserContextOptions, Page } from '@playwright/test';
 import { expectAccessible } from '../support/a11y';
+import { Api } from '../support/api';
+import { makeConsoleShowcase, openChangePassword, walkConsole, watchConsole } from '../support/console';
 import { ADMIN_STATE, BASE_URL } from '../support/env';
 import { expect, test } from '../support/fixtures';
 import {
@@ -141,6 +143,32 @@ for (const theme of THEMES) {
           } finally {
             await context.close();
           }
+        });
+      });
+    }
+
+    for (const [where, size] of [['', SCREEN], [' en un teléfono', PHONE]] as const) {
+      test(`la consola, sus diálogos y el cambio de la contraseña no tienen fallas graves de accesibilidad${where}`, async ({ uid, newSpace, newSuperadmin, pageAs }) => {
+        test.slow();
+        const root = await newSuperadmin();
+        const asRoot = await Api.loggedIn(root);
+        const showcase = await makeConsoleShowcase(asRoot, uid, newSpace).finally(() => asRoot.dispose());
+
+        await test.step('la consola', async () => {
+          const page = await pageAs(root, { colorScheme: theme.colorScheme, ...size });
+          await watchConsole(page, showcase);
+          await walkConsole(page, showcase, async (screen, dialog) => {
+            await expectTheme(page, theme.colorScheme);
+            await settled(page);
+            await expectAccessible(page, `${screen}${where}`, dialog && [dialog]);
+          });
+        });
+
+        await test.step('el cambio de la contraseña que le dieron a alguien', async () => {
+          const page = await pageAs(showcase.user, { colorScheme: theme.colorScheme, ...size });
+          await openChangePassword(page);
+          await expectTheme(page, theme.colorScheme);
+          await expectAccessible(page, `el cambio de la contraseña con campos que faltan${where}`);
         });
       });
     }

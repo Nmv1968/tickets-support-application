@@ -8,21 +8,19 @@ import { RetryAfterFilter } from '../common/retry-after';
 import { clearSessionCookie, sessionCookieName, setSessionCookie } from '../common/session-cookie';
 import type { RequestSession } from '../common/session-token';
 import { trustedProxyHops } from '../common/throttle';
+import { STORABLE, notStorable } from '../common/validation';
 import { MIN_PASSWORD_LENGTH, SHORT_PASSWORD } from '../users/passwords';
 import { AuthService } from './auth.service';
 import type { OpenSession } from './auth.service';
 import type { PasswordAnswer, SessionAnswer, SessionUserAnswer, SpaceSummary } from './session.dto';
 
-/** A text PostgreSQL can hold: without the NUL character nor half of a surrogate pair, with which the query of the user fails. */
-const STORABLE = /^[^\0\p{Cs}]*$/u;
-
-const SPACE_TEXT = { message: 'El espacio tiene caracteres que no se admiten' };
+const SPACE_TEXT = notStorable('El espacio');
 
 class LoginDto {
   @IsString()
   @MinLength(1)
   @MaxLength(60)
-  @Matches(STORABLE, { message: 'El usuario tiene caracteres que no se admiten' })
+  @Matches(STORABLE, notStorable('El usuario'))
   username!: string;
 
   @IsString() @MinLength(1) @MaxLength(200) password!: string;
@@ -69,7 +67,7 @@ export class AuthController {
    * token itself: it sends it here once, and goes on with the same session in the cookie, until it
    * expires when it was going to.
    */
-  @NoSpace()
+  @NoSpace({ passwordPending: true })
   @Post('session')
   @HttpCode(HttpStatus.OK)
   async session(
@@ -95,7 +93,7 @@ export class AuthController {
   }
 
   /** The user of the session as stored now, with their space and permissions: the web asks for it to know what to show. */
-  @NoSpace()
+  @NoSpace({ passwordPending: true })
   @Get('me')
   me(@CurrentUser() user: AuthUser): Promise<SessionUserAnswer> {
     return this.auth.describe(user);
@@ -117,17 +115,18 @@ export class AuthController {
   }
 
   /** Changes the password of the session's user, and gives the new token the session goes on with. */
-  @NoSpace()
+  @NoSpace({ passwordPending: true })
   @Post('password')
   @HttpCode(HttpStatus.OK)
   async changePassword(
     @CurrentUser() user: AuthUser,
+    @CurrentSession() session: RequestSession,
     @Body() dto: ChangePasswordDto,
     @Ip() ip: string | undefined,
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ): Promise<PasswordAnswer> {
-    return this.give(await this.auth.changePassword(user, dto.current, dto.next, ip), req, res);
+    return this.give(await this.auth.changePassword(user, session, dto.current, dto.next, ip), req, res);
   }
 
   private answer({ session, answer }: OpenSession, req: Request, res: Response): SessionAnswer {

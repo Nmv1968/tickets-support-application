@@ -114,8 +114,9 @@ model Space {
 }
 
 /// Settings of the whole installation, not of a space, one row per key. `defaultSpaceId` (a number) is
-/// the space the API works in while there is one, the one the seed and the public routes use
-/// (src/spaces/default-space.ts).
+/// the default space, the one the seed works in (src/spaces/default-space.ts). `purgedSpaceFolder:<id>`,
+/// with the slug it had, is a space that is gone, until a start makes sure that its folder of attachments
+/// is too (src/spaces/purged-folders.ts).
 model InstanceSetting {
   key   String @id
   value Json
@@ -123,21 +124,23 @@ model InstanceSetting {
 
 /// Someone who logs in. Global: what they may do, and where, is in their memberships.
 model User {
-  id           Int      @id @default(autoincrement())
-  username     String   @unique
-  name         String
+  id                 Int      @id @default(autoincrement())
+  username           String   @unique
+  name               String
   /// Null only on old rows: a user without a password cannot log in.
-  passwordHash String?
+  passwordHash       String?
   /// False keeps them out of every space. Out of one space only: `Membership.active`.
-  active       Boolean  @default(true)
+  active             Boolean  @default(true)
   /// Enters any space with every permission. The API marks the admin of the .env as it starts.
-  isSuperadmin Boolean  @default(false)
+  isSuperadmin       Boolean  @default(false)
   /// The user the MCP server logs in with: always an agent.
-  isAssistant  Boolean  @default(false)
+  isAssistant        Boolean  @default(false)
+  /// The console gave them their password: until they change it, their sessions do nothing else (`JwtGuard`).
+  mustChangePassword Boolean  @default(false)
   /// Goes in every login token, and the token is refused once it no longer matches (`JwtGuard`). One
   /// more when the password, the role or the active state changes: the sessions open before end.
-  tokenVersion Int      @default(0)
-  createdAt    DateTime @default(now())
+  tokenVersion       Int      @default(0)
+  createdAt          DateTime @default(now())
 
   created     Ticket[]         @relation("TicketCreator")
   notes       TicketNote[]

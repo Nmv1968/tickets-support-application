@@ -1,5 +1,6 @@
 import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { SystemRole } from '@prisma/client';
+import type { Prisma } from '@prisma/client';
 import { compare } from 'bcryptjs';
 import { SYSTEM_ACTOR } from './audit/actions';
 import type { AuditDetails } from './audit/actions';
@@ -10,13 +11,25 @@ import { readDefaultSpaceId } from './spaces/default-space';
 import { asConsole, withSpace } from './spaces/space-context';
 import { SpaceProvisioner } from './spaces/space-provisioner';
 import { TenantPrisma } from './spaces/tenant-prisma';
-import type { ScopedTx } from './spaces/tenant-prisma';
+import type { ScopedClient, ScopedTx } from './spaces/tenant-prisma';
 import { createAccount, otherSpacesOf } from './users/accounts';
 import { WORKING_SUPERADMIN, lockAdmins, workingSpaceAdmin } from './users/admins';
 import { hashPassword, seededUsernames } from './users/credentials';
 
 /** How long each step on the users may take: two bcrypt hashes on a slow machine, and the wait for the lock. */
 const STEP_TIMEOUT_MS = 30_000;
+
+/**
+ * The key of `InstanceSetting` with the id of the user that a start last made the assistant of the .env. It is
+ * what tells them, once MCP_USERNAME names another one, from the assistants made in the console.
+ */
+export const ENV_ASSISTANT_SETTING = 'envAssistantId';
+
+/** The user `ENV_ASSISTANT_SETTING` names, null without it. */
+async function formerAssistant(db: Pick<ScopedClient, 'instanceSetting'>): Promise<number | null> {
+  const value = (await db.instanceSetting.findUnique({ where: { key: ENV_ASSISTANT_SETTING }, select: { value: true } }))?.value;
+  return typeof value === 'number' ? value : null;
+}
 
 /**
  * Fills empty tables on first start. Of the data that exists it only touches the assistant user
@@ -60,8 +73,16 @@ export class SeedService implements OnApplicationBootstrap {
       }
       // The assistant first: making it an agent may leave nobody who administers, and the next step
       // is the one that sees to that.
-      await this.step('el usuario del asistente (MCP_USERNAME)', spaceId, (tx) => this.seedAssistantUser(tx, spaceId));
-      await this.step('el superadministrador (ADMIN_USERNAME)', spaceId, (tx) => this.seedSuperadmin(tx, spaceId));
+      await this.step(
+        'el usuario del asistente (MCP_USERNAME)',
+        () => this.assistantSpace(spaceId),
+        (tx, id) => this.seedAssistantUser(tx, id),
+      );
+      await this.step(
+        'el superadministrador (ADMIN_USERNAME)',
+        () => spaceId,
+        (tx, id) => this.seedSuperadmin(tx, id),
+      );
     });
   }
 
@@ -78,22 +99,23 @@ export class SeedService implements OnApplicationBootstrap {
   }
 
   /**
-   * Runs `work`, a step on the users of the default space `spaceId`, in one transaction of that space:
+   * Runs `work`, a step on the users of the space that `spaceOf` answers, in one transaction of that space:
    * the user and their membership are written together or not at all. As the console too: only it sees
    * a user who is not in the space yet, and marks the superadmin and the assistant. Under the lock of its
    * administrators, so that an edit made through another API still running, or another start at the same
    * time, waits for it. `work` answers the id of the user whose sessions it ended, or null. A failure
    * never stops the start: it is logged, and the team goes on with the installation as it was.
    */
-  private async step(what: string, spaceId: number, work: (tx: ScopedTx) => Promise<number | null>): Promise<void> {
+  private async step(what: string, spaceOf: () => number | Promise<number>, work: (tx: ScopedTx, spaceId: number) => Promise<number | null>): Promise<void> {
     try {
+      const spaceId = await spaceOf();
       const ended = await withSpace(
         spaceId,
         () =>
           this.prisma.tenantTransaction(
             async (tx) => {
               await lockAdmins(tx, spaceId);
-              return work(tx);
+              return work(tx, spaceId);
             },
             { timeout: STEP_TIMEOUT_MS },
           ),
@@ -109,23 +131,53 @@ export class SeedService implements OnApplicationBootstrap {
   }
 
   /**
+   * The space the assistant of the .env works in: the one it is in already, whichever is the default one.
+   * Changing the default space moves nobody (docs/multi-tenant.md, phase 3), and the MCP server of that
+   * team goes on registering its cases where it did. Deactivated there, it still is there. In none, the one
+   * of the user who was it until MCP_USERNAME changed: the new one takes their place. Without either (its
+   * space was deleted, they were taken out, the .env had no assistant), the default space.
+   */
+  private async assistantSpace(defaultId: number): Promise<number> {
+    if (!process.env.MCP_PASSWORD) return defaultId;
+    const username = seededUsernames(process.env).assistant;
+    const others = await this.prisma.space.findMany({ where: { deletedAt: null, id: { not: defaultId } }, select: { id: true, name: true }, orderBy: { id: 'asc' } });
+    if (others.length === 0) return defaultId;
+    const isIn = (id: number, user: Prisma.UserWhereInput): Promise<boolean> =>
+      withSpace(id, async () => (await this.prisma.membership.count({ where: { removedAt: null, user: { ...user, isAssistant: true } } })) > 0);
+    const former = await formerAssistant(this.prisma);
+    for (const user of [{ username }, ...(former === null ? [] : [{ id: former }])]) {
+      if (await isIn(defaultId, user)) return defaultId;
+      for (const { id, name } of others) {
+        if (!(await isIn(id, user))) continue;
+        this.logger.log(`El asistente de MCP_USERNAME ("${username}") sigue en el espacio «${name}», que no es el predeterminado: el arranque no lo mueve.`);
+        return id;
+      }
+    }
+    return defaultId;
+  }
+
+  /**
    * User the MCP server logs in with, so cases an AI assistant registers or closes show
    * its name in the history. Exists only when MCP_PASSWORD is set. The password follows
-   * the environment on every start, and so does its role in the default space: an agent, whatever
-   * someone made it in the app, and never a superadmin. Name and active state stay as edited in the
-   * app. When the password or the role had to be put back, the sessions open with the user end, as with
+   * the environment on every start, and so does its role in its space (`assistantSpace`): an agent,
+   * whatever someone made it in the app, and never a superadmin. Name and active state stay as edited in
+   * the app. When the password or the role had to be put back, the sessions open with the user end, as with
    * any change of password or role, and the audit keeps it. A user with that name who is also in another space belongs to
    * another team: it is left alone, unless it already was the assistant. Any other user of the team is
    * adopted, and the log warns of what was theirs and is not any more: MCP_USERNAME may name the
    * account of a person by mistake. With another MCP_USERNAME, whoever was the assistant before is an
-   * agent like any other again (`releaseAssistants`).
+   * agent like any other again (`releaseAssistants`). An assistant made in the console stays the one of its
+   * space (`consoleAssistant`): nobody is put there in its place, and the log says what to do.
    */
   private async seedAssistantUser(tx: ScopedTx, spaceId: number): Promise<number | null> {
     const password = process.env.MCP_PASSWORD;
     if (!password) return null;
     const username = seededUsernames(process.env).assistant;
     const agent = await this.roleId(tx, spaceId, SystemRole.AGENT);
-    const user = await tx.user.findUnique({ where: { username }, select: { id: true, passwordHash: true, isAssistant: true, isSuperadmin: true } });
+    const user = await tx.user.findUnique({
+      where: { username },
+      select: { id: true, passwordHash: true, isAssistant: true, isSuperadmin: true, mustChangePassword: true },
+    });
     if (user && !user.isAssistant && (await otherSpacesOf(tx, user.id, spaceId)) > 0) {
       this.logger.error(
         `El usuario "${username}" de MCP_USERNAME pertenece a otro espacio y no se toca: no será el del asistente. ` +
@@ -134,24 +186,42 @@ export class SeedService implements OnApplicationBootstrap {
       return null;
     }
 
+    const former = await formerAssistant(tx);
+    const membership =
+      user && (await tx.membership.findUnique({ where: { userId_spaceId: { userId: user.id, spaceId } }, select: { roleId: true, removedAt: true } }));
+    if (!user?.isAssistant || !membership || membership.removedAt) {
+      const made = await this.consoleAssistant(tx, spaceId, former);
+      if (made) {
+        this.logger.warn(
+          `El espacio «${made.space.name}» ya tiene un usuario asistente creado en la consola, "${made.user.username}", y se queda con él: el arranque no prepara ahí el de MCP_USERNAME ("${username}"), ` +
+            'y un servidor MCP que use el .env de la instalación no puede ingresar. Para que el de MCP_USERNAME tome su lugar, quita el otro en Consola > Asistentes y reinicia el API.',
+        );
+        return null;
+      }
+    }
+
     await this.releaseAssistants(tx, spaceId, username);
     if (!user) {
       const account = { username, name: process.env.MCP_NAME ?? 'Claude', passwordHash: await hashPassword(password), isAssistant: true };
-      await createAccount(tx, spaceId, account, agent);
+      await this.remember(tx, await createAccount(tx, spaceId, account, agent));
       return null;
     }
+    if (former !== user.id) await this.remember(tx, user.id);
 
     const samePassword = !!user.passwordHash && (await compare(password, user.passwordHash));
-    const key = { userId_spaceId: { userId: user.id, spaceId } };
-    const membership = await tx.membership.findUnique({ where: key, select: { roleId: true } });
-    if (membership?.roleId !== agent) {
-      await tx.membership.upsert({ where: key, create: { userId: user.id, spaceId, roleId: agent }, update: { roleId: agent } });
+    if (!membership || membership.removedAt || membership.roleId !== agent) {
+      // Taken out of it, and in no other: back in. Only deactivated, it stays so.
+      const back = membership?.removedAt ? { active: true, removedAt: null } : {};
+      const key = { userId_spaceId: { userId: user.id, spaceId } };
+      await tx.membership.upsert({ where: key, create: { userId: user.id, spaceId, roleId: agent }, update: { roleId: agent, ...back } });
     }
     const demoted = user.isSuperadmin || (membership !== null && membership.roleId !== agent);
     const ends = !samePassword || demoted;
     // Nothing is written when it already is as it has to be: the MCP server would log in again for nothing.
-    if (ends || !user.isAssistant) {
-      const data = { isAssistant: true, isSuperadmin: false, passwordHash: samePassword ? undefined : await hashPassword(password), ...(ends ? END_SESSIONS : {}) };
+    if (ends || !user.isAssistant || user.mustChangePassword) {
+      const passwordHash = samePassword ? undefined : await hashPassword(password);
+      // No person is there to change the password of the .env.
+      const data = { isAssistant: true, isSuperadmin: false, mustChangePassword: false, passwordHash, ...(ends ? END_SESSIONS : {}) };
       await tx.user.update({ where: { id: user.id }, data });
     }
     if (ends) {
@@ -172,10 +242,24 @@ export class SeedService implements OnApplicationBootstrap {
     return ends ? user.id : null;
   }
 
+  /** Keeps who the assistant of the .env is (`ENV_ASSISTANT_SETTING`). */
+  private async remember(tx: ScopedTx, id: number): Promise<void> {
+    await tx.instanceSetting.upsert({ where: { key: ENV_ASSISTANT_SETTING }, create: { key: ENV_ASSISTANT_SETTING, value: id }, update: { value: id } });
+  }
+
+  /** The assistant of the space that may log in and that the .env never named: the one its MCP server works with, made in the console. */
+  private consoleAssistant(tx: ScopedTx, spaceId: number, former: number | null) {
+    return tx.membership.findFirst({
+      where: { spaceId, active: true, removedAt: null, user: { isAssistant: true, active: true, ...(former !== null && { id: { not: former } }) } },
+      select: { user: { select: { username: true } }, space: { select: { name: true } } },
+    });
+  }
+
   /**
-   * The default space has one assistant, the user `username` of MCP_USERNAME: whoever else is marked as
-   * one there was it with an earlier value of the .env. They stay as they are, an agent with their
-   * sessions, but may be given another role again. One who is in another space too is left alone.
+   * A space has one assistant, and the one of `spaceId` is the user `username` of MCP_USERNAME: whoever
+   * else is marked as one there was it with an earlier value of the .env, or cannot log in any more
+   * (`consoleAssistant`). They stay as they are, an agent with their sessions, but may be given another role
+   * again. One who is in another space too is left alone.
    */
   private async releaseAssistants(tx: ScopedTx, spaceId: number, username: string): Promise<void> {
     const where = { user: { isAssistant: true, username: { not: username } } };
@@ -200,6 +284,7 @@ export class SeedService implements OnApplicationBootstrap {
    *    again, with the password it has or else the one of ADMIN_PASSWORD, and its sessions end.
    * A user who is also in another space is never made superadmin here: whoever manages that space could
    * have made it with that name, and knows its password. Each superadmin made here stays in the audit.
+   * One who can log in is never touched, nor put in the default space when that is another one.
    */
   private async seedSuperadmin(tx: ScopedTx, spaceId: number): Promise<number | null> {
     if ((await tx.user.count({ where: WORKING_SUPERADMIN })) > 0) return null;

@@ -1,3 +1,4 @@
+import { Location } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
 import { DestroyRef, Injectable, InjectionToken, computed, inject, signal } from '@angular/core';
 import { Router } from '@angular/router';
@@ -14,6 +15,8 @@ export const OPEN_URL = new InjectionToken<(url: string) => void>('OPEN_URL', { 
 
 /** Where the person chooses a space. */
 export const SPACES_URL = '/espacios';
+/** Where a superadmin manages the installation: its spaces, its users and its assistants. It is of no space. */
+export const CONSOLE_URL = '/consola';
 
 /** What the API says of a space, in the `code` of an error. */
 export type SpaceProblem = 'SPACE_REQUIRED' | 'SPACE_NOT_FOUND';
@@ -86,6 +89,8 @@ export class SpaceSession {
   private naming: Promise<boolean> | null = null;
 
   constructor() {
+    // A load of the console starts as a way into it does, before the logo is asked for.
+    if (/^\/consola(?:[/?#]|$)/.test(inject(Location).path())) this.toConsole();
     // The browser may keep a document that was left, and give it back with "Atrás" as it was: waiting
     // for the next one, with nothing to press, and at the login with the password still typed. It
     // loads again instead, as whoever the browser is now.
@@ -175,6 +180,7 @@ export class SpaceSession {
     }
     if (!stands()) return;
     this.auth.keep(user);
+    if (user.mustChangePassword) return this.auth.mustChange();
     // Their only space is another one now: what is on the screen is of the one before.
     if (user.space && this.shown !== null && this.shown !== user.space.id) return this.open(this.link('/casos'));
     this.shown = user.space?.id ?? null;
@@ -190,6 +196,15 @@ export class SpaceSession {
   /** The person leaves the space to choose one. Only in this tab: the next one opens where they were. */
   leave(): void {
     this.auth.user.update((user) => user && { ...user, space: null, role: null, spaceRole: null, permissions: [], viaSuperadmin: false });
+  }
+
+  /**
+   * The superadmin goes to the console, which is of no space: nothing there may name the one of this tab.
+   * With a single space nothing does, and they stay in it, for the way back. Anybody else is not let
+   * into it (see superadminGuard), and stays where they are too.
+   */
+  toConsole(): void {
+    if (this.asSuperadmin()) this.leave();
   }
 
   /**

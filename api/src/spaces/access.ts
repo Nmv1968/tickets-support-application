@@ -13,6 +13,10 @@ import type { ScopedClient } from './tenant-prisma';
  * What says who a user is and where they may work, in one query: the user, and each of their
  * memberships with its role and its space. Read it under `forUser`: a query of a request may not follow
  * `User.memberships` (`ACCESS_RELATIONS` of prisma-extension.ts).
+ *
+ * Never the memberships of a deleted space. Prisma reads each role in a statement of its own, after the
+ * memberships, and the purge of the space may delete them in between: the query would fail, in whatever
+ * space its user works.
  */
 export const SESSION_USER = {
   id: true,
@@ -20,8 +24,10 @@ export const SESSION_USER = {
   name: true,
   active: true,
   isSuperadmin: true,
+  mustChangePassword: true,
   tokenVersion: true,
   memberships: {
+    where: { space: { deletedAt: null } },
     orderBy: { spaceId: 'asc' },
     select: {
       active: true,

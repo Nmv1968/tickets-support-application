@@ -1,6 +1,6 @@
 import { HttpErrorResponse } from '@angular/common/http';
 import { Injectable, inject, signal } from '@angular/core';
-import { Auth } from './auth';
+import { Auth, passwordPending } from './auth';
 import { CLIENT_ID } from './client-id';
 import { SPACE_HEADER, WEB_HEADERS } from './headers';
 import { SpaceSession, spaceProblem } from './space';
@@ -136,7 +136,7 @@ export class Live {
   /**
    * What follows a stream the API did not open: another try at once (`again`: the session was renewed
    * meanwhile, or the tab did not name its space and does now), one later, or none, with the person on
-   * their way to the login or to another space.
+   * their way to the login, to another space or to change their password.
    */
   private async refused(response: Response, renewals: number, slug: string | null): Promise<'again' | 'later' | 'over'> {
     if (response.status === 401) {
@@ -145,6 +145,10 @@ export class Live {
       return 'over';
     }
     const error = new HttpErrorResponse({ status: response.status, error: await response.json().catch(() => null) });
+    if (passwordPending(error)) {
+      this.auth.mustChange();
+      return 'over';
+    }
     const problem = spaceProblem(error);
     if (problem === 'SPACE_NOT_FOUND' && slug) {
       this.space.lost(slug, error);

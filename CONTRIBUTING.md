@@ -244,8 +244,14 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     cuatro políticas, como las de esa migración: `SELECT` con `"spaceId" = "app_space_id"() OR
     "app_all_spaces"()`, e `INSERT`, `UPDATE` y `DELETE` solo con `"spaceId" = "app_space_id"()`.
     Prisma no las escribe ni `migrate diff` las compara: `src/database/rls.db-spec.ts` lee el catálogo
-    de PostgreSQL y falla con una tabla que no las tenga, o que las tenga distintas. La tabla se agrega
-    ahí con una fila de ejemplo (`NEW_ROWS`, en `src/database/testing.ts`).
+    de PostgreSQL y falla con una tabla que no las tenga, o que las tenga distintas.
+    La tabla se agrega además a lo que borra la eliminación de un espacio:
+    1. en `SPACE_TABLES`, con una fila de ejemplo en `NEW_ROWS` (`src/database/testing.ts`). Sin ella
+       falla `src/database/space-purge.db-spec.ts`, que compara esa lista con las tablas que tienen
+       `spaceId` en la base de datos;
+    2. en `STEPS` de `src/admin/space-purge.service.ts`, en su orden (más abajo). Con la fila de ejemplo y
+       sin su paso, la misma prueba encuentra esa fila después de eliminar el espacio, o el borrado se
+       detiene en la clave foránea que la apunta.
   - **Una migración que cambia datos** de una de esas tablas corre como su dueño, y `FORCE` también lo
     alcanza a él si no es superusuario (una instalación con su propio PostgreSQL): no vería ninguna fila
     y terminaría bien sin cambiar nada. Antes de su `UPDATE` pone
@@ -359,7 +365,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   2). Las 14 tablas de los casos, los catálogos y la configuración llevan `spaceId`, y también
   `SpaceRole` y `Membership`; `User`, `Space` e `InstanceSetting` son de toda la instalación. Una
   instalación empieza con un solo espacio, el que nombra la fila `defaultSpaceId` de
-  `InstanceSetting`, y nada da por hecho el id 1. Solo lo usan el arranque (los usuarios del `.env`)
+  `InstanceSetting`, y nada da por hecho el id 1: un superadministrador puede elegir otro y eliminar
+  ese. Solo lo usan el arranque (los usuarios del `.env`)
   y el paso de los adjuntos sueltos a su carpeta, con `readDefaultSpaceId` de
   `src/spaces/default-space.ts`. Ninguna solicitud trabaja en él por serlo: una con sesión trabaja
   en el espacio que nombra (`X-Space`) o en el único donde puede trabajar su usuario, y las dos
@@ -395,6 +402,54 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     de un espacio (`src/spaces/boot-checks.ts`, que corre antes que todo lo demás del arranque). Tampoco
     arranca si `UPLOAD_DIR` tiene la carpeta de un espacio que no está en la base de datos: el próximo
     espacio tomaría su id y sus archivos.
+  - Cambiar el espacio predeterminado (`PUT /admin/default-space`) no mueve a nadie. El arranque deja al
+    usuario de `MCP_USERNAME` en el espacio donde está (`assistantSpace`, en `seed.service.ts`) y solo
+    sin ninguno lo pone en el predeterminado, si ese no tiene un asistente creado en la consola; y a un
+    superadministrador que puede ingresar no lo agrega a ninguno. El predeterminado no se elimina ni se
+    suspende (409): las tres ediciones toman antes el candado `defaultSpace`, para que dos a la vez no
+    dejen la instalación sin él.
+  - Eliminar un espacio solo le pone `deletedAt`, deja su fila en la auditoría, cierra sus flujos y
+    responde 202. Desde ahí no existe para nadie (404), aunque su slug sigue ocupado. Lo que tenía lo
+    borra `SpacePurge` (`src/admin/space-purge.service.ts`), fuera de la solicitud y por lotes, cada uno
+    en su propia `tenantTransaction` bajo `withSpace(id, …, { console: true })`: el filtro y la seguridad
+    por filas no la dejan tocar otro espacio. El orden es el de `STEPS`, y lo mandan las claves foráneas,
+    todas `RESTRICT`: los casos, de a 200 (`CASES_PER_BATCH`), y antes que cada lote lo que cuelga de él
+    (historial, observaciones, adjuntos, responsables y tipos de soporte del caso); después los catálogos
+    (empresas, responsables, tipos de soporte, y los módulos desde los que no tienen otro adentro), las
+    membresías, los roles, la configuración, el SLA, la IA y las preferencias. Una tabla nueva va antes que
+    las que apunta: si puede tener miles de filas, por lotes, y si cuelga de un caso, dentro del lote de los
+    casos (`someCases`). Al final van la fila de `Space`, con `space.purged` en la
+    auditoría, y la carpeta de adjuntos. Se puede cortar en cualquier punto: cada paso busca lo que
+    queda, el arranque retoma las pendientes sin esperarlas, y lo que falla queda en el log y se intenta
+    otra vez a los pocos minutos y en el arranque siguiente. Lo que guarda mientras tanto una solicitud que
+    ya estaba en curso lo encuentra la clave foránea de un paso posterior (P2003) o un interbloqueo
+    (40P01): los pasos se repiten desde el primero, hasta `MAX_PASSES` veces. La transacción que borra la
+    fila de `Space` anota la carpeta en `InstanceSetting` (`purgedSpaceFolder:<id>`,
+    `src/spaces/purged-folders.ts`): así el arranque distingue la que quedó por un corte de la de un
+    respaldo equivocado, y la borra.
+  - Todo lo que la consola cambia de los espacios y sus miembros (`admin-spaces.service.ts`), de las
+    cuentas (`admin-users.service.ts`) y de los asistentes (`admin-assistants.service.ts`) empieza su
+    transacción con `lockSuperadmins(tx, session)` (`src/users/admins.ts`): el candado 7314, antes que
+    `lockAdmins` (7310) y que `lockEdit` (7313). Con él se comprueba otra vez lo que ya vio el guard, con
+    la sesión de la solicitud (`@CurrentSession()`) y no con su usuario: si mientras esperaba otro le quitó
+    el superadmin, lo desactivó o le puso otra contraseña, responde 401, o 403 si la sesión sigue pero ya no
+    es superadministrador, y no cambia nada. `refuseLastSuperadmin` responde 409 a lo que dejaría la
+    instalación sin uno que pueda ingresar. Una escritura nueva de la consola lo toma también.
+  - Un espacio tiene como máximo un asistente, y un asistente es de un solo espacio. La contraseña la hace
+    el API (`randomBytes`), va una sola vez en la respuesta (`credentials`) y no queda ni en un log ni en la
+    auditoría. El archivo `soporte-<slug>.env` lo arma la web. El del espacio donde trabaja
+    `MCP_USERNAME` lo prepara el arranque, y la consola no lo toca (409). El arranque anota quién es en
+    `InstanceSetting` (`envAssistantId`): así, al cambiar `MCP_USERNAME`, el nuevo toma el lugar del de
+    antes, y nunca el de uno creado en la consola. Con uno de esos en el espacio, no toca a ninguno de los
+    dos y lo avisa en el log.
+  - El nombre de un espacio no se repite (409, sin contar mayúsculas ni tildes), porque con él se elige a
+    cuál entrar y cuál eliminar. No hay un índice único: lo comprueba `refuseTakenName` bajo el candado
+    7314, que toma todo lo que cambia un nombre. El de uno que se está eliminando ya está libre.
+  - Las rutas que ponen una contraseña desde la consola comparten un límite por superadministrador
+    (`PasswordLimit`, en memoria: 20 por minuto, 429), que se descuenta justo antes del hash. Una prueba
+    e2e que crea usuarios ahí usa su propio superadministrador (`newSuperadmin`).
+  - Lo que un servicio guarda en memoria de cada espacio (`SettingsService`, `BrandingService`) lo olvida
+    cuando `EventsService.spaceClosed$` dice que se cerró. Una caché nueva por espacio hace lo mismo.
   - Un usuario que ya existe, en este espacio o en otro, recibe el mismo 409 al crearlo desde Usuarios. Es
     la única señal de quién está en los otros espacios: por eso cada uno queda en la auditoría
     (`users.create_conflict`), y quien llega a 10 en 15 minutos (`CreateConflicts`, en memoria) recibe
@@ -405,7 +460,12 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     otros espacios. La base de datos la repite en la política de `User`; `otherSpacesOf` cuenta esos
     espacios con `app_user_other_spaces`, porque las políticas no dejan ver sus membresías. Toda
     escritura que puede quitarle un administrador a un espacio toma antes su candado, `lockAdmins`
-    (`admins.ts`).
+    (`admins.ts`). Crear o editar a alguien desde Usuarios comprueba otra vez, dentro de la transacción y
+    con la sesión de la solicitud, que quien lo pide sigue administrando a los usuarios del espacio
+    (`stillManages`, en `users.service.ts`: 401 o 403). Antes detiene las ediciones de su propia cuenta con
+    `holdEdits` (`edit-lock.ts`), el mismo candado de `lockEdit` en modo compartido: todo lo que le quita
+    esa administración espera a que termine, o esto a eso, y sus demás solicitudes no esperan. Los candados
+    de dos cuentas se toman en el orden de sus ids (`lockAccount`).
   - Para listar o buscar usuarios se empieza por la membresía
     (`membership.findMany({ where: { removedAt: null }, include: { user: true, role: true } })`):
     `prisma.user` no se filtra por espacio, y un id de la solicitud puede ser de alguien de otro.
@@ -431,8 +491,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   como hace el flujo de `/api/events` con su espacio y su usuario, y lo que corre después lo nombra
   con `withSpace`.
   `src/spaces/context-callers.spec.ts` tiene la lista de los archivos que pueden usar `allSpaces`,
-  `forUser`, `asConsole`, `detached` y `{ console: true }`, con el motivo de cada uno, y falla si otro
-  los usa: cada uno abre en la base de datos más que el espacio de una solicitud.
+  `forUser`, `asConsole`, `detached`, `inOtherSpace` y `{ console: true }`, con el motivo de cada uno, y
+  falla si otro los usa: cada uno abre en la base de datos más que el espacio de una solicitud.
 - Los servicios usan `TenantPrisma` (`src/spaces/tenant-prisma.ts`), nunca `PrismaService` ni
   `ScopedPrisma`, que solo usa `tenantTransaction`:
   `constructor(private readonly prisma: TenantPrisma)`, con un import de valor y no `import type`,
@@ -481,7 +541,7 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     de dos ediciones opuestas a la vez no ve ningún cambio, no deja fila, y la auditoría termina
     diciendo lo contrario de lo que hay. Algo nuevo que se edite agrega su nombre a `EditedKind` y su
     caso a `src/database/concurrent-edits.db-spec.ts`. El número de cada candado consultivo del API
-    (7310 a 7313) está en el comentario de `EDITS_LOCK`.
+    (7310 a 7314) está en el comentario de `EDITS_LOCK`.
   - Lo que no es un cambio (un ingreso, una exportación), con
     `this.audit.recordDetached({ action, target, details })`, sin `await`: se escribe después de
     responder, nunca lanza un error, y si no se puede escribir lo dice el log. Quien puede anotarla
@@ -491,7 +551,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   Las acciones y la forma de los `details` de cada una están en `src/audit/actions.ts`: un dato de
   más no compila, y una acción nueva se agrega ahí (`AuditDetails` y `AUDIT_SCOPES`, que dice si su
   fila es del espacio del contexto, de toda la instalación o una de cada una, `both`, como
-  `space.suspended`). Nunca van una contraseña, una clave ni su pista, los bytes de un archivo ni el
+  `space.suspended`). `record(tx, evento, [2, 5])` la copia además en esos espacios, dentro de la misma
+  transacción: es para lo que la consola hace con la cuenta de alguien y sus espacios tienen que saber,
+  como `user.password_reset`. Nunca van una contraseña, una clave ni su pista, los bytes de un archivo ni el
   texto de un caso; `sanitizeDetails` quita además lo que tenga un nombre así y recorta los textos
   largos. Quién, el espacio, la dirección y el navegador salen del contexto; solo lo que el contexto
   no sabe (el ingreso, el arranque) da su `actor`. Las filas no se cambian ni se borran, tampoco
@@ -607,6 +669,21 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   - `POST /auth/session` cambia el token que guardaba la web de antes por la cookie, con la misma
     caducidad. `POST /auth/space` comprueba que el usuario puede trabajar en un espacio y lo anota en la
     auditoría; no da otro token, porque cada petición nombra su espacio.
+- `User.mustChangePassword` dice que la contraseña se la dio a alguien un superadministrador, desde la
+  consola. Solo la consola lo enciende: ni Usuarios, donde la pone el administrador de un espacio, ni el
+  asistente, que no es una persona. Lo apaga quien cambia su propia contraseña por otra distinta, y la que
+  pone después un administrador en Usuarios. `AuthService.changePassword` compara la contraseña actual antes
+  de su transacción, y dentro de ella, con el candado de las ediciones de ese usuario, comprueba otra vez la
+  sesión (`sessionStands`): si la consola o Usuarios le pusieron otra mientras tanto, responde 401 y esa
+  queda. Mientras `mustChangePassword` está encendido, `JwtGuard` solo deja pasar esa sesión a las rutas
+  con `@NoSpace({ passwordPending: true })` y a las públicas; las demás responden 403 con el código
+  `PASSWORD_CHANGE_REQUIRED` (`src/common/password-change.ts`). Son `GET /auth/me`,
+  `POST /auth/password` y `POST /auth/session`, y `src/common/auth.spec.ts` falla si se agrega otra.
+- Lo que se guarda cifrado con `APP_SECRET` (`src/common/crypto.ts`) va ligado a su lugar:
+  `encryptSecret(valor, lugar)` y `decryptSecret(guardado, lugar)`, con el mismo texto, que AES-GCM
+  comprueba sin guardarlo. El de una API key de la IA es `aiKeyPlace(spaceId, provider)`
+  (`src/ai/ai-keys.ts`). Los valores de la v1 (sin el prefijo `v2.`) se leen todavía, y `AiKeysUpgrade`
+  los vuelve a cifrar al arrancar.
 - Una contraseña nueva pasa por `refuseWeakPassword` (`src/users/passwords.ts`): al menos 10
   caracteres, fuera de la lista de `assets/common-passwords.txt` (una por línea, en minúsculas) y
   distinta del nombre de usuario. `PASSWORD_COST` es el costo de bcrypt; si sube, cada contraseña se
@@ -645,7 +722,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 - Un cambio de rol, una baja y una activación no cierran la sesión de nadie, que es la de todos sus
   espacios: valen desde la siguiente solicitud, porque `JwtGuard` lee la membresía en cada una. Lo que
   avisan, confirmada la transacción, es a los flujos de `/api/events`: `membershipChanged` (otro rol, o
-  entrar a un espacio), `membershipEnded` (desactivado o fuera de él) y `spaceClosed` (suspendido).
+  entrar a un espacio), `membershipEnded` (desactivado o fuera de él) y `spaceClosed` (suspendido o
+  eliminado).
 - Todo lo que cambia la contraseña de un usuario, o lo deja fuera de toda la instalación, escribe además
   `END_SESSIONS` (`src/common/session-token.ts`) en el mismo `update`: sube su `tokenVersion`, y
   `JwtGuard` rechaza desde entonces todo token firmado antes. Un token se firma siempre con
@@ -738,7 +816,13 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   (`accounts`: el alta, quien también está en otro espacio, el último administrador con dos
   ediciones a la vez, y lo que hace el arranque), los espacios y sus miembros como los maneja un
   superadministrador (`admin-spaces`: varios creados a la vez, el paso al contador de los casos con
-  altas en curso, y lo que no deja arrancar al API) y la auditoría (`audit`: una fila no se cambia
+  altas en curso, el predeterminado, y lo que no deja arrancar al API), lo que borra la eliminación de
+  un espacio (`space-purge`: cortada después de cada una de sus transacciones y retomada, con miles de
+  casos, con otro espacio cuyas filas no cambian, y con cada tabla de un espacio que tenga la base), los
+  usuarios, los superadministradores y los asistentes de la consola (`admin-accounts`: el último
+  superadministrador con dos ediciones a la vez, un asistente por espacio, y que no se lea ni se escriba
+  en otro), las API keys de la IA ligadas a su espacio
+  (`ai-keys`) y la auditoría (`audit`: una fila no se cambia
   ni se borra, tampoco como dueño; quién puede escribir las de toda la instalación, también después
   de restaurar un respaldo; y lo que escribe `AuditService`), las filas de auditoría que deja un
   cambio de la configuración (`config-audit`), y las de dos ediciones de lo mismo a la vez
@@ -756,7 +840,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   de datos. Cada uno trabaja en bases propias, que crea con `createTestDatabase('<etiqueta>')` (una
   etiqueta distinta por archivo, solo minúsculas y dígitos; las que ya se usan son `empty`, `v1`,
   las que empiezan por `roles`, `spaces`, `catalogs`, `numbering`, `attachments`, `branding`,
-  `tenant`, `guc`, `memberships`, `accounts`, `adminspaces`, `session`, `configaudit`, `edits`,
+  `tenant`, `guc`, `memberships`, `accounts`, `adminspaces`, `adminaccounts`, `spacepurge`, `aikeys`,
+  `session`, `configaudit`, `edits`,
   `largeimport`, `audit`, `auditrestored`, `rls`, `rlsrestored` y `rlsowned`; el rol de `apiUrl()`
   se llama como su base, con `app` al final de la etiqueta, y `auditother`, `rlsowner` y
   `rlsownedapp` son otros roles de PostgreSQL) y borra al terminar. Lo que comparten (el CLI de
@@ -939,6 +1024,23 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     que existen. En las pruebas, `sessionUser()` es de una instalación con un espacio y
     `memberOf('norte')`, de una con varios; la lista para elegir sale de `listedSpace`
     (`src/app/testing/spaces.ts`).
+- La consola de superadmin (`/consola`) está en `src/app/pages/console/`, con su propio marco
+  (`src/app/layout/console-shell.ts`), y se carga aparte: nadie más la descarga, y `superadminGuard` manda
+  a los demás a donde trabajan.
+  - No es de ningún espacio: su dirección no lleva `/o/<slug>`, y ninguna de sus peticiones envía
+    `X-Space`. Todo lo que pide está en `AdminApi` (`src/app/core/admin-api.ts`), con el espacio en la
+    ruta (`/admin/spaces/2/roles`) y con las mismas formas que `api/src/admin/admin.dto.ts`: un cambio en
+    uno va también en el otro. A un espacio se entra con **Entrar**, por `SpaceSession`, como desde la
+    lista para elegir uno.
+  - Un diálogo va en `<app-console-dialog>`, la carga y el error de una lista, en `<app-list-state>`, y
+    un cambio, por `consoleWrites` (`writes.ts`), que avisa cómo terminó y vuelve a leer la lista, también
+    después de un error. Lo que cierra un espacio, quita a alguien o cambia una contraseña pregunta antes
+    y dice qué se pierde, con cuántos.
+  - Una contraseña que se muestra una sola vez (`assistant-credentials-dialog.ts`) está solo en el diálogo:
+    ni en un servicio, ni en `localStorage`, ni en la dirección.
+- Quien tiene una contraseña temporal (`mustChangePassword`) solo puede estar en `/cambiar-contrasena`: lo
+  deciden los guards de `space-guards.ts` y, si el API responde `PASSWORD_CHANGE_REQUIRED` con la pantalla
+  ya abierta, `authInterceptor`.
 - El fondo oscuro de un diálogo o de un panel lateral lleva la clase `modal-backdrop` o
   `panel-backdrop` de `src/styles.css`. Por ella un desplegable abierto sabe que el clic que cierra
   su lista no debe cerrar también el diálogo. Un diálogo se cierra con un clic en su fondo con
@@ -1295,7 +1397,10 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   propia prueba: `newSpace()` lo crea y da `space.api`, el API como superadministrador dentro de él.
   `api.addMember(espacio, usuario, 'ADMIN')` pone ahí a alguien, `api.removeMember` lo saca (también
   del primero: `FIRST_SPACE`), `api.setSpaceStatus` lo suspende, y
-  `pageAs(usuario, { space: espacio.slug })` abre un navegador ya dentro. Algo nuevo con datos de un
+  `pageAs(usuario, { space: espacio.slug })` abre un navegador ya dentro. `newSuperadmin()` crea un
+  superadministrador de la prueba, para la consola: con él, sus filas de la auditoría y el límite de
+  contraseñas por minuto son solo suyos. Lo del último superadministrador se prueba en `fresh`, que sabe
+  cuántos hay. Algo nuevo con datos de un
   equipo se agrega a `tests/spaces-isolation.spec.ts`, que recorre desde otro espacio todo lo que un
   equipo tiene.
 - Los selectores son los que usa una persona: roles, etiquetas y textos en español de las
@@ -1306,7 +1411,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `repoFile(...)` para leer un archivo del repositorio. Esas peticiones van con su token, como las
   de un cliente que no es la web: `request` no lleva la cookie del navegador de la prueba.
   `loggedIn(usuario)` de `support/session.ts` da la sesión de un navegador, con su cookie, y
-  `openLive(token, espacio)` de `support/live.ts`, un flujo en vivo con lo que va llegando.
+  `openLive(token, espacio)` de `support/live.ts`, un flujo en vivo con lo que va llegando y si el API ya
+  lo cerró (`ended()`).
 - Lo que no muestran ni la pantalla ni el API se mira desde dentro de la pila con `support/stack.ts`.
   `queryJson(sql)` corre una consulta en su base (`node scripts/stack.mjs psql`, como dueño de las
   tablas) y devuelve el JSON que arma la consulta; los valores van con `sqlText` y `sqlInt`.
@@ -1316,7 +1422,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   el cuerpo de un formulario. `apiLog()` lee lo que escribió el contenedor del API.
   `support/accounts.ts` tiene la forma de una sesión y de la lista de usuarios (`sessionOf`,
   `SpaceUser`), lo que guarda la base de los espacios, los roles y las membresías (`storedAccounts`),
-  y `markUser`, que hace superadministrador o asistente a un usuario de la prueba: ninguna ruta lo hace.
+  y `markUser`, que escribe en la base la marca de superadministrador o de asistente de un usuario de la
+  prueba, como quedaría sin pasar por la consola (`api.makeSuperadmin` es la ruta).
   `tests/roles-space.spec.ts` prueba con él que otro administrador no puede tomar la cuenta de un
   superadministrador. `tests/uploads-space.spec.ts` comprueba que las 4 rutas con archivos escriben
   en el espacio de la petición: de una vez por nginx, y en trozos de hasta 16 KB cada 5 ms directo al
@@ -1331,6 +1438,14 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   administrador, y que una que el API rechaza no deja ninguna. Una acción nueva que se audita se agrega
   ahí, salvo las de la configuración del espacio (el SLA, los recordatorios, el logo, la IA), que
   cambiarían la pila de las demás pruebas y van en `src/database/config-audit.db-spec.ts` de `api/`.
+  `tablesWithRowsOf(espacio)` dice qué tablas tienen todavía una fila de un espacio: después de
+  eliminarlo, solo `AuditLog`.
+- La consola se prueba en `tests/superadmin-console.spec.ts`, con `support/console.ts`: `openConsole`
+  abre una de sus tres pantallas, `spaceRow`, `userRow` y `findUser` dan una fila, y `answer` responde
+  una pregunta. `walkConsole` recorre sus pantallas y sus diálogos con los datos de
+  `makeConsoleShowcase`, y llama a una función en cada uno: por ahí pasan las guardas de accesibilidad,
+  de pantallas, de pantallas bajas y de las cabeceras de seguridad. Un diálogo nuevo de la consola se
+  agrega ahí, una sola vez.
 - Sin esperas fijas: se espera lo que muestra la pantalla o la respuesta del API.
 - Las guardas de accesibilidad (`tests/accessibility.spec.ts`, axe con las reglas de WCAG 2.0, 2.1 y
   2.2, A y AA, en los dos temas, como administrador, como agente y como superadministrador en el

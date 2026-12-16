@@ -4,7 +4,7 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import type { TestRequest } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
-import { CONFLICT, GONE, NOT_FOUND, REQUIRED } from '../testing/spaces';
+import { CHANGE_FIRST, CONFLICT, FORBIDDEN, GONE, NOT_FOUND, REQUIRED } from '../testing/spaces';
 import { nextTask, toasts } from '../testing/screen';
 import { memberOf, sessionUser } from '../testing/users';
 import { Api } from './api';
@@ -84,6 +84,14 @@ describe('authInterceptor', () => {
       }
       // Who is logged in, and with what role, is of the space of the tab.
       expect(headersOf('GET', '/api/auth/me').get('X-Space')).toBe('norte');
+    });
+
+    // The console is of no space: the one it is about goes in the address.
+    it('names no space to the API of the console', () => {
+      open(memberOf('norte', { superadmin: true }));
+      for (const path of ['spaces', 'users/7', 'spaces/12/members/7', 'assistants']) {
+        expect(headersOf('PUT', `/api/admin/${path}`).has('X-Space')).withContext(path).toBeFalse();
+      }
     });
 
     it('leaves the space whoever asks named, and other addresses as they are', () => {
@@ -175,6 +183,33 @@ describe('authInterceptor', () => {
   });
 
   // This tab opened when there was a single space, and somebody created the second one.
+  // Somebody reset it in the console while this tab was open.
+  describe('when the API wants the password changed first', () => {
+    beforeEach(() => open(sessionUser()));
+
+    it('goes to change it, once, however many requests were on their way, and the session goes on', async () => {
+      const seen = outcome('/api/tickets');
+      const other = outcome('/api/users');
+      http.expectOne('/api/tickets').flush(CHANGE_FIRST, FORBIDDEN);
+      http.expectOne('/api/users').flush(CHANGE_FIRST, FORBIDDEN);
+      await nextTask();
+
+      expect([seen.status, other.status]).toEqual([403, 403]);
+      expect(navigate).toHaveBeenCalledOnceWith('/cambiar-contrasena', jasmine.anything());
+      expect(auth.user()).toEqual(sessionUser({ mustChangePassword: true }));
+    });
+
+    it('leaves any other refusal to whoever asked: what the role does not let do', async () => {
+      const seen = outcome('/api/users');
+      http.expectOne('/api/users').flush({ statusCode: 403, message: 'No tienes permiso para hacer esto' }, FORBIDDEN);
+      await nextTask();
+
+      expect(seen.status).toBe(403);
+      expect(navigate).not.toHaveBeenCalled();
+      expect(auth.user()).toEqual(sessionUser());
+    });
+  });
+
   describe('when the API needs the space named', () => {
     it('names the one the tab is in, and every request that was refused goes again with it', async () => {
       open(memberOf('norte', { multiSpace: false }));

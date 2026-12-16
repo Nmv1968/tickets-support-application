@@ -151,7 +151,7 @@ function stored(provider: ProviderId, values: { apiKey?: string; baseUrl?: strin
   return {
     spaceId: values.spaceId ?? 1,
     provider,
-    apiKeyEnc: values.apiKey ? encryptSecret(values.apiKey) : null,
+    apiKeyEnc: values.apiKey ? encryptSecret(values.apiKey, `ai-key:${values.spaceId ?? 1}:${provider}`) : null,
     baseUrl: values.baseUrl ?? null,
     model: values.model ?? null,
     active: values.active ?? false,
@@ -529,7 +529,7 @@ describe('two saves of the same provider at the same moment', () => {
   const mispaired = (prisma: FakePrisma): string | null => {
     const row = prisma.row('compatible');
     if (!row?.apiKeyEnc) return null;
-    const key = decryptSecret(row.apiKeyEnc);
+    const key = decryptSecret(row.apiKeyEnc, 'ai-key:1:compatible');
     return row.baseUrl === sentWith[key] ? null : `${key} con ${row.baseUrl}`;
   };
 

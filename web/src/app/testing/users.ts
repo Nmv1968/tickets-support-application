@@ -27,6 +27,7 @@ export function sessionUser(overrides: Partial<SessionUser> = {}): SessionUser {
     username: 'ana',
     name: 'Ana',
     superadmin: false,
+    mustChangePassword: false,
     space: { id: 1, slug: 'espacio-1', name: 'Espacio 1' },
     role,
     spaceRole: userRole(role),

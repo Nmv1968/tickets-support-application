@@ -192,6 +192,7 @@ describeDatabase(__filename, 'the roles and the memberships', () => {
       name: expect.any(String) as unknown,
       active: true,
       isSuperadmin: false,
+      mustChangePassword: false,
       tokenVersion: 0,
       memberships: [
         {

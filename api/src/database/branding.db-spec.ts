@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { AuditService } from '../audit/audit.service';
 import { BrandingService } from '../branding/branding.service';
 import { inRequest, inSpace } from '../common/testing';
+import { EventsService } from '../events/events.service';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { SCHEMA, createTestDatabase, describeDatabase, prismaCli } from './testing';
@@ -27,7 +28,7 @@ describeDatabase(__filename, 'the hash of the logo of each space', () => {
   /** The API: its role of the database, which the policies hold. */
   let api: PrismaClient;
   let prisma: TenantPrisma;
-  const service = (): BrandingService => new BrandingService(prisma, new AuditService(prisma));
+  const service = (): BrandingService => new BrandingService(prisma, new AuditService(prisma), new EventsService());
   /** Who changes the logo in space 2: the audit asks for a name. */
   const asAna = { actor: { id: 2, username: 'ana', asSuperadmin: false } };
   const hashes = async (): Promise<{ id: number; logoHash: string | null }[]> =>

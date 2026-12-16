@@ -118,6 +118,39 @@ describe('AuditService.record', () => {
     expect(rows).toEqual([expect.objectContaining({ ...row, spaceId: null }), expect.objectContaining({ ...row, spaceId: 1, spaceSlug: 'espacio-1' })]);
   });
 
+  it('writes the copies it is told in those spaces, each as of its own, in the transaction of the change', async () => {
+    const { db, audit, rows, contexts } = setup();
+    const before: unknown[] = [];
+    db.$executeRaw.mockImplementation((strings, ...values) => {
+      if (sqlText(strings).includes('set_config')) before.push(values[0]);
+      else rows.push({ spaceId: null });
+      return Promise.resolve(1);
+    });
+    const reset: AuditEvent = { action: 'user.password_reset', target: { type: 'user', id: 5 }, details: { username: 'beto' } };
+
+    const after = await spaceContext.run(testStore(null, { actor: ANA, console: true }), () =>
+      db.tenantTransaction(async (tx) => {
+        await audit.record(tx, reset, [4, 9]);
+        return spaceContext.getStore()?.spaceId;
+      }),
+    );
+
+    expect(rows).toEqual([
+      { spaceId: null },
+      ...[4, 9].map((spaceId) => expect.objectContaining({ spaceId, spaceSlug: `espacio-${spaceId}`, action: 'user.password_reset' }) as unknown),
+    ]);
+    expect(contexts.map((store) => [store?.spaceId, store?.tx === db.tx])).toEqual([
+      [4, true],
+      [9, true],
+    ]);
+    // To each space and back, in the context and in the database.
+    expect([before, after]).toEqual([['4', '', '9', ''], null]);
+    // Only from the transaction in progress.
+    await expect(spaceContext.run(testStore(null, { actor: ANA }), () => audit.record(db.tx, reset, [4]))).rejects.toThrow(
+      'inOtherSpace va dentro de la tenantTransaction en curso',
+    );
+  });
+
   it('writes an event with a dedupeKey only if it is not there yet', async () => {
     const { db, audit } = setup();
 

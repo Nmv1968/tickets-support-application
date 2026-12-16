@@ -94,10 +94,29 @@ export interface AuditDetails extends NamedCatalogDetails {
   /** `accountActivated`: their account was closed for the whole installation, and it opened it too. */
   'memberships.reactivated': { username: string; accountActivated?: true };
 
+  // The accounts of the installation, from the console of the superadmin: the same one in every space.
+  /** `assistant`: the user of the MCP server of a space. The spaces they are put in have their own `memberships.added`. */
+  'user.created': { username: string; name: string; assistant?: true };
+  'user.updated': Edited<{ name: string }> & { username: string };
+  /** Another password, which is nowhere here. With a copy in each space they are in (`AuditService.record`). */
+  'user.password_reset': { username: string };
+  /** Out of every space, and their sessions over. */
+  'user.deactivated': { username: string };
+  'user.reactivated': { username: string };
+  'superadmin.granted': { username: string };
+  'superadmin.revoked': { username: string };
+
   // The spaces of the installation. Nothing of another space goes in the details: the space has a copy.
   'space.created': { slug: string; name: string };
+  'space.renamed': Edited<{ name: string }> & { slug: string };
   'space.suspended': { slug: string; name: string };
   'space.reactivated': { slug: string; name: string };
+  /** The one that is the default space from then on. The one before it is in the row before this one. */
+  'space.default_changed': { slug: string; name: string };
+  /** Closed for good, with what it had then. `space.purged` says when nothing of it was left. */
+  'space.deleted': { slug: string; name: string; members: number; cases: number };
+  /** By the API itself, once the rows of the space are gone: there is no space to keep a copy. */
+  'space.purged': { slug: string; name: string };
 
   // The catalogs: the ones of names, above, and the modules, which are never deleted.
   'catalog.module.created': ModuleEntry;
@@ -159,9 +178,20 @@ export const AUDIT_SCOPES: Readonly<Record<AuditAction, 'space' | 'global' | 'bo
   'memberships.role_changed': 'space',
   'memberships.deactivated': 'space',
   'memberships.reactivated': 'space',
+  'user.created': 'global',
+  'user.updated': 'global',
+  'user.password_reset': 'global',
+  'user.deactivated': 'global',
+  'user.reactivated': 'global',
+  'superadmin.granted': 'global',
+  'superadmin.revoked': 'global',
   'space.created': 'both',
+  'space.renamed': 'both',
   'space.suspended': 'both',
   'space.reactivated': 'both',
+  'space.default_changed': 'both',
+  'space.deleted': 'both',
+  'space.purged': 'global',
   'catalog.company.created': 'space',
   'catalog.company.updated': 'space',
   'catalog.company.deleted': 'space',

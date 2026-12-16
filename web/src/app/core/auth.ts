@@ -50,6 +50,7 @@ function readStoredUser(): SessionUser | null {
     if (!stored) return null;
     return {
       superadmin: false,
+      mustChangePassword: false,
       space: null,
       role: null,
       spaceRole: null,
@@ -69,7 +70,14 @@ function readStoredUser(): SessionUser | null {
  */
 export const needsSpace = (user: SessionUser): boolean => !user.space && user.permissions.length === 0;
 
-/** Where the login goes back to, in the state of its navigation: nothing of it shows in the address. */
+/** Where who has to change the password the console gave them does it, and nothing else (see the guards). */
+export const CHANGE_PASSWORD_URL = '/cambiar-contrasena';
+
+/** Whether the API refused a request, with a 403, because the person has to change their password first. */
+export const passwordPending = (error: unknown): boolean =>
+  error instanceof HttpErrorResponse && (error.error as { code?: unknown } | null)?.code === 'PASSWORD_CHANGE_REQUIRED';
+
+/** Where the login, or the change of a password that was due, goes back to, in the state of its navigation: nothing of it shows in the address. */
 export interface LoginState {
   returnUrl: string;
   /** Whose screen it was. Null when nobody was logged in: then it is for whoever logs in. */
@@ -104,6 +112,8 @@ export class Auth {
   /** The change of password under way in this tab: a request refused meanwhile waits for it (see `renewed`). */
   private renewal: Promise<unknown> = Promise.resolve();
   private leaving: Promise<void> | null = null;
+  /** On the way to the screen that changes the password (see `mustChange`). */
+  private toChange = false;
 
   constructor() {
     // Half of an old session is nobody's, as it always was.
@@ -119,7 +129,10 @@ export class Auth {
       const stored = readStoredUser();
       const user = this.user();
       if (stored?.id !== user?.id) this.reloadTab();
-      else if (stored && user && (stored.space?.id === user.space?.id || (!user.space && !needsSpace(user)))) this.user.set(stored);
+      else if (stored && user && (stored.space?.id === user.space?.id || (!user.space && !needsSpace(user)))) {
+        this.user.set(stored);
+        if (stored.mustChangePassword) this.mustChange();
+      }
     };
     window.addEventListener('storage', onStorage);
     inject(DestroyRef).onDestroy(() => window.removeEventListener('storage', onStorage));
@@ -180,12 +193,28 @@ export class Auth {
   /**
    * Changes the password of the session. The API ends every session the user has, this one too, and
    * renews the cookie: this tab, and the other tabs of this browser, go on with it; a session in
-   * another browser or on another device ends.
+   * another browser or on another device ends. The password is theirs from then on: one the console
+   * gave them is no longer due to change.
    */
   async changePassword(current: string, next: string): Promise<void> {
     const change = this.api.changePassword(current, next).then(() => this.renewedHere());
     this.renewal = change.catch(() => undefined);
     await change;
+    const user = this.user();
+    if (user?.mustChangePassword) this.keep({ ...user, mustChangePassword: false });
+  }
+
+  /**
+   * The API asks for a new password before anything else, which this screen did not know: to the one
+   * that changes it, and then back here. Once: every request on its way is refused for the same.
+   */
+  mustChange(): void {
+    const user = this.user();
+    if (!user || this.toChange || this.router.url === CHANGE_PASSWORD_URL) return;
+    this.toChange = true;
+    const state = this.comeBack(user);
+    if (!user.mustChangePassword) this.keep({ ...user, mustChangePassword: true });
+    void this.router.navigateByUrl(CHANGE_PASSWORD_URL, { state }).finally(() => (this.toChange = false));
   }
 
   private renewedHere(): void {
@@ -239,11 +268,15 @@ export class Auth {
   ended(): void {
     const user = this.user();
     if (!user) return;
-    // On the first load the address is not of a screen yet: it is of where the person is going.
-    const going = this.router.currentNavigation();
-    const state: LoginState = { returnUrl: going ? this.router.serializeUrl(going.extractedUrl) : this.router.url, userId: user.id };
+    const state = this.comeBack(user);
     this.forget();
     void this.router.navigateByUrl('/login', { state });
+  }
+
+  /** The screen `user` is on, to come back to. On the first load the address is not of a screen yet: it is of where the person is going. */
+  private comeBack(user: SessionUser): LoginState {
+    const going = this.router.currentNavigation();
+    return { returnUrl: going ? this.router.serializeUrl(going.extractedUrl) : this.router.url, userId: user.id };
   }
 
   private forget(): void {

@@ -2,12 +2,13 @@ import type { ScopedTx } from './tenant-prisma';
 
 /**
  * Number of the advisory locks of `lockEdit`. The others of the API: 7310, the administrators of a space
- * (users/admins.ts); 7311, the role of the API (db-roles.ts); 7312, the numbers of the cases (ticket-numbers.ts).
+ * (users/admins.ts); 7311, the role of the API (db-roles.ts); 7312, the numbers of the cases (ticket-numbers.ts);
+ * 7314, the last superadmin (users/admins.ts).
  */
 export const EDITS_LOCK = 7313;
 
-/** What can be edited twice at once: an entry of a catalog, the settings of a space of one kind, a user, a space. */
-export type EditedKind = 'company' | 'assignee' | 'supportType' | 'module' | 'reminders' | 'sla' | 'ai' | 'logo' | 'user' | 'space';
+/** What can be edited twice at once: an entry of a catalog, the settings of a space of one kind, a user, a space, which space is the default one. */
+export type EditedKind = 'company' | 'assignee' | 'supportType' | 'module' | 'reminders' | 'sla' | 'ai' | 'logo' | 'user' | 'space' | 'defaultSpace';
 
 /**
  * Takes the lock of the edits of one thing until `tx` ends: `lockEdit(tx, 'company', spaceId, id)`, or
@@ -19,4 +20,12 @@ export type EditedKind = 'company' | 'assignee' | 'supportType' | 'module' | 're
  */
 export async function lockEdit(tx: ScopedTx, kind: EditedKind, ...ids: number[]): Promise<void> {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(${EDITS_LOCK}::int, hashtext(${[kind, ...ids].join(':')}))`;
+}
+
+/**
+ * Holds the edits of one thing back until `tx` ends, for a transaction that needs it to stay as it is and does
+ * not change it: `lockEdit` waits for it, and it for `lockEdit`. Any number of these go on at once.
+ */
+export async function holdEdits(tx: ScopedTx, kind: EditedKind, ...ids: number[]): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(${EDITS_LOCK}::int, hashtext(${[kind, ...ids].join(':')}))`;
 }

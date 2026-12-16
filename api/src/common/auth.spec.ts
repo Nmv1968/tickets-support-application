@@ -354,8 +354,19 @@ describe('the inventory of the routes', () => {
     'GET /admin/spaces': 'superadmin',
     'POST /admin/spaces': 'superadmin',
     'PATCH /admin/spaces/:id': 'superadmin',
+    'DELETE /admin/spaces/:id': 'superadmin',
+    'GET /admin/spaces/:id/roles': 'superadmin',
     'PUT /admin/spaces/:id/members/:userId': 'superadmin',
     'DELETE /admin/spaces/:id/members/:userId': 'superadmin',
+    'PUT /admin/default-space': 'superadmin',
+    'GET /admin/users': 'superadmin',
+    'POST /admin/users': 'superadmin',
+    'PATCH /admin/users/:id': 'superadmin',
+    'POST /admin/users/:id/password': 'superadmin',
+    'GET /admin/assistants': 'superadmin',
+    'POST /admin/spaces/:id/assistant': 'superadmin',
+    'POST /admin/spaces/:id/assistant/password': 'superadmin',
+    'DELETE /admin/spaces/:id/assistant': 'superadmin',
   };
 
   /** "METHOD /path" of every route of a controller, with its method name. */
@@ -385,6 +396,17 @@ describe('the inventory of the routes', () => {
 
     expect(found).toEqual(INVENTORY);
     expect(all).toHaveLength(Object.keys(INVENTORY).length);
+  });
+
+  // What the screen that asks for a new password needs, and nothing else (docs/multi-tenant.md, phase 3).
+  it('leaves three routes to who has to change their password, besides the public ones', () => {
+    const open = all.filter(({ controller, method }) => {
+      const access = routeAccess(new Reflector(), contextFor(controller, method));
+      return access?.for === 'noSpace' && access.passwordPending;
+    });
+
+    expect(open.map(({ route }) => route).sort()).toEqual(['GET /auth/me', 'POST /auth/password', 'POST /auth/session']);
+    expect(INVENTORY['POST /auth/logout']).toBe('public');
   });
 
   // With the permissions in place of the two roles of v1, an agent and an administrator find every
@@ -529,6 +551,7 @@ describe('the user of a session', () => {
       username: 'ana',
       name: 'Ana',
       superadmin: false,
+      mustChangePassword: false,
       space: { id: 1, slug: 'espacio-1', name: 'Espacio 1' },
       role: 'AGENT',
       spaceRole: { id: 2, name: 'Agente', systemKey: 'AGENT' },
@@ -641,6 +664,73 @@ describe('JwtGuard and the version of the sessions', () => {
 
     await expect(activate(guard, contextFor(UsersController, 'list', undefined, { authorization: 'Bearer vencido' }))).rejects.toEqual(SESSION_OVER);
     await expect(activate(guard, contextFor(UsersController, 'list', undefined, {}))).rejects.toEqual(SESSION_OVER);
+  });
+});
+
+// docs/multi-tenant.md, phase 3: whoever gave them the password knows it, until they change it.
+describe('JwtGuard and the password the console gave', () => {
+  @Controller('demo')
+  class DemoController {
+    @Public()
+    open(): void {}
+
+    @NoSpace({ passwordPending: true })
+    changePassword(): void {}
+
+    @NoSpace()
+    ofTheUser(): void {}
+
+    @Member()
+    ofTheSpace(): void {}
+
+    @Superadmin()
+    ofTheConsole(): void {}
+
+    forgotten(): void {}
+  }
+
+  const ask = (route: string, stored: SessionUser, headers: Record<string, string> = {}) => {
+    const context = contextFor(DemoController, route, undefined, { authorization: 'Bearer token', ...headers });
+    const guard = jwtGuard({ sub: stored.id, ver: 0 }, { user: { findUnique: () => Promise.resolve(stored) }, space: spaceTable(storedSpace(1), storedSpace(2)) });
+    return { context, result: activate(guard, context) };
+  };
+  const pending = storedAgent({ mustChangePassword: true });
+  const severalSpaces = storedAgent({ mustChangePassword: true, memberships: [memberOf(1), memberOf(2)] });
+  const raiz = storedUser({ id: 3, isSuperadmin: true, mustChangePassword: true, memberships: [] });
+
+  it.each([
+    ['a member of a space', pending],
+    ['a member of several, who has not chosen one', severalSpaces],
+    ['a superadmin', raiz],
+  ])('lets %s only to what changing it takes, and says why with a code', async (_case, stored) => {
+    const { context, result } = ask('changePassword', stored);
+    await expect(result).resolves.toBe(true);
+    expect(context.request.user).toMatchObject({ id: stored.id, mustChangePassword: true });
+    await expect(ask('open', stored).result).resolves.toBe(true);
+
+    for (const route of ['ofTheUser', 'ofTheSpace', 'ofTheConsole', 'forgotten']) {
+      const refused = ask(route, stored);
+      const error = await refused.result.then(
+        () => null,
+        (thrown: unknown) => thrown,
+      );
+      expect(error).toBeInstanceOf(ForbiddenException);
+      expect((error as ForbiddenException).getResponse()).toEqual({
+        statusCode: 403,
+        error: 'Forbidden',
+        message: 'Cambia tu contraseña para continuar.',
+        code: 'PASSWORD_CHANGE_REQUIRED',
+      });
+      // Nothing of the request may take them for somebody who is in.
+      expect(refused.context.request.user).toBeUndefined();
+      expect(refused.context.request[STORE]).toBeUndefined();
+    }
+  });
+
+  it('answers the 401 of a session that is over before that, and asks nothing of who has a password of their own', async () => {
+    await expect(ask('ofTheSpace', { ...pending, tokenVersion: 1 }).result).rejects.toEqual(SESSION_OVER);
+    await expect(ask('ofTheSpace', { ...pending, active: false }).result).rejects.toEqual(SESSION_OVER);
+    await expect(ask('ofTheSpace', storedAgent()).result).resolves.toBe(true);
   });
 });
 

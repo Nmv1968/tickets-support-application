@@ -6,7 +6,7 @@ import { AuditService } from '../audit/audit.service';
 import { AuthService } from '../auth/auth.service';
 import { sessionUser } from '../common/auth';
 import { verifiedPayload } from '../common/session-token';
-import { NO_SPACE, inRequest, spaceOf, testUser } from '../common/testing';
+import { NO_SPACE, inRequest, inSpace, spaceOf, testUser } from '../common/testing';
 import { EventsService } from '../events/events.service';
 import { SpaceProvisioner } from '../spaces/space-provisioner';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
@@ -115,12 +115,39 @@ describeDatabase(__filename, 'the session of a user of several spaces', () => {
     const { answer } = await login('varias');
 
     expect(answer).toEqual({
-      user: { id: ids.varias, username: 'varias', name: 'varias', superadmin: false, ...NO_SPACE },
+      user: { id: ids.varias, username: 'varias', name: 'varias', superadmin: false, mustChangePassword: false, ...NO_SPACE },
       space: null,
       spaces: [summary(1, 'Agente'), summary(2, 'Administrador'), summary(3, 'Agente', { status: 'SUSPENDED', enter: false })],
       multiSpace: true,
     });
     expect(getRounds((await owner.user.findUniqueOrThrow({ where: { id: ids.varias } })).passwordHash!)).toBe(PASSWORD_COST);
+  });
+
+  // docs/multi-tenant.md, phase 3. In no space yet: they change it before they choose one.
+  it('says that the password is one the console gave, until they change it, from no space', async () => {
+    const id = ids.varias;
+    const given = hashSync('clave-de-prueba', 4);
+    const before = await owner.user.update({ where: { id }, data: { passwordHash: given, mustChangePassword: true } });
+    const { answer, session } = await login('varias');
+    expect(answer.user).toMatchObject({ id, space: null, mustChangePassword: true });
+    const token = (await verifiedPayload(jwt, session.token))!;
+    const me = (await inRequest(() => sessionUser(prisma, token)))!;
+    expect(me).toMatchObject({ mustChangePassword: true, ...NO_SPACE });
+    // Another hash of the same password: what the console gave is still what they have.
+    expect((await owner.user.findUniqueOrThrow({ where: { id } })).mustChangePassword).toBe(true);
+    const change = (next: string) =>
+      inSpace(null, () => auth.changePassword(me, session, 'clave-de-prueba', next, IP), { userId: id, actor: { id, username: 'varias', asSuperadmin: false } });
+
+    await expect(change('clave-de-prueba')).rejects.toMatchObject({ status: 400, message: 'La contraseña nueva debe ser distinta de la que te dieron.' });
+    const changed = await change('clave-de-varias-1');
+
+    const after = await owner.user.findUniqueOrThrow({ where: { id } });
+    expect(after).toEqual({ ...before, passwordHash: after.passwordHash, mustChangePassword: false, tokenVersion: before.tokenVersion + 1 });
+    expect(compareSync('clave-de-varias-1', after.passwordHash!)).toBe(true);
+    expect(await inRequest(() => sessionUser(prisma, { sub: id, ver: after.tokenVersion }))).toMatchObject({ mustChangePassword: false });
+    expect(changed).toBeDefined();
+
+    await owner.user.update({ where: { id }, data: { passwordHash: given, tokenVersion: before.tokenVersion } });
   });
 
   it('shows a superadmin every space that is not deleted', async () => {

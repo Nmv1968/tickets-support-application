@@ -121,12 +121,37 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   `POST /api/admin/spaces`, `PATCH /api/admin/spaces/:id` para suspender uno o volver a abrirlo, y
   `PUT` y `DELETE /api/admin/spaces/:id/members/:userId` para sus miembros. Todo queda en la
   auditoría. Un espacio nuevo empieza sus casos en `SOP-00001`, y los que ya había siguen su
-  numeración sin repetir ni reordenar ningún código. Antes de crear el segundo, lee **Varios
-  espacios** en el README.
+  numeración sin repetir ni reordenar ningún código. Antes de crear el segundo, lee **Espacios y
+  superadmin** en el README.
 - Cada caso de `GET /api/tickets` trae `createdByName`, el nombre de quien lo registró, también si ya no
   está en el equipo.
+- Consola de superadmin en `/consola` ([docs/multi-tenant.md](docs/multi-tenant.md), fase 3), para
+  crear, renombrar, suspender y eliminar espacios, elegir el predeterminado, manejar a todos los
+  usuarios de la instalación y preparar el asistente MCP de cada espacio. Con un solo espacio, lo único
+  nuevo es la entrada «Consola» en el menú de la cuenta del superadministrador: los administradores y
+  los agentes no ven ningún cambio. Cómo se usa, en **Espacios y superadmin** del README.
+- Eliminar un espacio borra todo lo que tenía, en segundo plano, y sigue donde iba si el API se
+  reinicia. Se conservan las cuentas de sus usuarios, la auditoría y los respaldos de antes.
+- Un superadministrador puede nombrar a otros, y poner a cualquiera una contraseña temporal. Quien
+  ingresa con una contraseña que le dieron en la consola tiene que cambiarla por una suya antes de hacer
+  otra cosa. El último superadministrador que puede ingresar no se puede quitar ni desactivar.
+- Un usuario asistente por espacio, con una contraseña al azar que se muestra una sola vez y un archivo
+  `soporte-<espacio>.env` para su servidor MCP (`SUPPORT_ENV_FILE`).
+- Las rutas de la consola, solo para un superadministrador: `PATCH /api/admin/spaces/:id` acepta
+  `name`; `PUT /api/admin/default-space`; `DELETE /api/admin/spaces/:id`, con su nombre escrito;
+  `GET /api/admin/spaces/:id/roles`; `GET` y `POST /api/admin/users`, `PATCH /api/admin/users/:id` y
+  `POST /api/admin/users/:id/password`; y `GET /api/admin/assistants` y
+  `/api/admin/spaces/:id/assistant`. `GET /api/admin/spaces` dice además cuántos miembros y casos tiene
+  cada espacio, cuál es el predeterminado y cuál se está eliminando.
 - `npm run test:db` prueba también los espacios como los maneja un superadministrador (`admin-spaces`),
-  con casos que se registran justo mientras se crea el segundo.
+  con casos que se registran justo mientras se crea el segundo, la eliminación de uno, cortada en
+  cualquier punto y con otro al lado que no cambia en nada (`space-purge`), los usuarios, los
+  superadministradores y los asistentes que maneja la consola (`admin-accounts`), y las API keys de la IA
+  ligadas a su espacio (`ai-keys`). `space-purge` falla si una tabla nueva con datos de un espacio no
+  está en lo que se borra al eliminarlo.
+- Prueba e2e nueva, `superadmin-console`, de la consola y del cambio obligatorio de la contraseña. Las de
+  accesibilidad, tamaños de pantalla, pantallas bajas y cabeceras de seguridad recorren también esas
+  pantallas.
 - Pruebas e2e nuevas: `spaces-isolation` (nada de un espacio se ve, se encuentra ni se cambia desde
   otro), `space-selector`, `session-cookie`, `limits` y `mcp-version`; y `single-space`, en las
   suites `fresh` y `upgrade`, que una instalación con un solo espacio muestra lo mismo que la v1. La
@@ -310,18 +335,33 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   MB para adjuntos e importación, 34 MB para la IA y el logo); antes, 151 MB en todas.
 - Lo que cada persona elige en su navegador (las columnas, los filtros a la vista) se guarda por
   espacio.
+- La sesión (`GET /api/auth/me` y el ingreso) trae además `mustChangePassword`: quien tiene una
+  contraseña que le dio un superadministrador la cambia antes de hacer nada más, y hasta entonces las
+  demás rutas le responden 403 `PASSWORD_CHANGE_REQUIRED`. Una que pone un administrador en Usuarios
+  sirve como siempre.
+- El usuario asistente de `MCP_USERNAME` sigue en el espacio donde está aunque otro pase a ser el
+  predeterminado. En el arranque vuelve al predeterminado solo si no está en ninguno; antes, uno al que
+  habían sacado de su espacio seguía fuera.
 - En `api/`, cada ruta declara quién puede usarla con un decorador de `src/common/auth.ts` (`@Member`,
   `@Permission`…), en lugar de `@AdminOnly` solo en algunas; en `web/`, `Auth.can('<permiso>')`
   reemplaza a `Auth.isAdmin()`. Ver CONTRIBUTING.
 
 ### Seguridad
 
+- Cada API key de la IA queda cifrada junto con su espacio y su proveedor: quien pueda escribir en la
+  base de datos, pero no tenga el `APP_SECRET`, ya no puede pasarle a un equipo la de otro. El primer
+  arranque vuelve a cifrar las que había, sin que nadie las escriba de nuevo; una que no se puede leer
+  queda como está, con un aviso en el log. Una versión anterior del API no lee las nuevas: para volver a
+  ella se restaura el respaldo de antes, como siempre.
 - La base de datos separa por sí misma los datos de cada espacio: aunque una consulta del API olvide
   el suyo, solo ve y escribe las filas del espacio en el que trabaja la solicitud, y sin ninguno, no ve
   ninguna. Tampoco deja que el API, fuera del arranque, nombre o quite un superadministrador, borre un
   usuario, ni que un administrador cambie la cuenta de un superadministrador o la de quien también está
   en otro espacio. Una instalación cuyo API se conecta todavía como el dueño de las tablas, con solo su
   `DATABASE_URL`, no tiene esta protección: el log lo avisa.
+- A quien le quitan la administración de los usuarios, lo desactivan o le ponen otra contraseña no le
+  queda nada a medio hacer en **Configuración > Usuarios**: lo que pidió y todavía no se había guardado
+  se rechaza. Antes, una cuenta que estaba creando en ese momento quedaba hecha.
 - Revisión de dependencias: Dependabot propone cada semana las actualizaciones de npm, de las
   imágenes de Docker y de las acciones de GitHub, y la CI corre `npm audit` y escanea las imágenes
   construidas. Las versiones de Node, PostgreSQL y nginx se cambian a mano: Dependabot no propone

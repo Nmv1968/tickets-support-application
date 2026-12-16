@@ -41,6 +41,7 @@ describe('UnsavedChanges, on leaving a screen', () => {
           { path: 'tablero', component: Board },
           { path: 'login', component: Login },
           { path: 'espacios', component: Spaces },
+          { path: 'cambiar-contrasena', component: Login },
         ]),
       ],
     });
@@ -101,6 +102,16 @@ describe('UnsavedChanges, on leaving a screen', () => {
     expect(await router.navigateByUrl('/login')).toBeTrue();
     expect(asked).toBe(0);
     expect(router.url).toBe('/login');
+  });
+
+  // The console gave them another password: the API takes nothing until they change it.
+  it('holds nobody back who has to change their password first', async () => {
+    formOnScreen();
+    answer = false;
+    TestBed.inject(Auth).user.set(sessionUser({ mustChangePassword: true }));
+
+    expect(await router.navigateByUrl('/cambiar-contrasena')).toBeTrue();
+    expect(asked).toBe(0);
   });
 
   // The space was suspended, or the person is not in it any more: nothing can be saved in it either.
