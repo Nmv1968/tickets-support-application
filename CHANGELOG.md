@@ -8,7 +8,7 @@ Lo que entra a `develop` se anota arriba, en una sección **Sin publicar**. Al p
 convierte en la versión nueva, con su fecha y su etiqueta; los pasos están en
 [CONTRIBUTING.md](CONTRIBUTING.md#publicar-una-versión).
 
-## [2.0.0] - (fecha de publicación)
+## [2.0.0] - 2026-12-17
 
 Una instalación puede tener ahora varios equipos, cada uno en su espacio y sin ver nada de los demás. Es
 opcional: después de actualizar hay uno solo, con todos los datos, y las direcciones, las pantallas y los
