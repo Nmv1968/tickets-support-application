@@ -7,6 +7,7 @@ import { Auth } from '../core/auth';
 import type { LoginState } from '../core/auth';
 import { focusAfterRender, focusProblem } from '../core/focus';
 import { Icon } from '../core/icon';
+import { PasswordReveal } from '../core/password-reveal';
 import { SoftDisabled } from '../core/soft-disabled';
 import { PASSWORD_MIN, errorMessage } from '../core/ui';
 
@@ -18,7 +19,7 @@ type Field = 'current' | 'next' | 'again';
  */
 @Component({
   selector: 'app-change-password',
-  imports: [FormsModule, AppLogo, Icon, Say, SoftDisabled],
+  imports: [FormsModule, AppLogo, Icon, PasswordReveal, Say, SoftDisabled],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <main class="grid min-h-dvh place-items-center p-4">
@@ -36,18 +37,20 @@ type Field = 'current' | 'next' | 'again';
           @let problem = problems()[field.id];
           <div>
             <label class="label" [for]="'change-' + field.id">{{ field.label }}</label>
-            <input
-              class="input aria-[invalid=true]:border-danger"
-              type="password"
-              required
-              maxlength="200"
-              [id]="'change-' + field.id"
-              [name]="field.id"
-              [attr.autocomplete]="field.autocomplete"
-              [(ngModel)]="field.value"
-              [attr.aria-invalid]="problem ? 'true' : null"
-              [attr.aria-describedby]="problem ? 'change-' + field.id + '-error' : $first ? 'change-why' : null"
-            />
+            <app-password-reveal>
+              <input
+                class="input aria-[invalid=true]:border-danger"
+                type="password"
+                required
+                maxlength="200"
+                [id]="'change-' + field.id"
+                [name]="field.id"
+                [attr.autocomplete]="field.autocomplete"
+                [(ngModel)]="field.value"
+                [attr.aria-invalid]="problem ? 'true' : null"
+                [attr.aria-describedby]="problem ? 'change-' + field.id + '-error' : $first ? 'change-why' : null"
+              />
+            </app-password-reveal>
             @if (problem) {
               <p class="field-error" [id]="'change-' + field.id + '-error'"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
             }

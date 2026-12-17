@@ -103,7 +103,7 @@ for (const theme of THEMES) {
         await expectAccessible(page, 'la pantalla de ingreso');
 
         await page.getByLabel('Usuario').fill(user.username);
-        await page.getByLabel('Contraseña').fill(`${user.password}-mal`);
+        await page.getByLabel('Contraseña', { exact: true }).fill(`${user.password}-mal`);
         await page.getByRole('button', { name: 'Ingresar', exact: true }).click();
         await expect(page.locator('#login-error')).toHaveText('Usuario o contraseña incorrectos');
         await expect(announced(page, 'assertive')).toHaveText('Usuario o contraseña incorrectos');

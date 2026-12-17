@@ -66,7 +66,7 @@ test.describe('sin sesión', () => {
       await expectLayout(page, 'la pantalla de ingreso', size);
     }
     await page.getByLabel('Usuario').fill(user.username);
-    await page.getByLabel('Contraseña').fill(`${user.password}-mal`);
+    await page.getByLabel('Contraseña', { exact: true }).fill(`${user.password}-mal`);
     await page.getByRole('button', { name: 'Ingresar', exact: true }).click();
     await expect(page.locator('#login-error')).toBeVisible();
     for (const size of SCREENS) {

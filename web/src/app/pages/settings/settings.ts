@@ -3,6 +3,7 @@ import { FormsModule } from '@angular/forms';
 import type { Permission } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { Icon } from '../../core/icon';
+import { PasswordReveal } from '../../core/password-reveal';
 import type { IconName } from '../../core/icons';
 import { SoftDisabled } from '../../core/soft-disabled';
 import { SpaceSession } from '../../core/space';
@@ -23,7 +24,7 @@ type TabId = 'users' | 'roles' | 'assignees' | 'companies' | 'supportTypes' | 'm
 
 @Component({
   selector: 'app-settings',
-  imports: [FormsModule, UsersTab, RolesTab, NamedCatalogTab, SupportTypesTab, ModulesTab, SlaTab, RemindersTab, AiTab, BrandingTab, AuditTab, Icon, SoftDisabled],
+  imports: [FormsModule, UsersTab, RolesTab, NamedCatalogTab, SupportTypesTab, ModulesTab, SlaTab, RemindersTab, AiTab, BrandingTab, AuditTab, Icon, PasswordReveal, SoftDisabled],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="mx-auto max-w-4xl space-y-4 p-3 md:p-5">
@@ -98,11 +99,11 @@ type TabId = 'users' | 'roles' | 'assignees' | 'companies' | 'supportTypes' | 'm
             <h2 class="font-semibold">Cambiar mi contraseña</h2>
             <div>
               <label class="label" for="pw-current">Contraseña actual</label>
-              <input id="pw-current" class="input" type="password" name="current" autocomplete="current-password" [(ngModel)]="current" />
+              <app-password-reveal><input id="pw-current" class="input" type="password" name="current" autocomplete="current-password" [(ngModel)]="current" /></app-password-reveal>
             </div>
             <div>
               <label class="label" for="pw-next">Contraseña nueva (mínimo {{ passwordMin }} caracteres)</label>
-              <input id="pw-next" class="input" type="password" name="next" autocomplete="new-password" [(ngModel)]="next" />
+              <app-password-reveal><input id="pw-next" class="input" type="password" name="next" autocomplete="new-password" [(ngModel)]="next" /></app-password-reveal>
             </div>
             <!-- Keeps the focus once the password is changed and the fields are empty again. -->
             <button type="submit" class="btn btn-primary" [appSoftDisabled]="!current() || next().length < passwordMin">Cambiar contraseña</button>

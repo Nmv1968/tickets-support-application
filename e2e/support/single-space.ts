@@ -38,7 +38,7 @@ export async function expectSingleSpace(page: Page, user: { username: string; pa
   await page.goto('/');
   await expect(page).toHaveURL('/login');
   await page.getByLabel('Usuario').fill(user.username);
-  await page.getByLabel('Contraseña').fill(user.password);
+  await page.getByLabel('Contraseña', { exact: true }).fill(user.password);
   await page.getByRole('button', { name: 'Ingresar', exact: true }).click();
   await expect(page).toHaveURL('/casos');
   await expect(page.getByRole('heading', { name: 'Casos de soporte' })).toBeVisible();
