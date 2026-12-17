@@ -116,6 +116,14 @@ describe('ChangeEventsInterceptor', () => {
     it('announces nothing when a user saves a preference of their own', () => {
       expect(announced({ method: 'PUT', path: '/api/preferences/tickets.columns', headers: { 'x-client-id': 'tab-1' } })).toEqual([]);
     });
+
+    // Nor what a person has read of the notices of their bell: no case changed. `NoticesService` tells their
+    // own streams, and nobody else's (`EventsService.noticesChanged`).
+    it('announces nothing when a user marks their notices read', () => {
+      const answer = { items: [], unread: 0 };
+      expect(announced({ method: 'PUT', path: '/api/notices/read' }, answer)).toEqual([]);
+      expect(announced({ method: 'PUT', path: '/api/notices/12/read' }, answer)).toEqual([]);
+    });
   });
 
   it('announces nothing for a read', () => {

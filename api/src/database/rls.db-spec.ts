@@ -29,6 +29,7 @@ import { parseTicketFilters, spaceWhere } from '../tickets/ticket-filters';
 import type { TicketFilters } from '../tickets/ticket-filters';
 import { TicketsService } from '../tickets/tickets.service';
 import { exportRows } from '../transfer/export-cases';
+import { UsersService } from '../users/users.service';
 import {
   NEW_ROWS,
   SCHEMA,
@@ -38,6 +39,7 @@ import {
   describeDatabase,
   dropTestRoles,
   failureOf,
+  newCase,
   pgDump,
   pgRestore,
   prismaCli,
@@ -494,6 +496,36 @@ describeDatabase(__filename, 'row-level security', () => {
       expect(await owner.membership.count({ where: { userId: id } })).toBe(0);
     });
 
+    // The filter "Registrado por": who registered a case of the space, also once out of it, and a superadmin who never
+    // was in it. Read by their ids: without them, the database would show the space every superadmin.
+    it('who registered a case of the space are read by their ids, and no superadmin who registered none', async () => {
+      const company = async (spaceId: number) => (await owner.company.findFirstOrThrow({ where: { spaceId }, orderBy: { id: 'asc' } })).id;
+      const [one, two] = [await company(1), await company(2)];
+      const authors: [spaceId: number, createdById: number | null][] = [
+        [1, ids.miembro],
+        [1, ids.retirado],
+        [1, ids.raiz],
+        [1, ids.miembro],
+        [1, null],
+        [2, ids.otro],
+      ];
+      const numbers = authors.map((_, index) => 201 + index);
+      await owner.ticket.createMany({
+        data: authors.map(([spaceId, createdById], index) => ({ ...newCase({ company: spaceId === 1 ? one : two }, numbers[index]), spaceId, createdById })),
+      });
+      try {
+        const users = new UsersService(prisma, new EventsService(), audit);
+        const asAdmin = { userId: ids.admin, actor: { id: ids.admin, username: 'admin', asSuperadmin: false } };
+        expect(await inSpace(1, () => users.creators(), asAdmin)).toEqual([
+          { id: ids.miembro, name: 'miembro' },
+          { id: ids.raiz, name: 'raiz' },
+          { id: ids.retirado, name: 'retirado' },
+        ]);
+      } finally {
+        await owner.ticket.deleteMany({ where: { number: { in: numbers } } });
+      }
+    });
+
     it('are counted in the other spaces they are in by a function that answers the number, and leaves the context as it was', async () => {
       const client = api({ spaceId: 1, userId: ids.admin });
 
@@ -750,7 +782,7 @@ describeDatabase(__filename, 'row-level security', () => {
       logging.$on('query', (event) => statements.push(event));
       const client = logging as unknown as PrismaClient;
       const settings = { reminderRules: () => Promise.resolve({ staleBefore: null, promiseSoonDays: 0 }) } as unknown as SettingsService;
-      const tickets = new TicketsService(createTenantPrisma(client, createScopedPrisma(client)), settings, audit);
+      const tickets = new TicketsService(createTenantPrisma(client, createScopedPrisma(client)), settings, audit, new EventsService());
 
       const page = await inSpace(3, () => tickets.list(parseTicketFilters({})));
       await logging.$disconnect();

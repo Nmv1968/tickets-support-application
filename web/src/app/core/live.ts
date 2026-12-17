@@ -73,6 +73,8 @@ export class Live {
   readonly settings = signal(0);
   /** There is a new alert for who administers the space (see Alerts). The stream says no more of it, and only to them. */
   readonly alerts = signal(0);
+  /** The notices of this person changed: one more, fewer, or read elsewhere (see Notices). Only their streams hear of it. */
+  readonly notices = signal(0);
   readonly connected = signal(false);
 
   private abort: AbortController | undefined;
@@ -178,6 +180,7 @@ export class Live {
           return 'again';
         }
         if (event.type === 'alerts') this.alerts.update((version) => version + 1);
+        if (event.type === 'notices') this.notices.update((version) => version + 1);
         if (event.type !== 'change' || !event.data) continue;
         let change: ChangeEvent;
         try {
@@ -210,5 +213,6 @@ export class Live {
     this.catalogs.update((version) => version + 1);
     this.settings.update((version) => version + 1);
     this.alerts.update((version) => version + 1);
+    this.notices.update((version) => version + 1);
   }
 }

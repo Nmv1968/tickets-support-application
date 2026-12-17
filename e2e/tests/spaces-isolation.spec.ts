@@ -230,8 +230,12 @@ test('los ids de otro equipo no existen para nadie que esté en este, y nada de 
         expect((await reader.attempt('POST', '/api/tickets', { ...own, ...extra })).status, `${who}: un caso con ${JSON.stringify(extra)}`).toBe(400);
         expect((await reader.attempt('PATCH', `/api/tickets/${south.ticket.id}`, extra)).status, `${who}: su caso con ${JSON.stringify(extra)}`).toBe(400);
       }
-      // Nor a user of this team its role.
+      // Nor a user of this team its role, nor a responsible of this team the user of the other one, who is not in it.
       expect(await reader.attempt('POST', '/api/users', { username: `con.rol.${uid}`, name: 'Otro Nombre', password: `clave-${uid}`, roleId: north.role.id }), who).toEqual({ status: 400, message: 'El rol no existe' });
+      expect(await reader.attempt('PATCH', `/api/assignees/${south.assignee.id}`, { userId: admins[0].id }), who).toEqual({
+        status: 400,
+        message: 'Ese usuario no puede ser responsable: no es un miembro activo de este espacio.',
+      });
     }
   } finally {
     await asAdmin.dispose();

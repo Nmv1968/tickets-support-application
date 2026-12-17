@@ -148,7 +148,9 @@ export class ConsoleAlerts extends AlertFeed {
       @if (feed().unread() > fresh().length) {
         <p class="text-xs text-muted">Hay {{ feed().unread() - fresh().length }} más sin leer. Lo que pasó está en la auditoría.</p>
       }
-      <button type="button" class="btn btn-soft" [appSoftDisabled]="busy()" (click)="markRead()"><app-icon name="check" /> Marcar como leídas</button>
+      <button type="button" class="btn btn-soft" [appSoftDisabled]="busy()" [attr.aria-describedby]="describedBy()" (click)="markRead()">
+        <app-icon name="check" /> Marcar como leídas
+      </button>
     }
     @if (old().length) {
       <details class="rounded-card border border-line px-3 py-2">
@@ -178,6 +180,11 @@ export class AlertItems {
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
 
   readonly feed = input.required<AlertFeed>();
+  /**
+   * The id of the title they go under. The button that marks them points at it: in the bell, the one
+   * of the cases assigned to the person is named almost the same («Marcar como leídos»).
+   */
+  readonly describedBy = input<string | null>(null);
   protected readonly fresh = computed(() => this.feed().items().filter(({ unread }) => unread));
   protected readonly old = computed(() => this.feed().items().filter(({ unread }) => !unread));
   protected readonly busy = signal(false);

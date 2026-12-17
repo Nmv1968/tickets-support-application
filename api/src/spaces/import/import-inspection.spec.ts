@@ -50,6 +50,7 @@ describe('the inspection of a package', () => {
   const [module] = TEST_ROWS.SystemModule;
   const type = { id: 1, name: 'Falla', nameKey: 'falla', color: '#e5484d', active: true, createdAt: ticket.createdAt };
   const setting = { key: 'reminders', value: '{}', updatedAt: ticket.createdAt };
+  const assignee = { id: 3, name: 'Ana', nameKey: 'ana', userId: null, active: true, createdAt: ticket.createdAt };
   it.each<[string, TestPackage, string]>([
     ['a row that names one that is not there', { rows: { TicketNote: [{ ...TEST_ROWS.TicketNote[0], ticketId: 999 }] } }, 'TicketNote nombra una de Ticket'],
     ['a case of a company that is not there', { rows: { Ticket: [{ ...ticket, companyId: 8 }] } }, 'Ticket nombra una de Company'],
@@ -72,8 +73,16 @@ describe('the inspection of a package', () => {
     ['an attachment with a path for a name', { rows: { Attachment: [{ ...TEST_ROWS.Attachment[0], storedName: `../2/${STORED}` }] } }, 'adjunto que no puede ser'],
     ['an attachment that is the environment of the process', { rows: { Attachment: [{ ...TEST_ROWS.Attachment[0], storedName: '../../../proc/self/environ' }] } }, 'adjunto que no puede ser'],
     ['two attachments with the same file', { rows: { Attachment: [TEST_ROWS.Attachment[0], { ...TEST_ROWS.Attachment[0], id: 4 }] } }, 'dos filas de Attachment con lo mismo en storedName'],
+    ['a responsible linked to a user that is not there', { rows: { Assignee: [{ ...assignee, userId: 99 }] } }, 'una fila de Assignee nombra una de User que no está'],
+    ['two responsibles linked to the same user', { rows: { Assignee: [{ ...assignee, userId: 10 }, { ...assignee, id: 4, name: 'Beto', nameKey: 'beto', userId: 10 }] } }, 'dos filas de Assignee con lo mismo en userId «10»'],
   ])('refuses %s', async (_, what, text) => {
     await expect(inspected(what)).rejects.toMatchObject({ name: 'PackageError', message: expect.stringContaining(text) as string });
+  });
+
+  // Without a user, as every one of a package made before the link: no two of them are alike.
+  it('takes any number of responsibles linked to nobody, and each user linked to one', async () => {
+    const assignees = [assignee, { ...assignee, id: 4, name: 'Beto', nameKey: 'beto' }, { ...assignee, id: 5, name: 'Carla', nameKey: 'carla', userId: 10 }];
+    expect((await inspected({ rows: { Assignee: assignees } })).counts.Assignee).toBe(3);
   });
 
   it('takes the same name where the database does: in two modules of different ones, and in two spaces', async () => {

@@ -13,7 +13,7 @@ import type { TokenPayload } from '../common/session-token';
 import { EventsService } from '../events/events.service';
 import { currentSpaceId } from '../spaces/current-space';
 import { holdEdits, lockEdit } from '../spaces/edit-lock';
-import { TenantPrisma } from '../spaces/tenant-prisma';
+import { TenantPrisma, readTransaction } from '../spaces/tenant-prisma';
 import type { ScopedTx } from '../spaces/tenant-prisma';
 import { createAccount, editableAccounts, refuseAssistantRole, refuseProtectedAccount } from './accounts';
 import { lockAdmins, workingSpaceAdmin } from './admins';
@@ -151,7 +151,7 @@ export const TOO_MANY_CONFLICTS_MESSAGE = 'Intentaste crear demasiados usuarios 
  * The people who log in, as the members of the space of the request (docs/multi-tenant.md 2): the
  * account (username, name, password) is one for every space, the role and whether they may come in are
  * of their membership. Being a user says nothing about attending cases: the responsibles of the cases
- * are a catalog of their own (see `ASSIGNEES`).
+ * are a catalog of their own (see `ASSIGNEES`), whose entries may each be linked to one member.
  */
 @Injectable()
 export class UsersService {
@@ -174,6 +174,20 @@ export class UsersService {
     const users = sorted.map(({ user }) => user);
     const editable = await editableAccounts(this.prisma, currentSpaceId(), users, me);
     return sorted.map((member) => toDto(member, editable.has(member.user.id)));
+  }
+
+  /**
+   * Everyone who registered a case of the space, by name: the filter "Registrado por" of the list. Not only its
+   * members, as `list`: also who was taken out of it, and a superadmin who never was in it. Read by the ids of
+   * the cases: in a space the database shows every superadmin, and the ones without a case are no author here.
+   * Who the database does not show, a former superadmin who never was in the space, is left out.
+   */
+  creators(): Promise<UserName[]> {
+    return this.prisma.tenantTransaction(async (tx) => {
+      const authors = await tx.ticket.groupBy({ by: ['createdById'], where: { spaceId: currentSpaceId(), createdById: { not: null } } });
+      const ids = authors.flatMap(({ createdById }) => (createdById === null ? [] : [createdById]));
+      return tx.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true }, orderBy: [{ name: 'asc' }, { id: 'asc' }] });
+    }, readTransaction(2));
   }
 
   /**

@@ -18,7 +18,7 @@ import { otherSpacesOf } from '../users/accounts';
 import { ADMINS_LOCK, workingSpaceAdmin } from '../users/admins';
 import { UsersService } from '../users/users.service';
 import type { CreateUserDto, UpdateUserDto, UserDto } from '../users/users.service';
-import { SCHEMA, createTestDatabase, describeDatabase, prismaCli } from './testing';
+import { SCHEMA, createTestDatabase, describeDatabase, newCase, prismaCli } from './testing';
 import type { TestDatabase } from './testing';
 
 // The users and the seed (docs/multi-tenant.md 6.1 and phase 1D) on a real PostgreSQL, through the role
@@ -512,6 +512,50 @@ describeDatabase(__filename, 'the users and the seed', () => {
       expect(await stored('robot.prueba')).toMatchObject({ isAssistant: true, sessions: 0 });
       expect(await promote()).toMatchObject({ role: 'ADMIN' });
       expect(error).not.toHaveBeenCalled();
+    });
+
+    // The assistant attends no case, and the API links no responsible to it: "Mis casos", `mios` of the MCP server and
+    // the bell would be of the responsible of that person. Through the role of the API, in the transaction of the step.
+    it('takes from a member it adopts as the assistant the responsible they are and their unread notices, with a row of the space', async () => {
+      await person('jefa.prueba', { 1: 'ADMIN' }, { isSuperadmin: true });
+      const claude = await person('claude', { 1: 'AGENT' });
+      const luis = await person('luis.prueba', { 1: 'AGENT' });
+      // Their password and their role are the ones already: nothing else of the account changes.
+      process.env.MCP_PASSWORD = 'clave-de-prueba';
+      const company = await owner.company.create({ data: { spaceId: 1, name: 'Empresa de prueba', sortKey: 'empresa de prueba' } });
+      const theirs = await owner.assignee.create({ data: { spaceId: 1, name: 'Soporte Claude', nameKey: 'soporte claude', userId: claude } });
+      const other = await owner.assignee.create({ data: { spaceId: 1, name: 'Luis', nameKey: 'luis', userId: luis } });
+      const ticket = await owner.ticket.create({ data: { ...newCase({ company: company.id }, 1), spaceId: 1 } });
+      const notice = (userId: number, readAt: Date | null) => owner.notice.create({ data: { spaceId: 1, userId, ticketId: ticket.id, readAt } });
+      const [, read, luisNotice] = [await notice(claude, null), await notice(claude, new Date()), await notice(luis, null)];
+
+      try {
+        await start();
+
+        expect(await stored('claude')).toMatchObject({ isAssistant: true, sessions: 0, memberships: [{ spaceId: 1, role: { systemKey: 'AGENT' } }] });
+        const links = await owner.assignee.findMany({ where: { id: { in: [theirs.id, other.id] } }, orderBy: { id: 'asc' }, select: { id: true, userId: true } });
+        expect(links).toEqual([
+          { id: theirs.id, userId: null },
+          { id: other.id, userId: luis },
+        ]);
+        // The read one stays, as when an edit takes a responsible from its user.
+        expect((await owner.notice.findMany({ where: { ticketId: ticket.id }, orderBy: { id: 'asc' } })).map(({ id }) => id)).toEqual([read.id, luisNotice.id]);
+        expect(await owner.auditLog.findMany({ where: { targetType: 'assignee', targetId: String(theirs.id) } })).toMatchObject([
+          {
+            spaceId: 1,
+            actorUserId: null,
+            actorUsername: 'system',
+            action: 'catalog.assignee.updated',
+            details: { before: { userId: claude, userName: 'claude' }, after: { userId: null, userName: null } },
+          },
+        ]);
+        expect(error).not.toHaveBeenCalled();
+      } finally {
+        // The memberships of the next test go: nothing may point at them.
+        await owner.ticket.delete({ where: { id: ticket.id } });
+        await owner.assignee.deleteMany({ where: { id: { in: [theirs.id, other.id] } } });
+        await owner.company.delete({ where: { id: company.id } });
+      }
     });
 
     // README, Usuarios y roles: the passwords of all of them are lost, also the one of who is not ADMIN_USERNAME.

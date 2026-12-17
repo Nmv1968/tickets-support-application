@@ -307,8 +307,8 @@ describe('the inventory of the routes', () => {
     'POST /auth/session': 'noSpace',
     'POST /auth/password': 'noSpace',
 
-    // What every screen needs of the space, and what each user keeps. The list of users too: the case
-    // list names who registered each case.
+    // What every screen needs of the space, and what each user keeps. The list of users too, and the one of
+    // who registered a case: the case list names who registered each one, and filters by it.
     'GET /companies': 'member',
     'GET /assignees': 'member',
     'GET /support-types': 'member',
@@ -318,6 +318,7 @@ describe('the inventory of the routes', () => {
     'GET /settings/reminders': 'member',
     'GET /ai/status': 'member',
     'GET /users': 'member',
+    'GET /users/creators': 'member',
     'GET /roles': 'member',
     'GET /preferences/:key': 'member',
     'PUT /preferences/:key': 'member',
@@ -328,6 +329,10 @@ describe('the inventory of the routes', () => {
     'GET /tickets/by-code/:code': 'casos.ver',
     'GET /tickets/:id': 'casos.ver',
     'GET /attachments/:id': 'casos.ver',
+    // The notices of the bell of each person: the cases somebody else gave them.
+    'GET /notices': 'casos.ver',
+    'PUT /notices/read': 'casos.ver',
+    'PUT /notices/:id/read': 'casos.ver',
 
     'POST /tickets': 'casos.editar',
     'POST /tickets/:id/notes': 'casos.editar',
@@ -510,7 +515,16 @@ describe('the inventory of the routes', () => {
     const closed = new Set(await closedTo(withOnly('casos.ver')));
 
     const written = all.map(({ route }) => route).filter((route) => !route.startsWith('GET ') && !closed.has(route));
-    expect(written.sort()).toEqual(['POST /auth/login', 'POST /auth/logout', 'POST /auth/password', 'POST /auth/session', 'POST /auth/space', 'PUT /preferences/:key']);
+    expect(written.sort()).toEqual([
+      'POST /auth/login',
+      'POST /auth/logout',
+      'POST /auth/password',
+      'POST /auth/session',
+      'POST /auth/space',
+      'PUT /notices/:id/read',
+      'PUT /notices/read',
+      'PUT /preferences/:key',
+    ]);
   });
 
   it('gives nothing of a case to who may not see them, whatever else they may do', async () => {

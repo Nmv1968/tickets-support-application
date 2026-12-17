@@ -1,11 +1,12 @@
-import type { HttpTestingController } from '@angular/common/http/testing';
+import type { HttpTestingController, TestRequest } from '@angular/common/http/testing';
 import { TestBed, fakeAsync, tick } from '@angular/core/testing';
 import { answerCatalogs } from '../testing/catalogs';
 import type { CatalogsAnswer } from '../testing/catalogs';
 import { httpTestBed } from '../testing/http';
 import { toasts } from '../testing/screen';
-import { listedUser } from '../testing/users';
+import { listedUser, sessionUser } from '../testing/users';
 import type { Assignee, Company, SupportType, SystemModule } from './api';
+import { Auth } from './auth';
 import { Catalogs, companyCreator, findByName, offered } from './catalogs';
 import { errorMessage } from './ui';
 
@@ -90,6 +91,63 @@ describe('Catalogs', () => {
     ]);
   }));
 
+  // "Mis casos" is for the person who logs in as the user a responsible is linked to.
+  describe('the responsible of the user of the session', () => {
+    const linked = (id: number, name: string, userId: number | null, active = true): Assignee => ({ ...person(id, name, active), userId, userName: userId === null ? null : `Usuario ${userId}` });
+
+    beforeEach(() => TestBed.inject(Auth).user.set(sessionUser({ id: 7 })));
+
+    it('is the one linked to them, active or not: their cases are still theirs', fakeAsync(() => {
+      load({ assignees: [linked(4, 'Ana', 3), linked(5, 'Luis', 7, false), linked(6, 'Zoe', null)] });
+
+      expect(catalogs.mine()?.name).toBe('Luis');
+    }));
+
+    it('is nobody for a user no responsible is linked to', fakeAsync(() => {
+      load({ assignees: [linked(4, 'Ana', 3), linked(6, 'Zoe', null), person(8, 'Sin enlace')] });
+
+      expect(catalogs.mine()).toBeNull();
+    }));
+
+    // A link made while they were a member stays when they leave, but they work in the space as a superadmin now.
+    it('is nobody for a superadmin who is not a member of the space', fakeAsync(() => {
+      TestBed.inject(Auth).user.set(sessionUser({ id: 7, superadmin: true, viaSuperadmin: true, role: 'ADMIN', spaceRole: null }));
+      load({ assignees: [linked(5, 'Luis', 7)] });
+
+      expect(catalogs.mine()).toBeNull();
+    }));
+
+    it('follows the catalogs as they are read again, and the session', fakeAsync(() => {
+      load({ assignees: [linked(5, 'Luis', 7)] });
+      expect(catalogs.mine()?.id).toBe(5);
+
+      load({ assignees: [linked(5, 'Luis', null), linked(4, 'Ana', 7)] });
+      expect(catalogs.mine()?.id).toBe(4);
+
+      TestBed.inject(Auth).user.set(null);
+      expect(catalogs.mine()).toBeNull();
+    }));
+  });
+
+  // "Registrado por": a case may have been registered by someone who is not among the users of the space any more, or never was.
+  it('offers a filter by who registered the cases the users of the space and whoever else registered one, each once, by name', fakeAsync(() => {
+    load({
+      users: [listedUser({ id: 1, name: 'Luis' }), listedUser({ id: 2, name: 'Ana' })],
+      creators: [
+        { id: 2, name: 'Ana' },
+        { id: 9, name: 'Bruno Vega' },
+        { id: 12, name: 'Ángela Ríos' },
+      ],
+    });
+
+    expect(catalogs.creatorFilterOptions()).toEqual([
+      { id: 2, name: 'Ana' },
+      { id: 12, name: 'Ángela Ríos' },
+      { id: 9, name: 'Bruno Vega' },
+      { id: 1, name: 'Luis' },
+    ]);
+  }));
+
   // Left alone, the server lists only the active modules: the deactivated ones have to be asked for.
   it('asks for every module, the deactivated ones too', fakeAsync(() => {
     void catalogs.reload();
@@ -97,10 +155,62 @@ describe('Catalogs', () => {
     const read = http.expectOne((request) => request.url === '/api/modules');
     expect(read.request.params.get('all')).toBe('1');
     read.flush([]);
-    for (const url of ['users', 'assignees', 'companies', 'support-types']) http.expectOne(`/api/${url}`).flush([]);
+    for (const url of ['users', 'users/creators', 'assignees', 'companies', 'support-types']) http.expectOne(`/api/${url}`).flush([]);
     http.expectOne('/api/ai/status').flush({ ready: false });
     tick();
   }));
+
+  // As "Registrado por" is shown: somebody may have registered their first case since, and no catalog changed with it.
+  describe('who registered a case, read again', () => {
+    const creatorsRead = (): TestRequest => http.expectOne({ method: 'GET', url: '/api/users/creators' });
+
+    it('is that list alone, which the filter offers with the users', fakeAsync(() => {
+      load({ users: [listedUser({ id: 1, name: 'Luis' })], creators: [{ id: 1, name: 'Luis' }] });
+
+      void catalogs.refreshCreators();
+      creatorsRead().flush([
+        { id: 1, name: 'Luis' },
+        { id: 9, name: 'Bruno Vega' },
+      ]);
+      tick();
+
+      expect(catalogs.creatorFilterOptions().map(({ name }) => name)).toEqual(['Bruno Vega', 'Luis']);
+    }));
+
+    it('is asked for once while a read is on its way', fakeAsync(() => {
+      load({});
+
+      void catalogs.refreshCreators();
+      void catalogs.refreshCreators();
+      creatorsRead().flush([{ id: 9, name: 'Bruno Vega' }]);
+      tick();
+      void catalogs.refreshCreators();
+      creatorsRead().flush([{ id: 9, name: 'Bruno Vega' }]);
+      tick();
+
+      expect(catalogs.creators()).toEqual([{ id: 9, name: 'Bruno Vega' }]);
+    }));
+
+    it('keeps the ones there were when the read fails, without a word', fakeAsync(() => {
+      load({ creators: [{ id: 9, name: 'Bruno Vega' }] });
+
+      let failed = false;
+      catalogs.refreshCreators().catch(() => (failed = true));
+      creatorsRead().flush({ message: 'El servidor está ocupado' }, { status: 503, statusText: 'Service Unavailable' });
+      tick();
+
+      expect(failed).toBeFalse();
+      expect(catalogs.creators()).toEqual([{ id: 9, name: 'Bruno Vega' }]);
+      expect(toasts()).toEqual([]);
+    }));
+
+    // The shell reads every catalog as the session starts: that read brings them.
+    it('is not asked for while the catalogs were never read', fakeAsync(() => {
+      void catalogs.refreshCreators();
+      tick();
+      http.expectNone('/api/users/creators');
+    }));
+  });
 
   it('is read once by the screens that only need it to be there, and again by the ones that change it', fakeAsync(() => {
     void catalogs.ensure();

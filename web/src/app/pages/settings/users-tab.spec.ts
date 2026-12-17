@@ -105,7 +105,7 @@ describe('UsersTab, the users in Configuración', () => {
       ['asistente', 'Agente', 'Sin contraseña'],
       ['zoe', 'Agente', 'Inactivo'],
     ]);
-    // All there is to choose in a row is the role: no responsible.
+    // All there is to choose in a row is the role. The responsible a user is, if any, is chosen in the Responsables tab.
     expect([...el.querySelectorAll('tbody ng-select input')].map((input) => input.getAttribute('aria-label'))).toEqual(['Rol de Asistente', 'Rol de Zoe']);
     expect(el.textContent).not.toContain('Míos');
     expect(textOf(el)).toContain('Un administrador, además, maneja los usuarios y sus roles, el SLA, los recordatorios, la IA y el logo.');

@@ -119,7 +119,7 @@ describeDatabase(__filename, 'the spaces of the console', () => {
       staleHours: () => Promise.resolve(0),
       reminderRules: () => Promise.resolve({ staleBefore: null, promiseSoonDays: 0 }),
     };
-    tickets = new TicketsService(prisma, settings as SettingsService, audit);
+    tickets = new TicketsService(prisma, settings as SettingsService, audit, events);
 
     await owner.user.create({ data: { id: superadmin.id, username: superadmin.username, name: 'Raíz', isSuperadmin: true } });
     const agent = await roleOf(1, 'AGENT');

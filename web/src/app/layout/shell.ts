@@ -10,6 +10,7 @@ import { Hint } from '../core/hint';
 import { Icon } from '../core/icon';
 import { SkipLink } from '../core/skip-link';
 import { Live } from '../core/live';
+import { Notices } from '../core/notices';
 import { Reminders } from '../core/reminders';
 import { SCREENS } from '../core/screens';
 import { RemindersPanel } from './reminders-panel';
@@ -236,6 +237,7 @@ export class Shell {
   protected readonly theme = inject(Theme);
   protected readonly reminders = inject(Reminders);
   private readonly alerts = inject(Alerts);
+  private readonly notices = inject(Notices);
   protected readonly live = inject(Live);
   protected readonly remindersOpen = signal(false);
   protected readonly liveHint = computed(() =>
@@ -252,15 +254,23 @@ export class Shell {
   /** The screens the person may see, at their addresses in the space of this tab. */
   protected readonly links = computed(() => this.space.screens().map((screen) => ({ ...screen, path: this.space.link(screen.path) })));
   /**
-   * The cases to attend to and, for who administers the space, the alerts they have not read. Its name
-   * starts as what is on screen, "Avisos" and the number of both: who speaks to the computer says what they see.
+   * The cases to attend to, the cases somebody else assigned to the person that they have not read and,
+   * for who administers the space, the alerts they have not read. Its name starts as what is on screen,
+   * "Avisos" and the number of all: who speaks to the computer says what they see.
    */
   protected readonly bell = computed(() => {
     const cases = this.reminders.count();
+    const notices = this.notices.unread();
     const alerts = this.alerts.unread();
-    if (!alerts) return { count: cases, label: `Avisos: ${cases} casos` };
-    const news = alerts === 1 ? '1 alerta nueva' : `${alerts} alertas nuevas`;
-    return { count: cases + alerts, label: `Avisos: ${cases ? `${cases + alerts} (${cases} casos y ${news})` : news}` };
+    if (!notices && !alerts) return { count: cases, label: `Avisos: ${cases} casos` };
+    const parts = [
+      cases && `${cases} casos`,
+      notices && (notices === 1 ? '1 asignación nueva' : `${notices} asignaciones nuevas`),
+      alerts && (alerts === 1 ? '1 alerta nueva' : `${alerts} alertas nuevas`),
+    ].filter((part) => typeof part === 'string');
+    const count = cases + notices + alerts;
+    if (parts.length === 1) return { count, label: `Avisos: ${parts[0]}` };
+    return { count, label: `Avisos: ${count} (${parts.slice(0, -1).join(', ')} y ${parts.at(-1)})` };
   });
   protected readonly withReminders = computed(() => this.space.can('casos.ver'));
   protected readonly spacesUrl = SPACES_URL;
@@ -271,10 +281,12 @@ export class Shell {
     this.catalogs.ensure().catch((error: unknown) => this.toast.error(error));
     this.reminders.start();
     this.alerts.start();
+    this.notices.start();
     this.live.start();
     inject(DestroyRef).onDestroy(() => {
       this.reminders.stop();
       this.alerts.stop();
+      this.notices.stop();
       this.live.stop();
     });
 

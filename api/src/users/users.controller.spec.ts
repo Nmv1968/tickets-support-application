@@ -12,8 +12,9 @@ import type { AuthUser } from '../common/auth';
 import { SYSTEM_PERMISSIONS } from '../common/permissions';
 import { TooManyAttemptsException } from '../common/retry-after';
 import type { RequestSession } from '../common/session-token';
-import { ADMIN_USER, AGENT_USER, TEST_SPACE, fakeAudit, inRequests, spaceGuard, startedApp, testUser, uniqueViolation } from '../common/testing';
-import type { EventsService } from '../events/events.service';
+import { ADMIN_USER, AGENT_USER, TEST_SPACE, fakeAudit, fakeTenantPrisma, inRequests, spaceGuard, startedApp, testUser, uniqueViolation } from '../common/testing';
+import { EventsService } from '../events/events.service';
+import { readTransaction } from '../spaces/tenant-prisma';
 import { ADMINS_LOCK, WORKING_SUPERADMIN, workingSpaceAdmin } from './admins';
 import { CONFLICT_WINDOW_MS } from './create-conflicts';
 import { CUSTOM_ROLE, MANAGER_ROLE, fakeAccounts } from './testing';
@@ -106,7 +107,7 @@ describe('user edit', () => {
     expect(member('ana')).toMatchObject({ active: true });
   });
 
-  // A user is somebody who logs in. Who attends the cases is the catalog of responsibles, apart from this one.
+  // A user is somebody who logs in. Who attends the cases is the catalog of responsibles, which says the user of each one.
   it('answers with the user alone and their role: nothing says which responsible they are', async () => {
     const { controller } = setup(people({ passwordHash: null }));
 
@@ -382,6 +383,49 @@ describe('the list of users', () => {
     // It is the permission that counts, not the name of the role.
     expect(await controller.list(testUser({ role: null, permissions: ['casos.ver'] }))).toEqual(names);
     expect((await controller.list(testUser({ role: null, permissions: ['usuarios.gestionar'] })))[0]).toHaveProperty('username', 'admin');
+  });
+});
+
+// The filter "Registrado por" of the list offers who registered a case of the space, members or not.
+describe('the authors of the cases', () => {
+  /** The service over cases registered by `authors` (null: by nobody any more), and over the users the database shows the space. */
+  const setup = (authors: (number | null)[], users: { id: number; name: string }[]) => {
+    const db = fakeTenantPrisma({
+      ticket: { groupBy: jest.fn().mockResolvedValue([...new Set(authors)].map((createdById) => ({ createdById }))) },
+      user: {
+        findMany: jest.fn(({ where }: { where: { id: { in: number[] } } }) =>
+          Promise.resolve(users.filter(({ id }) => where.id.in.includes(id)).sort((a, b) => a.name.localeCompare(b.name) || a.id - b.id)),
+        ),
+      },
+    });
+    return { db, service: inRequests(new UsersService(db.client, new EventsService(), fakeAudit().service)) };
+  };
+
+  it('are everyone who registered a case of the space, by name, also who left it and a superadmin who is not in it', async () => {
+    // 3 is a member; 8 was taken out of the space; 9, a superadmin who never was in it. 4 registered none.
+    const { db, service } = setup([8, 3, 9, 3], [
+      { id: 3, name: 'Zoe' },
+      { id: 4, name: 'Ana' },
+      { id: 8, name: 'Bruno' },
+      { id: 9, name: 'Carla' },
+    ]);
+
+    expect(await service.creators()).toEqual([
+      { id: 8, name: 'Bruno' },
+      { id: 9, name: 'Carla' },
+      { id: 3, name: 'Zoe' },
+    ]);
+    expect(db.ticket.groupBy).toHaveBeenCalledWith({ by: ['createdById'], where: { spaceId: TEST_SPACE, createdById: { not: null } } });
+    // Only those ids: the database shows a space every superadmin, also the ones who registered nothing in it.
+    expect(db.user.findMany).toHaveBeenCalledWith({ where: { id: { in: [8, 3, 9] } }, select: { id: true, name: true }, orderBy: [{ name: 'asc' }, { id: 'asc' }] });
+    // Two reads, one connection, with the 30 s each had on its own.
+    expect(db.tenantTransaction.mock.calls.map(([, options]) => options)).toEqual([readTransaction(2)]);
+  });
+
+  // A case whose author was deleted (an import undone) has none: nobody to offer for it.
+  it('leave out a case without an author, and are nobody in a space without cases', async () => {
+    expect(await setup([null, 3], [{ id: 3, name: 'Zoe' }]).service.creators()).toEqual([{ id: 3, name: 'Zoe' }]);
+    expect(await setup([], [{ id: 3, name: 'Zoe' }]).service.creators()).toEqual([]);
   });
 });
 

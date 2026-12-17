@@ -12,7 +12,8 @@ const EDITS_LOCK = 7313;
  * list of roles of a space (a new one, which counts them), a case, a space, which space is the default one.
  *
  * A transaction that takes several takes the users first and the roles after, each the lowest id first
- * (`users/managers.ts`), and the list of roles last: nothing ever waits for what waits for it.
+ * (`users/managers.ts`), and the list of roles last: nothing ever waits for what waits for it. A responsible
+ * goes before the user it is linked to (`ASSIGNEES`): nothing that holds a user waits for a responsible.
  */
 export type EditedKind =
   | 'company'

@@ -5,7 +5,7 @@ import { ConsoleAlerts } from '../../core/alerts';
 import { Auth } from '../../core/auth';
 import { adminSpace } from '../../testing/admin';
 import { httpTestBed } from '../../testing/http';
-import { nextTask, screenOf } from '../../testing/screen';
+import { buttonIn, nextTask, screenOf } from '../../testing/screen';
 import { textOf } from '../../testing/text';
 import { withoutSpace } from '../../testing/users';
 import { ConsoleAuditPage } from './audit-page';
@@ -41,6 +41,9 @@ describe('The audit of the console', () => {
     await show();
     expect(textOf(el.querySelector('[data-alerts] h2'))).toBe('Alertas de seguridad (1)');
     expect(textOf(el.querySelector('[data-alert]'))).toContain('entró como superadmin');
+    // Its button says what it marks: the title of the section.
+    const read = buttonIn(el, 'Marcar como leídas');
+    expect(textOf(el.querySelector(`#${read.getAttribute('aria-describedby')}`))).toBe('Alertas de seguridad (1)');
     http.verify();
   });
 });

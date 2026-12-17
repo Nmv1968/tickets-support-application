@@ -1,10 +1,13 @@
 import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Permission, Prisma } from '@prisma/client';
+import type { SystemRole } from '@prisma/client';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PermissionKey } from '../common/permissions';
 import { ADMIN_USER, AGENT_USER, EDIT_LOCK, day, fakeAudit, fakeTenantPrisma, inSpace, sqlText, testUser } from '../common/testing';
 import type { FakeAudit, FakeTenantPrisma } from '../common/testing';
+import { EventsService } from '../events/events.service';
+import type { NoticeEvent } from '../events/events.service';
 import type { SettingsService } from '../settings/settings.service';
 import { spaceContext } from '../spaces/space-context';
 import type { SpaceStore } from '../spaces/space-context';
@@ -31,15 +34,15 @@ describe('TicketsService', () => {
    * the test expects. Each call of the service runs as a request of the space `spaceId` runs once
    * JwtGuard filled its context (docs/multi-tenant.md 3.1). `staleHours` is the forgotten-case
    * reminder; 0 turns it off. Advance notice of promises: 3 days. Only the deletion of a case goes to
-   * the audit: its tests give their own `audit`.
+   * the audit: its tests give their own `audit`, and the ones of the notices of the bell their own `events`.
    */
-  function serviceOn(db: object, staleHours = 48, spaceId = SPACE, audit: FakeAudit = fakeAudit()): TicketsService {
+  function serviceOn(db: object, staleHours = 48, spaceId = SPACE, audit: FakeAudit = fakeAudit(), events = new EventsService()): TicketsService {
     const settings: Pick<SettingsService, 'staleHours' | 'reminderRules'> = {
       staleHours: () => Promise.resolve(staleHours),
       reminderRules: () => Promise.resolve({ staleBefore: staleHours ? new Date(NOW.getTime() - staleHours * 3_600_000) : null, promiseSoonDays: 3 }),
     };
     const prisma = 'tenantTransaction' in db ? (db as FakeTenantPrisma).client : fakeTenantPrisma(db).client;
-    const service = new TicketsService(prisma, settings as SettingsService, audit.service);
+    const service = new TicketsService(prisma, settings as SettingsService, audit.service, events);
     return new Proxy(service, {
       get: (target, key): unknown => {
         const value: unknown = Reflect.get(target, key);
@@ -96,11 +99,43 @@ describe('TicketsService', () => {
     }),
   });
 
+  /** The membership of the space of the user a responsible is linked to, as `writeAssignmentNotices` reads it: an agent unless `more` says. */
+  type Membership = {
+    active: boolean;
+    removedAt: Date | null;
+    role: { systemKey: SystemRole | null; permissions: Permission[] };
+    user: { active: boolean; isSuperadmin: boolean; isAssistant: boolean };
+  };
+  /** Their account: a person, active everywhere, unless `more` says. */
+  const account = (more: Partial<Membership['user']> = {}): Membership['user'] => ({ active: true, isSuperadmin: false, isAssistant: false, ...more });
+  const member = (more: Partial<Membership> = {}): Membership => ({
+    active: true,
+    removedAt: null,
+    role: { systemKey: 'AGENT', permissions: [] },
+    user: account(),
+    ...more,
+  });
+  /** The user a responsible is linked to, by the id of the responsible, with their membership (null: none any more). */
+  type Links = Record<number, { userId: number; membership: Membership | null }>;
+  /** A notice of the case 7 in the bell of `userId`, read or not. */
+  type Held = { userId: number; readAt: Date | null };
+  /** What the notices of a case are read by: of some users only, the unread ones only. */
+  type NoticeWhere = { ticketId: number; userId?: { in: number[] }; readAt?: null };
+
+  /** An EventsService that keeps whose notices it is told changed, and whether a transaction was still open then. */
+  const listening = () => {
+    const events = new EventsService();
+    const told: (NoticeEvent & { inTransaction: boolean })[] = [];
+    events.notices$.subscribe((notice) => told.push({ ...notice, inTransaction: spaceContext.getStore()?.tx !== undefined }));
+    return { events, told };
+  };
+
   /**
    * A fake database that holds one case and records what is written to it. Its space numbers by id,
-   * and the next case gets the id 7, unless `next` says otherwise.
+   * and the next case gets the id 7, unless `next` says otherwise. None of its responsibles is linked to a
+   * user unless `links` says, and the case is in no bell unless `notices` says.
    */
-  const caseDb = (found: Record<string, unknown> | null = row(), next: NextCase = { id: 7 }) =>
+  const caseDb = (found: Record<string, unknown> | null = row(), next: NextCase = { id: 7 }, links: Links = {}, notices: Held[] = []) =>
     // `tenantTransaction` runs its work with the fake itself as its client.
     fakeTenantPrisma({
       ...numbering(next),
@@ -115,7 +150,22 @@ describe('TicketsService', () => {
       // The catalogs: the companies 2 and 5, the three responsibles and the three support types of testing.ts.
       company: { findUnique: jest.fn(({ where }: { where: { id: number } }) => Promise.resolve(where.id in COMPANY_NAMES ? { name: COMPANY_NAMES[where.id] } : null)) },
       assignee: {
-        findMany: jest.fn(({ where }: { where: { id: { in: number[] } } }) => Promise.resolve([LUIS, ANA, CLIENT].filter((person) => where.id.in.includes(person.id)))),
+        // Their names, for the case; or the user each one is, for the bell, only of the ones that are somebody.
+        findMany: jest.fn(({ where, select }: { where: { id: { in: number[] }; userId?: { not: null } }; select: object }) => {
+          const people = [LUIS, ANA, CLIENT].filter((person) => where.id.in.includes(person.id));
+          if (!('membership' in select)) return Promise.resolve(people);
+          expect(where.userId).toEqual({ not: null });
+          return Promise.resolve(people.filter(({ id }) => id in links).map(({ id }) => ({ id, ...links[id] })));
+        }),
+      },
+      notice: {
+        findMany: jest.fn(({ where }: { where: NoticeWhere }) =>
+          Promise.resolve(
+            notices.filter(({ userId, readAt }) => where.ticketId === 7 && (!where.userId || where.userId.in.includes(userId)) && (where.readAt === undefined || readAt === null)),
+          ),
+        ),
+        createMany: jest.fn().mockResolvedValue({ count: 1 }),
+        deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       supportType: {
         findMany: jest.fn(({ where }: { where: { id: { in: number[] } } }) =>
@@ -496,9 +546,41 @@ describe('TicketsService', () => {
   });
 
   describe('the deletion of a case', () => {
-    const deleteDb = () => ({
+    /** A case in the bells of `holders`, one user for each of its notices. */
+    const deleteDb = (holders: number[] = []) => ({
       attachment: { findMany: jest.fn().mockResolvedValue([]) },
+      notice: { findMany: jest.fn().mockResolvedValue(holders.map((userId) => ({ userId }))) },
       ticket: { delete: jest.fn().mockResolvedValue({ number: 12 }) },
+    });
+
+    // Its notices go with it (`onDelete: Cascade`), the read ones too, which the bell also shows.
+    it('tells once each the users who had a notice of it, read before it goes and told once it is gone', async () => {
+      const db = deleteDb([21, 30, 21]);
+      const reads = contextsOf(db.notice.findMany);
+      const { events, told } = listening();
+
+      await serviceOn(db, 48, SPACE, fakeAudit(), events).remove(31);
+
+      expect(db.notice.findMany).toHaveBeenCalledWith({ where: { ticketId: 31 }, select: { userId: true } });
+      expect(inOneTransaction(reads)).toBe(true);
+      expect(db.notice.findMany.mock.invocationCallOrder[0]).toBeLessThan(db.ticket.delete.mock.invocationCallOrder[0]);
+      expect(told).toEqual([
+        { spaceId: SPACE, userId: 21, inTransaction: false },
+        { spaceId: SPACE, userId: 30, inTransaction: false },
+      ]);
+    });
+
+    it('tells nobody when the case is not deleted', async () => {
+      const { events, told } = listening();
+      const failing = deleteDb([21]);
+      failing.ticket.delete.mockRejectedValue(new Error('connection lost'));
+      await expect(serviceOn(failing, 48, SPACE, fakeAudit(), events).remove(31)).rejects.toThrow('connection lost');
+
+      const audit = fakeAudit();
+      audit.record.mockRejectedValueOnce(new Error('sin auditoría'));
+      await expect(serviceOn(deleteDb([21]), 48, SPACE, audit, events).remove(31)).rejects.toThrow('sin auditoría');
+
+      expect(told).toEqual([]);
     });
 
     it('leaves in the audit the code of the case, in the transaction that deletes it', async () => {
@@ -531,6 +613,7 @@ describe('TicketsService', () => {
     const missing = new Prisma.PrismaClientKnownRequestError('No record was found for a delete.', { code: 'P2025', clientVersion: Prisma.prismaVersion.client });
     const deleteDb = (failure: Error) => ({
       attachment: { findMany: jest.fn().mockResolvedValue([]) },
+      notice: { findMany: jest.fn().mockResolvedValue([]) },
       ticket: { delete: jest.fn().mockRejectedValue(failure) },
     });
 
@@ -980,6 +1063,153 @@ describe('TicketsService', () => {
       const [sql, ...values] = db.$executeRaw.mock.calls[0] as [TemplateStringsArray, ...unknown[]];
       expect([sqlText(sql), ...values]).toEqual([EDIT_LOCK, 7313, 'ticket:1:7']);
       expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.ticket.findUnique.mock.invocationCallOrder[0]);
+    });
+  });
+
+  // What the bell tells the user a responsible is, when somebody else gives them a case or takes them off one,
+  // and when the case of one of their notices is archived (src/notices/).
+  describe('the notices of the bell', () => {
+    /** Luis is the user 21, an agent of the space. Ana is the user 1, who makes the writes of these tests. Cliente is nobody. */
+    const LINKS: Links = {
+      [LUIS.id]: { userId: 21, membership: member() },
+      [ANA.id]: { userId: user.id, membership: member({ role: { systemKey: 'ADMIN', permissions: [] } }) },
+    };
+
+    it('tells the user of each responsible a new case is given, once it is stored, and not who registers it', async () => {
+      const db = caseDb(row(), { id: 7 }, LINKS);
+      const { events, told } = listening();
+      const writes = contextsOf(db.notice.createMany);
+
+      await serviceOn(db, 48, SPACE, fakeAudit(), events).create({ companyId: 2, description: 'No abre', assigneeIds: [5, 3, 8] }, user);
+
+      expect(db.notice.createMany.mock.calls).toEqual([[{ data: [{ spaceId: SPACE, userId: 21, ticketId: 7, actorId: user.id }] }]]);
+      // In the transaction of the case, after it: the notice points at it.
+      expect(inOneTransaction(writes)).toBe(true);
+      expect(db.ticket.create.mock.invocationCallOrder[0]).toBeLessThan(db.notice.createMany.mock.invocationCallOrder[0]);
+      expect(told).toEqual([{ spaceId: SPACE, userId: 21, inTransaction: false }]);
+      expect(db.notice.deleteMany).not.toHaveBeenCalled();
+    });
+
+    // The link stays when its user leaves the space or may no longer see the cases (`ASSIGNEES`): the bell does not.
+    // The assistant attends no case: no link to it is left by the API, and one left in the database tells it nothing.
+    it.each<[string, Membership | null, boolean]>([
+      ['an agent of the space', member(), true],
+      ['of a role of the team that sees the cases', member({ role: { systemKey: null, permissions: [Permission.CASOS_VER] } }), true],
+      ['a superadmin, whatever their role', member({ role: { systemKey: null, permissions: [Permission.DASHBOARD_VER] }, user: account({ isSuperadmin: true }) }), true],
+      ['of a role of the team that does not see the cases', member({ role: { systemKey: null, permissions: [Permission.DASHBOARD_VER] } }), false],
+      ['taken out of the space', member({ removedAt: NOW }), false],
+      ['deactivated in the space', member({ active: false }), false],
+      ['deactivated in every space', member({ user: account({ active: false }) }), false],
+      ['the assistant of the space, an agent that sees the cases', member({ user: account({ isAssistant: true }) }), false],
+    ])('tells the user of a responsible who is %s only while they may see the case', async (_who, membership, tellsThem) => {
+      const db = caseDb(row(), { id: 7 }, { [LUIS.id]: { userId: 21, membership } });
+      const { events, told } = listening();
+
+      await serviceOn(db, 48, SPACE, fakeAudit(), events).create({ companyId: 2, description: 'No abre', assigneeIds: [5] }, user);
+
+      expect(db.notice.createMany).toHaveBeenCalledTimes(tellsThem ? 1 : 0);
+      expect(told.map(({ userId }) => userId)).toEqual(tellsThem ? [21] : []);
+    });
+
+    it('tells the users of the responsibles an edit adds, and not of the ones the case keeps', async () => {
+      const db = caseDb(row({ assignees: assignedTo(CLIENT) }), { id: 7 }, { ...LINKS, [CLIENT.id]: { userId: 30, membership: member() } });
+      const { events, told } = listening();
+      const writes = contextsOf(db.notice.createMany);
+
+      await serviceOn(db, 48, SPACE, fakeAudit(), events).update(7, { assigneeIds: [8, 5, 3] }, user);
+
+      expect(db.notice.createMany.mock.calls).toEqual([[{ data: [{ spaceId: 1, userId: 21, ticketId: 7, actorId: user.id }] }]]);
+      expect(inOneTransaction(writes)).toBe(true);
+      expect(db.notice.deleteMany).not.toHaveBeenCalled();
+      expect(told).toEqual([{ spaceId: SPACE, userId: 21, inTransaction: false }]);
+    });
+
+    // Their bell has one less: told nothing, it would go on counting it.
+    it('takes from the user of a responsible an edit takes off their unread notice of the case, and tells them', async () => {
+      const db = caseDb(row({ assignees: assignedTo(ANA, LUIS) }), { id: 7 }, LINKS, [{ userId: 21, readAt: null }]);
+      const { events, told } = listening();
+      const writes = [db.notice.findMany, db.notice.deleteMany].map(contextsOf);
+
+      await serviceOn(db, 48, SPACE, fakeAudit(), events).update(7, { assigneeIds: [3] }, user);
+
+      // Who has one is read before it goes: the delete answers only how many went.
+      expect(db.notice.findMany.mock.calls).toEqual([[{ where: { userId: { in: [21] }, readAt: null, ticketId: 7 }, select: { userId: true } }]]);
+      expect(db.notice.deleteMany.mock.calls).toEqual([[{ where: { ticketId: 7, userId: { in: [21] }, readAt: null } }]]);
+      expect(db.notice.findMany.mock.invocationCallOrder[0]).toBeLessThan(db.notice.deleteMany.mock.invocationCallOrder[0]);
+      expect(inOneTransaction(writes.flat())).toBe(true);
+      expect(db.notice.createMany).not.toHaveBeenCalled();
+      expect(told).toEqual([{ spaceId: SPACE, userId: 21, inTransaction: false }]);
+    });
+
+    // A notice that is read stays: it says what happened, and the bell shows it as it did.
+    it('deletes nothing and tells nobody when the user of a responsible an edit takes off had read their notice of the case', async () => {
+      const db = caseDb(row({ assignees: assignedTo(ANA, LUIS) }), { id: 7 }, LINKS, [{ userId: 21, readAt: NOW }]);
+      const { events, told } = listening();
+
+      await serviceOn(db, 48, SPACE, fakeAudit(), events).update(7, { assigneeIds: [3] }, user);
+
+      expect(db.notice.findMany).toHaveBeenCalledTimes(1);
+      expect([db.notice.createMany, db.notice.deleteMany].map((write) => write.mock.calls.length)).toEqual([0, 0]);
+      expect(told).toEqual([]);
+    });
+
+    // The bell leaves out the notices of an archived case (`NoticesService.list`), read or not.
+    it.each([
+      ['archived', row(), true],
+      ['brought back', row({ archivedAt: NOW }), false],
+    ])('tells once each the users with a notice of a case that is %s', async (_how, found, archived) => {
+      const db = caseDb(found, { id: 7 }, LINKS, [
+        { userId: 21, readAt: null },
+        { userId: 30, readAt: NOW },
+        { userId: 21, readAt: NOW },
+      ]);
+      const { events, told } = listening();
+      const reads = contextsOf(db.notice.findMany);
+
+      await serviceOn(db, 48, SPACE, fakeAudit(), events).update(7, { archived }, user);
+
+      expect(db.notice.findMany.mock.calls).toEqual([[{ where: { ticketId: 7 }, select: { userId: true } }]]);
+      expect(inOneTransaction(reads)).toBe(true);
+      expect(told).toEqual([
+        { spaceId: SPACE, userId: 21, inTransaction: false },
+        { spaceId: SPACE, userId: 30, inTransaction: false },
+      ]);
+    });
+
+    it('tells a user once of an edit that takes them off the case and archives it', async () => {
+      const db = caseDb(row({ assignees: assignedTo(ANA, LUIS) }), { id: 7 }, LINKS, [{ userId: 21, readAt: null }]);
+      const { events, told } = listening();
+
+      await serviceOn(db, 48, SPACE, fakeAudit(), events).update(7, { assigneeIds: [3], archived: true }, user);
+
+      expect(db.notice.deleteMany).toHaveBeenCalledTimes(1);
+      expect(told).toEqual([{ spaceId: SPACE, userId: 21, inTransaction: false }]);
+    });
+
+    it('reads, writes and tells nothing for an edit that leaves the responsibles and the archive as they are', async () => {
+      const db = caseDb(row({ assignees: assignedTo(LUIS) }), { id: 7 }, LINKS, [{ userId: 21, readAt: null }]);
+      const { events, told } = listening();
+
+      await serviceOn(db, 48, SPACE, fakeAudit(), events).update(7, { assigneeIds: [5], status: 'RESOLVED', archived: false }, user);
+
+      expect([db.notice.findMany, db.notice.createMany, db.notice.deleteMany].map((query) => query.mock.calls.length)).toEqual([0, 0, 0]);
+      expect(told).toEqual([]);
+    });
+
+    // Told before the commit, the browser would ask for a notice that is not there, or never will be.
+    it('tells nobody of a write that is undone', async () => {
+      const db = caseDb(row({ assignees: [] }), { id: 7 }, LINKS);
+      const run = db.tenantTransaction.getMockImplementation()!;
+      db.tenantTransaction.mockImplementation(async (work, options) => {
+        await run(work, options);
+        throw new Error('no se pudo confirmar');
+      });
+      const { events, told } = listening();
+
+      await expect(serviceOn(db, 48, SPACE, fakeAudit(), events).update(7, { assigneeIds: [5] }, user)).rejects.toThrow('no se pudo confirmar');
+
+      expect(db.notice.createMany).toHaveBeenCalledTimes(1);
+      expect(told).toEqual([]);
     });
   });
 

@@ -15,8 +15,8 @@ datasource db {
 
 // Spaces (docs/multi-tenant.md, 2 and 3.7). Every model of a team's data has `spaceId`, the space it
 // belongs to: Assignee, TicketAssignee, Company, SupportType, TicketSupportType, SystemModule,
-// SlaPolicy, Ticket, TicketNote, Attachment, TicketHistory, Setting, UserPreference and
-// AiProviderConfig, and, for who works in it, SpaceRole and Membership. `spaceId` defaults to the
+// SlaPolicy, Ticket, TicketNote, Attachment, TicketHistory, Setting, UserPreference,
+// AiProviderConfig and Notice, and, for who works in it, SpaceRole and Membership. `spaceId` defaults to the
 // space the transaction that writes the row names in the setting app.space_id (migration
 // 20261214120000_space_guc_defaults): without one it is NULL, and the write fails. That default is
 // written as PostgreSQL stores it, byte for byte, or `prisma migrate diff` finds a difference
@@ -112,6 +112,7 @@ model Space {
   spaceRoles         SpaceRole[]
   memberships        Membership[]
   alerts             Alert[]
+  notices            Notice[]
 
   @@index([logoHash])
 }
@@ -156,6 +157,9 @@ model User {
   history     TicketHistory[]
   preferences UserPreference[]
   memberships Membership[]
+  /// The notices of the bell for them (`Notice.user`), and the ones they caused (`Notice.actor`).
+  notices     Notice[]         @relation("NoticeRecipient")
+  noticesSent Notice[]         @relation("NoticeActor")
 }
 
 /// A role of a space: what the users who have it may do there. Every space has the two system roles,
@@ -199,28 +203,42 @@ model Membership {
   removedAt DateTime?
   createdAt DateTime  @default(now())
 
+  /// The responsible this member is, if any (`Assignee.userId`).
+  assignees Assignee[]
+
   @@id([userId, spaceId])
 }
 
-/// People a case can be assigned to ("Responsable"). Managed from the UI. They are not users of
-/// the app: a name is all a responsible has. A case has zero or more (`TicketAssignee`).
+/// People a case can be assigned to ("Responsable"). Managed from the UI. A catalog of names: a
+/// responsible may be linked to one member of the space, the person who attends those cases, and the
+/// link never gives the responsible a login of its own. A case has zero or more (`TicketAssignee`).
 model Assignee {
-  id        Int      @id @default(autoincrement())
-  spaceId   Int      @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
-  space     Space    @relation(fields: [spaceId], references: [id], onDelete: Restrict)
-  name      String
+  id         Int         @id @default(autoincrement())
+  spaceId    Int         @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
+  space      Space       @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  name       String
   /// `searchKey(name)`. Unique in its space: two responsibles cannot have names that differ only in
   /// case, accents or spaces. No default on purpose, as `Company.sortKey`: written next to the name.
-  nameKey   String
+  nameKey    String
+  /// The user who is this responsible, null for none (`ASSIGNEES`). Through their membership of this
+  /// same space, so the database refuses a user who never was in it. Restrict, not SetNull: SET NULL
+  /// would empty `spaceId` too (see `Ticket.module`), and a membership is never deleted but with its
+  /// space, whose purge deletes the responsibles first. Taking the member out of the space or
+  /// deactivating them keeps the link, as it keeps them the author of their cases: what reads it
+  /// decides whether it still counts.
+  userId     Int?
+  membership Membership? @relation(fields: [userId, spaceId], references: [userId, spaceId], onDelete: Restrict)
   /// False keeps the cases they have and takes them out of the lists for new ones.
-  active    Boolean  @default(true)
-  createdAt DateTime @default(now())
+  active     Boolean     @default(true)
+  createdAt  DateTime    @default(now())
 
   tickets TicketAssignee[]
 
   @@unique([spaceId, nameKey])
   /// What the relations to it point at: an id of this space (see the top of this file).
   @@unique([id, spaceId])
+  /// A user is one responsible at most in each space: "Mis casos" are the cases of that one.
+  @@unique([spaceId, userId])
 }
 
 /// One responsible of one case. A case has zero or more, as it has support types.
@@ -378,6 +396,7 @@ model Ticket {
   history      TicketHistory[]
   supportTypes TicketSupportType[]
   assignees    TicketAssignee[]
+  notices      Notice[]
 
   @@unique([spaceId, number])
   @@unique([id, spaceId])
@@ -541,4 +560,31 @@ model Alert {
   dedupeKey     String?  @unique
 
   @@index([spaceId, id])
+}
+
+/// What the bell tells one person of a case: somebody else made them one of its responsibles, through the
+/// responsible they are (`Assignee.userId`). Written by TicketsService in the transaction that assigns the
+/// case, and by nothing else: neither the import of a sheet nor the one of a space (src/notices/). Read when
+/// they open it, or mark them all. An unread one goes when they stop being a responsible of the case, and
+/// every one goes with the case.
+model Notice {
+  id        Int       @id @default(autoincrement())
+  spaceId   Int       @default(dbgenerated("(NULLIF(current_setting('app.space_id'::text, true), ''::text))::integer"))
+  space     Space     @relation(fields: [spaceId], references: [id], onDelete: Restrict)
+  /// Who it is for.
+  userId    Int
+  user      User      @relation("NoticeRecipient", fields: [userId], references: [id], onDelete: Cascade)
+  ticketId  Int
+  ticket    Ticket    @relation(fields: [ticketId, spaceId], references: [id, spaceId], onDelete: Cascade)
+  /// Who assigned the case. Null once that account is gone.
+  actorId   Int?
+  actor     User?     @relation("NoticeActor", fields: [actorId], references: [id], onDelete: SetNull)
+  createdAt DateTime  @default(now())
+  /// Null while it is new to them.
+  readAt    DateTime?
+
+  /// The notices of one person in their space, the newest first.
+  @@index([spaceId, userId, id])
+  /// What the key to the case goes by: the ones of a case that is deleted.
+  @@index([ticketId])
 }

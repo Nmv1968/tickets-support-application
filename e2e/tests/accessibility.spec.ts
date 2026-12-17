@@ -81,7 +81,7 @@ async function scanPanelAndBell(page: Page, showcase: Showcase, where = ''): Pro
   });
 
   await test.step(`avisos de la campana${where}`, async () => {
-    const bell = await openBell(page);
+    const bell = await openBell(page, showcase);
     await expectAccessible(page, `los avisos${where}`, ['[role=dialog]']);
     await bell.getByRole('button', { name: 'Cerrar' }).click();
     await expect(bell).toBeHidden();
@@ -196,7 +196,8 @@ for (const theme of THEMES) {
 
     test('como administrador, ninguna pantalla ni diálogo tiene fallas graves de accesibilidad', async ({ api, uid, newUser, pageAs }) => {
       test.slow();
-      const [showcase, admin] = await Promise.all([makeShowcase(api, uid), newUser('ADMIN')]);
+      const admin = await newUser('ADMIN');
+      const showcase = await makeShowcase(api, uid, admin);
       const page = await pageAs(admin, { colorScheme: theme.colorScheme, ...SCREEN });
       await watchShowcase(page, showcase);
 
@@ -331,7 +332,8 @@ for (const theme of THEMES) {
     });
 
     test('en un teléfono, la lista, el panel del caso y los avisos no tienen fallas graves de accesibilidad', async ({ api, uid, newUser, pageAs }) => {
-      const [showcase, admin] = await Promise.all([makeShowcase(api, uid), newUser('ADMIN')]);
+      const admin = await newUser('ADMIN');
+      const showcase = await makeShowcase(api, uid, admin);
       const page = await pageAs(admin, { colorScheme: theme.colorScheme, ...PHONE });
       await watchShowcase(page, showcase);
 
@@ -359,7 +361,8 @@ for (const theme of THEMES) {
     });
 
     test('como agente, lo que cambia para un agente no tiene fallas graves de accesibilidad', async ({ api, uid, newUser, pageAs }) => {
-      const [showcase, agent] = await Promise.all([makeShowcase(api, uid), newUser()]);
+      const agent = await newUser();
+      const showcase = await makeShowcase(api, uid, agent);
       const page = await pageAs(agent, { colorScheme: theme.colorScheme, ...SCREEN });
       await watchShowcase(page, showcase);
 

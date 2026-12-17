@@ -8,8 +8,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, beforeEach, describe, test } from 'node:test';
-import { PNG_PIXEL, TEST_PASSWORD, TEST_USERNAME, startFakeApi } from './fake-api.mjs';
-import { startMcpOn } from './mcp-client.mjs';
+import { PERSON_PASSWORD, PERSON_USERNAME, PNG_PIXEL, TEST_PASSWORD, TEST_USERNAME, startFakeApi } from './fake-api.mjs';
+import { startMcp, startMcpOn } from './mcp-client.mjs';
 
 let api;
 let mcp;
@@ -546,6 +546,150 @@ describe('buscar_casos', () => {
     fails(await mcp.call('buscar_casos', { responsable: 'Pedro' }), 'No existe el responsable "Pedro".', 'Lucía Gómez');
     fails(await mcp.call('buscar_casos', { tipo_soporte: 'Consultoría' }), 'No existe el tipo de soporte "Consultoría": el filtro necesita el nombre exacto');
     assert.equal(api.calls('GET', 'tickets').length, 0);
+  });
+});
+
+// The server of the other tests logs in with the user of the tests, which no responsible is linked to, and
+// names none in its configuration: there, "mis casos" are nobody's until the person says which ones.
+describe('mis casos', () => {
+  const started = [];
+  after(() => Promise.all(started.map((server) => server.close())));
+
+  /** A server of its own over the fake API, as the user of the tests, plus `env`. */
+  async function mcpWith(env) {
+    const server = await startMcpOn(api, env);
+    started.push(server);
+    return server;
+  }
+
+  /** A server of its own that logs in as the user of the tests from a file of SUPPORT_ENV_FILE that has `lines` too, plus `env`. */
+  async function mcpOfFile(lines, env = {}) {
+    const file = join(files, `persona-${started.length}.env`);
+    await writeFile(file, [`MCP_USERNAME=${TEST_USERNAME}`, `MCP_PASSWORD=${TEST_PASSWORD}`, ...lines, ''].join('\n'));
+    const server = await startMcp({ SUPPORT_API_URL: api.url, SUPPORT_ENV_FILE: file, ...env });
+    started.push(server);
+    return server;
+  }
+
+  /** The person of the team who gives the server their own account. */
+  const person = (env = {}) => mcpWith({ SUPPORT_USERNAME: PERSON_USERNAME, SUPPORT_PASSWORD: PERSON_PASSWORD, ...env });
+
+  /** The responsible whose cases `buscar_casos` with `mios` asks for on `server`. */
+  async function mine(server) {
+    api.reset();
+    ok(await server.call('buscar_casos', { mios: true }));
+    return onlyCall('GET', 'tickets').query.assignee;
+  }
+
+  test('are the ones of the responsible linked to the user the server logs in with, asked by its id and nothing else', async () => {
+    const server = await person();
+    api.reset();
+    ok(await server.call('buscar_casos', { mios: true, estado: 'Pendiente' }));
+    // "Mis casos pendientes".
+    assert.deepEqual(onlyCall('GET', 'tickets').query, { status: 'PENDING', assignee: '2', dir: 'desc', pageSize: '20' });
+    // Who the user is came with the login: no request asks it.
+    assert.deepEqual(
+      api.requests.map((r) => [r.method, r.path]),
+      [
+        ['POST', 'auth/login'],
+        ['GET', 'assignees'],
+        ['GET', 'tickets'],
+      ],
+    );
+  });
+
+  test('the link to the user wins over a name in the configuration', async () => {
+    assert.equal(await mine(await person({ SUPPORT_RESPONSIBLE: 'Cliente' })), '2');
+  });
+
+  test('of a superadmin who is not a member of the space, the link does not count: the configuration names the responsible', async () => {
+    const server = await person({ SUPPORT_RESPONSIBLE: 'Cliente' });
+    api.reset();
+    // Set after the reset, which clears it: the server logs in with its first request.
+    api.state.viaSuperadmin = true;
+    try {
+      ok(await server.call('buscar_casos', { mios: true }));
+      assert.equal(onlyCall('GET', 'tickets').query.assignee, '4');
+    } finally {
+      api.state.viaSuperadmin = false;
+    }
+  });
+
+  test('without a link, are the ones of the responsible SUPPORT_RESPONSIBLE names, read as a filter reads a name', async () => {
+    // By the start of the name, and inactive: her cases are still there.
+    assert.equal(await mine(await mcpWith({ SUPPORT_RESPONSIBLE: ' lucia ' })), '3');
+  });
+
+  test('SUPPORT_RESPONSIBLE wins over MCP_RESPONSIBLE of the file, and a blank one names nobody', async () => {
+    assert.equal(await mine(await mcpOfFile(['MCP_RESPONSIBLE=Cliente'])), '4');
+    assert.equal(await mine(await mcpOfFile(['MCP_RESPONSIBLE=Cliente'], { SUPPORT_RESPONSIBLE: 'María Pérez' })), '1');
+    // A variable some clients pass empty says nothing.
+    assert.equal(await mine(await mcpOfFile(['MCP_RESPONSIBLE=Cliente'], { SUPPORT_RESPONSIBLE: ' ' })), '4');
+
+    const blank = await mcpOfFile(['MCP_RESPONSIBLE= '], { SUPPORT_RESPONSIBLE: '' });
+    api.reset();
+    fails(await blank.call('buscar_casos', { mios: true }), 'No se sabe qué responsable es la persona que te habla');
+    assert.equal(api.calls('GET', 'tickets').length, 0);
+  });
+
+  test('without a link or a name, the person is asked, and nothing is searched', async () => {
+    api.reset();
+    fails(
+      await mcp.call('buscar_casos', { mios: true, estado: 'Pendiente' }),
+      'No se sabe qué responsable es la persona que te habla',
+      `"${TEST_USERNAME}"`,
+      'No lo adivines: pregúntale qué responsable es y busca con `responsable`',
+      'SUPPORT_RESPONSIBLE',
+      'Responsables existentes: Cliente, María Pérez, Mario Ruiz.',
+    );
+    assert.equal(api.calls('GET', 'tickets').length, 0);
+    noWrites();
+  });
+
+  test('a name in the configuration that is not one responsible is told as an error of it, and nothing is searched', async () => {
+    const unknown = await mcpWith({ SUPPORT_RESPONSIBLE: 'Pedro' });
+    const several = await mcpWith({ SUPPORT_RESPONSIBLE: 'mar' });
+    api.reset();
+    fails(await unknown.call('buscar_casos', { mios: true }), 'No existe el responsable "Pedro".', 'SUPPORT_RESPONSIBLE, o MCP_RESPONSIBLE', 'busca con `responsable`', 'reinicie el servidor MCP');
+    fails(await several.call('buscar_casos', { mios: true }), 'Hay varios responsables que coinciden con "mar": María Pérez, Mario Ruiz', 'SUPPORT_RESPONSIBLE');
+    assert.equal(api.calls('GET', 'tickets').length, 0);
+  });
+
+  test('do not go with `responsable`: both are refused before anything is asked', async () => {
+    api.reset();
+    fails(await mcp.call('buscar_casos', { mios: true, responsable: 'María' }), 'Usa `mios` o `responsable`, no los dos');
+    fails(await mcp.call('buscar_casos', { mios: true, responsable: 'ninguno' }), 'no los dos');
+    assert.deepEqual(api.requests, []);
+  });
+
+  test('`mios: false` asks for no responsible, and leaves `responsable` as it is', async () => {
+    api.reset();
+    ok(await mcp.call('buscar_casos', { mios: false }));
+    assert.deepEqual(onlyCall('GET', 'tickets').query, { dir: 'desc', pageSize: '20' });
+    assert.equal(api.calls('GET', 'assignees').length, 0);
+
+    api.reset();
+    ok(await mcp.call('buscar_casos', { mios: false, responsable: 'María' }));
+    assert.equal(onlyCall('GET', 'tickets').query.assignee, '1');
+  });
+
+  test('listar_catalogos says the responsible of the person only when it is known, with the same requests', async () => {
+    const catalogs = async (server) => {
+      api.reset();
+      const answer = ok(await server.call('listar_catalogos'));
+      assert.deepEqual(
+        api.requests.filter((r) => r.path !== 'auth/login').map((r) => `${r.method} ${r.path}`).sort(),
+        ['GET assignees', 'GET companies', 'GET modules', 'GET support-types'],
+      );
+      return answer;
+    };
+    assert.equal('tu_responsable' in (await catalogs(mcp)), false);
+    assert.equal((await catalogs(await person())).tu_responsable, 'Mario Ruiz');
+    assert.equal((await catalogs(await mcpWith({ SUPPORT_RESPONSIBLE: 'lucia' }))).tu_responsable, 'Lucía Gómez');
+    // A name that is not one responsible: the catalogs come all the same, and `mios` says why.
+    const unknown = await catalogs(await mcpWith({ SUPPORT_RESPONSIBLE: 'Pedro' }));
+    assert.equal('tu_responsable' in unknown, false);
+    assert.deepEqual(unknown.responsables, ['Cliente', 'María Pérez', 'Mario Ruiz']);
   });
 });
 

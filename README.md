@@ -67,9 +67,10 @@ Se instala en tu propia máquina o servidor con un comando. Tus datos no salen d
 ## Características
 
 - **Casos en una tabla.** Búsqueda sin distinguir tildes ni mayúsculas, paginación y filtros por
-  estado, responsable, empresa, módulo, prioridad, tipo de soporte, fechas y más. **Nuevo caso**
-  abre un formulario sobre la tabla para registrar varios seguidos, cada uno con su estado,
-  responsables, prioridad, módulo y tipos de soporte.
+  estado, responsable, empresa, módulo, prioridad, tipo de soporte, fechas y más. **Mis casos** deja
+  solo los tuyos, si eres el usuario de un responsable. **Nuevo caso** abre un formulario sobre la
+  tabla para registrar varios seguidos, cada uno con su estado, responsables, prioridad, módulo y
+  tipos de soporte.
 - **Columnas a tu medida.** Cada persona elige qué columnas ve en la tabla. La elección se guarda
   con su usuario: no cambia la vista de nadie más y la sigue a cualquier navegador.
 - **Detalle del caso.** Prioridad, módulo, tipos de soporte, tiempo estimado y real con cronómetro,
@@ -82,7 +83,8 @@ Se instala en tu propia máquina o servidor con un comando. Tus datos no salen d
   puede desarchivar.
 - **Tablero Kanban.** Una columna por estado; arrastrar una tarjeta cambia el estado.
 - **Avisos.** La campana lista los casos olvidados (abiertos y sin movimiento durante el tiempo que
-  configures), los vencidos por SLA y las promesas de entrega que vencen hoy o están por vencer.
+  configures), los vencidos por SLA y las promesas de entrega que vencen hoy o están por vencer. Al
+  usuario de un responsable le dice además qué casos le asignó otra persona.
 - **Usuarios y roles.** Administrador y Agente, y los roles que el equipo necesite, cada uno con sus
   permisos: uno que solo lee los casos, uno que los cierra, uno que maneja los usuarios.
 - **Auditoría y alertas.** Quién hizo qué y cuándo, en una lista que nadie puede cambiar ni borrar, y un
@@ -947,7 +949,9 @@ un `docker-compose.override.yml`):
   una de ellas. También se puede crear una empresa en el momento de registrar un caso, desde su
   mismo selector.
 - **Responsables.** En **Configuración > Responsables** agrega a quienes atienden los casos. Basta el
-  nombre.
+  nombre. Si un responsable es una persona que entra al sistema, activa **Usuario del sistema** en su fila y
+  elige su usuario: tendrá **Mis casos** en la lista y un aviso en la campana cuando otra persona le asigne
+  un caso (ver [Cómo funciona un caso](#cómo-funciona-un-caso)).
 - **Tipos de soporte.** En **Configuración > Tipos de soporte** define las etiquetas con las que
   clasificas los casos ("Falla del sistema", "Capacitación"…), cada una con su color.
 - **Módulos.** El catálogo inicial es un ejemplo para un software de gestión. Cámbialo por los
@@ -1379,6 +1383,12 @@ Cómo se comporta el asistente:
 - Un caso puede tener varios responsables: el asistente los recibe y los devuelve como una lista
   (`responsables`), igual que los tipos de soporte (`tipos_soporte`). Si le nombras uno solo,
   también lo entiende.
+- Entiende *"mis casos"*: los de tu responsable, solo o con otros (`buscar_casos` con `mios`), y *"mis casos
+  pendientes"*, los tuyos en estado Pendiente. Sabe qué responsable eres si el servidor MCP ingresa con tu
+  usuario y ese usuario es el de un responsable, o si lo nombra `SUPPORT_RESPONSIBLE` en su configuración. El
+  usuario asistente nunca es el de un responsable: con él, pon el tuyo en esa variable. Si no lo sabe, te
+  pregunta qué responsable eres y busca por ese nombre. El usuario de un responsable se elige solo en la web,
+  en **Configuración > Responsables**.
 - Ve el contenido de los adjuntos de un caso (`ver_adjuntos`): las capturas como imágenes, hasta
   cinco por vez y de hasta 5 MB cada una, y los archivos de texto como texto. Los PDF y los demás
   tipos solo los lista.
@@ -1414,11 +1424,14 @@ El servidor se configura con variables de entorno, todas opcionales:
 | `SUPPORT_USERNAME`, `SUPPORT_PASSWORD` | Usuario asistente. | `MCP_USERNAME` y `MCP_PASSWORD` del `.env` del proyecto |
 | `SUPPORT_ENV_FILE` | Archivo de donde leer ese usuario: el `.env` del proyecto, o el que descarga la consola para el asistente de [otro espacio](#un-asistente-por-espacio). | `../.env` |
 | `SUPPORT_SPACE` | El espacio donde trabaja, en una instalación con [varios](#varios-espacios): su identificador, lo que va después de `/o/` en sus direcciones. | `MCP_SPACE` del archivo de `SUPPORT_ENV_FILE`; sin él, el único espacio donde está el usuario |
+| `SUPPORT_RESPONSIBLE` | El nombre de tu responsable, como está en la lista, para *"mis casos"* cuando el usuario con el que ingresa el servidor no es el de ningún responsable, como el usuario asistente. Si lo es, vale ese. Es de cada persona: va en la configuración de tu servidor MCP, no en el archivo que descarga la consola, que es del espacio. | `MCP_RESPONSIBLE` del archivo de `SUPPORT_ENV_FILE`; sin él, ninguno, y el asistente te pregunta |
 | `SUPPORT_ATTACH_DIRS` | Las únicas carpetas de donde el asistente puede adjuntar archivos, con sus subcarpetas. Rutas completas separadas por `;` en Windows y por `:` en Linux y macOS. | vacía: cualquier carpeta que no esté oculta |
 
 En desarrollo, el API está en `http://localhost:3300/api`. Si la aplicación corre en otra máquina,
 pon su dirección en `SUPPORT_API_URL` y el usuario asistente en `SUPPORT_USERNAME` y
-`SUPPORT_PASSWORD`. Con un solo espacio no hay nada más que poner.
+`SUPPORT_PASSWORD`. Con un solo espacio no hay nada más que poner. Para que entienda *"mis casos"* con el
+usuario asistente, agrega al `env` de tu servidor MCP el nombre de tu responsable, por ejemplo
+`"SUPPORT_RESPONSIBLE": "Ana Ruiz"`.
 
 Cuando el asistente nombra un caso por su código, el servidor lo busca por ese código
 (`GET /api/tickets/by-code/SOP-00012`) y, si el API responde con otro caso, no hace nada y lo
@@ -1544,7 +1557,8 @@ O en `~/.gemini/settings.json` (o `.gemini/settings.json` del proyecto), con el 
 
 Cualquier otro cliente MCP sirve igual: registra un servidor de tipo *stdio* con ese comando.
 
-Para comprobar la conexión, pídele al asistente: *"¿qué casos de soporte están pendientes?"*.
+Para comprobar la conexión, pídele al asistente: *"¿qué casos de soporte están pendientes?"*. Si el servidor
+sabe qué responsable eres, también *"¿cuáles son mis casos pendientes?"*.
 
 #### Varios espacios
 
@@ -1578,6 +1592,9 @@ registra dos, con nombres distintos, y cada uno lee el archivo que la consola de
 - El usuario de una persona que está en un solo espacio tampoco necesita nombrarlo. Si la pasas a otro
   mientras su servidor está en marcha, las herramientas no hacen nada en ninguno de los dos y lo dicen:
   reinicia el servidor para que trabaje en el nuevo.
+- Cada espacio tiene su lista de responsables: para *"mis casos"* con el usuario asistente, pon en el `env` de
+  cada servidor su `SUPPORT_RESPONSIBLE`, con tu responsable en ese espacio. Con el usuario de una persona no
+  hace falta, si en ese espacio es el usuario de un responsable.
 - Si el usuario deja de estar en el espacio, o el espacio se suspende, las herramientas lo dicen y el
   servidor no pasa a otro. Uno que no lo nombra y arranca con su único espacio suspendido solo ve que el
   ingreso se rechaza, igual que con una contraseña equivocada.
@@ -1703,8 +1720,11 @@ Cómo se importa:
   nuevo.
 - Una importación agrega como máximo 20.000 nombres a cada catálogo. Si son más, casi siempre es porque una
   columna no tiene lo que dice su encabezado.
-- No se crean usuarios: un responsable es solo un nombre. Una celda de Responsable vacía, o con
+- No se crean usuarios: la hoja nombra al responsable, y uno que se crea llega sin usuario del sistema,
+  que se le pone después en **Configuración > Responsables**. Una celda de Responsable vacía, o con
   "Sin asignar", no le da ninguno al caso; un caso sin ninguno queda sin asignar.
+- Los casos de una hoja no avisan en la campana a nadie, aunque su responsable tenga usuario: serían cientos
+  de avisos de una vez.
 - La fecha de registro de un caso importado es el momento de la importación. Si la fila trae
   prioridad, la fecha límite de su SLA se cuenta desde ahí.
 - Si las fechas están escritas como texto, elige el orden (mes/día/año o día/mes/año) antes de
@@ -1763,12 +1783,32 @@ se genera y un aviso pide intentarlo más tarde.
   y deja de ofrecerse para los nuevos; solo se puede eliminar la que no tiene casos.
 - **Estados.** Sin resolver, Pendiente y Resuelto. Un caso nuevo empieza en Pendiente.
 - **Responsables.** Quienes atienden el caso: una o varias personas de la lista de responsables, o
-  nadie. La lista es un catálogo de nombres que se administra en **Configuración > Responsables**.
-  Un caso nuevo queda sin responsable hasta que alguien elige uno. Se ven todos en la lista, en el
-  tablero y en el detalle del caso, por nombre y separados por comas. El filtro por responsable
-  encuentra los casos que lo tienen, solo o con otros, y "Sin asignar", los que no tienen ninguno.
-  Un responsable inactivo conserva sus casos y deja de ofrecerse para los nuevos; solo se puede
-  eliminar a quien no tiene casos.
+  nadie. La lista es un catálogo de nombres que se administra en **Configuración > Responsables**, y
+  un responsable puede tener además su usuario del sistema (abajo). Un caso nuevo queda sin
+  responsable hasta que alguien elige uno. Se ven todos en la lista, en el tablero y en el detalle del
+  caso, por nombre y separados por comas. El filtro por responsable encuentra los casos que lo tienen,
+  solo o con otros, y "Sin asignar", los que no tienen ninguno. Un responsable inactivo conserva sus
+  casos y deja de ofrecerse para los nuevos; solo se puede eliminar a quien no tiene casos.
+- **Usuario del responsable.** Si un responsable es una persona que entra al sistema, **Usuario del
+  sistema**, en su fila de **Configuración > Responsables**, deja elegir su usuario entre los del
+  espacio. Se guarda al elegirlo, y apagarlo se lo quita. Cada usuario es el de un solo responsable, y
+  no lo pueden ser el usuario asistente ni quien está desactivado. El responsable no gana una cuenta:
+  quien entra es el usuario. Lo elige quien puede editar los catálogos. Esa persona tiene:
+  - **Mis casos**, un botón junto a la búsqueda de la lista. Pone el filtro **Responsable** en el suyo,
+    y pulsarlo otra vez lo quita. Es ese filtro y nada más: **Filtros** lo cuenta, **Limpiar filtros**
+    lo quita y **Exportar** lo lleva. No se guarda: la lista abre sin él.
+  - **Asignados a ti**, en la campana: los casos en los que otra persona la puso como responsable, al
+    registrarlos o al editarlos, en la web o con un asistente de IA que ingresa con otro usuario.
+    Llegan al momento, sin recargar. No avisan los que se asigna ella misma, los de una hoja importada
+    ni los de un espacio importado. Abrir uno lo marca leído, y **Marcar como leídos**, todos; lo leído
+    vale en cualquier navegador, también al momento en los que tiene abiertos, y el número de la campana
+    cuenta lo que no ha leído. Si la quitan del caso antes de que lo lea, el aviso se va, y si deja de ser
+    el usuario del responsable, se van los que no había leído de sus casos. Un caso archivado sale de ahí
+    hasta que lo desarchivan, y uno eliminado se lleva sus avisos; todo eso, también al momento. Se ven
+    los de los últimos 30 días, hasta 20.
+
+  Si sacan a esa persona del espacio o la desactivan, el responsable conserva su usuario, pero ella ya
+  no recibe avisos. Si salió del espacio, la fila lo dice: «(ya no está en el espacio)».
 - **Tipos de soporte.** Etiquetas con nombre y color que dicen qué clase de soporte fue el caso:
   una falla del sistema, una capacitación, un error del usuario… Cada equipo define las suyas en
   **Configuración > Tipos de soporte**, y un caso puede llevar varias o ninguna. Sirven para filtrar
@@ -1781,10 +1821,10 @@ se genera y un aviso pide intentarlo más tarde.
   cambio sin guardar: **Actualizar** también la agrega, y **Descartar cambios** la borra. La lista
   de casos es de solo lectura.
 - **Archivado.** Archivar un caso lo guarda: deja de aparecer en la lista, en el tablero y en los
-  avisos, pero se conserva completo y se puede desarchivar. La lista lo muestra con el filtro
-  **Archivados**, y el dashboard lo cuenta salvo que desmarques **Incluir archivados**. Archivar no
-  cuenta como movimiento del caso. Eliminar, en cambio, borra el caso con sus observaciones y
-  adjuntos, y pide confirmación.
+  avisos, también en **Asignados a ti**, pero se conserva completo y se puede desarchivar. La lista lo
+  muestra con el filtro **Archivados**, y el dashboard lo cuenta salvo que desmarques **Incluir
+  archivados**. Archivar no cuenta como movimiento del caso. Eliminar, en cambio, borra el caso con sus
+  observaciones, adjuntos y avisos, y pide confirmación.
 - **Fecha límite.** Hora de registro más las horas del SLA de la prioridad, en horas corridas. Sin
   prioridad no hay fecha límite. Un caso abierto cuya fecha límite pasó está *vencido*.
 - **Promesa de entrega.** Fecha opcional en que se le prometió al cliente tener el caso resuelto.
@@ -1793,8 +1833,9 @@ se genera y un aviso pide intentarlo más tarde.
 - **Olvidado.** Caso abierto sin movimiento desde hace más del tiempo configurado (2 días por
   defecto; 0 lo apaga). Movimiento es una observación, un adjunto, el cronómetro, la respuesta para
   el cliente o cualquier cambio. En un caso importado, el último movimiento es su fecha del caso.
-- **Usuarios.** Un usuario es quien entra al sistema, no un responsable: registrar un caso no lo
-  deja a su nombre. Cada usuario guarda sus propias preferencias de vista, como las columnas de la
+- **Usuarios.** Un usuario es quien entra al sistema. Registrar un caso no lo deja a su nombre: los
+  casos son de sus responsables, y un usuario puede ser el de uno (ver **Usuario del responsable**,
+  arriba). Cada usuario guarda sus propias preferencias de vista, como las columnas de la
   lista de casos. Cada uno tiene un rol (ver [Usuarios y roles](#usuarios-y-roles)).
 
 ## Usuarios y roles
@@ -1881,10 +1922,12 @@ en **Consola > Usuarios**.
   superadministrador nuevo ingresa con ella y les pone una temporal a los demás.
 
 Si `MCP_USERNAME` nombró por error la cuenta de una persona, el arranque la convirtió en el usuario
-asistente, con la contraseña de `MCP_PASSWORD` y el rol Agente; el log del API lo avisa. Para
-devolvérsela, pon en `MCP_USERNAME` un nombre que no use nadie y vuelve a crear el contenedor con
-`docker compose up -d`: la cuenta deja de ser la del asistente, y un administrador le pone su
-contraseña y su rol en **Configuración > Usuarios**. Si lo que haces es dejar `MCP_PASSWORD` vacía, el
+asistente, con la contraseña de `MCP_PASSWORD` y el rol Agente; si era el usuario de un responsable, se
+lo quitó, y con él sus avisos sin leer de **Asignados a ti**, porque el asistente no atiende casos. El log
+del API lo avisa. Para devolvérsela, pon en `MCP_USERNAME` un nombre que no use nadie y vuelve a crear el
+contenedor con `docker compose up -d`: la cuenta deja de ser la del asistente, y un administrador le pone
+su contraseña y su rol en **Configuración > Usuarios**, y la vuelve a elegir como usuario de su
+responsable en **Configuración > Responsables**. Si lo que haces es dejar `MCP_PASSWORD` vacía, el
 arranque no toca a nadie, y la marca se quita en la base de datos, como arriba:
 
 ```sql
@@ -1938,11 +1981,13 @@ dashboard, o edita los catálogos. El Excel del dashboard trae una fila por caso
 los necesita; el PDF, que solo tiene los totales, no.
 
 Con varios espacios, la fila de cada persona tiene además **Quitar del espacio**: deja de ver sus casos y
-sale de la lista de usuarios, y lo que registró conserva su nombre. Sigue en los demás espacios donde esté,
-y solo un superadministrador la vuelve a agregar, en la [consola](#crear-un-espacio-y-darle-usuarios). El
-nombre y la contraseña de quien está en más de un espacio son los mismos en todos: en la fila de esa persona
-solo un superadministrador los cambia, y los administradores del espacio, su rol y si puede entrar ahí. Con un
-solo espacio ese botón no está: a quien deja el equipo se lo desactiva.
+sale de la lista de usuarios, y lo que registró conserva su nombre: el filtro **Registrado por** la sigue
+ofreciendo. Si era el usuario de un responsable, el responsable lo conserva, sin avisos para ella. Sigue en los
+demás espacios donde esté, y solo un superadministrador la vuelve a agregar, en la
+[consola](#crear-un-espacio-y-darle-usuarios). El nombre y la contraseña de quien está en más de un espacio
+son los mismos en todos: en la fila de esa persona solo un superadministrador los cambia, y los
+administradores del espacio, su rol y si puede entrar ahí. Con un solo espacio ese botón no está: a quien
+deja el equipo se lo desactiva.
 
 ### Espacios y superadmin
 
@@ -2101,9 +2146,9 @@ se puede eliminar como cualquier otro, si antes otro es el predeterminado.
 
 **Consola > Espacios > Exportar**, en la fila del espacio, prepara un **paquete**: un archivo `.zip` con todo
 lo del equipo. Lleva sus casos con su código, sus observaciones, su historial, sus fechas y sus adjuntos, sus
-catálogos, su configuración, sus roles y sus usuarios. Se [importa](#importar-otra-instalación-como-espacio)
-en otra instalación, o en esta, como un espacio nuevo. En el de origen no cambia nada, y su equipo puede
-seguir trabajando mientras tanto.
+catálogos, con el usuario de cada responsable, su configuración, sus roles y sus usuarios. Se
+[importa](#importar-otra-instalación-como-espacio) en otra instalación, o en esta, como un espacio nuevo. En
+el de origen no cambia nada, y su equipo puede seguir trabajando mientras tanto.
 
 1. Elige si va cifrado, que es lo que propone. Con una **frase de paso**, de 10 caracteres o más, el archivo
    termina en `.zip.cifrado`, y sin la frase nadie lo puede abrir. No se guarda en ninguna parte ni se puede
@@ -2118,8 +2163,8 @@ seguir trabajando mientras tanto.
    lo quita antes.
 
 No viajan las API keys de la IA, que se escriben otra vez en el espacio nuevo, ni la auditoría, ni las
-alertas. Cada exportación queda en la [auditoría](#auditoría) y les da una [alerta](#alertas) a los
-administradores del espacio.
+alertas, ni los avisos de asignación de la campana. Cada exportación queda en la [auditoría](#auditoría) y
+les da una [alerta](#alertas) a los administradores del espacio.
 
 > [!IMPORTANT]
 > Un paquete tiene todos los datos del equipo. Sin cifrar, lo abre cualquiera que tenga el archivo: guárdalo
@@ -2157,7 +2202,9 @@ segundo](#antes-de-crear-el-segundo).
 5. Decide **quién es cada usuario**. A los que tienen un nombre de usuario libre aquí los crea. Cuando ya
    existe, el sistema no decide si es la misma persona: **Vincular a** le da a esa cuenta lo que hizo y la
    agrega al espacio, y **Crear**, con otro nombre de usuario, hace una cuenta nueva. **Crear sin acceso** es
-   para quien ya no trabaja ahí y solo aparece como autor. Nadie llega como superadministrador.
+   para quien ya no trabaja ahí y solo aparece como autor. Nadie llega como superadministrador. Un
+   responsable con usuario queda con la cuenta que elijas aquí para esa persona: la que se crea, o la de
+   **Vincular a**.
 6. **Importar espacio.** Sigue en el servidor aunque cierres la página, y nadie entra al espacio hasta que
    termina. Si algo falla, o lo cancelas, se borra lo que se había escrito y no queda ningún espacio; lo único
    que no vuelve atrás es la numeración, si iba a ser el segundo.
@@ -2168,6 +2215,9 @@ Al terminar, la consola dice **lo que falta**: una contraseña temporal para cad
 
 Cada caso conserva su código, sus fechas, sus autores y su historial, y el próximo sigue la cuenta de la otra
 instalación. Un enlace de allá, `/casos?caso=SOP-00012`, aquí es `/o/equipo-norte/casos?caso=SOP-00012`.
+Los responsables llegan con su usuario, salvo el que tenía de usuario al que eliges como **Asistente MCP del
+espacio**: el asistente no atiende casos, y ese responsable llega sin usuario. Los de un respaldo de la 1.0.0,
+que no lo tenía, también llegan sin él. Importar no da avisos en la campana: los casos ya estaban asignados.
 
 En Linux, el API lee la carpeta `importar/` con un usuario que puede no ser el tuyo. Si la consola dice que no
 tiene permiso para leer el archivo, dáselo a todos con `chmod -R a+rX importar`. Git ignora lo que pongas en
@@ -2300,6 +2350,7 @@ api/
   src/admin/               la consola de superadmin: espacios, usuarios de la instalación y asistentes, y lo que borra un espacio eliminado
   src/audit/               la auditoría: lo que se guarda, quién la lee y sus filtros
   src/alerts/              las alertas, el conteo de los ingresos fallidos y el envío a otro sistema
+  src/notices/             los avisos de asignación de la campana: los casos que otra persona le asignó a cada uno
   src/preferences/         preferencias de cada usuario (las columnas de la lista de casos…)
   src/settings/            recordatorios
   src/branding/            logo de la empresa
@@ -2549,11 +2600,11 @@ lo que cambió, antes y después.
 | `roles.…` | Un rol del espacio creado, cambiado (su nombre y los permisos que ganó o perdió) o eliminado. |
 | `user.…` y `superadmin.…` | Lo que un superadministrador hace con una cuenta de la instalación, que no es de un solo espacio. Una contraseña nueva (no cuál) queda además en cada espacio de esa persona. |
 | `space.…` | Un espacio creado, renombrado, suspendido, vuelto a abrir, hecho el predeterminado, eliminado, exportado (si el paquete iba cifrado y si llevaba las contraseñas) o importado (cuándo empezó y cuándo terminó, o por qué no): dos filas, una de toda la instalación y otra del espacio. `space.purged`, solo de la instalación, dice cuándo terminó de borrarse lo que tenía uno eliminado. |
-| `catalog.…` | Lo que se agrega, se edita o se elimina en las empresas, los responsables, los tipos de soporte y los módulos. |
+| `catalog.…` | Lo que se agrega, se edita o se elimina en las empresas, los responsables (también el usuario de cada uno), los tipos de soporte y los módulos. |
 | `config.…` | Los cambios del SLA, de los recordatorios, del logo y de la IA (de una API key, solo si se puso o se quitó). |
 | `import.completed` y `export.…` | Las hojas importadas, con cuántos casos, y los archivos de casos y del dashboard que alguien descargó, con sus filtros. |
 | `ticket.deleted` | Un caso eliminado, con su código: su historial se va con él. |
-| `seed.…` | Lo que el arranque hizo con los usuarios de `ADMIN_USERNAME` y `MCP_USERNAME`. En `seed.superadmin_restored`, `"inUse": true` dice que no fue el primer arranque, ni el primero después de actualizar. Si el arranque hace asistente a un superadministrador, queda también una fila `superadmin.revoked`. |
+| `seed.…` | Lo que el arranque hizo con los usuarios de `ADMIN_USERNAME` y `MCP_USERNAME`. En `seed.superadmin_restored`, `"inUse": true` dice que no fue el primer arranque, ni el primero después de actualizar. Si el arranque hace asistente a un superadministrador, queda también una fila `superadmin.revoked`, y si a la cuenta que hace asistente le quita el responsable del que era usuario, una `catalog.assignee.updated` del espacio, hecha por `system`. |
 
 `spaceId` es el espacio donde pasó. Va vacío en lo que es de toda la instalación, como los ingresos;
 un ingreso fallido de un usuario que existe queda dos veces, ahí y en su espacio.
@@ -2606,7 +2657,9 @@ sin un aviso que interrumpa. Los superadministradores las tienen en **Consola > 
 sin leer junto al nombre de la pantalla, que se pone al día cada dos minutos. Ahí están las 20 más nuevas de
 los últimos 30 días y, aparte, las 10 más nuevas de ingresos fallidos: esas las puede provocar cualquiera,
 también sin una cuenta, y no tapan a las demás. **Marcar como leídas** vale para esa persona, en cualquier
-navegador, y las suyas no le cuentan como nuevas: quien entró a un espacio ya lo sabe.
+navegador, y las suyas no le cuentan como nuevas: quien entró a un espacio ya lo sabe. En la misma campana,
+el usuario de un responsable tiene además **Asignados a ti**, que no son alertas sino los casos que otra persona
+le asignó (ver [Cómo funciona un caso](#cómo-funciona-un-caso)).
 
 **Qué cuenta como ingreso fallido.** Cada uno, también los que la auditoría solo resume por ser muchos en un
 minuto, y la contraseña actual equivocada de quien cambia la suya en **Mi cuenta**. No cuentan los intentos

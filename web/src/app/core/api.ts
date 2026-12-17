@@ -102,10 +102,18 @@ export interface User extends Pick<AuthUser, 'id' | 'username' | 'name' | 'super
 /** A user of the space, as everyone else reads it: the name, for who registered a case. */
 export type UserName = Pick<User, 'id' | 'name'>;
 
-/** A person a case can be assigned to ("Responsable"). A name in a list of its own: not a user of the app. */
+/**
+ * A person a case can be assigned to ("Responsable"). A name in a list of its own, which may be
+ * linked to one user of the space: the person who logs in as that user then has "Mis casos". The
+ * link gives the responsible no login of their own.
+ */
 export interface Assignee {
   id: number;
   name: string;
+  /** The user of the space linked to them; null when there is none. */
+  userId?: number | null;
+  /** The name of that user, also when they are no longer a member of the space. */
+  userName?: string | null;
   /** False keeps the cases they have and takes them out of the lists for new ones. */
   active: boolean;
   /** Cases assigned to them, open or closed. With any, the responsible cannot be deleted. Only for who may know it, as whoever edits the catalogs. */
@@ -540,6 +548,13 @@ export class Api {
   users(): Promise<(User | UserName)[]> {
     return this.get('users');
   }
+  /**
+   * Everyone who registered a case of the space, by name: the members, and also a superadmin who is
+   * not one or a member taken out of the space, whom `users` leaves out.
+   */
+  creators(): Promise<UserName[]> {
+    return this.get('users/creators');
+  }
   /** Without `roleId`, an agent. */
   createUser(input: { username: string; name: string; password: string; roleId?: number }): Promise<User> {
     return this.send('POST', 'users', input);
@@ -575,7 +590,8 @@ export class Api {
   createAssignee(name: string): Promise<Assignee> {
     return this.send('POST', 'assignees', { name });
   }
-  updateAssignee(id: number, input: { name?: string; active?: boolean }): Promise<Assignee> {
+  /** `userId` links them to that user of the space; null unlinks them. Left out, the link stays as it is. */
+  updateAssignee(id: number, input: { name?: string; active?: boolean; userId?: number | null }): Promise<Assignee> {
     return this.send('PATCH', `assignees/${id}`, input);
   }
   deleteAssignee(id: number): Promise<void> {

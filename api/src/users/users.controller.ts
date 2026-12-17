@@ -9,8 +9,9 @@ import type { UserDto, UserName } from './users.service';
 
 /**
  * The people who log in (`UsersService`). The list is open to every user, since the case list
- * names who registered each case, with nothing but the names for who does not manage them. The rest
- * is for who does, as far as their own role goes (`refuseBeyond`).
+ * names who registered each case, with nothing but the names for who does not manage them, and so is
+ * the list of who registered a case. The rest is for who does, as far as their own role goes
+ * (`refuseBeyond`).
  */
 @UseFilters(RetryAfterFilter)
 @Controller('users')
@@ -21,6 +22,13 @@ export class UsersController {
   @Get()
   list(@CurrentUser() me: AuthUser): Promise<UserDto[] | UserName[]> {
     return this.users.list(me);
+  }
+
+  /** Everyone who registered a case of the space, members or not: the filter "Registrado por" of the list. */
+  @Member()
+  @Get('creators')
+  creators(): Promise<UserName[]> {
+    return this.users.creators();
   }
 
   @Permission('usuarios.gestionar')

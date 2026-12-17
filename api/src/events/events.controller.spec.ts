@@ -141,6 +141,22 @@ describe('the stream of events', () => {
     streams.forEach((stream) => stream.close());
   });
 
+  it('tells a user that their notices changed in the space of the stream, while they may see the cases, and nobody else', async () => {
+    stored.get(5)!.memberships = [storedMembership(), memberOf(3)];
+    const blind = storedUser({ id: 8, memberships: [storedMembership('AGENT', { role: customRole(Permission.DASHBOARD_VER) })] });
+    stored.set(8, blind);
+    const [here, there, luis, other] = [await open(await tokenOf(5, 2)), await open(await tokenOf(5, 2), 3), await open(await tokenOf(6, 0)), await open(await tokenOf(8, blind.tokenVersion))];
+    await pass(0);
+
+    events.noticesChanged({ spaceId: SPACE, userId: 5 });
+    events.noticesChanged({ spaceId: 4, userId: 6 });
+    events.noticesChanged({ spaceId: SPACE, userId: 8 });
+
+    const NOTICES: MessageEvent = { type: 'notices', data: '' };
+    expect([here, there, luis, other].map(({ seen }) => seen)).toEqual([[PING, NOTICES], [PING], [PING], [PING]]);
+    [here, there, luis, other].forEach((stream) => stream.close());
+  });
+
   // One query per heartbeat, the one JwtGuard makes: the stream asks nothing else of the database.
   it('reads its user at each heartbeat as JwtGuard does, and nothing more', async () => {
     const stream = await open(await tokenOf(5, 2));

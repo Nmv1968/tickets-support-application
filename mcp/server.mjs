@@ -5,15 +5,24 @@
 // It logs in by itself as the assistant user (MCP_USERNAME / MCP_PASSWORD), so every
 // change it makes shows that user's name in the case history.
 //
+// "Mis casos" (`mios` of `buscar_casos`) are the cases of the responsible of the person who uses it: the
+// one linked to the user it logs in with (Configuración > Responsables, in the web), when the person
+// gives it their own account, or else the one SUPPORT_RESPONSIBLE names. The assistant user is never a
+// responsible, and the API is never asked for "mine": the server sends the id of that responsible.
+//
 // Configuration, all optional:
 //   SUPPORT_API_URL   base URL of the API. Default: the Docker Compose installation on this
 //                     machine, http://localhost:<WEB_PORT of .env, or 4300>/api.
 //                     In development (npm run start:dev) use http://localhost:3300/api.
-//   SUPPORT_ENV_FILE  .env file to read MCP_USERNAME, MCP_PASSWORD and MCP_SPACE from. Default: ../.env
+//   SUPPORT_ENV_FILE  .env file to read MCP_USERNAME, MCP_PASSWORD, MCP_SPACE and MCP_RESPONSIBLE from. Default: ../.env
 //   SUPPORT_USERNAME / SUPPORT_PASSWORD  credentials given directly; they win over the file.
 //   SUPPORT_SPACE     the space it works in, by its slug (the one in /o/<slug>/casos), in an installation
 //                     with several. It wins over MCP_SPACE. Default: the only space its user is in when
 //                     the server logs in, and that one until it ends.
+//   SUPPORT_RESPONSIBLE  the name of the responsible of the person who uses this server, as the catalog has
+//                     it, for "mis casos" when the user it logs in with is linked to none. It wins over
+//                     MCP_RESPONSIBLE, which the file the console gives does not have: that file is of a
+//                     space, and this is of a person. Default: none, and "mis casos" asks the person.
 //   SUPPORT_ATTACH_DIRS  the only folders files may be attached from, separated as in PATH (";" on
 //                     Windows, ":" elsewhere). Default: any folder that is not hidden.
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -71,6 +80,8 @@ const USERNAME = process.env.SUPPORT_USERNAME ?? fileEnv.MCP_USERNAME ?? 'claude
 const PASSWORD = process.env.SUPPORT_PASSWORD ?? fileEnv.MCP_PASSWORD;
 /** The slug of the space to work in. Undefined: the only one the user is in, which nobody has to name. */
 const SPACE = process.env.SUPPORT_SPACE?.trim() || fileEnv.MCP_SPACE?.trim() || undefined;
+/** The name of the responsible of the person who uses this server, for "mis casos" when its user is linked to none (`ownResponsible`). */
+const RESPONSIBLE = process.env.SUPPORT_RESPONSIBLE?.trim() || fileEnv.MCP_RESPONSIBLE?.trim() || undefined;
 /** What a slug is made of (`SLUG` of api/src/admin/admin.dto.ts). */
 const SLUG = /^(?=.{2,40}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -97,6 +108,8 @@ let pendingLogin;
 let place;
 /** Whether the installation had several at the last login. */
 let several = false;
+/** The id of the user of the last login: the person who uses this server, when it works with their own account. */
+let userId;
 
 /**
  * The space that every request names, once a login has said which one, also while it is the only one of the
@@ -205,6 +218,9 @@ async function login() {
   if (given && place && given.slug !== place.slug) throw spaceChanged(given);
   if (given) place ??= { slug: given.slug, name: given.name, isDefault: answer.defaultSpace };
   several = answer.multiSpace === true;
+  // Who the person is comes with the login: no other request asks it. A superadmin who is not a member of
+  // the space has no responsible there: a link from when they were one no longer counts, as in the web.
+  userId = answer.user?.viaSuperadmin ? undefined : answer.user?.id;
   session = { token: answer.token };
   return session;
 }
@@ -438,6 +454,40 @@ function responsibleNames(args) {
   }
   if (args.responsables !== undefined) return args.responsables;
   return args.responsable !== undefined ? [args.responsable] : undefined;
+}
+
+/**
+ * The responsible of the person who uses this server, among `everyone` (the whole catalog), for "mis casos":
+ * the one linked to the user of the login, which is the person when the server works with their own account
+ * (the assistant user is never linked to one); else the one SUPPORT_RESPONSIBLE or MCP_RESPONSIBLE names, read
+ * as a filter reads a name. Undefined when neither says one. Called once a request has logged in.
+ */
+function ownResponsible(everyone) {
+  const linked = userId === undefined ? undefined : everyone.find((person) => person.userId === userId);
+  if (linked || !RESPONSIBLE) return linked;
+  try {
+    const id = findAssignee(everyone, RESPONSIBLE, { reading: true });
+    return everyone.find((person) => person.id === id);
+  } catch (error) {
+    throw new Error(
+      `${error.message} Ese nombre sale de la configuración de este servidor MCP (SUPPORT_RESPONSIBLE, o MCP_RESPONSIBLE en el archivo de SUPPORT_ENV_FILE), ` +
+        'que dice qué responsable es la persona que te habla: pregúntale cuál es y busca con `responsable`. Para que no vuelva a pasar, que corrija ese nombre y reinicie el servidor MCP.',
+    );
+  }
+}
+
+/** The id of the responsible of the person who uses this server (`ownResponsible`), for `mios`. Without one, the person is asked. */
+async function ownResponsibleId() {
+  const everyone = await api('GET', 'assignees');
+  const own = ownResponsible(everyone);
+  if (own) return own.id;
+  const active = everyone.filter((person) => person.active).map((person) => person.name);
+  throw new Error(
+    `No se sabe qué responsable es la persona que te habla: el usuario con el que ingresa este servidor MCP ("${USERNAME}") no es el de ningún responsable, ` +
+      'y su configuración no nombra uno. No lo adivines: pregúntale qué responsable es y busca con `responsable` y ese nombre. ' +
+      'Para no tener que decirlo cada vez, puede poner el nombre de su responsable en SUPPORT_RESPONSIBLE, en la configuración de su servidor MCP, y reiniciarlo. ' +
+      (active.length ? `Responsables existentes: ${active.join(', ')}.` : 'Todavía no hay responsables en la lista.'),
+  );
 }
 
 /** The words of a name that tell it from another one: "de", "la" or the letters of "S.A." are in too many. */
@@ -806,16 +856,24 @@ function tool(name, title, description, inputSchema, handler) {
 
 tool('leer_guia', 'Leer la guía de soporte', 'Devuelve las reglas del equipo para registrar, dar seguimiento y cerrar casos, y para redactar la respuesta al cliente. Incluye la guía de estilo del equipo para mensajes a clientes. Léela una vez antes de usar las demás herramientas.', {}, guide);
 
-tool('listar_catalogos', 'Listar catálogos', 'Devuelve las empresas, los módulos, los responsables, los tipos de soporte, los estados y las prioridades vigentes. Úsalo antes de registrar o modificar un caso: los catálogos cambian. Si la persona nombra una empresa, un módulo, un responsable o un tipo de soporte que no está aquí, pregúntale qué hacer antes de crear nada.', {}, async () => {
+tool('listar_catalogos', 'Listar catálogos', 'Devuelve las empresas, los módulos, los responsables, los tipos de soporte, los estados y las prioridades vigentes, y en `tu_responsable` el responsable de la persona que te habla cuando se sabe cuál es. Úsalo antes de registrar o modificar un caso: los catálogos cambian. Si la persona nombra una empresa, un módulo, un responsable o un tipo de soporte que no está aquí, pregúntale qué hacer antes de crear nada.', {}, async () => {
   const [companies, modules, people, types] = await Promise.all([api('GET', 'companies'), api('GET', 'modules'), api('GET', 'assignees'), api('GET', 'support-types')]);
   // What a new case can use: an inactive entry keeps its cases and is not offered.
   const names = (entries) => entries.filter((entry) => entry.active).map((entry) => entry.name);
+  let own;
+  try {
+    own = ownResponsible(people);
+  } catch {
+    // A name of the configuration that is not one responsible: `buscar_casos` with `mios` says so.
+  }
   return {
     // Only where there are several: who works with one space never hears of them.
     ...(namedSpace() && { espacio: place?.name }),
     empresas: names(companies),
     modulos: modules.map((m) => m.fullName),
     responsables: names(people),
+    // Only when it is known, also inactive: its cases are still there.
+    ...(own && { tu_responsable: own.name }),
     tipos_soporte: names(types),
     estados: Object.keys(STATUS),
     prioridades: Object.keys(PRIORITY),
@@ -899,12 +957,16 @@ tool(
 tool(
   'buscar_casos',
   'Buscar casos',
-  'Busca casos por texto y filtros. El texto se compara con empresa, descripción, observaciones y código, sin distinguir tildes ni mayúsculas. Devuelve primero los de número de caso más alto (los más recientes). Los filtros `empresa`, `responsable` y `tipo_soporte` aceptan también una entrada inactiva del catálogo: sus casos siguen ahí. Los casos archivados quedan fuera, salvo que los pidas con `archivados`.',
+  'Busca casos por texto y filtros. El texto se compara con empresa, descripción, observaciones y código, sin distinguir tildes ni mayúsculas. Devuelve primero los de número de caso más alto (los más recientes). Los filtros `empresa`, `responsable` y `tipo_soporte` aceptan también una entrada inactiva del catálogo: sus casos siguen ahí. Con `mios`, los casos de la persona que te habla ("mis casos"). Los casos archivados quedan fuera, salvo que los pidas con `archivados`.',
   {
     texto: z.string().optional().describe('Palabras de la empresa, la descripción o una observación'),
     estado: estado.optional(),
     empresa: z.string().optional().describe('Nombre exacto de una empresa del catálogo: solo sus casos. Para buscar por una parte del nombre usa `texto`'),
     responsable: z.string().optional().describe('Nombre de un responsable: los casos que tiene, solo o con otros. "ninguno" para los casos sin asignar'),
+    mios: z
+      .boolean()
+      .optional()
+      .describe('true: los casos de la persona que te habla ("mis casos"), los que tiene su responsable, solo o con otros. No se combina con `responsable`. Si no se sabe qué responsable es, el error lo dice: pregúntale'),
     tipo_soporte: z.string().optional().describe('Nombre de un tipo de soporte del catálogo: solo los casos que lo llevan'),
     desde: fecha.optional().describe('Fecha del caso desde, AAAA-MM-DD'),
     hasta: fecha.optional().describe('Fecha del caso hasta, AAAA-MM-DD'),
@@ -921,9 +983,15 @@ tool(
     limite: z.number().int().min(1).max(100).optional().describe('Máximo de casos a devolver. Por defecto 20'),
   },
   async (args) => {
+    if (args.mios && args.responsable !== undefined) {
+      throw new Error('Usa `mios` o `responsable`, no los dos: `mios` ya busca por el responsable de la persona que te habla.');
+    }
     // A name left empty does not filter. The responsible is the exception: empty, like "ninguno", asks for the cases nobody has.
     const company = key(args.empresa) ? await companyId(args.empresa, { reading: true }) : undefined;
-    const responsible = args.responsable !== undefined ? ((await assigneeId(args.responsable, { reading: true })) ?? 'none') : undefined;
+    let responsible;
+    // "Mine" is an id here, never a word of the API: one that does not know it would answer every case.
+    if (args.mios) responsible = await ownResponsibleId();
+    else if (args.responsable !== undefined) responsible = (await assigneeId(args.responsable, { reading: true })) ?? 'none';
     const [supportType] = key(args.tipo_soporte) ? await supportTypeIds([args.tipo_soporte], { reading: true }) : [];
     const page = await api('GET', 'tickets', {
       query: {

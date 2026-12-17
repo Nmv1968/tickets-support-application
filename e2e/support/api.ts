@@ -62,7 +62,7 @@ export interface Ticket {
   priority: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL' | null;
   archivedAt: string | null;
   /** By name, as the support types. */
-  assignees: Assignee[];
+  assignees: Pick<Assignee, 'id' | 'name'>[];
   supportTypes: SupportType[];
 }
 
@@ -84,6 +84,22 @@ export interface TicketInput {
 export interface Assignee {
   id: number;
   name: string;
+  /** The user of the space who is this responsible ("Usuario del sistema"), null for none. */
+  userId: number | null;
+  /** Their name, also once they are no longer in the space; null with `userId`. */
+  userName: string | null;
+}
+
+/** A notice of the bell: somebody else made the user of the session a responsible of a case. */
+export interface Notice {
+  id: number;
+  createdAt: string;
+  /** Null while it is new. */
+  readAt: string | null;
+  /** The name of who assigned the case; null once that account is gone. */
+  actor: string | null;
+  /** As the list of cases has it. */
+  ticket: Ticket;
 }
 
 /** The catalogs of Configuración, by their path in the API. */
@@ -189,6 +205,21 @@ export class Api {
 
   async createAssignee(name: string): Promise<Assignee> {
     return body<Assignee>(await this.http.post('/api/assignees', { data: { name } }));
+  }
+
+  /** Makes a user of the space the one of a responsible, as "Usuario del sistema" of Configuración does; null takes the link away. */
+  async linkAssignee(assignee: { id: number }, user: { id: number } | null): Promise<Assignee> {
+    return body<Assignee>(await this.http.patch(`/api/assignees/${assignee.id}`, { data: { userId: user?.id ?? null } }));
+  }
+
+  /** The responsibles of the space, the inactive ones too, each with the user it is linked to. */
+  async assignees(): Promise<Assignee[]> {
+    return body<Assignee[]>(await this.http.get('/api/assignees'));
+  }
+
+  /** The notices of the bell of the user of this session (the cases somebody else made them a responsible of), the newest first. */
+  async notices(): Promise<{ items: Notice[]; unread: number }> {
+    return body<{ items: Notice[]; unread: number }>(await this.http.get('/api/notices'));
   }
 
   /** A main module, or one inside `parentId`. */

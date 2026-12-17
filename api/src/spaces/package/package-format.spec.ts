@@ -44,6 +44,12 @@ describe('the format of a package', () => {
     expect(Object.keys(NOT_IN_PACKAGE.User)).toEqual(expect.arrayContaining(['isSuperadmin', 'tokenVersion', 'alertsReadId']));
   });
 
+  // A space that is imported starts with an empty bell: nobody there gave anybody a case yet.
+  it('never carries the notices of the bell', () => {
+    expect(typeof NOT_IN_PACKAGE.Notice).toBe('string');
+    expect(TABLE_NAMES).not.toContain('Notice');
+  });
+
   it('says the last migration there is: a new one is a reason to look at what a package carries', () => {
     const migrations = readdirSync(join(__dirname, '../../../prisma/migrations'), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map(({ name }) => name);
     expect(PACKAGE_MIGRATION).toBe(migrations.sort().at(-1));
@@ -148,6 +154,14 @@ describe('a row of a package', () => {
     ['companyId', { companyId: null }],
   ])('is refused with a %s that is not one: %j', (column, wrong) => {
     expect(() => checkedRow('Ticket', { ...ticket, ...wrong }, 4)).toThrow(`la fila 4 de data/Ticket.jsonl tiene un valor que no vale en «${column}»`);
+  });
+
+  // A package made before a responsible could be linked to a user: none of its responsibles is.
+  it('reads a responsible of a package made before the link as linked to nobody', () => {
+    const assignee = { id: 3, name: 'Ana', nameKey: 'ana', active: true, createdAt: ticket.createdAt };
+    expect(checkedRow('Assignee', assignee, 1)).toEqual({ ...assignee, userId: null });
+    expect(checkedRow('Assignee', { ...assignee, userId: 10 }, 1)).toEqual({ ...assignee, userId: 10 });
+    expect(() => checkedRow('Assignee', { ...assignee, userId: 'ana' }, 2)).toThrow('la fila 2 de data/Assignee.jsonl tiene un valor que no vale en «userId»');
   });
 
   it('is refused without one of its columns, and when it is no object', () => {
