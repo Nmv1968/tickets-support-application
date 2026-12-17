@@ -144,6 +144,15 @@ describe('The alerts', () => {
       expect(document.activeElement).toBe(el.querySelector('summary'));
     });
 
+    it('mark them with a button that points at the title they go under, when they are given one', async () => {
+      await open({ items: [alert(5)], unread: 1 });
+      expect(buttonIn(el, 'Marcar como leídas').hasAttribute('aria-describedby')).toBeFalse();
+
+      fixture.componentRef.setInput('describedBy', 'console-alerts-title');
+      await show();
+      expect(buttonIn(el, 'Marcar como leídas').getAttribute('aria-describedby')).toBe('console-alerts-title');
+    });
+
     it('are still new when they could not be marked', async () => {
       await open({ items: [alert(5)], unread: 1 });
       buttonIn(el, 'Marcar como leídas').click();

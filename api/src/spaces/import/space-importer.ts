@@ -263,7 +263,9 @@ export class SpaceImporter {
     const { spaceId, mapper, options } = work;
     const { source, inspection } = options;
     options.onProgress?.({ step: 'space', done: 0, total: 1 });
-    for (const table of ['Company', 'Assignee', 'SupportType'] as const) await this.copy(work, table, ROWS_PER_BATCH);
+    await this.copy(work, 'Company', ROWS_PER_BATCH);
+    await this.copy(work, 'Assignee', ROWS_PER_BATCH, undefined, await this.memberLinks(work));
+    await this.copy(work, 'SupportType', ROWS_PER_BATCH);
     await this.newIds(work, 'SystemModule');
     for (const level of modulesByLevel(inspection.modules)) await this.batch(work, (tx) => insert(tx, 'SystemModule', level.map((row) => mapper.row('SystemModule', row))));
 
@@ -302,20 +304,40 @@ export class SpaceImporter {
     await this.preferences(work);
   }
 
-  /** The rows of `table` as they are, with their new ids. `step` says how far it got. */
-  private async copy(work: ImportWork, table: TableName, size: number, step?: ImportProgress['step']): Promise<void> {
+  /**
+   * The rows of `table` as they are, with their new ids, and as `adjust` leaves them. `step` says how far it
+   * got.
+   */
+  private async copy(work: ImportWork, table: TableName, size: number, step?: ImportProgress['step'], adjust: (row: Row) => Row = (row) => row): Promise<void> {
     const { mapper, options } = work;
     const total = options.inspection.counts[table];
     await this.newIds(work, table);
     let done = 0;
     if (step) options.onProgress?.({ step, done, total });
     for await (const rows of batches(options.source.rows(table), size)) {
-      const data = rows.map((row) => mapper.row(table, row));
+      const data = rows.map((row) => adjust(mapper.row(table, row)));
       await this.batch(work, (tx) => insert(tx, table, data));
       done += rows.length;
       if (step) options.onProgress?.({ step, done, total });
     }
     if (!NAMED.has(table)) mapper.forget(table);
+  }
+
+  /**
+   * A responsible as the new space can hold it: linked to an account with a membership of it, or to nobody
+   * (`Assignee.userId`, whose key the database checks). A user linked in the source was a member there, and
+   * `memberships` gives them one here; the one that has none, which only a package made by hand can bring, loses
+   * the link and not the space. So does the one linked to the user who is the assistant of the new space, which
+   * has a membership too: it attends no case, and the API refuses that link (`ASSISTANT_REFUSED`). The answers
+   * may make the assistant of an ordinary member of the source, and a package made by hand may link the one it had.
+   */
+  private async memberLinks(work: ImportWork): Promise<(row: Row) => Row> {
+    const { spaceId, plan, mapper } = work;
+    const members = await this.batch(work, (tx) => tx.membership.findMany({ where: { spaceId }, select: { userId: true } }));
+    const linkable = new Set(members.map(({ userId }) => userId));
+    const assistant = plan.users.find((user) => user.assistant);
+    if (assistant) linkable.delete(mapper.id('User', assistant.source.id));
+    return (row) => (row.userId === null || linkable.has(row.userId as number) ? row : { ...row, userId: null });
   }
 
   /**
@@ -553,6 +575,9 @@ async function memberships(tx: ScopedTx, spaceId: number, mapper: RowMapper, use
   });
   if (data.length) await tx.membership.createMany({ data });
 }
+
+/** A row as Prisma writes it (`RowMapper.row`). */
+type Row = Record<string, unknown>;
 
 /** The tables whose ids the rows of other tables name. */
 const NAMED: ReadonlySet<TableName> = new Set(['User', 'SpaceRole', 'Company', 'Assignee', 'SupportType', 'SystemModule', 'Ticket']);

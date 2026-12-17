@@ -41,9 +41,17 @@ export interface TicketChange {
   newValue: string | null;
 }
 
+/** The responsibles a write gives a case and the ones it takes off it, by id: whom the bell tells (src/notices/). */
+export interface AssigneeChange {
+  added: number[];
+  removed: number[];
+}
+
 export interface TicketUpdatePlan {
   data: Prisma.TicketUncheckedUpdateInput;
   history: TicketChange[];
+  /** Both empty when the edit leaves the responsibles as they are. */
+  assignees: AssigneeChange;
 }
 
 /**
@@ -59,6 +67,7 @@ export function planTicketUpdate(before: StoredTicket, dto: TicketInput, context
   const worked = requiredTicketPermissions(before, dto).some((key) => key !== 'casos.archivar');
   const data: Prisma.TicketUncheckedUpdateInput = worked ? { ...activityStamp(now) } : {};
   const history: TicketChange[] = [];
+  const assignees: AssigneeChange = { added: [], removed: [] };
   const track = (field: string, oldValue: string | null, newValue: string | null): void => {
     if (oldValue !== newValue) history.push({ field, oldValue, newValue });
   };
@@ -117,6 +126,8 @@ export function planTicketUpdate(before: StoredTicket, dto: TicketInput, context
         createMany: change.added.length ? { data: change.added.map((assigneeId) => ({ assigneeId })) } : undefined,
       };
       track('Responsables', change.oldValue, change.newValue);
+      assignees.added = change.added;
+      assignees.removed = change.removed;
     }
   }
 
@@ -167,7 +178,7 @@ export function planTicketUpdate(before: StoredTicket, dto: TicketInput, context
     track('Módulo', moduleName(before.module), dto.moduleId ? context.moduleName : null);
   }
 
-  return { data, history };
+  return { data, history, assignees };
 }
 
 /**

@@ -45,7 +45,7 @@ describeDatabase(__filename, 'the cases right after a large import, without stat
     const prisma = createTenantPrisma(api, createScopedPrisma(api));
     const audit = new AuditService(prisma);
     const settings = new SettingsService(prisma, audit, new EventsService());
-    tickets = new TicketsService(prisma, settings, audit);
+    tickets = new TicketsService(prisma, settings, audit, new EventsService());
     const { id } = await owner.user.create({ data: { username: 'ana', name: 'Ana' }, select: { id: true } });
     // Old enough for the bell to say that they are forgotten: the last activity is the day of the case.
     const lines = ['Fecha,Empresa,Descripción,Observación'];

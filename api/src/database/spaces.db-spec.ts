@@ -19,13 +19,14 @@ import type { TestDatabase } from './testing';
 /** Creating the database and applying every migration can take a while. */
 const SLOW_MS = 300_000;
 
-/** The 16 tables of a space (docs/multi-tenant.md 2): the 14 of a team's data, its roles and its memberships. */
+/** The 17 tables of a space (docs/multi-tenant.md 2): the 15 of a team's data, its roles and its memberships. */
 const SPACE_TABLES = [
   'AiProviderConfig',
   'Assignee',
   'Attachment',
   'Company',
   'Membership',
+  'Notice',
   'Setting',
   'SlaPolicy',
   'SpaceRole',
@@ -59,6 +60,7 @@ interface SpaceRows {
   note: number;
   attachment: number;
   history: number;
+  notice: number;
 }
 
 /** The write fails on the foreign key `constraint`, P2003, which the API answers as a 400 (prisma-exception.filter.ts). */
@@ -142,8 +144,10 @@ async function seedSpace(db: PrismaClient, space: number, user: number, outsider
   // Each child took the space of its case, from the RETURNING of the case (spike S2).
   const children = [...ticket.notes, ...ticket.attachments, ...ticket.history, ...ticket.assignees, ...ticket.supportTypes];
   expect(children.map((child) => child.spaceId)).toEqual(children.map(() => space));
+  // What the bell tells the user of the case: the API writes it next to the case, not nested in it.
+  const notice = await db.notice.create({ data: { spaceId: space, userId: user, ticketId: ticket.id, actorId: outsider } });
 
-  return { ...rows, ticket: ticket.id, note: ticket.notes[0].id, attachment: ticket.attachments[0].id, history: ticket.history[0].id };
+  return { ...rows, ticket: ticket.id, note: ticket.notes[0].id, attachment: ticket.attachments[0].id, history: ticket.history[0].id, notice: notice.id };
 }
 
 /** A write from a row of the space `own` that points at a row of the space `other`. */
@@ -222,6 +226,26 @@ const CROSS_SPACE: [constraint: string, insert: CrossWrite, update: CrossWrite][
     (db, own, other) => db.membership.create({ data: { spaceId: own.space, userId: own.outsider, roleId: other.role } }),
     (db, own, other) => db.membership.update({ where: { userId_spaceId: { userId: own.user, spaceId: own.space } }, data: { roleId: other.role } }),
   ],
+  [
+    'Notice_ticketId_spaceId_fkey',
+    (db, own, other) => db.notice.create({ data: { spaceId: own.space, userId: own.user, ticketId: other.ticket } }),
+    (db, own, other) => db.notice.update({ where: { id: own.notice }, data: { ticketId: other.ticket } }),
+  ],
+  // A responsible linked to somebody who is a member of the other space only. The transaction that puts them in it
+  // is undone with the refusal.
+  [
+    'Assignee_userId_spaceId_fkey',
+    (db, own, other) =>
+      db.$transaction(async (tx) => {
+        await tx.membership.create({ data: { spaceId: other.space, userId: own.outsider, roleId: other.role } });
+        await tx.assignee.create({ data: { spaceId: own.space, name: 'Responsable Dos', nameKey: 'responsable dos', userId: own.outsider } });
+      }),
+    (db, own, other) =>
+      db.$transaction(async (tx) => {
+        await tx.membership.create({ data: { spaceId: other.space, userId: own.outsider, roleId: other.role } });
+        await tx.assignee.update({ where: { id: own.assignee }, data: { userId: own.outsider } });
+      }),
+  ],
 ];
 
 /** The foreign keys of the tables of a space, as PostgreSQL writes them (pg_get_constraintdef). */
@@ -229,9 +253,13 @@ const FOREIGN_KEYS: Record<string, string> = {
   ...Object.fromEntries(
     SPACE_TABLES.map((table) => [`${table}.${table}_spaceId_fkey`, 'FOREIGN KEY ("spaceId") REFERENCES "Space"(id) ON UPDATE CASCADE ON DELETE RESTRICT']),
   ),
+  'Assignee.Assignee_userId_spaceId_fkey': 'FOREIGN KEY ("userId", "spaceId") REFERENCES "Membership"("userId", "spaceId") ON UPDATE CASCADE ON DELETE RESTRICT',
   'Attachment.Attachment_ticketId_spaceId_fkey': 'FOREIGN KEY ("ticketId", "spaceId") REFERENCES "Ticket"(id, "spaceId") ON UPDATE CASCADE ON DELETE CASCADE',
   'Membership.Membership_roleId_spaceId_fkey': 'FOREIGN KEY ("roleId", "spaceId") REFERENCES "SpaceRole"(id, "spaceId") ON UPDATE CASCADE ON DELETE RESTRICT',
   'Membership.Membership_userId_fkey': 'FOREIGN KEY ("userId") REFERENCES "User"(id) ON UPDATE CASCADE ON DELETE CASCADE',
+  'Notice.Notice_actorId_fkey': 'FOREIGN KEY ("actorId") REFERENCES "User"(id) ON UPDATE CASCADE ON DELETE SET NULL',
+  'Notice.Notice_ticketId_spaceId_fkey': 'FOREIGN KEY ("ticketId", "spaceId") REFERENCES "Ticket"(id, "spaceId") ON UPDATE CASCADE ON DELETE CASCADE',
+  'Notice.Notice_userId_fkey': 'FOREIGN KEY ("userId") REFERENCES "User"(id) ON UPDATE CASCADE ON DELETE CASCADE',
   'SystemModule.SystemModule_parentId_spaceId_fkey': 'FOREIGN KEY ("parentId", "spaceId") REFERENCES "SystemModule"(id, "spaceId") ON UPDATE CASCADE ON DELETE RESTRICT',
   'Ticket.Ticket_companyId_spaceId_fkey': 'FOREIGN KEY ("companyId", "spaceId") REFERENCES "Company"(id, "spaceId") ON UPDATE CASCADE ON DELETE RESTRICT',
   'Ticket.Ticket_createdById_fkey': 'FOREIGN KEY ("createdById") REFERENCES "User"(id) ON UPDATE CASCADE ON DELETE SET NULL',
@@ -352,6 +380,18 @@ describeDatabase(__filename, 'the spaces (migration 20261209120000_spaces)', () 
       await expectForeignKeyRefusal(client.spaceRole.delete({ where: { id: two.role } }), 'Membership_roleId_spaceId_fkey');
     });
 
+    // The link of a responsible is undone in the catalog, never by taking somebody out: the API keeps the membership.
+    it('the membership a responsible is linked to cannot be deleted, nor its user, and a user is one responsible at most in a space', async () => {
+      await client.assignee.update({ where: { id: two.assignee }, data: { userId: two.user } });
+      await expectForeignKeyRefusal(client.membership.delete({ where: { userId_spaceId: { userId: two.user, spaceId: two.space } } }), 'Assignee_userId_spaceId_fkey');
+      await expectForeignKeyRefusal(client.user.delete({ where: { id: two.user } }), 'Assignee_userId_spaceId_fkey');
+      await expectUniqueRefusal(client.assignee.create({ data: { spaceId: two.space, name: 'Responsable Tres', nameKey: 'responsable tres', userId: two.user } }));
+      // The same user can be the responsible of another space.
+      await client.assignee.update({ where: { id: one.assignee }, data: { userId: one.user } });
+      await client.assignee.updateMany({ where: { id: { in: [one.assignee, two.assignee] } }, data: { userId: null } });
+      expect(await client.membership.count({ where: { userId: two.user } })).toBe(2);
+    });
+
     it('a company, a responsible or a support type with cases cannot be deleted (P2003)', async () => {
       await expectForeignKeyRefusal(client.company.delete({ where: { id: two.company } }), 'Ticket_companyId_spaceId_fkey');
       await expectForeignKeyRefusal(client.assignee.delete({ where: { id: two.assignee } }), 'TicketAssignee_assigneeId_spaceId_fkey');
@@ -368,6 +408,7 @@ describeDatabase(__filename, 'the spaces (migration 20261209120000_spaces)', () 
           history: { create: { field: 'priority' } },
           assignees: { create: { assigneeId: two.assignee } },
           supportTypes: { create: { supportTypeId: two.supportType } },
+          notices: { create: { userId: two.user } },
         },
       });
       await client.ticket.delete({ where: { id: created.id } });
@@ -378,8 +419,9 @@ describeDatabase(__filename, 'the spaces (migration 20261209120000_spaces)', () 
         client.ticketHistory.count({ where }),
         client.ticketAssignee.count({ where }),
         client.ticketSupportType.count({ where }),
+        client.notice.count({ where }),
       ]);
-      expect(left).toEqual([0, 0, 0, 0, 0]);
+      expect(left).toEqual([0, 0, 0, 0, 0, 0]);
     });
 
     // migrate diff compares the actions of a foreign key but not a column list of SET NULL; this

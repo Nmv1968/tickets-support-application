@@ -32,11 +32,16 @@ export interface AuditRole {
   name: string;
 }
 
-/** An entry of a catalog of names. `color`, of the support types. */
+/**
+ * An entry of a catalog of names. `color`, of the support types. `userId` and `userName`, of the responsibles:
+ * the user one is linked to, as they were called then, null for none.
+ */
 export interface CatalogEntry {
   name: string;
   active: boolean;
   color?: string;
+  userId?: number | null;
+  userName?: string | null;
 }
 
 /** A module, with the one it is inside of, as it was called then. */

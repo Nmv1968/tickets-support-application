@@ -5,6 +5,8 @@ import { AuditService } from '../audit/audit.service';
 import { requirePermissions } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { noteSearchKey, parseDateOnly, parseTicketCode, ticketCode, ticketSearchKey, todayDateOnly } from '../common/labels';
+import { EventsService } from '../events/events.service';
+import { noticeHolders, writeAssignmentNotices } from '../notices/assignment-notices';
 import { SettingsService } from '../settings/settings.service';
 import { currentSpaceId } from '../spaces/current-space';
 import { lockEdit } from '../spaces/edit-lock';
@@ -31,18 +33,23 @@ import { removeStoredFiles } from './upload-dir';
 // connection, and the space named once. The settings are read before it, never inside. A group of
 // reads only (the list, the bell) has the 30 s each read had on its own, for each of them
 // (`readTransaction`): they run one after the other on its connection.
+//
+// A write that gives a case responsibles, or takes them off it, writes in its transaction what the bell tells
+// the users they are (src/notices/). That one, and every write that changes what a bell shows of a case
+// (archiving it, deleting it), tells the streams of those users once it is committed.
 
 /** The 404 of a case that is not there. */
 export const TICKET_NOT_FOUND = 'El caso no existe';
 
 /**
- * How many observations and files each case of `cases` has, by its id. Counted for those cases alone,
+ * How many observations and files each case of `cases` has, by its id, in the transaction `tx` that read them:
+ * for every list of cases (the notices of the bell too). Counted for those cases alone,
  * and not with a `_count` in `listInclude`: for that one Prisma groups the observations of the whole space
  * and joins the groups to the cases, and while PostgreSQL has no statistics of those tables, as right
  * after the first large import, it works every group out again for each case (more than 30 s with
  * 20 000 cases, a 503).
  */
-async function countsOf(tx: ScopedTx, cases: { id: number }[]): Promise<(id: number) => CaseCounts> {
+export async function countsOf(tx: ScopedTx, cases: { id: number }[]): Promise<(id: number) => CaseCounts> {
   const where = { ticketId: { in: [...new Set(cases.map(({ id }) => id))] } };
   const [notes, attachments] = cases.length
     ? await Promise.all([
@@ -60,6 +67,7 @@ export class TicketsService {
     private readonly prisma: TenantPrisma,
     private readonly settings: SettingsService,
     private readonly audit: AuditService,
+    private readonly events: EventsService,
   ) {}
 
   async list(filters: TicketFilters): Promise<{ items: TicketListDto[]; total: number; page: number; pageSize: number }> {
@@ -205,38 +213,63 @@ export class TicketsService {
       } satisfies Omit<Prisma.TicketUncheckedCreateInput, 'number'>;
 
       const [slot] = await allocateTicketNumbers(tx, spaceId, 1);
-      return tx.ticket.create({ data: { ...data, ...slot }, select: { id: true } });
+      const created = await tx.ticket.create({ data: { ...data, ...slot }, select: { id: true } });
+      // Once the case has its id. Every responsible it has, it was given now.
+      const told = await writeAssignmentNotices(tx, { id: created.id, spaceId }, { added: assignees?.map(({ id }) => id) ?? [], removed: [] }, user);
+      return { ...created, told };
     });
+    this.tell(spaceId, ticket.told);
     return this.get(ticket.id);
   }
 
   /** Edits a case. `user` needs a permission for each kind of change that `dto` makes (`requiredTicketPermissions`): the route asks for any of them. */
   async update(id: number, dto: TicketInput, user: AuthUser): Promise<TicketDetailDto> {
-    // The case as it is, what the edit points at, and the edit with its history lines: one transaction. One edit
-    // at a time: whether this one opens the case again depends on the state another one may be writing.
-    await this.prisma.tenantTransaction(async (tx) => {
-      await lockEdit(tx, 'ticket', currentSpaceId(), id);
+    // The case as it is, what the edit points at, and the edit with its history lines and its notices: one
+    // transaction. One edit at a time: whether this one opens the case again depends on the state another one
+    // may be writing.
+    const spaceId = currentSpaceId();
+    const told = await this.prisma.tenantTransaction(async (tx) => {
+      await lockEdit(tx, 'ticket', spaceId, id);
       const before = await tx.ticket.findUnique({ where: { id }, include: baseInclude });
       if (!before) throw new NotFoundException(TICKET_NOT_FOUND);
       await requirePermissions(tx, user, requiredTicketPermissions(before, dto));
 
-      const { data, history } = planTicketUpdate(before, dto, { now: new Date(), ...(await this.lookups(tx, dto)) });
+      const { data, history, assignees } = planTicketUpdate(before, dto, { now: new Date(), ...(await this.lookups(tx, dto)) });
       if (Object.keys(data).length > 0) await tx.ticket.update({ where: { id }, data });
       // In the space of the case: a line of its history can only point at it there (docs/multi-tenant.md 3.7).
       await tx.ticketHistory.createMany({ data: history.map((change) => ({ ...change, ticketId: id, spaceId: before.spaceId, userId: user.id })) });
+      const assigned = await writeAssignmentNotices(tx, before, assignees, user);
+      // Archived, the case leaves the bells that show it, read or not, and brought back it comes back to them
+      // (`NoticesService.list`).
+      return 'archivedAt' in data ? [...assigned, ...(await noticeHolders(tx, id))] : assigned;
     });
+    this.tell(spaceId, told);
     return this.get(id);
   }
 
-  /** Deletes a case for good, with its history: the audit keeps its code. Its files go once the database let it go. */
+  /**
+   * Tells the streams of each of `users`, once each, that their notices in the space changed: the browser asks
+   * for them again. Only after the transaction that changed them: before, it would read them as they were.
+   */
+  private tell(spaceId: number, users: number[]): void {
+    for (const userId of new Set(users)) this.events.noticesChanged({ spaceId, userId });
+  }
+
+  /**
+   * Deletes a case for good, with its history and its notices: the audit keeps its code. Its files go once the
+   * database let it go, and the bells that showed one of its notices are told.
+   */
   async remove(id: number): Promise<void> {
-    let attachments: Attachment[];
+    const spaceId = currentSpaceId();
+    let deleted: { attachments: Attachment[]; told: number[] };
     try {
-      attachments = await this.prisma.tenantTransaction(async (tx) => {
-        const rows = await tx.attachment.findMany({ where: { ticketId: id } });
+      deleted = await this.prisma.tenantTransaction(async (tx) => {
+        const attachments = await tx.attachment.findMany({ where: { ticketId: id } });
+        // Before the case, whose notices go with it (`onDelete: Cascade`): read or not, each was in a bell.
+        const told = await noticeHolders(tx, id);
         const { number } = await tx.ticket.delete({ where: { id }, select: { number: true } });
         await this.audit.record(tx, { action: 'ticket.deleted', target: { type: 'ticket', id }, details: { code: ticketCode(number) } });
-        return rows;
+        return { attachments, told };
       });
     } catch (error) {
       // P2025 is Prisma's "the row to delete does not exist". Any other failure is not a 404.
@@ -245,7 +278,8 @@ export class TicketsService {
       }
       throw error;
     }
-    await removeStoredFiles(attachments);
+    this.tell(spaceId, deleted.told);
+    await removeStoredFiles(deleted.attachments);
   }
 
   async addNote(id: number, text: string, user: AuthUser): Promise<TicketDetailDto> {

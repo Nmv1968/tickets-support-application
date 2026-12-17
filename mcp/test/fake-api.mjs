@@ -3,7 +3,8 @@
 // every request so a test can check what the MCP server sent. contract.test.mjs checks that the
 // shapes and the routes still match the API.
 //
-// It starts with one space, as an installation does, and the user of the tests is in it. `addSpace`
+// It starts with one space, as an installation does, and the user of the tests is in it, with a person
+// of the team whom a responsible is linked to (PERSON_USERNAME). `addSpace`
 // makes more, each with data of its own, `addMember` and `removeMembership` say who is in each, and
 // `suspendSpace` closes one. As in the API, a token says who the user is and never where: the space of a
 // request is the one of `X-Space`, or the only one its user can go in to.
@@ -12,6 +13,12 @@ import { createServer } from 'node:http';
 
 export const TEST_USERNAME = 'asistente-pruebas';
 export const TEST_PASSWORD = 'clave-de-pruebas';
+/**
+ * A person of the team who gives the MCP server their own account instead of the one of the assistant: the
+ * user the responsible "Mario Ruiz" of the first space is linked to. The user of the tests is linked to none.
+ */
+export const PERSON_USERNAME = 'mario.ruiz';
+export const PERSON_PASSWORD = 'clave-de-mario';
 /** The space the fake starts with: the one of an installation that never made another. */
 export const FIRST_SPACE = 'espacio-1';
 
@@ -74,12 +81,12 @@ export function seed() {
       { id: 4, name: 'Acme Antigua', active: false, tickets: 0 },
       { id: 5, name: 'Panadería El Trigo', active: true, tickets: 0 },
     ],
-    // AssigneeDto
+    // AssigneeDto. Mario Ruiz is linked to the user of PERSON_USERNAME.
     assignees: [
-      { id: 1, name: 'María Pérez', active: true, tickets: 1 },
-      { id: 2, name: 'Mario Ruiz', active: true, tickets: 0 },
-      { id: 3, name: 'Lucía Gómez', active: false, tickets: 0 },
-      { id: 4, name: 'Cliente', active: true, tickets: 0 },
+      { id: 1, name: 'María Pérez', userId: null, userName: null, active: true, tickets: 1 },
+      { id: 2, name: 'Mario Ruiz', userId: 12, userName: 'Mario Ruiz', active: true, tickets: 0 },
+      { id: 3, name: 'Lucía Gómez', userId: null, userName: null, active: false, tickets: 0 },
+      { id: 4, name: 'Cliente', userId: null, userName: null, active: true, tickets: 0 },
     ],
     // SupportTypeDto
     supportTypes: [
@@ -145,7 +152,7 @@ function seedOther(id, name) {
   const first = id * 1000;
   const data = {
     companies: [{ id: first + 1, name: `Cliente de ${name}`, active: true, tickets: 1 }],
-    assignees: [{ id: first + 1, name: `Técnico de ${name}`, active: true, tickets: 0 }],
+    assignees: [{ id: first + 1, name: `Técnico de ${name}`, userId: null, userName: null, active: true, tickets: 0 }],
     supportTypes: [],
     modules: [{ id: first + 1, name: `Módulo de ${name}`, parentId: null, active: true, fullName: `Módulo de ${name}` }],
     tickets: [],
@@ -281,11 +288,14 @@ async function parseBody(req, raw) {
 export async function startFakeApi() {
   /** Slug → `{ id, slug, name, status, data }`. */
   let spaces;
-  /** Username → its password and the slugs of the spaces it is in. */
+  /** Username → its id, its name, its password and the slugs of the spaces it is in. */
   let users;
   const startAgain = () => {
     spaces = new Map([[FIRST_SPACE, { id: 1, slug: FIRST_SPACE, name: 'Espacio 1', status: 'ACTIVE', data: seed() }]]);
-    users = new Map([[TEST_USERNAME, { password: TEST_PASSWORD, spaces: new Set([FIRST_SPACE]) }]]);
+    users = new Map([
+      [TEST_USERNAME, { id: 9, name: 'Asistente', password: TEST_PASSWORD, spaces: new Set([FIRST_SPACE]) }],
+      [PERSON_USERNAME, { id: 12, name: 'Mario Ruiz', password: PERSON_PASSWORD, spaces: new Set([FIRST_SPACE]) }],
+    ]);
   };
   startAgain();
   const requests = [];
@@ -295,7 +305,8 @@ export async function startFakeApi() {
   /** Answers set by a test for the next request to a route, before the route itself. */
   let overrides = [];
   // `beforeSpaces`: an API of v1.0.0, which has no route by code and a login that knows of no spaces.
-  const state = { rejectLogin: false, beforeSpaces: false };
+  // `viaSuperadmin`: the user logs in as a superadmin who is not a member of the space.
+  const state = { rejectLogin: false, beforeSpaces: false, viaSuperadmin: false };
 
   const spaceOf = (slug) => {
     const space = spaces.get(slug);
@@ -325,11 +336,11 @@ export async function startFakeApi() {
     if (space === undefined) throw new HttpError(401, 'Usuario o contraseña incorrectos');
     const token = `token-${++issued}`;
     tokens.set(token, body.username);
-    const known = { id: 9, username: body.username, name: 'Asistente' };
+    const known = { id: user.id, username: body.username, name: user.name };
     if (state.beforeSpaces) return { token, user: known };
     const given = space && { id: space.id, slug: space.slug, name: space.name };
     const choice = space ? {} : { spaces: [...user.spaces].map(spaceOf).map(({ id, slug, name, status }) => ({ id, slug, name, status, role: 'Agente', enter: status === 'ACTIVE' })) };
-    return { token, user: { ...known, space: given }, space: given, ...choice, multiSpace: spaces.size > 1, defaultSpace: space?.slug === FIRST_SPACE };
+    return { token, user: { ...known, viaSuperadmin: state.viaSuperadmin, space: given }, space: given, ...choice, multiSpace: spaces.size > 1, defaultSpace: space?.slug === FIRST_SPACE };
   };
 
   const findTicket = (data, id) => {
@@ -397,7 +408,8 @@ export async function startFakeApi() {
       case 'GET assignees':
         return [200, [...data.assignees].sort(byActiveThenName)];
       case 'POST assignees':
-        return [201, addToCatalog(data.assignees, body?.name, 'un responsable')];
+        // Linked to nobody: a user is chosen for a responsible only in the web.
+        return [201, addToCatalog(data.assignees, body?.name, 'un responsable', { userId: null, userName: null })];
       case 'GET support-types':
         return [200, [...data.supportTypes].sort(byActiveThenName)];
       case 'POST support-types':
@@ -535,6 +547,7 @@ export async function startFakeApi() {
       overrides = [];
       state.rejectLogin = false;
       state.beforeSpaces = false;
+      state.viaSuperadmin = false;
     },
     /** One more space, with data of its own (`seedOther`) and nobody in it. From then on, the installation has several. */
     addSpace(slug, name) {
@@ -543,7 +556,8 @@ export async function startFakeApi() {
     },
     /** Puts `username` in the space `slug`, with `password` when they are new. */
     addMember(slug, username = TEST_USERNAME, password = TEST_PASSWORD) {
-      if (!users.has(username)) users.set(username, { password, spaces: new Set() });
+      const id = Math.max(...[...users.values()].map((user) => user.id)) + 1;
+      if (!users.has(username)) users.set(username, { id, name: username, password, spaces: new Set() });
       users.get(username).spaces.add(spaceOf(slug).slug);
     },
     /** Takes `username` out of the space `slug`. Their session goes on. */

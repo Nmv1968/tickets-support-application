@@ -17,8 +17,10 @@ describe('planTicketUpdate', () => {
     ...changes,
   });
   /** What an edit writes that sends a field as the case has it: the mark that somebody worked on the case. */
-  const untouched = { data: { lastActivityAt: NOW }, history: [] };
-  const nothing = { data: {}, history: [] };
+  /** Nobody given the case nor taken off it: whom the bell tells (`assignees`). */
+  const unchanged = { added: [], removed: [] };
+  const untouched = { data: { lastActivityAt: NOW }, history: [], assignees: unchanged };
+  const nothing = { data: {}, history: [], assignees: unchanged };
 
   // Any role that may only close or archive can send these: they ask for no permission, and the case
   // must not leave the forgotten ones for them.
@@ -134,6 +136,19 @@ describe('planTicketUpdate', () => {
       expect(planTicketUpdate(stored(), unsent, context())).toEqual(nothing);
     });
 
+    // Whom the bell tells (src/notices/): the ones the case gets, and the ones whose notice of it is no longer true.
+    it('says which responsibles the edit gives the case and which it takes off, and none when they stay', () => {
+      const before = stored({ assignees: assignedTo(ANA, CLIENT) });
+      expect(planTicketUpdate(before, { assigneeIds: [5, 3] }, context({ assignees: found(LUIS, ANA) })).assignees).toEqual({ added: [5], removed: [8] });
+      expect(planTicketUpdate(stored(unassigned), { assigneeIds: [5, 8] }, context({ assignees: found(LUIS, CLIENT) })).assignees).toEqual({
+        added: [5, 8],
+        removed: [],
+      });
+      expect(planTicketUpdate(before, { assigneeIds: [] }, context({ assignees: [] })).assignees).toEqual({ added: [], removed: [3, 8] });
+      expect(planTicketUpdate(before, { assigneeIds: [8, 3] }, context({ assignees: found(CLIENT, ANA) })).assignees).toEqual(unchanged);
+      expect(planTicketUpdate(before, { status: 'RESOLVED' }, context()).assignees).toEqual(unchanged);
+    });
+
     // "Cliente" was a switch of the case that won over the person. It is a responsible of the catalog now.
     it('names "Cliente" in the history like any other responsible', () => {
       const { history } = planTicketUpdate(stored(), { assigneeIds: [8] }, context({ assignees: found(CLIENT) }));
@@ -208,8 +223,8 @@ describe('planTicketUpdate', () => {
     });
 
     it('does nothing when the case is already where it is sent: the first archive date stays', () => {
-      expect(planTicketUpdate(stored({ archivedAt }), { archived: true }, context())).toEqual({ data: {}, history: [] });
-      expect(planTicketUpdate(stored(), { archived: false }, context())).toEqual({ data: {}, history: [] });
+      expect(planTicketUpdate(stored({ archivedAt }), { archived: true }, context())).toEqual(nothing);
+      expect(planTicketUpdate(stored(), { archived: false }, context())).toEqual(nothing);
     });
 
     // Putting a case away is not working on it: a forgotten case stays forgotten if it comes back.
@@ -266,9 +281,9 @@ describe('planTicketUpdate', () => {
 
     it('does nothing when the time sent is the one the case has, or when none is sent', () => {
       const timed = stored({ time: '14:35' });
-      expect(planTicketUpdate(timed, { time: '14:35' }, context())).toEqual({ data: { lastActivityAt: NOW }, history: [] });
-      expect(planTicketUpdate(timed, { priority: null }, context())).toEqual({ data: { lastActivityAt: NOW }, history: [] });
-      expect(planTicketUpdate(stored(), { time: null }, context())).toEqual({ data: { lastActivityAt: NOW }, history: [] });
+      expect(planTicketUpdate(timed, { time: '14:35' }, context())).toEqual(untouched);
+      expect(planTicketUpdate(timed, { priority: null }, context())).toEqual(untouched);
+      expect(planTicketUpdate(stored(), { time: null }, context())).toEqual(untouched);
     });
 
     it('changes with the date in one edit', () => {
@@ -293,8 +308,8 @@ describe('planTicketUpdate', () => {
 
     it('does nothing when the promise sent is the one the case has', () => {
       const promised = stored({ promisedDate: day('2026-11-20') });
-      expect(planTicketUpdate(promised, { promisedDate: '2026-11-20' }, context())).toEqual({ data: { lastActivityAt: NOW }, history: [] });
-      expect(planTicketUpdate(stored(), { promisedDate: null }, context())).toEqual({ data: { lastActivityAt: NOW }, history: [] });
+      expect(planTicketUpdate(promised, { promisedDate: '2026-11-20' }, context())).toEqual(untouched);
+      expect(planTicketUpdate(stored(), { promisedDate: null }, context())).toEqual(untouched);
     });
   });
 

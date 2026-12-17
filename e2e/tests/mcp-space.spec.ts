@@ -107,3 +107,31 @@ test('quien está en varios espacios los tiene que nombrar, y lo que el API rech
   expect(closed).toMatchObject({ isError: true, text: expect.stringContaining(`no puede trabajar en el espacio "${second.slug}"`) });
   expect(await ask(inFirst, 'buscar_casos')).toEqual({ total: 0, casos: [] });
 });
+
+test('«mis casos» son los del responsable de quien usa el servidor MCP: el de su usuario, o el que nombra su configuración', async ({ api, uid, newSpace, newUser, mcp }, testInfo) => {
+  const space = await newSpace();
+  const person = await newUser('AGENT', space);
+  const company = await space.api.createCompany(`Óptica Demo ${uid}`);
+  const [own, other] = [await space.api.createAssignee(`Responsable Demo ${uid}`), await space.api.createAssignee(`Otra Responsable Demo ${uid}`)];
+  const [ofTheirs, ofTheOther] = [
+    await space.api.createTicket({ companyId: company.id, description: `Caso propio ${uid}`, assigneeIds: [own.id] }),
+    await space.api.createTicket({ companyId: company.id, description: `Caso de otra persona ${uid}`, assigneeIds: [other.id] }),
+  ];
+  await space.api.linkAssignee(own, person);
+
+  // With the account of the person, the user of a responsible: the login says who they are.
+  const withTheirs = await mcp({ SUPPORT_USERNAME: person.username, SUPPORT_PASSWORD: person.password });
+  expect(await ask(withTheirs, 'listar_catalogos')).toMatchObject({ tu_responsable: own.name });
+  expect(await ask(withTheirs, 'buscar_casos', { mios: true })).toMatchObject({ total: 1, casos: [{ codigo: ofTheirs.code }] });
+
+  // With the file of the console, of the assistant, who is nobody's: the person is asked, unless the configuration names theirs.
+  const { username, password, space: slug } = await api.createAssistant(space);
+  const file = testInfo.outputPath(`soporte-${slug}.env`);
+  writeFileSync(file, `MCP_USERNAME=${username}\nMCP_PASSWORD=${password}\nMCP_SPACE=${slug}\n`);
+  const assistant = await mcp({ SUPPORT_ENV_FILE: file });
+  expect(await ask(assistant, 'listar_catalogos')).not.toHaveProperty('tu_responsable');
+  expect(await assistant.call('buscar_casos', { mios: true })).toMatchObject({ isError: true, text: expect.stringContaining('SUPPORT_RESPONSIBLE') });
+  const named = await mcp({ SUPPORT_ENV_FILE: file, SUPPORT_RESPONSIBLE: other.name });
+  expect(await ask(named, 'listar_catalogos')).toMatchObject({ tu_responsable: other.name });
+  expect(await ask(named, 'buscar_casos', { mios: true })).toMatchObject({ total: 1, casos: [{ codigo: ofTheOther.code }] });
+});

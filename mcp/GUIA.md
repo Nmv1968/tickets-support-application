@@ -145,6 +145,16 @@ un dato inventado confunde al equipo.
   nombre exacto del catálogo. Si solo tienes una parte del nombre de la empresa, búscala con
   `texto`. También filtra por responsable (`responsable`): devuelve los casos que lo tienen,
   solo o con otros, y "ninguno" devuelve los casos sin asignar.
+- "Mis casos" son los de la persona que te habla, nunca los tuyos: búscalos con `buscar_casos` y
+  `mios: true`, sin `responsable`. "Mis casos pendientes" son `mios` con `estado: "Pendiente"`, y
+  "mis casos vencidos", `mios` con `solo_vencidos`. El sistema sabe qué responsable es la persona
+  cuando el usuario con el que ingresa este servidor es el de un responsable, o cuando la
+  configuración del servidor lo nombra (`SUPPORT_RESPONSIBLE`); entonces `listar_catalogos` lo
+  devuelve en `tu_responsable`. Si no lo sabe, `buscar_casos` responde con un error: no lo
+  adivines, pregúntale qué responsable es y busca con `responsable` y ese nombre.
+- Un responsable se enlaza con un usuario del sistema solo en la aplicación web (Configuración >
+  Responsables, «Usuario del sistema»); no hay herramienta para eso. Si la persona te lo pide,
+  díselo.
 - Esos tres filtros aceptan una empresa, un responsable o un tipo de soporte inactivo, aunque
   `listar_catalogos` no lo muestre: sus casos siguen ahí. Inactivo solo significa que no se usa
   en casos nuevos.

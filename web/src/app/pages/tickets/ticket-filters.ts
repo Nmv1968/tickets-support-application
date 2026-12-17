@@ -147,7 +147,10 @@ export function activeFilters(filters: ListFilters): number {
       <app-support-type-select inputId="tf-type" placeholder="Todos" [items]="catalogs.supportTypes()" [value]="f.supportType" (valueChange)="set('supportType', $event)" />
     </div>
     <div>
-      <!-- The hint of a label is behind its "?", and is the description of its field too (see Hint). -->
+      <!--
+        The hint of a label is behind its "?", and is the description of its field too (see Hint).
+        Every user who registered a case, also one who is not a member of the space (see Catalogs.creatorFilterOptions).
+      -->
       <div class="label flex items-center gap-1">
         <label for="tf-created-by" title="El usuario que registró el caso">Registrado por</label>
         <app-hint textId="tf-created-by-hint" about="Registrado por" text="El usuario que registró el caso" />
@@ -160,7 +163,7 @@ export function activeFilters(filters: ListFilters): number {
         placeholder="Todos"
         clearAllText="Quitar usuario"
         appendTo="body"
-        [items]="catalogs.users()"
+        [items]="catalogs.creatorFilterOptions()"
         [ngModel]="f.createdBy"
         (ngModelChange)="set('createdBy', $event)"
       />
@@ -254,6 +257,12 @@ export class TicketFiltersPanel {
       ? 'Abiertos y sin movimiento desde hace más del tiempo configurado en Configuración > Recordatorios'
       : 'Abiertos y sin movimiento desde hace más del tiempo que un administrador fija en Configuración > Recordatorios',
   );
+
+  constructor() {
+    // Each time "Filtros" shows the panel, also as the list opens with it kept open: whoever registered
+    // their first case since the catalogs were read joins "Registrado por". The panel does not wait for it.
+    void this.catalogs.refreshCreators();
+  }
 
   protected set<K extends keyof ListFilters>(field: K, value: ListFilters[K]): void {
     this.filters.update((filters) => ({ ...filters, [field]: value }));

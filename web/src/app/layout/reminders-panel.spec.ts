@@ -2,13 +2,17 @@ import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
+import type { ComponentFixture } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { Alerts } from '../core/alerts';
 import type { SessionUser, Ticket } from '../core/api';
 import { Auth } from '../core/auth';
+import { Notices } from '../core/notices';
+import type { Notice } from '../core/notices';
 import { Reminders } from '../core/reminders';
 import { ticket } from '../testing/fixtures';
-import { buttonIn, nextTask } from '../testing/screen';
+import { httpTestBed } from '../testing/http';
+import { buttonIn, nextTask, said, toasts } from '../testing/screen';
 import { textOf } from '../testing/text';
 import { memberOf, sessionUser } from '../testing/users';
 import { resizeScreen } from '../testing/viewport';
@@ -75,6 +79,194 @@ describe('RemindersPanel, the alerts of the space', () => {
     expect(titles()).toEqual(['Alertas de seguridad (1)', 'Promesas de entrega (0)', 'Casos olvidados (0)']);
     expect(textOf(el.querySelector('[data-alert]'))).toContain(text);
     expect(buttonIn(el, 'Marcar como leídas')).toBeTruthy();
+  });
+});
+
+// What the API says of them, and when it is asked, is in notices.spec.ts; here, how the drawer shows them.
+describe('RemindersPanel, the cases somebody else assigned to the person', () => {
+  let fixture: ComponentFixture<RemindersPanel>;
+  let el: HTMLElement;
+  let http: HttpTestingController;
+  let addresses: string[];
+
+  /** Case 10 + `id` assigned by `actor` `minutes` ago, new unless `read`. */
+  function notice(id: number, { actor = 'Luis' as string | null, read = false, minutes = 5 } = {}): Notice {
+    const at = (ago: number): string => new Date(Date.now() - ago * 60_000).toISOString();
+    return { id, createdAt: at(minutes), readAt: read ? at(1) : null, actor, ticket: ticket({ id: id + 10, code: `SOP-000${id + 10}` }) };
+  }
+
+  beforeEach(() => {
+    const none = signal<Ticket[]>([]);
+    const reminders: Partial<Reminders> = { staleHours: signal(48), promiseSoonDays: signal(0), promises: none, stale: none, overdue: none };
+    http = httpTestBed(provideRouter([]), { provide: Reminders, useValue: reminders });
+    TestBed.inject(Auth).user.set(sessionUser({ role: 'ADMIN' }));
+    const router = TestBed.inject(Router);
+    addresses = [];
+    spyOn(router, 'navigateByUrl').and.callFake((url) => {
+      addresses.push(typeof url === 'string' ? url : router.serializeUrl(url));
+      return Promise.resolve(true);
+    });
+    fixture = TestBed.createComponent(RemindersPanel);
+    el = fixture.nativeElement as HTMLElement;
+    fixture.detectChanges();
+  });
+  afterEach(() => {
+    TestBed.inject(Notices).stop();
+    http.verify();
+  });
+
+  /** The shell starts them, and the API answers with `items`, of which `unread` are new. */
+  async function load(items: Notice[], unread = items.filter(({ readAt }) => !readAt).length): Promise<void> {
+    TestBed.inject(Notices).start();
+    TestBed.tick();
+    http.match('/api/notices').at(-1)!.flush({ items, unread });
+    await show();
+  }
+  async function show(): Promise<void> {
+    await nextTask();
+    fixture.detectChanges();
+    await nextTask();
+  }
+  const titles = (): string[] => Array.from(el.querySelectorAll('h3'), textOf);
+  const cards = (): HTMLButtonElement[] => Array.from(el.querySelectorAll<HTMLButtonElement>('[data-notices] button[appReminderCard]'));
+  /** What a card says of itself after its name, in order. */
+  const described = (card: HTMLElement): string[] => (card.getAttribute('aria-describedby') ?? '').split(' ').map((id) => textOf(el.querySelector(`#${id}`)));
+
+  it('are a section of their own, only while there are any, after the alerts and before the promises', async () => {
+    await load([]);
+    expect(titles()).toEqual(['Promesas de entrega (0)', 'Casos olvidados (0)']);
+
+    void TestBed.inject(Alerts).refresh();
+    const alert = { id: 3, createdAt: '2026-12-16T15:00:00.000Z', kind: 'login.user_failures', text: '10 ingresos fallidos en 15 minutos con el usuario «luis».', space: null, unread: true };
+    http.expectOne('/api/alerts').flush({ items: [alert], unread: 1 });
+    // Back to the window, the notices are asked for again.
+    window.dispatchEvent(new Event('focus'));
+    http.expectOne('/api/notices').flush({ items: [notice(4), notice(3, { read: true })], unread: 1 });
+    await show();
+    expect(titles()).toEqual(['Alertas de seguridad (1)', 'Asignados a ti (1)', 'Promesas de entrega (0)', 'Casos olvidados (0)']);
+    expect(textOf(el.querySelector('[data-notices] p'))).toBe('Casos en los que otra persona te puso como responsable.');
+    expect(cards().length).toBe(2);
+  });
+
+  it('say who assigned each case and when, and which are new, in words', async () => {
+    await load([notice(4), notice(3, { actor: null, read: true, minutes: 120 })]);
+    const [fresh, old] = cards();
+    expect(described(fresh).slice(0, 2)).toEqual(['Luis te asignó', 'Nuevo']);
+    expect(textOf(fresh)).toContain('hace 5 min');
+    expect(described(old)[0]).toBe('Te asignaron');
+    expect(textOf(old)).not.toContain('Nuevo');
+    expect(textOf(old)).toContain('hace 2 h');
+    expect(buttonIn(el, 'Marcar como leídos')).toBeTruthy();
+  });
+
+  // «Marcar como leídas» and «Marcar como leídos», one under the other: each says which ones it marks.
+  it('are marked by a button described by its own title, as the alerts are by theirs', async () => {
+    await load([notice(4)]);
+    void TestBed.inject(Alerts).refresh();
+    const alert = { id: 3, createdAt: '2026-12-16T15:00:00.000Z', kind: 'login.user_failures', text: '10 ingresos fallidos en 15 minutos con el usuario «luis».', space: null, unread: true };
+    http.expectOne('/api/alerts').flush({ items: [alert], unread: 1 });
+    await show();
+
+    expect(described(buttonIn(el, 'Marcar como leídas'))).toEqual(['Alertas de seguridad (1)']);
+    expect(described(buttonIn(el, 'Marcar como leídos'))).toEqual(['Asignados a ti (1)']);
+    const ids = Array.from(el.querySelectorAll('[id]'), ({ id }) => id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('have nothing to mark when every one is read', async () => {
+    await load([notice(3, { read: true })]);
+    expect(titles()).toContain('Asignados a ti (0)');
+    expect(el.querySelector('[data-notices] > button')).toBeNull();
+  });
+
+  it('open their case by its code, and the new one is read from then on', async () => {
+    await load([notice(4), notice(3, { read: true })]);
+    const [fresh, old] = cards();
+    fresh.click();
+    expect(addresses).toEqual(['/casos?caso=SOP-00014']);
+    http.expectOne({ method: 'PUT', url: '/api/notices/4/read' }).flush({ items: [notice(4, { read: true }), notice(3, { read: true })], unread: 0 });
+    await show();
+    expect(titles()).toContain('Asignados a ti (0)');
+
+    // One already read has nothing to mark.
+    old.click();
+    expect(addresses).toEqual(['/casos?caso=SOP-00014', '/casos?caso=SOP-00013']);
+  });
+
+  // Its case was archived, deleted or taken from the person meanwhile: the bell was behind, the person did nothing wrong.
+  it('opened when the server no longer has them, are asked for again without a word', async () => {
+    await load([notice(4), notice(3)]);
+    cards()[0].click();
+    expect(addresses).toEqual(['/casos?caso=SOP-00014']);
+    http.expectOne({ method: 'PUT', url: '/api/notices/4/read' }).flush({ message: 'Ese aviso ya no existe.' }, { status: 404, statusText: 'Not Found' });
+    await nextTask();
+    http.expectOne({ method: 'GET', url: '/api/notices' }).flush({ items: [notice(3)], unread: 1 });
+    await show();
+
+    expect(toasts()).toEqual([]);
+    expect(cards().length).toBe(1);
+    expect(titles()).toContain('Asignados a ti (1)');
+  });
+
+  it('opened and not marked for any other reason, say why, and stay as they were', async () => {
+    await load([notice(4)]);
+    cards()[0].click();
+    http.expectOne('/api/notices/4/read').flush({ message: 'El servidor está ocupado' }, { status: 503, statusText: 'Service Unavailable' });
+    await show();
+
+    expect(toasts()).toEqual(['El servidor está ocupado']);
+    expect(titles()).toContain('Asignados a ti (1)');
+    http.expectNone('/api/notices');
+  });
+
+  it('are read up to the newest on screen, which is said, and the focus goes to the newest', async () => {
+    // One more is new than there are on screen: it is older, and is read with them.
+    await load([notice(5), notice(4), notice(3, { read: true })], 3);
+    const read = buttonIn(el, 'Marcar como leídos');
+    read.focus();
+    read.click();
+    const sent = http.expectOne({ method: 'PUT', url: '/api/notices/read' });
+    expect(sent.request.body).toEqual({ id: 5 });
+    sent.flush({ items: [notice(5, { read: true }), notice(4, { read: true }), notice(3, { read: true })], unread: 0 });
+    await show();
+    expect(said()).toEqual(['Avisos marcados como leídos']);
+    expect(titles()).toContain('Asignados a ti (0)');
+    expect(textOf(el.querySelector('[data-notices]'))).not.toContain('Nuevo');
+    expect(el.querySelector('[data-notices] > button')).toBeNull();
+    expect(document.activeElement).toBe(cards()[0]);
+  });
+
+  // The drawer closed while they were being marked: there is nothing of it to put the focus in, and nothing went wrong.
+  it('are read all the same when the drawer is closed meanwhile, without an error', async () => {
+    await load([notice(5)]);
+    buttonIn(el, 'Marcar como leídos').click();
+    fixture.destroy();
+    http.expectOne('/api/notices/read').flush({ items: [notice(5, { read: true })], unread: 0 });
+    await nextTask();
+    await nextTask();
+
+    expect(toasts()).toEqual([]);
+    expect(said()).toEqual(['Avisos marcados como leídos']);
+    expect(TestBed.inject(Notices).unread()).toBe(0);
+  });
+
+  it('are still new when they could not be marked', async () => {
+    await load([notice(5)]);
+    buttonIn(el, 'Marcar como leídos').click();
+    http.expectOne('/api/notices/read').flush({ message: 'El servidor está ocupado' }, { status: 503, statusText: 'Service Unavailable' });
+    await show();
+    expect(toasts()).toEqual(['El servidor está ocupado']);
+    expect(titles()).toContain('Asignados a ti (1)');
+    expect(buttonIn(el, 'Marcar como leídos').getAttribute('aria-disabled')).not.toBe('true');
+  });
+
+  // At 400 % (320 px wide), with a long name: the reason goes under the code, whole.
+  it('keep each card as wide as the drawer on the narrowest screen', async () => {
+    resizeScreen(320, 640);
+    await load([notice(4, { actor: 'FernandaGisellaVillavicencioQuiñónez de los Ángeles' }), notice(3, { read: true })]);
+    const panel = el.querySelector<HTMLElement>('[role=dialog]')!;
+    expect(panel.scrollWidth).toBe(panel.clientWidth);
+    for (const card of cards()) expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth);
   });
 });
 

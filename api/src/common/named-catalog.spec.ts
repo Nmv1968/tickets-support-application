@@ -1,11 +1,18 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { ASSIGNEES } from '../assignees/assignees.service';
+import type { AssigneeDto, AssigneeInput, AssigneeRow } from '../assignees/assignees.service';
 import { spaceContext } from '../spaces/space-context';
 import { NamedCatalogService, RENAME_TRANSACTION_TIMEOUT, entryDto, labelOfNone, requiredName, tidyName, usableName } from './named-catalog';
+import type { NamedCatalogRules } from './named-catalog';
 import { PERMISSION_KEYS } from './permissions';
 import type { PermissionKey } from './permissions';
-import { TEST_SPACE, catalogTable, fakeAudit, fakeTenantPrisma, inSpace, testUser, uniqueViolation } from './testing';
+import { EDIT_LOCK, TEST_SPACE, catalogTable, fakeAudit, fakeTenantPrisma, inSpace, sqlText, testUser, uniqueViolation } from './testing';
+import type { FakeTenantPrisma } from './testing';
+
+/** The catalog of the responsibles over the fake database `db` of a test, with `rules` in place of its own. */
+const assigneeCatalog = (db: FakeTenantPrisma, audit = fakeAudit(), rules: NamedCatalogRules<AssigneeRow, AssigneeDto, AssigneeInput> = ASSIGNEES) =>
+  new NamedCatalogService(db.client, audit.service, rules);
 
 // What the catalogs share. The routes of `NamedCatalogService` are gone through by the specs of
 // the companies, the responsibles and the support types, each with its own rules; here is what
@@ -65,15 +72,12 @@ describe('an entry as the API answers it', () => {
 // Every member gets the list, whatever their role: the screens need the names. How many cases a company reports
 // is for who sees the cases or their figures, and for who edits the catalogs (docs/multi-tenant.md 4).
 describe('the number of cases of each entry', () => {
-  const ana = { id: 1, name: 'Ana', active: true, _count: { tickets: 3 } };
+  const ana = { id: 1, name: 'Ana', userId: null, membership: null, active: true, _count: { tickets: 3 } };
   const listFor = (permissions: PermissionKey[]): Promise<object[]> =>
-    inSpace(TEST_SPACE, () => {
-      const db = fakeTenantPrisma({ assignee: catalogTable('Assignee', 'nameKey', [ana]) });
-      return new NamedCatalogService(db.client, fakeAudit().service, ASSIGNEES).list(testUser({ role: null, permissions }));
-    });
+    inSpace(TEST_SPACE, () => assigneeCatalog(fakeTenantPrisma({ assignee: catalogTable('Assignee', 'nameKey', [ana]) })).list(testUser({ role: null, permissions })));
 
   it.each(PERMISSION_KEYS.map((key) => [key, ['casos.ver', 'dashboard.ver', 'catalogos.editar'].includes(key)] as const))('with only %s: %p', async (key, counted) => {
-    const entry = { id: 1, name: 'Ana', active: true };
+    const entry = { id: 1, name: 'Ana', userId: null, userName: null, active: true };
     // As it is sent: without the field, and not with an empty one.
     expect(JSON.stringify(await listFor([key]))).toBe(JSON.stringify([counted ? { ...entry, tickets: 3 } : entry]));
   });
@@ -87,11 +91,11 @@ describe('a write the database refuses', () => {
     const assignee = {
       create: jest.fn().mockRejectedValue(error),
       update: jest.fn().mockRejectedValue(error),
-      findUnique: jest.fn().mockResolvedValue({ id: 4, name: 'Beto', active: true, _count: { tickets: 0 } }),
+      findUnique: jest.fn().mockResolvedValue({ id: 4, name: 'Beto', userId: null, membership: null, active: true, _count: { tickets: 0 } }),
       findFirst: jest.fn().mockResolvedValue({ active: false }),
     };
     const audit = fakeAudit();
-    return { assignee, audit, catalog: new NamedCatalogService(fakeTenantPrisma({ assignee }).client, audit.service, ASSIGNEES) };
+    return { assignee, audit, catalog: assigneeCatalog(fakeTenantPrisma({ assignee }), audit) };
   };
   const known = (code: string, target: string[]): Prisma.PrismaClientKnownRequestError =>
     new Prisma.PrismaClientKnownRequestError('refused', { code, clientVersion: Prisma.prismaVersion.client, meta: { target } });
@@ -146,10 +150,10 @@ describe('a rename that owes writes to the cases', () => {
   const setup = (refusal?: Error) => {
     const calls: string[] = [];
     const assignee = {
-      findUnique: jest.fn().mockResolvedValue({ id: 4, name: 'Beto', active: true, _count: { tickets: 2 } }),
+      findUnique: jest.fn().mockResolvedValue({ id: 4, name: 'Beto', userId: null, membership: null, active: true, _count: { tickets: 2 } }),
       update: jest.fn(() => {
         calls.push(`update ${place()}`);
-        return refusal ? Promise.reject(refusal) : Promise.resolve({ id: 4, name: 'Ana', active: true, _count: { tickets: 2 } });
+        return refusal ? Promise.reject(refusal) : Promise.resolve({ id: 4, name: 'Ana', userId: null, membership: null, active: true, _count: { tickets: 2 } });
       }),
       findFirst: jest.fn(() => {
         calls.push(`findFirst ${place()}`);
@@ -162,13 +166,13 @@ describe('a rename that owes writes to the cases', () => {
     });
     const db = fakeTenantPrisma({ assignee });
     const audit = fakeAudit();
-    return { db, audit, calls, renameWrites, catalog: new NamedCatalogService(db.client, audit.service, { ...ASSIGNEES, renameWrites }) };
+    return { db, audit, calls, renameWrites, catalog: assigneeCatalog(db, audit, { ...ASSIGNEES, renameWrites }) };
   };
 
   it('renames the entry and writes to its cases in one transaction, which may last as long as a statement', () => inSpace(TEST_SPACE, async () => {
     const { db, audit, calls, renameWrites, catalog } = setup();
 
-    expect(await catalog.update(4, { name: ' Ana ' })).toEqual({ id: 4, name: 'Ana', active: true, tickets: 2 });
+    expect(await catalog.update(4, { name: ' Ana ' })).toEqual({ id: 4, name: 'Ana', userId: null, userName: null, active: true, tickets: 2 });
 
     expect(calls).toEqual(['update in the transaction', 'renameWrites in the transaction']);
     expect(renameWrites).toHaveBeenCalledWith(db.tx, { id: 4, spaceId: TEST_SPACE }, 'Ana');
@@ -215,5 +219,162 @@ describe('a rename that owes writes to the cases', () => {
     await catalog.update(4, { name: 'Beto' });
 
     expect(audit.events.map(({ details }) => details)).toEqual([{ before: { active: true }, after: { active: false } }]);
+  }));
+});
+
+// A catalog whose entries link to what only the database can judge, as a responsible to a user: the check
+// runs in the transaction of the write, before it, and what it answers is what the audit says the entry holds.
+describe('a write that a catalog checks first', () => {
+  const beto = { id: 4, name: 'Beto', userId: null, membership: null, active: true, _count: { tickets: 0 } };
+  const setup = (check: NamedCatalogRules<AssigneeRow, AssigneeDto, AssigneeInput>['checkWrite']) => {
+    const calls: string[] = [];
+    const db = fakeTenantPrisma({
+      assignee: catalogTable('Assignee', 'nameKey', [beto]),
+      $executeRaw: jest.fn((sql: TemplateStringsArray) => {
+        calls.push(sqlText(sql) === EDIT_LOCK ? 'lock' : sqlText(sql));
+        return Promise.resolve(1);
+      }),
+    });
+    db.assignee.findUnique.mockImplementation(async (...args) => {
+      calls.push('read');
+      return catalogTable('Assignee', 'nameKey', db.assignee.rows).findUnique(...args);
+    });
+    const checkWrite = jest.fn(async (...args: Parameters<NonNullable<typeof check>>) => {
+      calls.push(`check ${spaceContext.getStore()?.tx ? 'in the transaction' : 'alone'}`);
+      return check?.(...args);
+    });
+    const audit = fakeAudit();
+    return { db, audit, calls, checkWrite, catalog: assigneeCatalog(db, audit, { ...ASSIGNEES, checkWrite }) };
+  };
+  const linkedTo = (name: string) => () => Promise.resolve({ membership: { user: { name } } });
+
+  it('checks an edit after the lock of the entry and the reading of what it is, before the write', () => inSpace(TEST_SPACE, async () => {
+    const { db, calls, checkWrite, catalog } = setup(linkedTo('Ana Ruiz'));
+
+    await catalog.update(4, { userId: 7 });
+
+    expect(calls).toEqual(['lock', 'read', 'check in the transaction']);
+    expect(checkWrite).toHaveBeenCalledWith(db.tx, { userId: 7 }, { ...beto, nameKey: 'beto' });
+    expect(db.assignee.update.mock.calls[0][0].data).toEqual({ name: undefined, nameKey: undefined, userId: 7, active: undefined });
+  }));
+
+  it('checks a new entry with nothing before it', () => inSpace(TEST_SPACE, async () => {
+    const { db, checkWrite, catalog } = setup(linkedTo('Ana Ruiz'));
+
+    await catalog.create({ name: 'Luis', userId: 7 });
+
+    expect(checkWrite).toHaveBeenCalledWith(db.tx, { name: 'Luis', userId: 7 }, null);
+    expect(db.assignee.create.mock.invocationCallOrder[0]).toBeGreaterThan(checkWrite.mock.invocationCallOrder[0]);
+  }));
+
+  // The 404 of the update says it better than any refusal of the link.
+  it('does not check an edit of an entry that is not there', () => inSpace(TEST_SPACE, async () => {
+    const { checkWrite, catalog } = setup(linkedTo('Ana Ruiz'));
+
+    await expect(catalog.update(99, { userId: 7 })).rejects.toMatchObject({ code: 'P2025' });
+    expect(checkWrite).not.toHaveBeenCalled();
+  }));
+
+  it('writes nothing, and records nothing, when the check refuses', () => inSpace(TEST_SPACE, async () => {
+    const refusal = new BadRequestException('No');
+    const { db, audit, catalog } = setup(() => Promise.reject(refusal));
+
+    await expect(catalog.update(4, { userId: 7 })).rejects.toBe(refusal);
+    await expect(catalog.create({ name: 'Luis', userId: 7 })).rejects.toBe(refusal);
+    expect(db.assignee.update).not.toHaveBeenCalled();
+    expect(db.assignee.create).not.toHaveBeenCalled();
+    expect(audit.events).toEqual([]);
+  }));
+
+  // The row read before the write still has the user it had: the audit says the one the check found.
+  it('gives the audit of an edit what the check says the entry now holds', () => inSpace(TEST_SPACE, async () => {
+    const { audit, catalog } = setup(linkedTo('Ana Ruiz'));
+
+    await catalog.update(4, { userId: 7 });
+
+    expect(audit.events.map(({ details }) => details)).toEqual([{ before: { userId: null, userName: null }, after: { userId: 7, userName: 'Ana Ruiz' } }]);
+  }));
+});
+
+// A catalog whose edits owe writes to what hangs on what they changed, as a responsible to the bell of the user it
+// stops being: they go in the transaction of the edit, after its write, and what they leave for later runs once that
+// transaction is committed, and not at all when it fails.
+describe('an edit that owes writes to what hangs on the entry', () => {
+  type AfterEdit = NonNullable<NamedCatalogRules<AssigneeRow, AssigneeDto, AssigneeInput>['afterEdit']>;
+  const beto = { id: 4, name: 'Beto', userId: null, membership: null, active: true, _count: { tickets: 0 } };
+  const ana = { id: 5, name: 'Ana', userId: null, membership: null, active: true, _count: { tickets: 0 } };
+  /** Where a call runs: in the transaction of the edit (the store has its tx), or alone. */
+  const place = (): string => (spaceContext.getStore()?.tx ? 'in the transaction' : 'alone');
+  /** A catalog whose edits owe `afterEdit`, which leaves `committed` for after the transaction. */
+  const setup = () => {
+    const calls: string[] = [];
+    const table = catalogTable('Assignee', 'nameKey', [beto, ana]);
+    const assignee = {
+      ...table,
+      update: jest.fn((args: Parameters<typeof table.update>[0]) => {
+        calls.push(`update ${place()}`);
+        return table.update(args);
+      }),
+    };
+    const db = fakeTenantPrisma({ assignee });
+    const audit = fakeAudit();
+    const committed = jest.fn(() => void calls.push(`committed ${place()}`));
+    const afterEdit = jest.fn<ReturnType<AfterEdit>, Parameters<AfterEdit>>(() => {
+      calls.push(`afterEdit ${place()}`);
+      return Promise.resolve(committed);
+    });
+    return { db, audit, calls, afterEdit, committed, catalog: assigneeCatalog(db, audit, { ...ASSIGNEES, afterEdit }) };
+  };
+
+  it('does them in the transaction, after the write, with the entry as it was and as it is left, and the rest once it is committed', () => inSpace(TEST_SPACE, async () => {
+    const { db, audit, calls, afterEdit, committed, catalog } = setup();
+
+    expect(await catalog.update(4, { name: 'Beto Gil', active: false })).toMatchObject({ id: 4, name: 'Beto Gil', active: false });
+
+    expect(calls).toEqual(['update in the transaction', 'afterEdit in the transaction', 'committed alone']);
+    expect(afterEdit).toHaveBeenCalledWith(db.tx, { ...beto, nameKey: 'beto' }, { ...beto, name: 'Beto Gil', nameKey: 'beto gil', active: false });
+    // Its row of the audit goes in the transaction too, before what is left for after it.
+    expect(audit.events).toMatchObject([{ action: 'catalog.assignee.updated' }]);
+    expect(audit.record.mock.invocationCallOrder[0]).toBeLessThan(committed.mock.invocationCallOrder[0]);
+  }));
+
+  it('leaves nothing for later when they say so', () => inSpace(TEST_SPACE, async () => {
+    const { calls, afterEdit, catalog } = setup();
+    afterEdit.mockResolvedValueOnce(undefined);
+
+    await catalog.update(4, { active: false });
+
+    expect(calls).toEqual(['update in the transaction']);
+  }));
+
+  // The database puts back what they wrote: nobody is to hear of it.
+  it('runs nothing of what is left for later when the edit fails after them', () => inSpace(TEST_SPACE, async () => {
+    const { audit, calls, committed, catalog } = setup();
+    audit.record.mockRejectedValueOnce(new Error('sin auditoría'));
+
+    await expect(catalog.update(4, { active: false })).rejects.toThrow('sin auditoría');
+
+    expect(calls).toEqual(['update in the transaction', 'afterEdit in the transaction']);
+    expect(committed).not.toHaveBeenCalled();
+  }));
+
+  it('does none of them when the write is refused, nor for an entry that is not there', () => inSpace(TEST_SPACE, async () => {
+    const { afterEdit, catalog } = setup();
+
+    await expect(catalog.update(4, { name: 'ana' })).rejects.toThrow(new ConflictException(ASSIGNEES.messages.taken));
+    await expect(catalog.update(99, { active: false })).rejects.toMatchObject({ code: 'P2025' });
+
+    expect(afterEdit).not.toHaveBeenCalled();
+  }));
+
+  // A new entry has nothing hanging on it yet, and only one without cases is deleted.
+  it('are not owed by a new entry nor by a delete', () => inSpace(TEST_SPACE, async () => {
+    const { db, afterEdit, catalog } = setup();
+
+    await catalog.create({ name: 'Luis' });
+    await catalog.remove(4);
+
+    expect(db.assignee.delete).toHaveBeenCalledWith({ where: { id: 4, spaceId: TEST_SPACE } });
+    expect(afterEdit).not.toHaveBeenCalled();
   }));
 });

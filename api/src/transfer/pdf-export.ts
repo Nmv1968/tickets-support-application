@@ -114,13 +114,14 @@ function filterNames(prisma: TenantPrisma, filters: TicketFilters): Promise<Filt
 }
 
 /**
- * The names behind the ids of `filters`, read with `db`. A user is looked for among the members of the
- * space, the ones taken out of it too, whose cases are still there: the filter comes from the request,
- * and an id of another space must not give its name.
+ * The names behind the ids of `filters`, read with `db`. A user is looked for by their id: the database
+ * shows a space only who is or was in it, and the superadmins, who may have registered a case without
+ * being a member ("Registrado por"). The filter comes from the request: the id of a user who never was in
+ * the space, and is no superadmin, finds nobody.
  */
 async function namesOf(db: ScopedClient, filters: TicketFilters): Promise<FilterNames> {
   const name = { select: { name: true } } as const;
-  const [assignee, company, module, supportType, member] = await Promise.all([
+  const [assignee, company, module, supportType, author] = await Promise.all([
     typeof filters.assignee === 'number' ? db.assignee.findUnique({ where: { id: filters.assignee }, ...name }) : null,
     filters.companyId !== undefined ? db.company.findUnique({ where: { id: filters.companyId }, ...name }) : null,
     filters.moduleId !== undefined
@@ -130,13 +131,13 @@ async function namesOf(db: ScopedClient, filters: TicketFilters): Promise<Filter
         })
       : null,
     filters.supportType !== undefined ? db.supportType.findUnique({ where: { id: filters.supportType }, ...name }) : null,
-    filters.createdBy !== undefined ? db.membership.findFirst({ where: { userId: filters.createdBy }, select: { user: name } }) : null,
+    filters.createdBy !== undefined ? db.user.findUnique({ where: { id: filters.createdBy }, ...name }) : null,
   ]);
   return {
     assignee: assignee?.name ?? null,
     company: company?.name ?? null,
     module: module ? moduleFullName(module) : null,
     supportType: supportType?.name ?? null,
-    createdBy: member?.user.name ?? null,
+    createdBy: author?.name ?? null,
   };
 }

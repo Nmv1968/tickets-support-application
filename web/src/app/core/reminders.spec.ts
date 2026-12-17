@@ -9,9 +9,9 @@ import { Auth } from './auth';
 import { Reminders } from './reminders';
 import { TicketEvents } from './ticket-events';
 
-// The bell. It used to have a "Míos" switch that kept only the cases of the logged-in user,
-// while a user could be linked to a responsible. Users are not responsibles any more, so
-// everyone sees the same reminders.
+// The bell. Its reminders are of the whole space, so everyone sees the same ones: also the person
+// who is the user of a responsible (Configuración > Responsables), whose cases are not singled out
+// among them.
 describe('Reminders', () => {
   let http: HttpTestingController;
   let reminders: Reminders;
@@ -36,7 +36,7 @@ describe('Reminders', () => {
     tick();
   }
 
-  // Number 7 is both the logged-in user and a responsible: the two have nothing to do with each other.
+  // Number 7 is both the logged-in user and a responsible: the reminders are the same whoever is logged in.
   it('shows every case that needs attention, whoever its responsible is and whoever is logged in', fakeAsync(() => {
     load({ stale: [ticket(1, 2), ticket(2, 7), ticket(3, null)] });
 

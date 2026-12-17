@@ -109,6 +109,11 @@ export class TicketsPage {
   protected readonly hasFilters = computed(() => Object.values(this.filters()).some(Boolean));
   /** How many filters of the panel are on. Its button shows it: with the panel closed, nothing else says the list is filtered. */
   protected readonly filterCount = computed(() => activeFilters(this.panelFilters()));
+  /** "Mis casos" is on: the filter by responsible of the panel is the one linked to the person. */
+  protected readonly mineOnly = computed(() => {
+    const mine = this.catalogs.mine();
+    return !!mine && this.panelFilters().assignee === mine.id;
+  });
 
   /**
    * Whether the person keeps the filter panel open. Theirs alone, like the columns below: each
@@ -326,6 +331,18 @@ export class TicketsPage {
     const open = !this.filtersOpen();
     this.filtersByLink.set(false);
     this.filtersShown.set(open);
+  }
+
+  /**
+   * "Mis casos": the filter by responsible of the panel, set to the one linked to the person, or
+   * taken off. It is that filter and nothing else: the panel shows it, "Filtros" counts it, "Limpiar
+   * filtros" clears it and the exports take it. Not kept for the person: the list opens on every case.
+   */
+  protected toggleMine(): void {
+    const mine = this.catalogs.mine();
+    if (!mine) return;
+    const on = !this.mineOnly();
+    this.panelFilters.update((filters) => ({ ...filters, assignee: on ? mine.id : null }));
   }
 
   protected chooseColumns(visible: readonly ColumnId[]): void {

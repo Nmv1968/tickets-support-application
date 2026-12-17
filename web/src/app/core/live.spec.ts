@@ -16,6 +16,8 @@ const CASE_8 = '{"scope":"tickets","ticketId":8,"created":{"code":"SOP-00008","b
 // Messages as the API writes them (NestJS): `event`, `id` and `data` lines, then a blank line.
 const change = (id: number, data: string): string => `event: change\nid: ${id}\ndata: ${data}\n\n`;
 const ping = (id: number): string => `event: ping\nid: ${id}\ndata: \n\n`;
+/** A message with nothing but its type, as the alerts and the notices come. */
+const bare = (type: string, id: number): string => `event: ${type}\nid: ${id}\ndata: \n\n`;
 
 const SESSION = 'event: session\nid: 9\ndata: \n\n';
 
@@ -271,6 +273,15 @@ describe('Live', () => {
     expect(live.settings()).toBe(1);
     expect(seen).toEqual([]);
   });
+
+  // The API sends them only to whom they are for, with nothing in them: Notices and Alerts ask for the rest.
+  it('counts the notices and the alerts of the person, which carry nothing, and takes them for no case', async () => {
+    await send(bare('notices', 1) + change(2, caseChange(8, null)) + bare('notices', 3) + bare('alerts', 4));
+    expect(live.notices()).toBe(2);
+    expect(live.alerts()).toBe(1);
+    expect(seen).toEqual([{ kind: 'outdated', id: 8 }]);
+    expect(live.connected()).toBeTrue();
+  });
 });
 
 // The stream is refused when the session expired or the API ended it, when a change of password has
@@ -426,7 +437,8 @@ describe('Live, when the API refuses the stream', () => {
 
       expect(fetchSpy).toHaveBeenCalledTimes(2);
       expect(space.refresh).toHaveBeenCalledTimes(1);
-      expect([live.catalogs(), live.settings()]).toEqual([1, 1]);
+      // A notice or an alert that came while it was down is asked for too.
+      expect([live.catalogs(), live.settings(), live.alerts(), live.notices()]).toEqual([1, 1, 1, 1]);
       expect(auth.ended).not.toHaveBeenCalled();
       expect(live.connected()).toBeTrue();
     });

@@ -73,6 +73,23 @@
           (ngModelChange)="onSearch($event)"
         />
       </div>
+      <!--
+        Only for a person linked to a responsible (Configuración > Responsables). Its state is the filter by
+        responsible of the panel, so it stays right whatever changes that filter. On a phone it shows its
+        icon alone, so it carries its name apart from the text; pressed, the icon is a check, besides the fill.
+      -->
+      @if (catalogs.mine()) {
+        <button
+          type="button"
+          class="btn btn-soft btn-icon aria-pressed:bg-primary-fill aria-pressed:text-white"
+          aria-label="Mis casos"
+          [attr.aria-pressed]="mineOnly()"
+          (click)="toggleMine()"
+        >
+          <app-icon [name]="mineOnly() ? 'check' : 'account-outline'" class="text-base" />
+          <span class="hidden sm:inline">Mis casos</span>
+        </button>
+      }
       <!-- On a phone it shows its icon and its count, so it carries its name apart from the text. -->
       @let count = filterCount();
       <button

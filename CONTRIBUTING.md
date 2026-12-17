@@ -458,7 +458,7 @@ Después, quien mantiene el proyecto:
   guarda o se compara un nombre se hace ahí, una vez; los módulos usan de ahí el nombre reservado
   y el nombre obligatorio.
 - Los datos de un equipo son de un espacio ([docs/multi-tenant.md](docs/multi-tenant.md), fases 1B a
-  2). Las 14 tablas de los casos, los catálogos y la configuración llevan `spaceId`, y también
+  2). Las 15 tablas de los casos, sus avisos, los catálogos y la configuración llevan `spaceId`, y también
   `SpaceRole` y `Membership`; `User`, `Space` e `InstanceSetting` son de toda la instalación. Una
   instalación empieza con un solo espacio, el que nombra la fila `defaultSpaceId` de
   `InstanceSetting`, y nada da por hecho el id 1: un superadministrador puede elegir otro y eliminar
@@ -510,7 +510,7 @@ Después, quien mantiene el proyecto:
     en su propia `tenantTransaction` bajo `withSpace(id, …, { console: true })`: el filtro y la seguridad
     por filas no la dejan tocar otro espacio. El orden es el de `STEPS`, y lo mandan las claves foráneas,
     todas `RESTRICT`: los casos, de a 200 (`CASES_PER_BATCH`), y antes que cada lote lo que cuelga de él
-    (historial, observaciones, adjuntos, responsables y tipos de soporte del caso); después los catálogos
+    (historial, observaciones, adjuntos, responsables, tipos de soporte y avisos del caso); después los catálogos
     (empresas, responsables, tipos de soporte, y los módulos desde los que no tienen otro adentro), las
     membresías, los roles, la configuración, el SLA, la IA y las preferencias, y las alertas, con
     `app_alert_purge()`, porque el API no puede borrar filas de `Alert`. Una tabla nueva va antes que
@@ -757,6 +757,22 @@ Después, quien mantiene el proyecto:
   (`alert-webhook.ts`), que sale por `guardedFetch` como las peticiones a la IA. Nada de eso demora ni hace fallar lo que la causó. Lo que
   cada uno ha leído está en una preferencia suya del espacio (`alerts.read`) y, para la consola, en
   `User.alertsReadId`.
+- Los avisos de asignación (`src/notices`, tabla `Notice`) los escriben solo `TicketsService.create` y
+  `update`, en su misma transacción, con `writeAssignmentNotices`: uno para el usuario de cada responsable que
+  la escritura le da al caso, si no es quien actúa ni el asistente y todavía puede ver los casos del espacio.
+  `planTicketUpdate` sigue puro, y dice qué responsables agrega y quita. Lo que asigne casos de otra forma decide
+  si avisa: la importación de una hoja y la de un espacio no lo hacen. Toda escritura que cambia lo que muestra
+  la campana de alguien avisa a sus flujos en ese espacio con `EventsService.noticesChanged`, confirmada la
+  transacción y nunca antes, con un evento `notices` sin datos: dar o quitar un responsable (quitarlo borra los
+  avisos sin leer de su usuario en ese caso), cambiar o quitar el usuario de un responsable (se borran los que
+  no había leído de sus casos), archivar, desarchivar o eliminar un caso con avisos (`noticeHolders` dice de
+  quiénes, antes de cambiarlos) y marcar avisos como leídos (`NoticesService`, solo si marcó alguno: sus otras
+  pestañas y equipos los seguirían contando como nuevos). La excepción es el arranque: si convierte en el
+  asistente la cuenta de alguien del equipo (`unlinkAdopted`, en `SeedService`), le quita en esa transacción el
+  responsable del que era usuario, con una fila `catalog.assignee.updated` del sistema, y borra todos sus avisos
+  sin leer, sin evento, porque todavía no hay flujos abiertos. `GET /api/notices` deja fuera los casos
+  archivados. Lo leído es una columna de cada aviso (`readAt`), y sus rutas van bajo `/api/notices`, no bajo
+  `/api/tickets`: `ChangeEventsInterceptor` le anunciaría a todo el espacio un cambio de casos.
 - `src/spaces/client-guard.spec.ts` falla si `PrismaService`, `PrismaClient`, `TransactionClient`
   o `ScopedPrisma` aparecen en el código fuera de los archivos que los necesitan (el cliente raíz y
   su módulo, los clientes de los espacios, el health, `db-roles`, las pruebas de la base de datos y
@@ -1072,7 +1088,7 @@ Después, quien mantiene el proyecto:
   las que empiezan por `roles`, `spaces`, `catalogs`, `numbering`, `attachments`, `branding`,
   `tenant`, `guc`, `memberships`, `accounts`, `adminspaces`, `adminaccounts`, `spacepurge`,
   `spacepackage`, `spacetransfer`, `aikeys`, `session`, `configaudit`, `edits`, `spaceroles`, `dashboard`,
-  `largeimport`, `audit`, `auditrestored`, `auditviewer`, `alerts`, `rls`, `rlsrestored` y `rlsowned`; el rol de `apiUrl()`
+  `largeimport`, `audit`, `auditrestored`, `auditviewer`, `alerts`, `notices`, `rls`, `rlsrestored` y `rlsowned`; el rol de `apiUrl()`
   se llama como su base, con `app` al final de la etiqueta, y `auditother`, `rlsowner` y
   `rlsownedapp` son otros roles de PostgreSQL) y borra al terminar. Lo que comparten (el CLI de
   Prisma contra una base, `pg_dump`, `pg_restore`, un cliente que se cierra solo) está en
@@ -1472,6 +1488,11 @@ Después, quien mantiene el proyecto:
   `SPACE_NOT_FOUND` llegan al asistente como son, sin reintentar. `mcp/test/spaces.test.mjs` prueba varios
   espacios con el API simulado (`addSpace`, `addMember`, `removeMembership`, `suspendSpace`, `dataOf`), y
   `e2e/tests/mcp-space.spec.ts`, con el de verdad.
+- "Mis casos" (`mios` de `buscar_casos`) se traduce en el servidor a `assignee=<id>`, nunca a un valor nuevo que
+  el API tenga que entender: uno que no lo conoce lo descarta y respondería todos los casos. El responsable es
+  el enlazado al usuario del ingreso (`answer.user.id`, sin otra petición) o, si no hay, el que nombra
+  `SUPPORT_RESPONSIBLE` o `MCP_RESPONSIBLE`; sin ninguno, el error le pide al asistente que pregunte. Ninguna
+  herramienta enlaza un responsable con un usuario: eso se hace en la web.
 - `cd mcp && npm test` prueba sus herramientas con `node:test`, sin dependencias nuevas: el
   servidor se arranca como lo haría un asistente y habla con un API simulado
   (`mcp/test/fake-api.mjs`) que anota cada petición; `startMcpOn(api)` de `mcp/test/mcp-client.mjs`

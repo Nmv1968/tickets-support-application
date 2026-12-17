@@ -34,6 +34,12 @@ export interface AlertNotice {
   spaceId: number | null;
 }
 
+/** The notices of the bell of one person, in one space, changed (src/notices/): one more, fewer, or read. Nothing of them is here. */
+export interface NoticeEvent {
+  spaceId: number;
+  userId: number;
+}
+
 /** A role of a space whose permissions, or whose name, changed. */
 export interface RoleEvent {
   roleId: number;
@@ -42,9 +48,10 @@ export interface RoleEvent {
 
 /**
  * In-memory fan-out to the open streams of events (`EventsController`): the changes, for the browsers
- * of their space; the alerts, for who may read them; what makes a stream end or open again, for the
- * streams it is about (the end of the sessions of a user, a change of what they may do in a space, the end
- * of a space); and the end of the API, for all of them. One API instance, no broker.
+ * of their space; the alerts, for who may read them; a change of the notices of a person, for that person;
+ * what makes a stream end or open again, for the streams it is about (the end of the sessions of a user, a
+ * change of what they may do in a space, the end of a space); and the end of the API, for all of them. One
+ * API instance, no broker.
  *
  * Whoever writes what one of these methods is about calls it once the write is committed, never inside
  * its transaction: a stream that hears of it reads the database again.
@@ -73,6 +80,9 @@ export class EventsService implements BeforeApplicationShutdown {
 
   private readonly alerts = new Subject<AlertNotice>();
   readonly alerts$ = this.alerts.asObservable();
+
+  private readonly notices = new Subject<NoticeEvent>();
+  readonly notices$ = this.notices.asObservable();
 
   private readonly stopping = new BehaviorSubject(false);
   /**
@@ -127,5 +137,17 @@ export class EventsService implements BeforeApplicationShutdown {
   /** There is an alert more. The one caller is `AlertService`. */
   alertAdded(spaceId: number | null): void {
     this.alerts.next({ spaceId });
+  }
+
+  /**
+   * What the bell of `userId` shows in the space changed: somebody else made them a responsible of a case, an
+   * edit took them off one whose notice they had not read, or the case of one of their notices was archived,
+   * brought back or deleted; or the responsible they were stopped being them, and with it the notices of its
+   * cases they had not read went; or they marked some read, in this tab or in another one. Their streams say
+   * only that: the browser asks again. The callers are `TicketsService`, once for each person,
+   * `AssigneesService`, for the user of that responsible, and `NoticesService`, for who marked them.
+   */
+  noticesChanged(notice: NoticeEvent): void {
+    this.notices.next(notice);
   }
 }

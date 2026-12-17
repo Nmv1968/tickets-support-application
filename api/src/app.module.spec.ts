@@ -96,6 +96,7 @@ describe('AppModule', () => {
         'dashboard',
         'events',
         'health',
+        'notices',
         'preferences',
         'settings',
         'support-types',

@@ -10,6 +10,7 @@ import { Alerts } from '../core/alerts';
 import { Auth } from '../core/auth';
 import { Confirm } from '../core/confirm';
 import { Live } from '../core/live';
+import { Notices } from '../core/notices';
 import { Reminders } from '../core/reminders';
 import { Theme } from '../core/theme';
 import { answerCatalogs } from '../testing/catalogs';
@@ -27,6 +28,11 @@ function quietAlerts(unread = 0): Partial<Alerts> {
   return { items: signal([]), unread: signal(unread), start: () => undefined, stop: () => undefined };
 }
 
+/** The cases somebody else assigned to the person, with `unread` new ones: their own service asks for them. */
+function quietNotices(unread = 0): Partial<Notices> {
+  return { items: signal([]), unread: signal(unread), start: () => undefined, stop: () => undefined };
+}
+
 // Every screen asks through Confirm and counts on the shell to draw the question. Without the
 // dialog a question is never answered, and what waits for it (deleting a case, leaving a form
 // with unsaved changes) never happens. The dialog itself is in confirm.spec.ts.
@@ -40,7 +46,7 @@ describe('Shell, with a session', () => {
     const live: Partial<Live> = { catalogs: signal(0), settings: signal(0), connected: signal(true), start: () => undefined, stop: () => undefined };
     const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refresh: () => Promise.resolve(), refreshSoon: () => undefined };
     TestBed.configureTestingModule({
-      providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() }, { provide: Reminders, useValue: reminders }],
+      providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() }, { provide: Notices, useValue: quietNotices() }, { provide: Reminders, useValue: reminders }],
     });
     const http = TestBed.inject(HttpTestingController);
     const auth = TestBed.inject(Auth);
@@ -67,7 +73,7 @@ describe('Shell, the frame around every screen', () => {
     const live: Partial<Live> = { catalogs: signal(0), settings: signal(0), connected: signal(true), start: () => undefined, stop: () => undefined };
     const reminders: Partial<Reminders> = { count: signal(0), start: () => undefined, stop: () => undefined, refresh: () => Promise.resolve(), refreshSoon: () => undefined };
     TestBed.configureTestingModule({
-      providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() }, { provide: Reminders, useValue: reminders }],
+      providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([]), { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() }, { provide: Notices, useValue: quietNotices() }, { provide: Reminders, useValue: reminders }],
     });
     http = TestBed.inject(HttpTestingController);
     fixture = TestBed.createComponent(Shell);
@@ -327,7 +333,7 @@ describe('Shell, the link of the screen on', () => {
           { path: 'casos', component: Blank },
           { path: 'tablero', component: Blank },
         ]),
-        { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() },
+        { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() }, { provide: Notices, useValue: quietNotices() },
         { provide: Reminders, useValue: reminders },
       ],
     });
@@ -421,7 +427,7 @@ describe('Shell, for who does not have every screen', () => {
       refreshSoon: () => undefined,
     };
     const screens = ['casos', 'tablero', 'dashboard', 'configuracion'].map((path) => ({ path, component: Blank }));
-    http = httpTestBed(provideRouter([...screens, { path: 'o/:slug', children: screens }]), { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() }, { provide: Reminders, useValue: reminders });
+    http = httpTestBed(provideRouter([...screens, { path: 'o/:slug', children: screens }]), { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() }, { provide: Notices, useValue: quietNotices() }, { provide: Reminders, useValue: reminders });
     TestBed.inject(Auth).user.set(user);
     await TestBed.inject(Router).navigateByUrl(url);
     fixture = TestBed.createComponent(Shell);
@@ -485,6 +491,32 @@ describe('Shell, for who does not have every screen', () => {
     await show();
     expect(bell().getAttribute('aria-label')).toBe('Avisos: 2 alertas nuevas');
     expect(textOf(bell())).toBe('Avisos 2');
+  });
+
+  // Of everyone who may see the cases. Without any, the bell is named as it was (above).
+  it('counts in the bell the cases somebody else assigned to the person, which they have not read', async () => {
+    await open('/casos', sessionUser({ role: 'ADMIN' }));
+    const unread = (service: unknown): WritableSignal<number> => (service as { unread: WritableSignal<number> }).unread;
+    const [cases, notices, alerts] = [TestBed.inject(Reminders).count as WritableSignal<number>, unread(TestBed.inject(Notices)), unread(TestBed.inject(Alerts))];
+    const named = (): (string | null)[] => Array.from(el.querySelectorAll('button[aria-label^="Avisos"]'), (button) => button.getAttribute('aria-label'));
+
+    for (const [counts, label] of [
+      [[0, 1, 0], 'Avisos: 1 asignación nueva'],
+      [[0, 2, 0], 'Avisos: 2 asignaciones nuevas'],
+      [[3, 1, 0], 'Avisos: 4 (3 casos y 1 asignación nueva)'],
+      [[3, 2, 1], 'Avisos: 6 (3 casos, 2 asignaciones nuevas y 1 alerta nueva)'],
+      [[0, 1, 2], 'Avisos: 3 (1 asignación nueva y 2 alertas nuevas)'],
+      [[3, 0, 1], 'Avisos: 4 (3 casos y 1 alerta nueva)'],
+      [[3, 0, 0], 'Avisos: 3 casos'],
+      [[0, 0, 0], 'Avisos: 0 casos'],
+    ] as const) {
+      [cases, notices, alerts].forEach((unread, index) => unread.set(counts[index]));
+      await show();
+      // The one of the menu at the side and the one of the header of a phone.
+      expect(named()).withContext(counts.join()).toEqual([label, label]);
+      const total = counts[0] + counts[1] + counts[2];
+      expect(textOf(el.querySelector('aside button[aria-label^="Avisos"]'))).withContext(counts.join()).toBe(total ? `Avisos ${total}` : 'Avisos');
+    }
   });
 
   it('takes the person out of a screen their role no longer has, and says why', async () => {
@@ -554,7 +586,7 @@ describe('Shell, the space it is in', () => {
         provideHttpClient(),
         provideHttpClientTesting(),
         provideRouter([...screens, { path: 'espacios', component: Blank }, { path: 'consola', component: Blank }, { path: 'o/:slug', children: screens }]),
-        { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() },
+        { provide: Live, useValue: live }, { provide: Alerts, useValue: quietAlerts() }, { provide: Notices, useValue: quietNotices() },
         { provide: Reminders, useValue: reminders },
       ],
     });

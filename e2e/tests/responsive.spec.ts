@@ -208,7 +208,8 @@ test('los roles del equipo, lo que ve quien tiene uno y las alertas caben en cad
 
 test('las pantallas principales caben en cada tamaño y se llega a cada control', async ({ api, uid, newUser, pageAs }) => {
   test.slow();
-  const [showcase, admin] = await Promise.all([makeShowcase(api, uid), newUser('ADMIN')]);
+  const admin = await newUser('ADMIN');
+  const showcase = await makeShowcase(api, uid, admin);
   const page = await pageAs(admin, OPTIONS);
   await watchShowcase(page, showcase);
 
@@ -275,7 +276,7 @@ test('las pantallas principales caben en cada tamaño y se llega a cada control'
     await dialog('la vista previa de una importación', () => openImport(page, showcase));
     await openAiDialog(page);
     await dialog('el segundo paso de un caso con IA', () => openAiReview(page));
-    await dialog('los avisos', () => openBell(page));
+    await dialog('los avisos', () => openBell(page, showcase));
   });
 
   await test.step('tablero', async () => {

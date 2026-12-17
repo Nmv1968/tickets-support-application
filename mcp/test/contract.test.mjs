@@ -208,6 +208,17 @@ describe('the space of a request', () => {
     assert.ok(fields(block(session, 'export interface SessionAnswer {', '\n}\n')).includes('defaultSpace'));
   });
 
+  // "Mis casos": the login says who its user is, and a responsible which user it is linked to, by the same id.
+  test('the login answers the id of its user, and a responsible the id of the user it is linked to', () => {
+    assert.match(block(session, 'export interface SessionAnswer {', '\n}\n'), /^\s+user: AuthUser;$/m);
+    assert.ok(fields(block(read('api', 'src', 'common', 'auth.ts'), 'export interface AuthUser extends SpaceAccess {', '\n}\n')).includes('id'));
+    // Of a superadmin who is not a member of the space, no link counts, as in the web (`Catalogs.mine`).
+    assert.match(SERVER, /userId = answer\.user\?\.viaSuperadmin \? undefined : answer\.user\?\.id;/);
+    assert.ok(fields(block(read('api', 'src', 'spaces', 'access.ts'), 'export interface SpaceAccess {', '\n}\n')).includes('viaSuperadmin'));
+    assert.match(block(read('api', 'src', 'assignees', 'assignees.service.ts'), 'export interface AssigneeDto ', '\n}'), /^\s+userId: number \| null;$/m);
+    assert.match(SERVER, /person\.userId === userId/);
+  });
+
   test('server.mjs reads the file the console gives for the assistant of a space', () => {
     const file = read('web', 'src', 'app', 'pages', 'console', 'assistant-credentials-dialog.ts');
     const names = all(file, /(MCP_[A-Z]+)=\$\{/g);
@@ -235,6 +246,8 @@ describe('parameters and bodies', () => {
     assert.deepEqual(sorted(serverValues('ARCHIVED_FILTER')), sorted(archived));
     const parse = block(TICKETS, 'export function parseTicketFilters(', '\n}\n');
     assert.match(parse, /oneOf\('assignee', \['none'\]/);
+    // `mios` sends the id of a responsible: the API has no word of its own for "mine", and drops a value it does not know.
+    assert.match(parse, /assignee: oneOf\('assignee', \['none'\] as const\) \?\? int\('assignee'\),/);
     assert.match(parse, /text\('overdue'\) === '1'/);
     assert.match(parse, /text\('stale'\) === '1'/);
     assert.match(SERVER, /overdue: args\.solo_vencidos \? '1'/);

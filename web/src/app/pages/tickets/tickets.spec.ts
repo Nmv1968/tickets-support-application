@@ -6,7 +6,7 @@ import { DeferBlockBehavior, DeferBlockState, TestBed, fakeAsync, flush, flushMi
 import type { DeferBlockFixture } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { SAID_MS } from '../../core/announcer';
-import type { Company, Permission, Ticket, TicketDetail, UserName } from '../../core/api';
+import type { Assignee, Company, Permission, Ticket, TicketDetail, UserName } from '../../core/api';
 import { Auth } from '../../core/auth';
 import { Catalogs } from '../../core/catalogs';
 import { Confirm } from '../../core/confirm';
@@ -14,6 +14,7 @@ import { FOLLOW_PAUSE_MS } from '../../core/loading';
 import { STATUS_DELAY_MS } from '../../core/status';
 import { TicketEvents } from '../../core/ticket-events';
 import { todayIso } from '../../core/ui';
+import { answerCatalogs } from '../../testing/catalogs';
 import { ASSIGNEES, COMPANIES, FAILURE, MODULES, SUPPORT_TYPES, TRAINING, ticket, ticketPage } from '../../testing/fixtures';
 import { httpTestBed } from '../../testing/http';
 import { clearSelect, closeSelect, ngSelect, optionTexts, removeChosen, typeInSelect } from '../../testing/ng-select';
@@ -34,6 +35,9 @@ const USERS: UserName[] = [
   { id: 1, name: 'Ana' },
   { id: 2, name: 'Luis' },
 ];
+
+/** The responsibles of the specs, with Luis linked to Ana, the user of the session (number 1): his cases are "Mis casos" for her. */
+const LINKED_TO_ME: Assignee[] = ASSIGNEES.map((person) => ({ ...person, userId: person.id === 5 ? 1 : null, userName: person.id === 5 ? 'Ana' : null }));
 
 /** The headers of the table for someone who never chose their columns. */
 const STARTING_COLUMNS = ['Código', 'Fecha del caso', 'Registro', 'Empresa', 'Descripción', 'Estado', 'Responsables', 'Tipos de soporte', 'Observación'];
@@ -1530,6 +1534,145 @@ describe('TicketsPage', () => {
       expect(filtered()).toEqual({ ...ALWAYS, assignee: 'none' });
     }));
 
+    // A superadmin who is not a member of the space, or somebody taken out of it, registered cases too.
+    it('"Registrado por" offers whoever registered a case, also who is not among the users of the space', fakeAsync(() => {
+      catalogs.creators.set([
+        { id: 1, name: 'Ana' },
+        { id: 9, name: 'Bruno Vega' },
+      ]);
+      openWithFilters();
+
+      expect(offers('tf-created-by')).toEqual(['Ana', 'Bruno Vega', 'Luis']);
+      pick('tf-created-by', 'Bruno Vega');
+      expect(filtered()).toEqual({ ...ALWAYS, createdBy: '9' });
+    }));
+
+    // A superadmin who is not a member registers a case and no catalog changes: nothing else would read them again.
+    describe('"Registrado por", as the panel shows', () => {
+      const creatorsRead = (): TestRequest => http.expectOne({ method: 'GET', url: '/api/users/creators' });
+
+      /** The catalogs as the shell read them when the session started: Ana alone had registered a case. */
+      function catalogsRead(): void {
+        void catalogs.reload();
+        answerCatalogs(http, { users: USERS, creators: [{ id: 1, name: 'Ana' }], assignees: ASSIGNEES, companies: COMPANIES, supportTypes: SUPPORT_TYPES, modules: MODULES });
+        tick();
+      }
+
+      it('asks again who registered a case, each time, without waiting for it', fakeAsync(() => {
+        catalogsRead();
+        open();
+        http.expectNone('/api/users/creators');
+
+        click(filtersButton());
+        openSave().flush(null, STORED);
+        settle();
+        // The panel is there before the answer.
+        expect(filters()).not.toBeNull();
+        creatorsRead().flush([
+          { id: 1, name: 'Ana' },
+          { id: 9, name: 'Bruno Vega' },
+        ]);
+        settle();
+        expect(offers('tf-created-by')).toEqual(['Ana', 'Bruno Vega', 'Luis']);
+
+        // Hidden and shown again: asked again. A read that fails keeps the ones there were, without a word.
+        click(filtersButton());
+        openSave().flush(null, STORED);
+        settle();
+        click(filtersButton());
+        openSave().flush(null, STORED);
+        creatorsRead().flush({ message: 'El servidor está ocupado' }, { status: 503, statusText: 'Service Unavailable' });
+        settle();
+        expect(offers('tf-created-by')).toEqual(['Ana', 'Bruno Vega', 'Luis']);
+        expect(toasts()).toEqual([]);
+      }));
+
+      it('asks again also as the list opens with the panel kept open', fakeAsync(() => {
+        catalogsRead();
+        openWithFilters();
+
+        creatorsRead().flush([
+          { id: 1, name: 'Ana' },
+          { id: 9, name: 'Bruno Vega' },
+        ]);
+        settle();
+        expect(offers('tf-created-by')).toEqual(['Ana', 'Bruno Vega', 'Luis']);
+      }));
+    });
+
+    // A shortcut to the filter by responsible, for the person who logs in as the user of one.
+    describe('"Mis casos"', () => {
+      const mine = (): HTMLButtonElement => find('button[aria-label="Mis casos"]');
+      const hasMine = (): boolean => !!el.querySelector('button[aria-label="Mis casos"]');
+
+      /** Ana, the user of the session (number 1), is the user of the responsible Luis. */
+      function linkToMe(): void {
+        catalogs.assignees.set(LINKED_TO_ME);
+      }
+
+      it('is there only for a person who is the user of a responsible, and starts off', fakeAsync(() => {
+        open();
+        expect(hasMine()).toBeFalse();
+
+        linkToMe();
+        render();
+        expect(textOf(mine())).toBe('Mis casos');
+        expect(mine().getAttribute('aria-pressed')).toBe('false');
+        // Nothing is filtered by it until it is pressed.
+        expect(count()).toBe('');
+      }));
+
+      it('lists the cases of their responsible, as the filter by responsible does, and every case again', fakeAsync(() => {
+        linkToMe();
+        open();
+
+        click(mine());
+        expect(filtered()).toEqual({ ...ALWAYS, assignee: '5' });
+        expect(mine().getAttribute('aria-pressed')).toBe('true');
+        expect(count()).toBe('1');
+        // The panel has it as its own filter.
+        click(filtersButton());
+        openSave().flush(null, STORED);
+        settle();
+        expect(chosen('tf-assignee')).toEqual(['Luis']);
+
+        click(mine());
+        expect(filtered()).toEqual(ALWAYS);
+        expect(mine().getAttribute('aria-pressed')).toBe('false');
+        expect(chosen('tf-assignee')).toEqual([]);
+        expect(count()).toBe('');
+      }));
+
+      it('is on while the filter by responsible is theirs, however it was chosen', fakeAsync(() => {
+        linkToMe();
+        openWithFilters();
+
+        pick('tf-assignee', 'Luis');
+        filtered();
+        expect(mine().getAttribute('aria-pressed')).toBe('true');
+        pick('tf-assignee', 'Ana');
+        filtered();
+        expect(mine().getAttribute('aria-pressed')).toBe('false');
+
+        // Pressed then, it puts theirs in place of the other one.
+        click(mine());
+        expect(filtered()).toEqual({ ...ALWAYS, assignee: '5' });
+        expect(chosen('tf-assignee')).toEqual(['Luis']);
+      }));
+
+      it('goes off with "Limpiar filtros", and is not kept for the person', fakeAsync(() => {
+        linkToMe();
+        openWithFilters();
+        click(mine());
+        filtered();
+
+        click(button('Limpiar filtros', filters()!));
+        expect(filtered()).toEqual(ALWAYS);
+        expect(mine().getAttribute('aria-pressed')).toBe('false');
+        noSave();
+      }));
+    });
+
     describe('archived cases', () => {
       it('are left out unless asked for: the list starts on "Activos", which cannot be emptied', fakeAsync(() => {
         create();
@@ -1881,12 +2024,15 @@ describe('TicketsPage', () => {
       http.expectNone({ method: 'POST', url: '/api/tickets' });
     }));
 
-    // Users are not responsibles: registering a case makes nobody its responsible.
+    // Registering a case makes nobody its responsible, not even the one linked to who registers it.
     it('registers the case with only what was filled in, and with no responsible', fakeAsync(() => {
+      // Ana, who registers it, is the user of the responsible Luis.
+      catalogs.assignees.set(LINKED_TO_ME);
       open();
       openForm();
       pick('nt-company', 'Bodega Sur');
       type(description(), '  No abre la caja ');
+      expect(chosen('nt-assignee')).toEqual([]);
       click(register());
 
       const save = caseSave();
@@ -2211,16 +2357,26 @@ describe('TicketsPage', () => {
         closeSelect(select('nt-assignee'));
       }));
 
-      // Users are not responsibles: registering a case makes nobody its responsible.
+      // Registering a case makes nobody its responsible, not even the one linked to who registers it.
       it('starts as nobody, whoever registers the case', fakeAsync(() => {
         catalogs.assignees.set([]);
         open();
         openForm();
         expect(chosen('nt-assignee')).toEqual([]);
 
-        catalogsArrive();
+        // Ana, who registers it, is the user of the responsible Luis.
+        catalogs.users.set([...USERS]);
+        catalogs.assignees.set(LINKED_TO_ME);
+        settle();
         expect(chosen('nt-assignee')).toEqual([]);
         expect(select('nt-assignee').textContent).toContain('Sin asignar');
+
+        pick('nt-company', 'Acme');
+        type(description(), 'No imprime');
+        click(register());
+        const save = caseSave();
+        expect(sent(save)).not.toEqual(jasmine.objectContaining({ assigneeIds: jasmine.anything() }));
+        answer(save);
       }));
 
       it('keeps the ones chosen when the catalogs are read again', fakeAsync(() => {

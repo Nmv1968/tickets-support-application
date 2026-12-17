@@ -6,6 +6,8 @@ import type { Assignee, Company, SupportType, SystemModule, User, UserName } fro
 export interface CatalogsAnswer {
   /** Whole for whoever manages the users; only their names for everyone else. */
   users?: (User | UserName)[];
+  /** Whoever registered a case of the space (`GET /users/creators`). */
+  creators?: UserName[];
   assignees?: Assignee[];
   companies?: Company[];
   supportTypes?: SupportType[];
@@ -30,6 +32,7 @@ export function isEveryModuleRead(request: HttpRequest<unknown>): boolean {
  */
 export function answerCatalogs(http: HttpTestingController, answer: CatalogsAnswer = {}, modulesRead?: TestRequest): void {
   http.expectOne({ method: 'GET', url: '/api/users' }).flush(answer.users ?? []);
+  http.expectOne({ method: 'GET', url: '/api/users/creators' }).flush(answer.creators ?? []);
   http.expectOne({ method: 'GET', url: '/api/assignees' }).flush(answer.assignees ?? []);
   http.expectOne({ method: 'GET', url: '/api/companies' }).flush(answer.companies ?? []);
   http.expectOne({ method: 'GET', url: '/api/support-types' }).flush(answer.supportTypes ?? []);

@@ -43,7 +43,7 @@ export const PACKAGE_VERSION = 1;
  * (package-format.spec.ts compares it with the folder of the migrations, as the role the API connects with
  * cannot read the table of them). A package of a later migration is refused.
  */
-export const PACKAGE_MIGRATION = '20261216190000_space_created_at_utc';
+export const PACKAGE_MIGRATION = '20261217110000_notices';
 
 /** The last migration of v1.0.0, the only version of v1 whose backups are read. */
 export const V1_MIGRATION = '20261118090000_ticket_assignees';
@@ -150,7 +150,12 @@ export const TABLES = {
   },
   Membership: { key: ['userId'], columns: { userId: ref('User'), roleId: ref('SpaceRole'), active: bool, removedAt: orNull(time), createdAt: time } },
   Company: { key: ['id'], unique: [['sortKey']], columns: { id, name: short, sortKey: short, active: bool, createdAt: time } },
-  Assignee: { key: ['id'], unique: [['nameKey']], columns: { id, name: short, nameKey: short, active: bool, createdAt: time } },
+  /** `userId`: the member a responsible is linked to, which a package made before the link does not have. */
+  Assignee: {
+    key: ['id'],
+    unique: [['nameKey'], ['userId']],
+    columns: { id, name: short, nameKey: short, userId: { ...orNull(ref('User')), fallback: null }, active: bool, createdAt: time },
+  },
   SupportType: { key: ['id'], unique: [['nameKey']], columns: { id, name: short, nameKey: short, color: { kind: 'text', max: 7 }, active: bool, createdAt: time } },
   SystemModule: { key: ['id'], unique: [['parentId', 'nameKey']], columns: { id, name: short, nameKey: short, parentId: orNull(ref('SystemModule')), active: bool } },
   SlaPolicy: { key: ['priority'], columns: { priority: oneOf(Priority), hours: count } },
@@ -234,6 +239,7 @@ export const NOT_IN_PACKAGE: Readonly<Record<string, string | Readonly<Record<st
   Space: 'The slug, the name and the counter go in the manifest. The status is of the source, and logoHash is made again from the logo.',
   AuditLog: 'The audit is of the installation it was written in: the new space starts its own.',
   Alert: 'The alerts are of the installation that raised them.',
+  Notice: 'The notices of the bell told the people of the source what happened there: in the new space, nobody assigned them anything yet.',
   InstanceSetting: 'It is of the installation, and not of a space.',
   User: {
     isSuperadmin: 'Nobody arrives with powers over the installation.',
