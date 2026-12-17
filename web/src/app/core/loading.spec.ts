@@ -1,7 +1,7 @@
 import { EnvironmentInjector, createEnvironmentInjector, runInInjectionContext, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { nextTask } from '../testing/screen';
-import { Latest, latest, liveResource } from './loading';
+import { FOLLOW_PAUSE_MS, Latest, latest, liveResource } from './loading';
 import type { LiveResource } from './loading';
 
 describe('Latest', () => {
@@ -75,8 +75,8 @@ describe('liveResource', () => {
       reads.push({ params: '', abort, answer: () => undefined, fail: () => undefined });
     });
 
-  function create(): LiveResource<string> {
-    const created = TestBed.runInInjectionContext(() =>
+  function create(screen: EnvironmentInjector = TestBed.inject(EnvironmentInjector)): LiveResource<string> {
+    const created = runInInjectionContext(screen, () =>
       liveResource({
         params,
         load: (asked: string, abort: AbortSignal) =>
@@ -319,6 +319,109 @@ describe('liveResource', () => {
   });
 
   // "Actualizando…" was said for every read, also the ones made for a case anyone else saved.
+  // With several people at work, changes may come closer together than a read takes.
+  describe('follow(), for the changes made elsewhere', () => {
+    beforeEach(() => jasmine.clock().install());
+    afterEach(() => jasmine.clock().uninstall());
+
+    /** As `settle`, without the clock of the browser, which is the one of the test here. */
+    async function answered(): Promise<void> {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      TestBed.tick();
+    }
+    const pass = (ms: number): void => {
+      jasmine.clock().tick(ms);
+      TestBed.tick();
+    };
+
+    it('reads again at once, in silence, with no read on its way', async () => {
+      const live = create();
+      reads[0].answer('casos de enero');
+      await answered();
+
+      live.follow();
+      TestBed.tick();
+      expect(reads.length).toBe(2);
+      expect(live.asked()).toBeFalse();
+      reads[1].answer('casos de enero, otra vez');
+      await answered();
+      expect(live.value()).toBe('casos de enero, otra vez');
+
+      // Nothing changed meanwhile: no other read follows.
+      pass(FOLLOW_PAUSE_MS * 2);
+      expect(reads.length).toBe(2);
+    });
+
+    it('lets a read on its way end and show its answer, rests, and reads once for all the changes of meanwhile', async () => {
+      const live = create();
+      live.follow();
+      live.follow();
+      TestBed.tick();
+      expect(reads.length).toBe(1);
+      expect(reads[0].abort.aborted).toBeFalse();
+
+      reads[0].answer('casos de enero');
+      await answered();
+      expect(live.value()).toBe('casos de enero');
+      expect(live.loading()).toBeFalse();
+      live.follow();
+      pass(FOLLOW_PAUSE_MS - 1);
+      expect(reads.length).toBe(1);
+
+      pass(1);
+      expect(reads.length).toBe(2);
+      reads[1].answer('casos de enero, otra vez');
+      await answered();
+      pass(FOLLOW_PAUSE_MS * 2);
+      expect(reads.length).toBe(2);
+    });
+
+    it('reads again after one that failed too', async () => {
+      const live = create();
+      live.follow();
+      reads[0].fail(new Error('Error interno'));
+      await answered();
+
+      pass(FOLLOW_PAUSE_MS);
+      expect(reads.length).toBe(2);
+      expect(failures.length).toBe(1);
+    });
+
+    it('reads no more for a change that another read already sees, nor for a screen that is gone', async () => {
+      const screen = createEnvironmentInjector([], TestBed.inject(EnvironmentInjector));
+      const live = create(screen);
+      live.follow();
+      // The person asks for another month, before the answer and during the pause.
+      params.set('febrero');
+      TestBed.tick();
+      reads[1].answer('casos de febrero');
+      await answered();
+      pass(FOLLOW_PAUSE_MS);
+      expect(reads.map((read) => read.params)).toEqual(['enero', 'febrero']);
+
+      params.set('marzo');
+      TestBed.tick();
+      live.follow();
+      reads[2].answer('casos de marzo');
+      await answered();
+      live.refresh();
+      TestBed.tick();
+      reads[3].answer('casos de marzo, otra vez');
+      await answered();
+      pass(FOLLOW_PAUSE_MS);
+      expect(reads.length).toBe(4);
+
+      live.refresh();
+      TestBed.tick();
+      live.follow();
+      reads[4].answer('casos de marzo, por última vez');
+      await answered();
+      screen.destroy();
+      pass(FOLLOW_PAUSE_MS);
+      expect(reads.length).toBe(5);
+    });
+  });
+
   describe('tells the reads the person asked for', () => {
     it('the first one, one for other params and one of refresh(); not one of reread()', async () => {
       const live = create();

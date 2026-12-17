@@ -2,12 +2,18 @@
 
 **Base revisada:** rama `develop`, commit `984d0b6`, igual a `main`. Las citas `archivo:línea` se refieren a ese commit, salvo las de `.github/workflows/ci.yml` y `CONTRIBUTING.md`, que se citan con los cambios del mismo commit que agrega este documento (la CI en `develop` y la sección "Ramas y versiones"). Las citas que llegaron con los resultados de los spikes ([`docs/multi-tenant-spikes.md`](multi-tenant-spikes.md)) se refieren al repositorio después de la fase 0.
 
-**Estado del repositorio:**
+**Estado (2026-12-16):**
+- Las fases 0 a 8 están hechas. Las fases 0 a 1C están en `develop`, con la CI en verde en GitHub. Las fases 1D a 8 están en la rama `multitenant`, probadas en local: les falta su pull request a `develop` y su corrida en GitHub Actions.
+- La v2.0.0 no está publicada. Lo que falta, y a quién le toca, está en el checklist de la sección 7.
+- Un criterio marcado se cumple. Los de las fases 1D a 8 están comprobados en local: falta verlos también en GitHub Actions.
+- El resto del plan se escribió antes de empezar: "hoy" es la v1.0.0, salvo donde dice "(Hecho…)".
+
+**Punto de partida (la v1.0.0):**
 - La CI (`.github/workflows/ci.yml`) corre en `main` y en `develop`, y `CONTRIBUTING.md` explica las ramas en "Ramas y versiones". Los dos cambios entran con el mismo commit que este documento; en `984d0b6` la CI solo corre en `main`.
-- No hay tags. En la fase 0 el dueño crea el tag anotado `v1.0.0` y lo publica en GitHub (`git push origin v1.0.0`: el push de una rama no lleva los tags).
+- No había tags. En la fase 0 el dueño creó el tag anotado `v1.0.0` y lo publicó en GitHub (`git push origin v1.0.0`: el push de una rama no lleva los tags).
 - Dependencias: Prisma `^6.19.3` y PostgreSQL 17 (`docker-compose.yml:5`).
-- Hoy el API se conecta como `support`, que es `POSTGRES_USER` y superusuario (`docker-compose.yml:8,29`).
-- `api/Dockerfile:47` corre `prisma migrate deploy && exec node dist/main.js`. Desde la fase 0, la imagen del api ya no trae npm ni npx, y el CMD (`api/Dockerfile:52`) llama a Prisma con `node node_modules/prisma/build/index.js` (10.8).
+- El API se conectaba como `support`, que es `POSTGRES_USER` y superusuario (`docker-compose.yml:8,29`).
+- `api/Dockerfile:47` corría `prisma migrate deploy && exec node dist/main.js`. Desde la fase 0, la imagen del api ya no trae npm ni npx, y el CMD (`api/Dockerfile:52`) llama a Prisma con `node node_modules/prisma/build/index.js` (10.8).
 
 **Convenciones:**
 - "Espacio" es el tenant.
@@ -49,6 +55,8 @@
   - **Fase 5, solo para los administradores:** Configuración tiene la pestaña "Auditoría". La campana muestra las alertas del espacio y las cuenta, solo mientras hay alguna (10.9). El superadmin tiene además la sección Auditoría de la consola. Con un solo espacio, ninguna de esas pantallas lo nombra. Para un agente no cambia nada.
   - **Fase 6, solo para el superadmin:** en la consola, cada espacio tiene «Exportar», y la lista, «Importar instalación». Los administradores solo ven la alerta de una exportación, si la hay. La guía de estilo propia sigue valiendo en el espacio que hay (Q11).
   - **Fase 7:** nada. El servidor MCP de antes sigue igual, y el nuevo, con la configuración de antes, también.
+  - **Fase 8, para quien usa la aplicación:** un Excel de más de 40 millones de caracteres no se genera y pide acotar los filtros. Tampoco un PDF de más de unos 3 millones de texto corriente: su límite, `PDF_TEXT_LIMIT`, pesa también los espacios, los signos y los saltos de línea, ni uno que necesita demasiada memoria o más de 30 segundos para escribirse. Un `.xlsx` que necesita demasiada memoria o más de 30 segundos para abrirse no se importa, y una importación agrega como máximo 20 000 nombres a cada catálogo (400). Los archivos se generan de uno en uno en toda la instalación, y un equipo tiene como máximo 5 en proceso (429); el que espera su turno más de dos minutos no se genera (429). El dashboard de un equipo se calcula como máximo dos veces a la vez, y más de 20 consultas distintas en espera reciben un 429. Las imágenes que la IA analiza a la vez suman como máximo 32 MB por equipo y 64 MB en toda la instalación (429). Lo que cambia otra persona puede aparecer hasta un segundo más tarde, si la pantalla estaba leyendo otro cambio. Con 100 000 casos, la lista y la búsqueda tardan hasta 110 ms más que en la v1.
+  - **Fase 8, para quien opera la instalación:** cada respaldo sin cifrar deja un aviso en el log (10.7). Cada equipo actualiza su copia del servidor MCP con `git checkout` y `npm ci`.
 - **Ramas.** `develop` es la rama de desarrollo y `main` la de versiones validadas; la CI corre en ambas. La v2.0.0 se publica con CI en verde, la migración probada sobre una copia de una base real y el OK del dueño. Los hotfixes van a `main` y luego se fusionan en `develop`.
 
 ---
@@ -100,7 +108,7 @@
   - `ai.controller.ts:115`
 
   `SpaceContextInterceptor` vuelve a entrar alrededor de la suscripción, `new Observable((s) => als.run(req[STORE], () => next.handle().subscribe(s)))`, y no con `als.run(req[STORE], () => next.handle())`: esa forma deja fuera del contexto el camino de vuelta de los interceptores de afuera (el `tap` de `ChangeEventsInterceptor`). Lee solo `req[STORE]`, nunca `als.getStore()`, porque él mismo puede correr sin contexto; en una ruta que no es pública y no tiene store, lanza un error. Detalle en [`docs/multi-tenant-spikes.md`](multi-tenant-spikes.md), S5.
-- **Callbacks de multer.** Nada lee ALS ni el cliente de inquilino dentro de `fileFilter`, `destination`, `filename`, `_handleFile` ni las funciones de límites de multer: corren fuera del contexto aun con multer 2.5.0. `attachmentStorage` sigue escribiendo en `.incoming`, en la raíz, y `spaceUploadDir(spaceId)` se aplica solo en `AttachmentsService` (3.8). multer se mantiene en 2.3.0 o posterior.
+- **Callbacks de multer.** Nada lee ALS ni el cliente de inquilino dentro de `fileFilter`, `destination`, `filename`, `_handleFile` ni las funciones de límites de multer: corren fuera del contexto aun con multer 2.5.0. `incomingStorage` (antes `attachmentStorage`; la usa también la hoja que se importa) sigue escribiendo en `.incoming`, en la raíz, y `spaceUploadDir(spaceId)` se aplica solo en `AttachmentsService` (3.8). multer se mantiene en 2.3.0 o posterior.
 - **Sin store, error.** `currentSpaceId()` y la extensión de Prisma lanzan un error si no hay store de ALS. Nunca corren una consulta con `spaceId` undefined: Prisma descarta ese filtro, y `set_config` dejaría el GUC en `''` (S5).
 - **Rutas públicas.** Salen de `JwtGuard` antes de que se resuelva el espacio (`common/auth.ts:72`). Solo dos leen datos de inquilino, y las dos resuelven su espacio de forma explícita y en solo lectura:
   - `GET /branding` usa `withSpace` del único espacio activo. Con más de uno responde sin logo (Q13).
@@ -358,7 +366,7 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
 
 ### 6.1 Migración automática (de v1 a "Espacio 1")
 
-La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ticket_assignees`, que llegan en 1B a 1F. La fase 3 agrega `User.mustChangePassword` y la fase 6 agrega `SpaceStatus.IMPORTING`. Quien instala por su cuenta las recibe todas juntas en v2.0.0; los estados intermedios solo existen en bases de `develop`. Cada archivo corre como una transacción implícita (sin `CONCURRENTLY`) y ninguno crea roles ni GRANTs.
+La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ticket_assignees`, que llegan en 1B a 1F. La fase 3 agrega `User.mustChangePassword`, la 5 la tabla `Alert`, la 6 `SpaceStatus.IMPORTING`, y la 8 pasa a UTC la fecha del Espacio 1. Quien instala por su cuenta las recibe todas juntas en v2.0.0; los estados intermedios solo existen en bases de `develop`. Cada archivo corre como una transacción implícita (sin `CONCURRENTLY`) y ninguno crea roles ni GRANTs.
 
 1. **`*_spaces` (1B).**
    - `CREATE TYPE "SpaceStatus"` y las tablas `Space` e `InstanceSetting`.
@@ -404,18 +412,18 @@ La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ti
 - **El mover de adjuntos** reubica los archivos planos en `UPLOAD_DIR/<defaultSpaceId>/`.
 - **`SpaceProvisioner`** recorre los espacios existentes con `withSpace` y completa las filas de SLA y, desde 1D, los roles de sistema que falten. Los 19 módulos de `seed.service.ts:12-32` se siembran en el espacio por defecto solo en el caso Instalación nueva del seed (sin usuarios al arrancar), como en la v1 (`seed.service.ts:65-67`); ningún otro arranque siembra módulos, y los espacios creados desde la consola siguen Q10. Tolera que no haya ningún espacio.
 
-**Invariantes** (`e2e/scripts/upgrade-invariants.sql` y `tests/upgrade/*.spec.ts`):
-- [ ] Hay exactamente un Space activo, `espacio-1`. Es el espacio por defecto, está en modo por id, y no hay `spaceId` NULL en ninguna tabla.
-- [ ] Los conteos por tabla no cambian.
-- [ ] `number = id`, así que los códigos SOP son idénticos. El caso siguiente recibe `SOP-(último valor de la secuencia + 1)`.
-- [ ] Cada usuario tiene una Membership: ADMIN pasa a Administrador y AGENT a Agente. Los inactivos siguen inactivos.
-- [ ] Un admin del `.env` que en la v1 estaba desactivado o era agente sigue igual si queda otro Administrador activo (no hay superadmin y el log lo avisa). Si no queda ninguno, pasa a superadmin, activo, con su contraseña, como Administrador del espacio por defecto, con sus sesiones terminadas y la fila `seed.superadmin_restored`. (La fila, en `tests/upgrade/database-rules.spec.ts`: `how` dice si lo marcó o lo recuperó, y no hay ninguna cuando no lo toca.)
-- [ ] Sin `ADMIN_PASSWORD`, un admin del `.env` que era un ADMIN activo con contraseña igual pasa a superadmin.
-- [ ] El admin del `.env`, si era un ADMIN activo, es superadmin y entra directo, sin selector ni banner. El usuario del MCP es Agente.
-- [ ] Se conservan el SLA, los recordatorios, los módulos (con NULLS NOT DISTINCT), las preferencias, el logo (con `logoHash` completado) y la configuración de IA. La clave de IA se descifra con el mismo `APP_SECRET`.
-- [ ] Los adjuntos viejos se descargan con los mismos bytes.
-- [ ] RLS está habilitado y forzado, con políticas en cada tabla de inquilino y en User. Los triggers de AuditLog existen con `ENABLE ALWAYS`. (No dependen de los datos de la instalación: los comprueban `rls.db-spec.ts` y `audit.db-spec.ts` sobre las mismas migraciones, y `tests/upgrade/database-rules.spec.ts` en la base actualizada, por lo que deja leer y cambiar.)
-- [ ] `_prisma_migrations` no tiene filas fallidas, y reiniciar no cambia nada.
+**Invariantes** (`e2e/scripts/upgrade-invariants.sql` y `tests/upgrade/*.spec.ts`). Los comprueba cada pasada de la suite `upgrade`. La última, en local, el 2026-12-16, en verde con el respaldo tal cual y con las variantes `env-admin-inactive`, `env-admin-agent`, `no-active-admin` y `many-cases`:
+- [x] Hay exactamente un Space activo, `espacio-1`. Es el espacio por defecto, está en modo por id, y no hay `spaceId` NULL en ninguna tabla.
+- [x] Los conteos por tabla no cambian.
+- [x] `number = id`, así que los códigos SOP son idénticos. El caso siguiente recibe `SOP-(último valor de la secuencia + 1)`.
+- [x] Cada usuario tiene una Membership: ADMIN pasa a Administrador y AGENT a Agente. Los inactivos siguen inactivos.
+- [x] Un admin del `.env` que en la v1 estaba desactivado o era agente sigue igual si queda otro Administrador activo (no hay superadmin y el log lo avisa). Si no queda ninguno, pasa a superadmin, activo, con su contraseña, como Administrador del espacio por defecto, con sus sesiones terminadas y la fila `seed.superadmin_restored`. (La fila, en `tests/upgrade/database-rules.spec.ts`: `how` dice si lo marcó o lo recuperó, y no hay ninguna cuando no lo toca.)
+- [x] Sin `ADMIN_PASSWORD`, un admin del `.env` que era un ADMIN activo con contraseña igual pasa a superadmin. (`seed.service.spec.ts`: la suite `upgrade` siempre la tiene.)
+- [x] El admin del `.env`, si era un ADMIN activo, es superadmin y entra directo, sin selector ni banner. El usuario del MCP es Agente.
+- [x] Se conservan el SLA, los recordatorios, los módulos (con NULLS NOT DISTINCT), las preferencias, el logo (con `logoHash` completado) y la configuración de IA. La clave de IA se descifra con el mismo `APP_SECRET`.
+- [x] Los adjuntos viejos se descargan con los mismos bytes.
+- [x] RLS está habilitado y forzado, con políticas en cada tabla de inquilino y en User. Los triggers de AuditLog existen con `ENABLE ALWAYS`. (No dependen de los datos de la instalación: los comprueban `rls.db-spec.ts` y `audit.db-spec.ts` sobre las mismas migraciones, y `tests/upgrade/database-rules.spec.ts` en la base actualizada, por lo que deja leer y cambiar.)
+- [x] `_prisma_migrations` no tiene filas fallidas, y reiniciar no cambia nada.
 
 ### 6.2 Importar otra instalación (fase 6)
 
@@ -484,7 +492,7 @@ La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ti
   - corre en el job e2e `upgrade`, como una pasada propia de la suite (1B dice qué cambia en ella y en el fixture);
   - la actualización tiene que caber en el presupuesto del healthcheck del api: `start_period` de 120 s más 6×5 s (healthcheck del servicio `api` en `docker-compose.yml`). `e2e/scripts/stack.mjs` ya falla desde la fase 0 si no cabe: levanta `api` y `web` con `docker compose up -d` (`upgrade` de `stack.mjs`), y `web` espera al api healthy (`depends_on` del servicio `web` en `docker-compose.yml`), así que hacia los 150 s Compose termina con error ("dependency failed to start") y el script se detiene con "El API no arrancó sobre la base restaurada". Si cabe, informa la duración. 1B solo agrega, si se quiere, un mensaje que diga que se pasó del presupuesto, o un margen.
 - **Compuerta de publicación (solo local).**
-  1. Correr `e2e/scripts/stack.mjs upgrade --dump <copia> --uploads <dir> --app-secret-file <archivo> --admin-username <usuario>`, con el `ADMIN_USERNAME` de esa instalación: desde 1D, el arranque busca ahí al superadmin, y sin la opción buscaría `admin` y lo crearía en la copia si no existe. El archivo, la copia y sus adjuntos van fuera del repo; si alguno queda dentro en una ruta que `.gitignore` no excluye (solo excluye `.app-secret*` y `backups/`), el script se niega a empezar (fase 0). Sin el archivo no se puede probar el descifrado de las claves de IA.
+  1. Correr `e2e/scripts/stack.mjs upgrade --dump <copia> --uploads <dir> --app-secret-file <archivo> --admin-username <usuario>`, con el `ADMIN_USERNAME` de esa instalación: desde 1D, el arranque busca ahí al superadmin, y sin la opción buscaría `admin` y lo crearía en la copia si no existe. El archivo, la copia y sus adjuntos van fuera del repo; si alguno queda dentro en una ruta que `.gitignore` no excluye (solo excluye `.app-secret*` y las carpetas de una instalación: `backups/`, `importar/`, `descifrado/` y `paquete/`), el script se niega a empezar (fase 0). Sin el archivo no se puede probar el descifrado de las claves de IA.
   2. Correr el SQL de invariantes.
   3. Comparar los códigos SOP antes y después.
   4. Comparar el descifrado de la configuración de IA antes y después.
@@ -499,14 +507,14 @@ La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ti
 **Flujo:**
 - `develop` es la rama de integración y todo PR de desarrollo apunta a ella. `main` solo recibe publicaciones y hotfixes; los hotfixes salen de `main`, se fusionan en `main` y luego en `develop`.
 - La CI corre en push y en PR de ambas ramas (`ci.yml:1-10`, que cambia en el mismo commit que este documento). `README.md` ("Pruebas") decía solo "a `main`": la fase 0 lo cambia a "a `main` o a `develop`".
-- Checks obligatorios en ambas ramas, que el dueño configura en GitHub: api, web, mcp y e2e (main, fresh y upgrade).
+- Checks obligatorios en ambas ramas, que el dueño configuró en GitHub: los siete jobs de `ci.yml` (api, web, mcp, e2e main, fresh y upgrade, y dependencias e imágenes). El plan dejaba fuera el último, que un aviso publicado ese día puede poner en rojo sin un cambio en el código: mientras siga así, hay que corregirlo antes de fusionar cualquier otra cosa.
 - Cada PR de fase actualiza en el mismo PR la documentación que toca y agrega una línea al `CHANGELOG.md` bajo "Sin publicar" (el archivo lo crea la fase 0). Desde la fase 0 la regla está en `CONTRIBUTING.md`, "Enviar cambios", para todo PR; antes solo se exigía para el MCP, en "Asistentes".
 
-**Checklist de publicación de v2.0.0:**
-1. [ ] El HEAD de `develop` está en verde, con las suites fresh y upgrade.
-2. [ ] Tag anotado `v1.0.0` sobre el `main` anterior, publicado en GitHub (se crea y se publica en la fase 0).
-3. [ ] La prueba con copia real de 6.4 pasa y su tiempo cabe en el healthcheck.
-4. [ ] La sección "Sin publicar" del CHANGELOG pasa a 2.0.0; `api/package.json` y `web/package.json` en 2.0.0; sección de actualización del README; capturas regeneradas.
+**Checklist de publicación de v2.0.0** (el de cualquier versión está en `CONTRIBUTING.md`, "Publicar una versión"). Al 2026-12-16:
+1. [ ] El HEAD de `develop` está en verde, con las suites fresh y upgrade. **Falta**, del dueño: el pull request de `multitenant` a `develop` y su CI. En local, el 2026-12-16, en verde: `chromium` (147 pruebas), `fresh` (20) con `entrypoint-check`, y `upgrade` (19) con el respaldo tal cual, `backup-check` y sus cuatro variantes; y los siete jobs de `ci.yml` en una imitación del runner de GitHub (fase 8, «Hecho»).
+2. [x] Tag anotado `v1.0.0` sobre el `main` anterior, publicado en GitHub. (`git ls-remote origin` lo da sobre `984d0b6`.)
+3. [ ] La prueba con copia real de 6.4 pasa y su tiempo cabe en el healthcheck. **Falta**, del dueño, que tiene la copia. Con datos inventados, una v1.0.0 con 100 000 casos se actualizó en 4,3 s, de los 150 s que hay.
+4. [x] La sección "Sin publicar" del CHANGELOG pasó a 2.0.0; `api`, `web` y `mcp` están en 2.0.0; el README tiene "Actualizar a la versión 2.0"; las capturas se hicieron de nuevo. **Falta**, del dueño, solo la fecha: el CHANGELOG dice «(fecha de publicación)» hasta ese día.
 5. [ ] PR de `develop` a `main` con CI en verde y el OK del dueño, fusionado con **merge commit** (no squash, para que los merges de hotfix queden limpios).
 6. [ ] `git tag -a v2.0.0` sobre ese commit de `main`, push del tag y GitHub Release con la sección del CHANGELOG y las notas de actualización.
 7. [ ] Fusionar `main` de vuelta en `develop`.
@@ -604,12 +612,12 @@ El orden busca tres cosas: que la base quede aislada antes de que cambie algo vi
   - La regla de ESLint que prohíbe `$queryRawUnsafe` y `$executeRawUnsafe` (10.6).
 
 **Criterios de aceptación**
-- [ ] Un push a `develop` corre todos los jobs, y la matriz e2e de 3 suites queda en verde.
-- [ ] El job de dependencias e imágenes corre en la CI, y un `$queryRawUnsafe` de prueba hace fallar el lint.
-- [ ] La suite `upgrade` restaura el fixture v1 sobre el `develop` actual y sus invariantes pasan.
-- [ ] `test:db` aplica todas las migraciones sobre `postgres-test`.
+- [x] Un push a `develop` corre todos los jobs, y la matriz e2e de 3 suites queda en verde. (En GitHub Actions, en cada push a `develop` desde el 2026-12-08.)
+- [x] El job de dependencias e imágenes corre en la CI, y un `$queryRawUnsafe` de prueba hace fallar el lint. (Lo segundo, en local, con una línea de prueba: `no-restricted-properties`.)
+- [x] La suite `upgrade` restaura el fixture v1 sobre el `develop` actual y sus invariantes pasan.
+- [x] `test:db` aplica todas las migraciones sobre `postgres-test`.
 - [x] S1 a S6 tienen un resultado escrito y un go/no-go (`docs/multi-tenant-spikes.md`).
-- [ ] El tag `v1.0.0` y la rama `develop` están publicados en GitHub (`git ls-remote origin`), y `CHANGELOG.md` tiene la sección "Sin publicar".
+- [x] El tag `v1.0.0` y la rama `develop` están publicados en GitHub (`git ls-remote origin`), y `CHANGELOG.md` tuvo su sección "Sin publicar" hasta que la fase 8 la convirtió en la 2.0.0.
 
 **Riesgos.**
 - El fixture puede desviarse de la v1: se regenera desde el tag con un script.
@@ -899,7 +907,7 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 
 **Criterios de aceptación**
 - [x] El test de inventario pasa y cada ruta tiene metadatos. (`INVENTORY` de `common/auth.spec.ts`, dentro de `npm test`: compara el requisito de cada ruta con la lista, y falla si una ruta no dice quién puede usarla.)
-- [ ] Todas las pruebas e2e existentes pasan sin cambios. (Ningún spec de `e2e/tests` que ya existía cambia, ni `e2e/support/api.ts`; lo nuevo va en `roles-space.spec.ts`, `fresh/accounts.spec.ts` y `upgrade/accounts.spec.ts`. De la suite `upgrade` cambian `upgrade-invariants.sql` (arriba) y `support/upgrade.ts`, que calcula cómo quedan las cuentas después del arranque. En local, el 2026-12-15, en verde: `chromium` (61 pruebas, con 2 workers y sin reintentos), `fresh` con `entrypoint-check` y `upgrade` con el respaldo tal cual, que incluye `stack:backup-check`, y con las variantes `env-admin-inactive`, `env-admin-agent`, `no-active-admin` y `many-cases`. Falta la corrida en GitHub Actions.)
+- [x] Todas las pruebas e2e existentes pasan sin cambios. (Ningún spec de `e2e/tests` que ya existía cambia, ni `e2e/support/api.ts`; lo nuevo va en `roles-space.spec.ts`, `fresh/accounts.spec.ts` y `upgrade/accounts.spec.ts`. De la suite `upgrade` cambian `upgrade-invariants.sql` (arriba) y `support/upgrade.ts`, que calcula cómo quedan las cuentas después del arranque. En local, el 2026-12-15, en verde: `chromium` (61 pruebas, con 2 workers y sin reintentos), `fresh` con `entrypoint-check` y `upgrade` con el respaldo tal cual, que incluye `stack:backup-check`, y con las variantes `env-admin-inactive`, `env-admin-agent`, `no-active-admin` y `many-cases`. Falta la corrida en GitHub Actions.)
 - [x] Un token emitido por la v1 sigue funcionando. (`common/auth.spec.ts`, `session-token.spec.ts` y `app.http.spec.ts`, sobre el `AppModule`; y `upgrade/accounts.spec.ts`, con un token de cada usuario firmado como los de la v1 antes de actualizar.)
 - [x] Después de actualizar, cada usuario v1 tiene el rol equivalente. (`migrations.db-spec.ts`, y en la suite `upgrade` los invariantes y `accounts.spec.ts`: lo que guarda la base, lo que responde `GET /users` y la sesión con la que entra cada uno.)
 - [x] Un Administrador del espacio no puede tomar la cuenta del superadmin (Q5, decidido el 2026-12-15 con su default). (`users.controller.spec.ts` y `e2e/tests/roles-space.spec.ts`: nombre, contraseña, estado y rol responden 403, y la sesión del superadmin sigue abierta. Mientras la instalación no tiene superadmin, esta protección no existe: ver Riesgos.)
@@ -993,7 +1001,7 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
   - los creates anidados y el SQL crudo del renombre de empresas respetan el espacio.
 
 **Criterios de aceptación**
-- [ ] Las suites e2e y upgrade están en verde con RLS activo. (En local, el 2026-12-15, con el API conectado como `support_app`, en verde: `chromium` (64 pruebas), `fresh` con `entrypoint-check`, y `upgrade` con el respaldo tal cual, que incluye `stack:backup-check`, y con las variantes `env-admin-inactive`, `env-admin-agent`, `no-active-admin` y `many-cases`. En `fresh` y `upgrade`, `database-rules.spec.ts` comprueba que RLS está puesta en cada tabla y que alcanza al rol del API. Falta la corrida en GitHub Actions.)
+- [x] Las suites e2e y upgrade están en verde con RLS activo. (En local, el 2026-12-15, con el API conectado como `support_app`, en verde: `chromium` (64 pruebas), `fresh` con `entrypoint-check`, y `upgrade` con el respaldo tal cual, que incluye `stack:backup-check`, y con las variantes `env-admin-inactive`, `env-admin-agent`, `no-active-admin` y `many-cases`. En `fresh` y `upgrade`, `database-rules.spec.ts` comprueba que RLS está puesta en cada tabla y que alcanza al rol del API. Falta la corrida en GitHub Actions.)
 - [x] El control de catálogo falla a propósito cuando una migración de prueba agrega una tabla sin proteger. (`rls.db-spec.ts`, con una tabla nueva dentro de una transacción que se deshace: dice cuál es y qué le falta. Su prueba del catálogo compara además la lista de la base con la del API.)
 - [x] El `EXPLAIN` confirma el uso de índices. (`rls.db-spec.ts`: la sentencia de la lista tal como la escribe Prisma, con el rol del API y 12 000 casos en dos espacios, usa un Index Scan que empieza por `spaceId`.)
 
@@ -1006,7 +1014,7 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 
 #### Control de salida de la fase 1: "sin cambios visibles"
 
-- [ ] `login.spec`, `short-screens.spec` (paradas de Tab y enlaces exactos), `roles.spec`, `sessions.spec`, `accessibility.spec` y `responsive.spec` están en verde y sin cambios. (Son los mismos archivos que en `main`, igual que los demás specs que había en `e2e/tests`: la fase 1 solo agrega otros. En local, el 2026-12-15, en verde en la corrida entera de `chromium`. Falta la corrida en GitHub Actions.)
+- [x] `login.spec`, `short-screens.spec` (paradas de Tab y enlaces exactos), `roles.spec`, `sessions.spec`, `accessibility.spec` y `responsive.spec` están en verde y sin cambios. (Son los mismos archivos que en `main`, igual que los demás specs que había en `e2e/tests`: la fase 1 solo agrega otros. En local, el 2026-12-15, en verde en la corrida entera de `chromium`. Falta la corrida en GitHub Actions.)
 - [x] Las URLs y los textos no cambian. Las pruebas del MCP pasan sin cambios de configuración. (Las rutas de la web son las de `main`, y en sus pantallas solo cambian las filas del superadministrador y del asistente en Usuarios, la excepción de abajo; 1E y 1F no tocan `web/` ni `mcp/`. `npm test` de `mcp/`, en verde; su configuración es la misma, y `fresh` entra con el usuario del asistente.)
 - [x] La suite `fresh` muestra que una instalación nueva crea Espacio 1, con el admin del `.env` como superadmin y miembro, y con los 19 módulos de la v1 (Q1, decidido). (`fresh/accounts.spec.ts` y `fresh/fresh-install.spec.ts`, en local, sobre una pila nueva con `--mcp`. Su `database-rules.spec.ts` comprueba además la fila de auditoría con la que el arranque lo marcó.)
 - [x] **Excepción aprobada (Q5, decidido el 2026-12-15 con su default):** otro administrador ya no puede cambiar la contraseña, el nombre, el estado ni el rol del superadmin. Con dos detalles de 1D en Usuarios, es la única diferencia visible para un equipo único: el asistente del MCP no admite otro rol que Agente (409, y su fila no ofrece «Hacer administrador»; en la v1 se podía, hasta el siguiente arranque), y los nombres de usuario de `ADMIN_USERNAME` y `MCP_USERNAME` no se pueden crear (409), aunque nadie los use. Y el primer arranque crea el usuario de `ADMIN_USERNAME` si no existe, aunque el equipo ya tenga administradores. Todo está documentado en el CHANGELOG. (`e2e/tests/roles-space.spec.ts`, `users.controller.spec.ts` y `accounts.db-spec.ts`; en el CHANGELOG, **Cambiado**.)
@@ -1463,7 +1471,7 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 (Hecho todo.)
 
 **Criterios de aceptación**
-- [x] Una configuración existente funciona sin cambios. (En local, el 2026-12-16: en la suite `fresh`, el servidor MCP con el `.env` de la instalación, como en la v1, trabaja y ninguna respuesta nombra un espacio; y `connection.test.mjs`, sin cambios.)
+- [x] Una configuración existente funciona sin cambios. (En local, el 2026-12-16: en la suite `fresh`, el servidor MCP con el `.env` de la instalación, como en la v1, trabaja y ninguna respuesta nombra un espacio; y `connection.test.mjs`, con sus pruebas de antes sin cambios; la fase 8 agrega la de la versión.)
 - [x] Un usuario con varias membresías y sin `SUPPORT_SPACE` recibe el error con la lista de slugs. (En local: `mcp-space.spec` y `spaces.test.mjs`.)
 - [x] Dos servidores corriendo a la vez quedan aislados. (En local: `mcp-space.spec`, cada uno con el archivo que la consola descarga para su espacio.)
 
@@ -1471,13 +1479,13 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 
 ### Fase 8: documentación, endurecimiento y publicación v2.0.0 (M)
 
-**README.** Cada fase ya actualizó lo suyo; aquí se revisa todo junto.
+**README.** Cada fase ya actualizó lo suyo; aquí se revisa todo junto. (Hecho, fila por fila.)
 
 | Sección del README | Cambio |
 |---|---|
 | Contenido y Características | Espacios, roles, auditoría |
 | Instalación | Primer arranque (Q1) |
-| Actualizar | Pasa a "Actualizar a la versión 2.0": respaldar primero; `docker compose stop backup`; `git fetch --tags && git checkout v2.0.0`; `docker compose pull db` y `docker compose build --pull --no-cache`, como toda actualización desde la fase 0; `docker compose up -d db api web`, sin el respaldo; `docker compose up -d` cuando el api esté healthy, que enciende el respaldo con su imagen nueva (6.3); el primer arranque tarda más; qué cambia; si ningún superadmin puede entrar, `ADMIN_USERNAME` pasa a superadmin (se crea con `ADMIN_PASSWORD`, o se marca si es un Administrador activo; solo se reactiva, con su contraseña y sus sesiones terminadas, si no queda ningún Administrador activo); si queda sin superadmin, poner en `ADMIN_USERNAME` un Administrador activo y reiniciar; el MCP v1 sigue funcionando con un solo espacio y solo hace falta actualizarlo antes de crear el segundo; reversión a `v1.0.0` exportando antes la auditoría; qué hacer ante P3009; no restaurar un dump v1 sobre una instancia con varios espacios |
+| Actualizar | Pasa a "Actualizar a la versión 2.0": respaldar primero; `docker compose stop backup`; `git fetch --tags` y `git checkout v2.0.0`; `docker compose pull db` y `docker compose build --pull --no-cache`, como toda actualización desde la fase 0; `docker compose up -d db api web`, sin el respaldo; `docker compose up -d` cuando el api esté healthy, que enciende el respaldo con su imagen nueva (6.3); el primer arranque tarda más; qué cambia; si ningún superadmin puede entrar, `ADMIN_USERNAME` pasa a superadmin (se crea con `ADMIN_PASSWORD`, o se marca si es un Administrador activo; solo se reactiva, con su contraseña y sus sesiones terminadas, si no queda ningún Administrador activo); si queda sin superadmin, poner en `ADMIN_USERNAME` un Administrador activo y reiniciar; el MCP v1 sigue funcionando con un solo espacio y solo hace falta actualizarlo antes de crear el segundo; reversión a `v1.0.0` exportando antes la auditoría; qué hacer ante P3009; no restaurar un dump v1 sobre una instancia con varios espacios |
 | Pruebas (289-346) | Suites `fresh` y `upgrade`, `test:db`, CI en `develop` |
 | Accesibilidad (347-410) | Selector, banner y consola |
 | Cambios en la base de datos (411) | `spaceId`, RLS, control de catálogo |
@@ -1512,10 +1520,44 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 - Respaldos cifrados con `age` y `BACKUP_AGE_RECIPIENT` (10.7), con la restauración probada.
 - README "Seguridad": rotación de `JWT_SECRET` (10.3), DDoS fuera del alcance del código (10.5), respaldos cifrados y lo anotado para después (HTTPS y doble factor del superadmin).
 
+**Hecho en la fase 8:**
+- **El README, seguido al pie de la letra** en proyectos desechables, en bash y en PowerShell, con un remoto local donde `main` pasó de la v1.0.0 a la v2.0.0:
+  - la instalación desde cero, también con un `change-me` olvidado;
+  - la actualización de una v1.0.0 con los datos del fixture, con `mcp/GUIA.md` adaptada, y otra vez después de volver atrás;
+  - el segundo espacio, su asistente, y el servidor MCP de la versión 1 y el de la 2 contra uno y contra dos espacios;
+  - exportar e importar un espacio desde la terminal, en claro y cifrado;
+  - el respaldo y la restauración, en claro y cifrados, con uno y con varios espacios;
+  - la restauración cifrada en una máquina limpia (un contenedor con su propio Docker, y solo el README), con el `.env` de antes y con uno nuevo;
+  - la vuelta a la v1.0.0, con la copia en claro y con la cifrada;
+  - la rotación de `JWT_SECRET`, `APP_SECRET`, `MCP_PASSWORD` y `POSTGRES_PASSWORD`, y la recuperación de un superadministrador sin contraseña.
+- **Lo que esa pasada corrigió:**
+  - En Windows, `npm install` en `mcp/` dejaba `package-lock.json` como cambiado, y `git checkout` se negaba a pasar a otra versión. Ahora `.gitattributes` lo deja en LF, el README usa `npm ci`, y dice qué hacer la primera vez.
+  - La copia de antes de actualizar llevaba solo la fecha: repetir los pasos el mismo día la reemplazaba por una de la base ya actualizada. Ahora lleva la hora.
+  - Después de volver a la v1.0.0 desde varios espacios, actualizar otra vez dejaba el API sin arrancar, por las carpetas de los demás. El README dice cómo quitarlas.
+  - Cada `docker compose down` dejaba un volumen vacío del servicio `backup` (`tmpfs` en `docker-compose.yml`).
+- **La CI completa, en local** (2026-12-16): sus siete jobs, en Windows y en una imitación del runner de GitHub (Ubuntu 24.04 con 4 núcleos, un Docker propio y el usuario sin privilegios), con los pasos leídos de `ci.yml` y un checkout limpio. Las fases 1D a 8 no habían corrido en Linux, y ahí se vio lo que en Windows no:
+  - En una tableta, con la letra de Linux, el menú de Exportar quedaba en parte detrás de la barra lateral. Lo tenía también la v1.0.0.
+  - Una prueba del API pasaba de los 5 s que da Jest, y otra, de la base de datos, también en Windows con la máquina cargada. Ahora tienen 30 s.
+- **La fecha del Espacio 1.** La migración `*_spaces` la escribía en la hora local del servidor, y la consola podía decir el día anterior o el siguiente. La corrige `20261216190000_space_created_at_utc`.
+- **Medido con 100 000 casos** (endurecimiento): la actualización desde la v1.0.0 tarda 4,3 s, así que `start_period` sigue en 120 s. Los picos de memoria del API, de los 1 536 MB de su límite: 890 MB con la hoja más pesada que acepta, 290 MB al importar 20 000 casos de 2 000 caracteres, 790 MB con el Excel más grande, 1 010 MB con el PDF más pesado, 570 MB con 30 análisis de imágenes a la vez, 250 MB con 150 MB de adjuntos y 210 MB con el dashboard.
+- **Lo que corrigió su verificación:**
+  - Una hoja hecha para eso tumbaba o detenía el API de todos los espacios. Con una celda combinada, un ancho de columna o un nombre sobre la hoja entera, un `.xlsx` de 2 KB agotaba su memoria. Un nombre de módulo con miles de espacios lo detenía minutos. Ahora ExcelJS abre el archivo en un proceso aparte (`transfer/xlsx-rows.ts`), con 768 MB y 30 s, y sin las claves de la instalación. Lo que se lee de una celda tiene un tope. Medido en su contenedor con más de 20 archivos hostiles: ninguno lo reinicia, y `/api/health` nunca tardó más de 0,6 s.
+  - Con 100 000 casos guardados, importar sube el API a 550 MB: compara la hoja con ellos por páginas, sin tener sus textos en memoria.
+  - Quien perdía el acceso mientras su archivo esperaba turno lo recibía igual. `FileQueue` vuelve a comprobar la sesión, el espacio y los permisos de la ruta cuando le toca.
+  - Después de cambiar la clave de los respaldos, `.clave-publica` seguía con la anterior (10.7).
+  - Un PDF de casos con palabras de miles de letras, sin espacios, detenía el API de todos los espacios dos minutos, y un agente podía hacerlo. Ahora los dos PDF se escriben en un proceso aparte (`common/draw-pdf.ts`), con 768 MB y 30 s, y pasan por `FileQueue`. El más pesado que se admite tarda unos 14 s, y mientras tanto `/api/health` responde en menos de 0,1 s.
+  - Diez análisis de imágenes a la vez, de un solo equipo, agotaban la memoria del API. Las imágenes ya no llegan a la memoria sino al disco, y las que se envían a la vez tienen un tope por espacio y otro para toda la instalación.
+  - Un adjunto que se llama `….age` se copiaba sin cifrar antes de poner la clave, y `backup.sh encrypt` lo dejaba así sin decirlo (10.7).
+  - Doce dashboards a la vez de un espacio con 100 000 casos ocupaban las diez conexiones a la base de datos, y los demás espacios recibían un 503. Ahora cada espacio tiene dos lecturas a la vez, entre todas usan la mitad de las conexiones, y quienes piden lo mismo comparten una (`dashboard/dashboard-readings.ts`). Medido: con 24 a la vez, otro espacio responde en menos de 0,1 s.
+  - Veinte ingresos a la vez, que una sola dirección puede enviar sin tener cuenta, detenían el API de todos los espacios más de 4 s: bcrypt trabaja en su único hilo. Ahora va una contraseña a la vez (`passwordWork`), y mientras dura, lo demás responde en 0,2 a 0,4 s.
+  - La cola de los archivos solo tenía límite por espacio. Con varios equipos, uno podía esperar más que los 180 s de nginx, y el API lo hacía para nadie. Ahora los espacios se turnan (`common/turns.ts`), el que espera 120 s recibe un 429 que lo explica, y el de quien cerró la conexión no se hace.
+  - El 429 de quien crea usuarios con nombres repetidos no decía en `Retry-After` cuánto falta.
+- **Lo que queda como límite:** el Excel más grande ocupa el proceso del API cerca de 1,5 s. Está en el README.
+
 **Compuerta de publicación.** La prueba con copia real (6.4) y el checklist de la sección 7.
 
 **Criterios de aceptación**
-- [ ] Pasan todas las compuertas de la sección 7, y el tag `v2.0.0` está publicado con su Release.
+- [ ] Pasan todas las compuertas de la sección 7, y el tag `v2.0.0` está publicado con su Release. (Falta lo que la sección 7 deja al dueño.)
 
 ---
 
@@ -1578,7 +1620,7 @@ Cada pregunta abierta trae el default que asume el plan; el trabajo avanza con �
     - **Default: el ícono por defecto.**
 14. **Mecánica de publicación.**
     - (decidido) El dueño etiqueta el `main` actual como `v1.0.0` en la fase 0 y publica el tag (`git push origin v1.0.0`), porque lo necesitan la reversión y el fixture, también en otro clon. `api` y `web` pasan a 2.0.0 con la publicación, igual que el tag.
-    - ¿La GitHub Release se crea sola al empujar el tag o a mano? **Default: a mano.**
+    - ¿La GitHub Release se crea sola al empujar el tag o a mano? **Default: a mano.** (Está en "Publicar una versión", de `CONTRIBUTING.md`.)
 15. **Contraseña de `support_app`.**
     - **Default nuevo:** una contraseña propia. `APP_DB_PASSWORD` es opcional; si está vacía, `db-roles` la deriva de `APP_SECRET` (HMAC-SHA256 de la etiqueta `support-tickets-db-app-password` con `APP_SECRET` como clave, en hex y en Node; 3.6). Se vuelve a aplicar en cada arranque: cambiar `APP_SECRET` o `APP_DB_PASSWORD` y reiniciar la cambia. No hay variable nueva obligatoria y la actualización es transparente.
     - El nombre del rol también es opcional: `APP_DB_USER`, con default `support_app`. Dos instalaciones en el mismo clúster de PostgreSQL necesitan nombres distintos: el rol es del clúster, y con el mismo nombre se pisan la contraseña y cada una puede leer los datos de la otra (S6).
@@ -1601,7 +1643,7 @@ Cada pregunta abierta trae el default que asume el plan; el trabajo avanza con �
     - Alternativa: ids opacos (UUID) en las rutas.
 19. **Dependabot antes de la v2.0.0.** GitHub lee `.github/dependabot.yml` solo desde la rama por defecto (`main`), y el `schedule` de un workflow también. Si el archivo llega a `main` con la v2.0.0 (fase 8), Dependabot no propone actualizaciones de versión durante las fases 1 a 7. El job de dependencias e imágenes no tiene `schedule`: corre con un push o un PR a `develop`, y a mano solo desde que el `ci.yml` de `main` tiene `workflow_dispatch` (GitHub solo ofrece lanzar a mano un workflow cuya versión en la rama por defecto lo tiene), que hoy no lo tiene (10.8).
     - Pregunta: ¿se llevan el archivo y el disparador a `main` antes, o se espera a la v2.0.0 y se anota en el CHANGELOG?
-    - **Default: llevar a `main`, en un PR propio antes de la v2.0.0, `dependabot.yml` y el `workflow_dispatch:` de `ci.yml`** (solo ese disparador; el resto del `ci.yml` de `develop` llega con la v2.0.0). El archivo ya apunta a `develop` con `target-branch`. El PR sigue el camino de un hotfix (sección 7): sale de `main` y luego se fusiona en `develop`. Con el archivo en `main`, cada PR de versión de Dependabot hacia `develop` corre la CI completa, el job de dependencias e imágenes incluido: ese es todo el efecto del default sobre ese job, que sigue sin correr solo. Con el disparador, la CI de `develop` se puede lanzar a mano desde la pestaña Actions. Sin `schedule` antes de la v2.0.0: un `schedule` corre el `ci.yml` de `main` sobre `main`, que no tiene ese job hasta entonces.
+    - **Default: llevar a `main`, en un PR propio antes de la v2.0.0, `dependabot.yml` y el `workflow_dispatch:` de `ci.yml`** (solo ese disparador; el resto del `ci.yml` de `develop` llega con la v2.0.0). (Al 2026-12-16, sin hacer: `main` no tiene ninguno de los dos. Si el dueño no abre ese PR, llegan con la v2.0.0.) El archivo ya apunta a `develop` con `target-branch`. El PR sigue el camino de un hotfix (sección 7): sale de `main` y luego se fusiona en `develop`. Con el archivo en `main`, cada PR de versión de Dependabot hacia `develop` corre la CI completa, el job de dependencias e imágenes incluido: ese es todo el efecto del default sobre ese job, que sigue sin correr solo. Con el disparador, la CI de `develop` se puede lanzar a mano desde la pestaña Actions. Sin `schedule` antes de la v2.0.0: un `schedule` corre el `ci.yml` de `main` sobre `main`, que no tiene ese job hasta entonces.
 
 ---
 
@@ -1654,7 +1696,7 @@ Hoy la web guarda el token en `localStorage` (`web/src/app/core/auth.ts:62-68`):
 
 - Firma y verificación con `algorithms: ['HS256']` explícito (`session-token.ts:28`, `jwtOptions`), para que nunca se acepte otro algoritmo. (Hecho.)
 - Se mantienen: secreto con largo mínimo y sin el valor de ejemplo (`env-check.ts`), vida de 12 h (`DEFAULT_TOKEN_LIFETIME`) y revocación inmediata por `tokenVersion` en cada petición.
-- **Rotación (README, fase 8):** cambiar `JWT_SECRET` y reiniciar cierra todas las sesiones de todos los usuarios. Es el paso a seguir si se sospecha que el secreto se filtró.
+- **Rotación (README, fase 8):** cambiar `JWT_SECRET` y reiniciar cierra todas las sesiones de todos los usuarios. Es el paso a seguir si se sospecha que el secreto se filtró. (Hecho: "Cambiar los secretos", con los demás secretos del `.env`. Probado con una sesión abierta, que recibe 401, y con un servidor MCP en marcha, que vuelve a ingresar solo.)
 
 ### 10.4 Contraseñas
 
@@ -1662,6 +1704,7 @@ Hoy la web guarda el token en `localStorage` (`web/src/app/core/auth.ts:62-68`):
 - **Lista de contraseñas comunes** incluida en el API (sin llamadas externas): una contraseña nueva que esté en la lista, o que sea igual al nombre de usuario, se rechaza con un 400 que lo explica. (Hecho: `users/passwords.ts` y `api/assets/common-passwords.txt`, unas 5 300 entradas en minúsculas, armadas en el repositorio con palabras, nombres, fechas y secuencias de teclado muy usadas en español y en inglés; se comparan sin distinguir mayúsculas.)
 - **bcrypt costo 12** (hoy `PASSWORD_COST = 10`, `credentials.ts:25`). `DUMMY_HASH` pasa al mismo costo, para que el login siga tardando lo mismo exista o no el usuario. Un login correcto con un hash de costo menor lo vuelve a calcular con costo 12 (sin `END_SESSIONS`). (Hecho. Mientras un usuario no vuelve a entrar, su hash sigue en costo 10, y rechazarlo tardaría la cuarta parte que a uno que no existe: `restOfTheWork`, en `auth.service.ts`, completa el trabajo que falta con comparaciones de los costos intermedios.)
 - Las contraseñas del `.env` (`ADMIN_PASSWORD`, `MCP_PASSWORD`) que no cumplan el mínimo dan un aviso al arrancar, no un error. (Hecho en `env-check.ts`: también si son de las más usadas o iguales a su nombre de usuario.)
+- (Agregado en la fase 8: una contraseña a la vez en todo el API, `passwordWork` en `users/credentials.ts`. El costo 12 hace cuatro veces el trabajo del anterior, en el hilo que atiende a todos.)
 
 ### 10.5 DoS
 
@@ -1673,7 +1716,8 @@ Hoy la web guarda el token en `localStorage` (`web/src/app/core/auth.ts:62-68`):
 - **SSE:** como máximo N flujos abiertos por usuario (default 10, configurable). El que pasa el tope recibe 429 y el más viejo no se corta. (Hecho: `EVENTS_MAX_STREAMS`.)
 - **PostgreSQL** (`ensureDbRoles`, 1A): `ALTER ROLE support_app IN DATABASE <base> SET statement_timeout = '30s'` y `idle_in_transaction_session_timeout = '60s'`. `IN DATABASE` limita el ajuste a esta base: sin él, valdría en todo el clúster (3.6). La importación (`IMPORT_TRANSACTION`, `sheet-import.ts:118`, 120 s) sube el suyo a 120 s dentro de su transacción: `set_config('statement_timeout', IMPORT_STATEMENT_TIMEOUT, true)` (`:121`), que equivale a `SET LOCAL` con el valor como parámetro (10.6).
 - Se mantienen el límite general por usuario o IP (`throttle.ts`), el bloqueo por intentos fallidos y el límite de logins fallidos por IP.
-- **Fuera del alcance del código:** un DDoS de volumen se frena antes de llegar al servidor (no exponerlo a internet, o un servicio de mitigación delante). Se documenta en Seguridad (fase 8).
+- (Agregado en la fase 8: lo que ocupa el hilo, la memoria o una conexión del API durante segundos va por turnos entre los espacios, con `Turns`: las contraseñas, los archivos y las lecturas del dashboard.)
+- **Fuera del alcance del código:** un DDoS de volumen se frena antes de llegar al servidor (no exponerlo a internet, o un servicio de mitigación delante). Se documenta en Seguridad (fase 8). (Hecho: "Límites conocidos" del README.)
 
 ### 10.6 SQL crudo
 
@@ -1689,6 +1733,13 @@ Hoy la web guarda el token en `localStorage` (`web/src/app/core/auth.ts:62-68`):
 - La clave privada no vive en el servidor: quien robe los respaldos no puede leerlos.
 - Sin `BACKUP_AGE_RECIPIENT`, los respaldos siguen como hoy y el log avisa en cada copia. Así una instalación existente no se rompe al actualizar.
 - El README explica cómo generar la clave, guardarla fuera del servidor y restaurar (`age -d`).
+- **Hecho (fase 8), y además:**
+  - Las claves que propone el README son las de `age-keygen -pq`, que resisten a un computador cuántico. Una X25519 de las de antes también vale.
+  - `backup.sh encrypt` reemplaza por su copia cifrada lo que la carpeta ya tenía, también las copias de la v1 enlazadas en `adjuntos/1/`, sin duplicar disco. `backup.sh decrypt` deja en otra carpeta el respaldo y sus adjuntos en claro, para restaurar: lee la clave de la terminal, sin mostrarla, o de la entrada estándar, y nunca la escribe en el disco.
+  - Un `BACKUP_AGE_RECIPIENT` que no sirve detiene el respaldo, en lugar de dejarlo sin cifrar.
+  - La carpeta guarda la clave pública que se usa (`.clave-publica`), que sirve para configurar una máquina nueva. Al cambiarla, las de antes pasan a `.claves-publicas-anteriores`, y el log avisa mientras `adjuntos/` tenga copias cifradas.
+  - No cifra los demás archivos de la carpeta, como un CSV de la auditoría. Un adjunto cuyo propio nombre termina en `.age` se reconoce por cómo empieza su contenido: copiado sin cifrar, pasa a ser `….age.age`. Solo uno que alguien adjuntó ya cifrado con age se deja como está.
+  - Lo prueba `stack.mjs backup-check`, en la suite `upgrade`.
 
 ### 10.8 Dependencias e imágenes
 
@@ -1698,7 +1749,7 @@ Hoy la web guarda el token en `localStorage` (`web/src/app/core/auth.ts:62-68`):
 - Job nuevo en la CI: `npm audit --audit-level=high --omit=dev` en cada paquete, y un escaneo de las imágenes construidas (por ejemplo Trivy) que falla con vulnerabilidades altas o críticas que tengan corrección.
   - Excepción, `e2e/`: todos sus paquetes son de desarrollo, así que `--omit=dev` no revisaría nada. Se revisa el árbol entero con `--audit-level=critical`: sus pruebas corren contra una pila desechable y con archivos que ellas mismas hacen, donde una vulnerabilidad alta no llega, y lo que sí llegaría es un paquete malicioso, que los avisos califican como crítico.
   - `api/` sube con `overrides` de `package.json` tres paquetes cuya versión corregida no piden todavía sus padres: `deepmerge-ts` (a la 8) y `effect`, del CLI de Prisma 6.19 (la última 6.x; npm audit solo los corrige con Prisma 7), y `unzipper` (a la 0.12), de exceljs, que el API usa sin su lector en streaming. Cada uno se quita cuando su padre lo pide por su cuenta.
-  - Se escanean las imágenes de `api/`, `web/` y `backup/`. La de `backup` es `postgres:17-alpine` con un script, así que cubre también la imagen del servicio `db`, salvo `gosu`, que el escaneo salta (`skip-files`, `ci.yml`). La imagen de postgres lo corre una vez al arrancar, solo para pasar de root al usuario postgres; sus avisos son de la biblioteca estándar de Go con la que se compiló, código que gosu no usa, y solo una imagen nueva de postgres trae uno recompilado. Una vulnerabilidad alta de gosu deja el job en verde.
+  - Se escanean las imágenes de `api/`, `web/` y `backup/`. La de `backup` es `postgres:17-alpine` con un script y el paquete `age` de Alpine (10.7), así que cubre también la imagen del servicio `db`, salvo `gosu`, que el escaneo salta (`skip-files`, `ci.yml`). La imagen de postgres lo corre una vez al arrancar, solo para pasar de root al usuario postgres; sus avisos son de la biblioteca estándar de Go con la que se compiló, código que gosu no usa, y solo una imagen nueva de postgres trae uno recompilado. Una vulnerabilidad alta de gosu deja el job en verde.
 - **Imágenes sin lo que no se usa** (fase 0).
   - La etapa final de `api/Dockerfile` borra npm, npx, corepack y yarn (`:33-36`). El npm que trae `node:22-alpine` arrastra paquetes con vulnerabilidades altas y críticas que Trivy marca, y nada lo usa en ejecución. El CMD llama a Prisma con `node node_modules/prisma/build/index.js migrate deploy && exec node dist/main.js` (`:52`), y así lo hará el entrypoint de 1A (3.6). Ningún comando dentro de la imagen del api puede usar `npx` ni `npm`, tampoco los del README.
   - La etapa nginx de `web/Dockerfile` corre `apk upgrade --no-cache` (`:16`): toma los arreglos de los paquetes de Alpine sin esperar una imagen nueva de nginx. Docker reutiliza esa capa mientras la imagen de nginx no cambia, así que solo vuelve a correr en una construcción sin caché. Por eso el "Actualizar" del README construye con `docker compose build --pull --no-cache`, y `docker-compose.yml` lleva `pull: true` en `api`, `web` y `backup`.

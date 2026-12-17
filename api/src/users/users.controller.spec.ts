@@ -1,15 +1,18 @@
 import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import type { HttpException } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
 import { Permission, Prisma } from '@prisma/client';
 import { compareSync } from 'bcryptjs';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import type { ClassConstructor } from 'class-transformer';
+import request from 'supertest';
 import type { AuthUser } from '../common/auth';
 import { SYSTEM_PERMISSIONS } from '../common/permissions';
 import { TooManyAttemptsException } from '../common/retry-after';
 import type { RequestSession } from '../common/session-token';
-import { ADMIN_USER, AGENT_USER, TEST_SPACE, fakeAudit, inRequests, testUser, uniqueViolation } from '../common/testing';
+import { ADMIN_USER, AGENT_USER, TEST_SPACE, fakeAudit, inRequests, spaceGuard, startedApp, testUser, uniqueViolation } from '../common/testing';
 import type { EventsService } from '../events/events.service';
 import { ADMINS_LOCK, WORKING_SUPERADMIN, workingSpaceAdmin } from './admins';
 import { CONFLICT_WINDOW_MS } from './create-conflicts';
@@ -194,6 +197,25 @@ describe('a new user', () => {
     expect(audit.events).toEqual([{ action: 'users.create_conflict', details: { username: 'ana' }, spaceId: TEST_SPACE, detached: true }]);
   });
 
+  // As every 429 of the API: the README says so. Also the one of a password that finds no place to be hashed (credentials.ts).
+  it('says in Retry-After how long to wait, when it answers a 429', async () => {
+    const refuse = (): Promise<never> => Promise.reject(new TooManyAttemptsException(TOO_MANY_CONFLICTS_MESSAGE, 900_000));
+    const moduleRef = await Test.createTestingModule({
+      controllers: [UsersController],
+      providers: [
+        { provide: UsersService, useValue: { create: refuse } },
+        { provide: APP_GUARD, useValue: spaceGuard() },
+      ],
+    }).compile();
+    const app = await startedApp(moduleRef);
+    try {
+      const answer = await request(app.getHttpServer()).post('/api/users').send({ username: 'ana', name: 'Ana', password: 'clave-de-prueba' });
+      expect([answer.status, answer.headers['retry-after'], answer.body]).toEqual([429, '900', { statusCode: 429, message: TOO_MANY_CONFLICTS_MESSAGE }]);
+    } finally {
+      await app.close();
+    }
+  });
+
   // The 409 tells that somebody has that name, in another space too (docs/multi-tenant.md, Q5).
   describe('after ten taken usernames in a quarter of an hour', () => {
     const attempt = (controller: ReturnType<typeof setup>['controller'], username: string, who: AuthUser): Promise<unknown> =>
@@ -308,7 +330,19 @@ describe('the list of users', () => {
         spaceRole: { id: 7, name: 'Consulta', systemKey: null },
       },
       { id: 2, username: 'zoe', name: 'Zoe', active: true, ...account, canLogin: true, superadmin: false, assistant: false, role: 'AGENT', spaceRole: agent },
-      { id: 5, username: 'aldo', name: 'Aldo', active: false, ...account, accountActive: false, canLogin: false, superadmin: false, assistant: true, role: 'AGENT', spaceRole: agent },
+      {
+        id: 5,
+        username: 'aldo',
+        name: 'Aldo',
+        active: false,
+        ...account,
+        accountActive: false,
+        canLogin: false,
+        superadmin: false,
+        assistant: true,
+        role: 'AGENT',
+        spaceRole: agent,
+      },
       { id: 3, username: 'blas', name: 'Blas', active: false, ...account, canLogin: false, superadmin: false, assistant: false, role: 'AGENT', spaceRole: agent },
     ]);
   });
@@ -592,9 +626,18 @@ describe('who manages the users no longer, by the time of the change', () => {
 // rest, through a user they make or whose password they change.
 describe('who manages the users with a role of the team', () => {
   /** User 3, who sees the cases and manages the users. */
-  const manager = testUser({ id: 3, username: 'coordina', role: null, spaceRole: { id: MANAGER_ROLE.id, name: MANAGER_ROLE.name, systemKey: null }, permissions: ['casos.ver', 'usuarios.gestionar'] });
+  const manager = testUser({
+    id: 3,
+    username: 'coordina',
+    role: null,
+    spaceRole: { id: MANAGER_ROLE.id, name: MANAGER_ROLE.name, systemKey: null },
+    permissions: ['casos.ver', 'usuarios.gestionar'],
+  });
   const EVERYTHING: StoredRole = { id: 20, name: 'Todo', systemKey: null, permissions: [...Object.values(Permission)] };
-  const team = (ana: Partial<AccountRow> = {}, role: number = MANAGER_ROLE.id): AccountRow[] => [...people(ana), { id: 3, username: 'coordina', name: 'Coordina', passwordHash: 'x', role }];
+  const team = (ana: Partial<AccountRow> = {}, role: number = MANAGER_ROLE.id): AccountRow[] => [
+    ...people(ana),
+    { id: 3, username: 'coordina', name: 'Coordina', passwordHash: 'x', role },
+  ];
   const GIVE = 'No puedes dar a alguien un rol con permisos que tú no tienes.';
   const CHANGE = 'No puedes cambiar a alguien cuyo rol tiene permisos que tú no tienes.';
 
@@ -669,8 +712,14 @@ describe('who manages the users with a role of the team', () => {
     await controller.update(3, { name: 'Coordinadora' }, manager);
     expect(user('coordina')?.name).toBe('Coordinadora');
 
-    expect(await refusalOf(controller.update(3, { roleId: CUSTOM_ROLE.id }, manager))).toHaveProperty('message', 'No puedes cambiar tu propio rol. Otro administrador puede hacerlo.');
-    expect(await refusalOf(controller.removeMembership(3, manager))).toHaveProperty('message', 'No puedes quitarte del espacio a ti mismo. Otro administrador puede hacerlo.');
+    expect(await refusalOf(controller.update(3, { roleId: CUSTOM_ROLE.id }, manager))).toHaveProperty(
+      'message',
+      'No puedes cambiar tu propio rol. Otro administrador puede hacerlo.',
+    );
+    expect(await refusalOf(controller.removeMembership(3, manager))).toHaveProperty(
+      'message',
+      'No puedes quitarte del espacio a ti mismo. Otro administrador puede hacerlo.',
+    );
     expect(member('coordina')).toEqual({ role: 'Coordinación', active: true, removedAt: null });
   });
 
@@ -733,7 +782,12 @@ describe('a user taken out of the space', () => {
       [people(), 1, me, { status: 400, message: 'No puedes quitarte del espacio a ti mismo. Otro administrador puede hacerlo.' }],
       [people({ role: null, otherSpaces: 1 }), 5, me, { code: 'P2025' }],
       [people({ member: { removedAt: new Date() } }), 5, me, { code: 'P2025' }],
-      [[root, { id: 5, username: 'ana', passwordHash: 'x', role: 'ADMIN' }], 5, superadmin, { status: 400, message: 'Debe quedar al menos un administrador activo. Haz administrador a otra persona antes.' }],
+      [
+        [root, { id: 5, username: 'ana', passwordHash: 'x', role: 'ADMIN' }],
+        5,
+        superadmin,
+        { status: 400, message: 'Debe quedar al menos un administrador activo. Haz administrador a otra persona antes.' },
+      ],
       [people({ role: 'ADMIN', isSuperadmin: true }), 5, me, { status: 403, message: 'Solo un superadministrador puede cambiar esta cuenta.' }],
     ];
     for (const [rows, id, who, refusal] of cases) {
@@ -794,7 +848,14 @@ describe('the sessions a user has open', () => {
     await controller.update(5, { roleId: 2 }, me);
 
     expect(user('ana')?.tokenVersion).toBe(0);
-    expect(calls).toEqual([`lock ${ADMINS_LOCK} ${TEST_SPACE}`, 'hold 7313 user:1', 'lock 7313 user:5', ...ROLES_HELD, 'update membership of ana', 'count administrators']);
+    expect(calls).toEqual([
+      `lock ${ADMINS_LOCK} ${TEST_SPACE}`,
+      'hold 7313 user:1',
+      'lock 7313 user:5',
+      ...ROLES_HELD,
+      'update membership of ana',
+      'count administrators',
+    ]);
   });
 
   // Each request reads the membership again (docs/multi-tenant.md, phase 2): there is nothing to end.
@@ -998,7 +1059,12 @@ describe('the open streams of events of a user', () => {
     const { events, controller } = setup();
     const told = toldBy(events);
 
-    for (const [id, changes] of [[1, { password: 'secreto2' }], [1, { active: false }], [1, { roleId: 2 }], [5, { roleId: 99 }]] as [number, UserChanges][]) {
+    for (const [id, changes] of [
+      [1, { password: 'secreto2' }],
+      [1, { active: false }],
+      [1, { roleId: 2 }],
+      [5, { roleId: 99 }],
+    ] as [number, UserChanges][]) {
       expect(await refusalOf(controller.update(id, changes, me))).toBeInstanceOf(BadRequestException);
     }
 
@@ -1081,14 +1147,17 @@ describe('the last administrator', () => {
   it.each([
     ['a new name', { name: 'Ana María' }],
     ['a new password', { password: 'secreto2' }],
-  ] as [string, UserChanges][])('is not looked for, nor the lock taken, to write %s: only the one of the edits of the user, with the ones of who asks held back, before they are read', async (_case, changes) => {
-    const { db, calls, controller } = setup();
+  ] as [string, UserChanges][])(
+    'is not looked for, nor the lock taken, to write %s: only the one of the edits of the user, with the ones of who asks held back, before they are read',
+    async (_case, changes) => {
+      const { db, calls, controller } = setup();
 
-    await controller.update(5, changes, me);
+      await controller.update(5, changes, me);
 
-    expect(calls).toEqual(['hold 7313 user:1', 'lock 7313 user:5', ...ROLES_HELD, 'update user ana']);
-    expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.membership.findUniqueOrThrow.mock.invocationCallOrder[0]);
-  });
+      expect(calls).toEqual(['hold 7313 user:1', 'lock 7313 user:5', ...ROLES_HELD, 'update user ana']);
+      expect(db.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(db.membership.findUniqueOrThrow.mock.invocationCallOrder[0]);
+    },
+  );
 
   it('counts only the active administrators who can log in', () => {
     expect(workingSpaceAdmin(3)).toEqual({

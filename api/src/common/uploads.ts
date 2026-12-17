@@ -71,7 +71,7 @@ export function uploadError(error: unknown, limits: UploadLimits): unknown {
  * `uploadError`). It goes first in `@UseInterceptors`, before the `FileInterceptor` or
  * `FilesInterceptor` of the route, with the same limits.
  */
-export function uploadErrors(limits: UploadLimits): Type<NestInterceptor> {
+function uploadErrors(limits: UploadLimits): Type<NestInterceptor> {
   @Injectable()
   class UploadErrors implements NestInterceptor {
     intercept(_context: ExecutionContext, next: CallHandler): Observable<unknown> {

@@ -1,15 +1,19 @@
 import { Injectable } from '@nestjs/common';
 import type { Priority, Prisma } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
-import { datedFileName, refuseOverLimit } from '../common/exports';
+import type { Asker } from '../common/auth';
+import { drawPdf } from '../common/draw-pdf';
+import { datedFileName, refuseOverLimit, textLimit } from '../common/exports';
 import type { FileKind, FileName } from '../common/exports';
-import { renderPdf } from '../common/pdf';
-import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
+import { FileQueue } from '../common/file-queue';
+import { XLSX_EXPORT_LIMIT, XLSX_TEXT_LIMIT } from '../common/xlsx';
+import { currentSpaceId } from '../spaces/current-space';
 import { TenantPrisma } from '../spaces/tenant-prisma';
-import { everyCase } from '../tickets/every-case';
+import { eachCasePage, everyCase } from '../tickets/every-case';
 import { parseTicketFilters, spaceWhere } from '../tickets/ticket-filters';
-import { buildReportWorkbook, reportPdf, reportSelect, summarize, summarySelect } from './dashboard.report';
-import type { ReportOptions, StatusCount, SummaryRow } from './dashboard.report';
+import { DashboardReadings } from './dashboard-readings';
+import { buildReportWorkbook, caseCounter, reportPdf, reportSelect, summarySelect } from './dashboard.report';
+import type { ReportOptions, StatusCount, Summary } from './dashboard.report';
 
 export interface DashboardDto {
   totals: { total: number; unresolved: number; pending: number; resolved: number; overdue: number };
@@ -54,14 +58,24 @@ export interface ReportFile {
  */
 @Injectable()
 export class DashboardService {
+  private readonly readings = new DashboardReadings<DashboardDto>();
+
   constructor(
     private readonly prisma: TenantPrisma,
     private readonly audit: AuditService,
+    private readonly files: FileQueue,
   ) {}
 
-  async summary(query: DashboardQuery): Promise<DashboardDto> {
-    const { where, options } = selection(query);
-    const summary = summarize(await this.summaryRows(where), options.now);
+  /** The numbers of the screen, for `asker`, when their turn comes (`DashboardReadings`). */
+  async summary(query: DashboardQuery, asker: Asker): Promise<DashboardDto> {
+    // Outside the turn: a day that does not exist is refused at once.
+    const { where } = selection(query);
+    const asked = JSON.stringify([query.from, query.to, query.archived]);
+    return this.readings.read(currentSpaceId(), asked, () => this.numbers(where), asker.left);
+  }
+
+  private async numbers(where: Prisma.TicketWhereInput): Promise<DashboardDto> {
+    const summary = await this.count(where, new Date());
     return {
       totals: summary.totals,
       avgResolutionHours: summary.avgResolutionHours,
@@ -79,8 +93,11 @@ export class DashboardService {
   }
 
   /** The report as a spreadsheet for analysis: the summaries, and every case in a table. */
-  async xlsx(query: DashboardQuery): Promise<ReportFile> {
-    const { where, options } = selection(query);
+  xlsx(query: DashboardQuery, asker: Asker): Promise<ReportFile> {
+    return this.files.run(asker, () => this.workbook(selection(query)));
+  }
+
+  private async workbook({ where, options }: Selection): Promise<ReportFile> {
     // As the export of the list.
     await refuseOverLimit(
       this.prisma,
@@ -91,22 +108,43 @@ export class DashboardService {
         'Acota el periodo con las fechas "Desde" y "Hasta" y descarga el reporte por partes.',
     );
     // By case number: the order the sheet of data has when nobody has sorted it yet.
-    const rows = await everyCase(this.prisma, (tx, page) => tx.ticket.findMany({ where, select: reportSelect, orderBy: { number: 'asc' }, ...page }));
+    const rows = await everyCase(this.prisma, {
+      where,
+      orderBy: { number: 'asc' },
+      select: reportSelect,
+      before: textLimit(
+        XLSX_TEXT_LIMIT,
+        'Las descripciones de los casos del periodo elegido son demasiado largas para un solo archivo de Excel. ' +
+          'Acota el periodo con las fechas "Desde" y "Hasta" y descarga el reporte por partes.',
+        { notes: false, layout: false },
+      ),
+    });
     const file = Buffer.from(await buildReportWorkbook(rows, options).xlsx.writeBuffer());
     return this.recorded('xlsx', file, options, rows.length);
   }
 
   /** The report as a document to read or print: the indicators, and each breakdown with its bars. */
-  async pdf(query: DashboardQuery): Promise<ReportFile> {
-    const { where, options } = selection(query);
-    // No limit here: the document holds the numbers, not the cases, and the screen loads as many.
-    const summary = summarize(await this.summaryRows(where), options.now);
-    return this.recorded('pdf', await renderPdf(reportPdf(summary, options)), options, summary.totals.total);
+  pdf(query: DashboardQuery, asker: Asker): Promise<ReportFile> {
+    return this.files.run(asker, () => this.document(selection(query)));
   }
 
-  /** The cases of `where`, with what the summaries count. */
-  private summaryRows(where: Prisma.TicketWhereInput): Promise<SummaryRow[]> {
-    return everyCase(this.prisma, (tx, page) => tx.ticket.findMany({ where, select: summarySelect, orderBy: { number: 'asc' }, ...page }));
+  private async document({ where, options }: Selection): Promise<ReportFile> {
+    // No limit of cases: the document holds the numbers, not the cases, and the screen loads as many. It has a
+    // row for each responsible, module and support type, though, and an import adds up to 20,000 of them.
+    const summary = await this.count(where, options.now);
+    const file = await drawPdf(
+      reportPdf(summary, options),
+      'El reporte del periodo elegido tiene demasiados responsables, módulos o tipos de soporte para un solo PDF. ' +
+        'Acota el periodo con las fechas "Desde" y "Hasta" y descarga el reporte por partes.',
+    );
+    return this.recorded('pdf', file, options, summary.totals.total);
+  }
+
+  /** The numbers of the cases of `where`, however many they are: each page is counted and let go. */
+  private async count(where: Prisma.TicketWhereInput, now: Date): Promise<Summary> {
+    const counter = caseCounter(now);
+    await eachCasePage(this.prisma, { where, orderBy: { number: 'asc' }, select: summarySelect }, counter.add);
+    return counter.summary();
   }
 
   /**
@@ -120,11 +158,16 @@ export class DashboardService {
   }
 }
 
+interface Selection {
+  where: Prisma.TicketWhereInput;
+  options: ReportOptions;
+}
+
 /**
  * The cases the screen and its report are about, and how the report describes them. A day of the
  * range that does not exist is a 400 (see `parseTicketFilters`).
  */
-function selection({ from, to, archived }: DashboardQuery): { where: Prisma.TicketWhereInput; options: ReportOptions } {
+function selection({ from, to, archived }: DashboardQuery): Selection {
   const range = parseTicketFilters({ from, to });
   // The numbers are about the work done: an archived case counts like any other, unless the person leaves them out.
   const includeArchived = archived !== 'exclude';

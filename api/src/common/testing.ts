@@ -18,7 +18,8 @@ import { SYSTEM_ROLE_NAMES } from '../spaces/space-provisioner';
 import { ScopedPrisma, TenantPrisma, runTenantTransaction } from '../spaces/tenant-prisma';
 import type { ScopedTx, TenantTransactionOptions } from '../spaces/tenant-prisma';
 import { requestSpace } from './auth';
-import type { AuthUser } from './auth';
+import type { Asker, AuthUser } from './auth';
+import { FileQueue } from './file-queue';
 import { searchKey } from './labels';
 import type { NameKeyColumn } from './named-catalog';
 import { WEB_CLIENT } from './own-site';
@@ -84,6 +85,15 @@ export function superadminSession(overrides: Partial<AuthUser> = {}, ver = 0): A
 
 /** An agent, for what an agent may not do. */
 export const AGENT_USER: AuthUser = testUser({ id: 2, username: 'ana', name: 'Ana', role: 'AGENT' });
+
+/** `user` as who asks for a file that takes its turn (`Asking`), from a route for everybody of the space. */
+export const askerOf = (user: AuthUser = ADMIN_USER): Asker => ({ user, session: { sub: user.id, ver: 0 }, required: { for: 'member' }, left: () => false });
+
+/** A `FileQueue` that finds whoever asks as they were, for the tests of the work and not of its turn: it does it at once, and asks no database. */
+export function openQueue(): FileQueue {
+  const run: FileQueue['run'] = (asker, work) => work(asker.user);
+  return { run } as FileQueue;
+}
 
 /** The row of a space, as far as a session reads it. */
 export interface StoredSpace {
@@ -456,5 +466,69 @@ export function catalogTable<Row extends CatalogRow>(modelName: string, key: Nam
       return Promise.resolve({ ...row });
     }),
     delete: jest.fn().mockResolvedValue({}),
+  };
+}
+
+/** A case as a spec gives it to `caseTables`: its columns, and the names of what it has, as `eachCasePage` answers them. */
+export interface FakeCase {
+  id?: number;
+  company: { name: string };
+  module?: { name: string; parent?: { name: string } | null } | null;
+  assignees?: { assignee: { name: string } }[];
+  supportTypes?: { supportType: { name: string; color?: string } }[];
+  notes?: { text: string; createdAt: Date }[];
+  [column: string]: unknown;
+}
+
+/**
+ * The tables that `eachCasePage` and the exports read, with `cases` in them: each name is an entry of
+ * its catalog, and what a case has, rows that name it. A case without an id gets the one of its place.
+ * `ticket.findMany` answers the ids of them all, in the order given, whatever the filters are; asked for
+ * some ids, it answers those cases from the last to the first, since the database promises no order
+ * there. `total` is what a count says, and `weight` what `textLimit` reads.
+ */
+export function caseTables(cases: FakeCase[], { total = cases.length, weight = 0 }: { total?: number; weight?: number } = {}) {
+  const catalog = <Row extends { name: string }>() => {
+    const rows = new Map<string, Row & { id: number }>();
+    return { rows, idOf: (row: Row, key = row.name): number => (rows.get(key) ?? rows.set(key, { ...row, id: rows.size + 1 }).get(key)!).id };
+  };
+  const companies = catalog<{ name: string }>();
+  const modules = catalog<{ name: string; parentId: number | null; parent: { name: string } | null }>();
+  const people = catalog<{ name: string }>();
+  const types = catalog<{ name: string; color: string }>();
+  const tickets: Record<string, unknown>[] = [];
+  const links = { assignees: [] as Record<string, unknown>[], supportTypes: [] as Record<string, unknown>[], notes: [] as Record<string, unknown>[] };
+  cases.forEach(({ company, module, assignees = [], supportTypes = [], notes = [], ...columns }, index) => {
+    const id = columns.id ?? index + 1;
+    const parentId = module?.parent ? modules.idOf({ name: module.parent.name, parentId: null, parent: null }) : null;
+    const moduleId = module ? modules.idOf({ name: module.name, parentId, parent: module.parent ?? null }, parentId ? `${parentId} ${module.name}` : module.name) : null;
+    tickets.push({ ...columns, id, companyId: companies.idOf(company), moduleId });
+    for (const { assignee } of assignees) links.assignees.push({ ticketId: id, assigneeId: people.idOf(assignee) });
+    for (const { supportType } of supportTypes) links.supportTypes.push({ ticketId: id, supportTypeId: types.idOf({ name: supportType.name, color: supportType.color ?? '#0c7beb' }) });
+    for (const note of notes) links.notes.push({ ticketId: id, ...note });
+  });
+
+  type Asked = { where?: { id?: { in: number[] } }; select?: Record<string, unknown> };
+  const all = (rows: { rows: Map<string, unknown> }) => ({ findMany: jest.fn(() => Promise.resolve([...rows.rows.values()])) });
+  const ofCases = (rows: Record<string, unknown>[]) => ({
+    findMany: jest.fn(({ where }: { where: { ticketId: { in: number[] } } }) => Promise.resolve(rows.filter((row) => where.ticketId.in.includes(row.ticketId as number)))),
+  });
+  return {
+    ticket: {
+      count: jest.fn().mockResolvedValue(total),
+      findMany: jest.fn(({ where, select }: Asked) => {
+        const ids = where?.id?.in;
+        if (ids) return Promise.resolve(tickets.filter((row) => ids.includes(row.id as number)).reverse());
+        return Promise.resolve(select && Object.keys(select).join() === 'id' ? tickets.map(({ id }) => ({ id })) : tickets);
+      }),
+    },
+    company: all(companies),
+    systemModule: all(modules),
+    assignee: all(people),
+    supportType: all(types),
+    ticketAssignee: ofCases(links.assignees),
+    ticketSupportType: ofCases(links.supportTypes),
+    ticketNote: ofCases(links.notes),
+    $queryRaw: jest.fn().mockResolvedValue([{ weight }]),
   };
 }

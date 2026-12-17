@@ -5,7 +5,7 @@ import { createReadStream } from 'node:fs';
 import { Permission } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
 import { FEW_FIELDS, Uploads } from '../common/uploads';
-import { attachmentStorage } from './attachment-files';
+import { incomingStorage } from './attachment-files';
 import { AttachmentsService } from './attachments.service';
 import { McpClientGuard } from './mcp-client.guard';
 import type { TicketDetailDto } from './ticket-mappers';
@@ -20,10 +20,10 @@ const UPLOAD_LIMITS = { fileSize: MAX_FILE_BYTES, files: MAX_FILES, ...FEW_FIELD
 export class AttachmentsController {
   constructor(private readonly attachments: AttachmentsService) {}
 
-  /** The files go to disk as they arrive (`attachmentStorage`), and into place with their rows (`AttachmentsService.upload`). */
+  /** The files go to disk as they arrive (`incomingStorage`), and into place with their rows (`AttachmentsService.upload`). */
   @Permission('casos.editar')
   @Post('tickets/:id/attachments')
-  @Uploads(UPLOAD_LIMITS, FilesInterceptor('files', MAX_FILES, { storage: attachmentStorage, limits: UPLOAD_LIMITS }))
+  @Uploads(UPLOAD_LIMITS, FilesInterceptor('files', MAX_FILES, { storage: incomingStorage, limits: UPLOAD_LIMITS }))
   upload(@Param('id', IdPipe) id: number, @UploadedFiles() files: Express.Multer.File[] | undefined): Promise<TicketDetailDto> {
     return this.attachments.upload(id, files);
   }

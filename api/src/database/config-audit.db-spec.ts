@@ -2,7 +2,7 @@ import { PrismaClient } from '@prisma/client';
 import { AiService } from '../ai/ai.service';
 import { AuditService } from '../audit/audit.service';
 import { SlaService } from '../catalog/sla.service';
-import { inSpace } from '../common/testing';
+import { askerOf, inSpace, openQueue } from '../common/testing';
 import { DashboardService } from '../dashboard/dashboard.service';
 import { EventsService } from '../events/events.service';
 import { SettingsService } from '../settings/settings.service';
@@ -144,10 +144,10 @@ describeDatabase(__filename, 'the settings of a space, in the audit', () => {
   });
 
   it('leaves the period of a file of the report, written apart', async () => {
-    const dashboard = new DashboardService(prisma, audit);
+    const dashboard = new DashboardService(prisma, audit, openQueue());
 
     const rows = await rowsOf(async () => {
-      await asAna(() => dashboard.xlsx({ from: '2026-11-01', archived: 'exclude' }));
+      await asAna(() => dashboard.xlsx({ from: '2026-11-01', archived: 'exclude' }, askerOf()));
       // Waits for what is written after the answer.
       await audit.onApplicationShutdown();
     });

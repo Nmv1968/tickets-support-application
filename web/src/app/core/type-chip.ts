@@ -29,7 +29,7 @@ export function readableOn(background: string): '#000000' | '#ffffff' | null {
  * Whatever the colour, the edge stands 3:1 or more from the surface of either theme, which is
  * the farthest colour from the ink there is. Undefined for something that is not a colour.
  */
-export function edgeOf(color: string): string | undefined {
+function edgeOf(color: string): string | undefined {
   return HEX_COLOR.test(color) ? `inset 0 0 0 1px color-mix(in srgb, ${color} 45%, var(--app-ink))` : undefined;
 }
 

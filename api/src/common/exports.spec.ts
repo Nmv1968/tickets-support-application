@@ -1,7 +1,7 @@
 import { BadRequestException, StreamableFile } from '@nestjs/common';
 import type { Response } from 'express';
-import { FILE_TYPES, datedFileName, download, refuseOverLimit } from './exports';
-import { fakeTenantPrisma } from './testing';
+import { FILE_TYPES, datedFileName, download, refuseOverLimit, textLimit } from './exports';
+import { TEST_SPACE, fakeTenantPrisma, inSpace } from './testing';
 
 describe('the files the API makes', () => {
   it('are downloaded under their name, with the type their extension says', () => {
@@ -42,6 +42,18 @@ describe('the files the API makes', () => {
 
       await expect(refuseOverLimit(db.client, where, 20, refusal)).rejects.toEqual(new BadRequestException('Son 21 casos'));
       expect(db.ticket.findMany).not.toHaveBeenCalled();
+    });
+  });
+
+  // What the database weighs is in src/database/rls.db-spec.ts.
+  it('are refused once the texts of their cases weigh more than the limit, all the pages together', async () => {
+    const db = fakeTenantPrisma({ $queryRaw: jest.fn().mockResolvedValueOnce([{ weight: 15 }]).mockResolvedValueOnce([{ weight: 5 }]).mockResolvedValueOnce([{ weight: 1 }]) });
+    const before = textLimit(20, 'Es demasiado texto', { notes: true, layout: false });
+
+    await inSpace(TEST_SPACE, async () => {
+      await expect(before(db.tx, [1, 2])).resolves.toBeUndefined();
+      await expect(before(db.tx, [3])).resolves.toBeUndefined();
+      await expect(before(db.tx, [4])).rejects.toEqual(new BadRequestException('Es demasiado texto'));
     });
   });
 });

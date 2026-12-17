@@ -148,6 +148,8 @@ export interface CountedFailure {
    * and the address is from now on one the username logs in from (`KnownAddresses`).
    */
   takeBack(): void;
+  /** No password was compared after all: this one does not count, and tells nothing of its address. */
+  undo(): void;
 }
 
 /**
@@ -179,10 +181,6 @@ export class LoginFailures {
     return Math.max(this.byAddress.size, this.everywhere.size);
   }
 
-  isLocked(username: string, address: string, now = Date.now()): boolean {
-    return this.lockedFor(username, address, now) > 0;
-  }
-
   /** Milliseconds left of the lock of the username for who comes from `address` (`clientAddress`); 0 when it is not locked for them. */
   lockedFor(username: string, address: string, now = Date.now()): number {
     const here = this.byAddress.lockedFor(pairKey(username, address), now);
@@ -200,6 +198,10 @@ export class LoginFailures {
         this.byAddress.clear(pair);
         anywhere.undo();
         this.known.add(username, address);
+      },
+      undo: () => {
+        here.undo();
+        anywhere.undo();
       },
     };
   }

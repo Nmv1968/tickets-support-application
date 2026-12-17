@@ -161,7 +161,7 @@ export class AdminAssistantsService {
   private async newPassword(session: TokenPayload): Promise<{ password: string; passwordHash: string }> {
     this.passwords.take(session.sub);
     const password = randomBytes(24).toString('base64url');
-    return { password, passwordHash: await hashPassword(password) };
+    return { password, passwordHash: await hashPassword(password, session.sub) };
   }
 
   private async credentials(spaceId: number, username: string, password: string): Promise<AssistantCredentialsDto> {

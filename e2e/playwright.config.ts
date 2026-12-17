@@ -21,6 +21,7 @@ const realCopy = readSnapshot()?.fixture === null;
  *   - upgrade: an installation of the v1 updated by this checkout, on a stack of
  *     `npm run stack:upgrade:v1`. Only reads, so it can run in parallel too.
  * Each suite runs on its own: `npm test` (chromium), `npm run test:fresh`, `npm run test:upgrade`.
+ * The project "screenshots" is not a suite: it makes the images of the README (`npm run screenshots`).
  */
 export default defineConfig({
   testDir: './tests',
@@ -46,11 +47,21 @@ export default defineConfig({
     { name: 'setup', testDir: './support', testMatch: /admin\.setup\.ts$/ },
     {
       name: 'chromium',
-      testIgnore: /[\\/]tests[\\/](fresh|upgrade)[\\/]/,
+      testIgnore: /[\\/]tests[\\/](fresh|upgrade|screenshots)[\\/]/,
       dependencies: ['setup'],
       use: { ...devices['Desktop Chrome'], storageState: ADMIN_STATE },
     },
     { name: 'fresh', testDir: './tests/fresh', use: { ...devices['Desktop Chrome'] } },
+    {
+      name: 'screenshots',
+      testDir: './tests/screenshots',
+      // A whole browser and in Spanish: the images have what it writes by itself, as the button that chooses a file.
+      use: {
+        ...devices['Desktop Chrome'],
+        channel: process.env.E2E_CHANNEL?.trim() || 'chromium',
+        launchOptions: { args: ['--lang=es-419'], env: { ...process.env, LANGUAGE: 'es_419' } },
+      },
+    },
     {
       name: 'upgrade',
       testDir: './tests/upgrade',

@@ -234,10 +234,13 @@ export class BoardPage {
       this.remove(event.ticket.id);
     } else if (event.kind === 'saved' && this.tickets().some((t) => t.id === event.ticket.id)) {
       this.replace(event.ticket);
-    } else {
-      // A case that is not on the board (new, reopened, or brought back from the archive), or
-      // cases changed elsewhere: the columns are read again.
+    } else if (event.kind === 'saved') {
+      // A case that is not on the board (new, reopened, or brought back from the archive): the columns are read again.
       this.board.reread();
+      return;
+    } else {
+      // Cases changed elsewhere.
+      this.board.follow();
       return;
     }
     // Columns already on their way may have been read before this change and would undo it.

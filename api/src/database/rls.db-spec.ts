@@ -12,8 +12,11 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { AuditService } from '../audit/audit.service';
 import { AuthService } from '../auth/auth.service';
+import { textLimit } from '../common/exports';
+import type { TextOptions } from '../common/exports';
 import { NO_RECORD_MESSAGE, PrismaExceptionFilter } from '../common/prisma-exception.filter';
-import { inRequest, inSpace, testUser } from '../common/testing';
+import { askerOf, inRequest, inSpace, openQueue, testUser } from '../common/testing';
+import { XLSX_TEXT_LIMIT } from '../common/xlsx';
 import { CompaniesService } from '../companies/companies.service';
 import { DashboardService } from '../dashboard/dashboard.service';
 import { ensureDbRoles } from '../db-roles';
@@ -23,6 +26,7 @@ import { TENANT_MODELS } from '../spaces/prisma-extension';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { parseTicketFilters, spaceWhere } from '../tickets/ticket-filters';
+import type { TicketFilters } from '../tickets/ticket-filters';
 import { TicketsService } from '../tickets/tickets.service';
 import { exportRows } from '../transfer/export-cases';
 import {
@@ -769,18 +773,65 @@ describeDatabase(__filename, 'row-level security', () => {
     });
 
     it('is whole in the dashboard and in the exports', async () => {
-      const summary = await inSpace(3, () => new DashboardService(prisma, audit).summary({}));
+      const summary = await inSpace(3, () => new DashboardService(prisma, audit, openQueue()).summary({}, askerOf()));
       expect(summary.totals).toMatchObject({ total: CASES, pending: CASES / 5 });
-      expect(summary.byAssignee).toHaveLength(1);
+      expect(summary.byAssignee).toEqual([{ name: 'Responsable Grande', unresolved: 0, pending: CASES / 5, resolved: (CASES * 4) / 5, total: CASES }]);
+      expect(summary.byCompany).toEqual([{ name: 'Empresa Grande', total: CASES }]);
 
-      const filters = parseTicketFilters({});
-      const rows = await inSpace(3, () => exportRows(prisma, spaceWhere(filters), filters));
+      const rows = await exported(parseTicketFilters({}));
       expect(new Set(rows.map((each) => each.id)).size).toBe(CASES);
-      expect(rows.every((each) => each.spaceId === 3 && each.assignees.length === 1)).toBe(true);
+      expect(rows.every((each) => each.company.name === 'Empresa Grande' && each.assignees.length === 1)).toBe(true);
     }, 60_000);
+
+    it('is exported in the order of the list, each case with what is its own', async () => {
+      const module = await owner.systemModule.create({ data: { spaceId: 3, name: 'Ventas', nameKey: 'ventas' } });
+      const submodule = await owner.systemModule.create({ data: { spaceId: 3, name: 'Facturas', nameKey: 'facturas', parentId: module.id } });
+      const type = await owner.supportType.create({ data: { spaceId: 3, name: 'Capacitación', nameKey: 'capacitacion', color: '#0c7beb' } });
+      const [first, last] = await Promise.all([1001, 1000 + CASES].map((number) => owner.ticket.update({ where: { spaceId_number: { spaceId: 3, number } }, data: { moduleId: submodule.id } })));
+      await owner.ticketSupportType.create({ data: { spaceId: 3, ticketId: last.id, supportTypeId: type.id } });
+      const note = (text: string, day: number) => ({ spaceId: 3, ticketId: first.id, text, searchText: text, createdAt: new Date(Date.UTC(2026, 11, day)) });
+      await owner.ticketNote.createMany({ data: [note('después', 5), note('antes', 3)] });
+
+      const rows = await exported(parseTicketFilters({ dir: 'asc' }));
+
+      expect(rows.map((each) => each.number)).toEqual(Array.from({ length: CASES }, (_, index) => 1001 + index));
+      const facturas = { name: 'Facturas', parent: { name: 'Ventas' } };
+      expect(rows[0]).toMatchObject({ id: first.id, module: facturas, supportTypes: [], notes: [{ text: 'antes' }, { text: 'después' }] });
+      expect(rows[CASES - 1]).toMatchObject({ id: last.id, module: facturas, supportTypes: [{ supportType: { name: 'Capacitación', color: '#0c7beb' } }], notes: [] });
+      expect(rows.filter((each) => each.module || each.supportTypes.length || each.notes.length)).toHaveLength(2);
+    }, 60_000);
+
+    // What `textLimit` adds up: the texts of the cases asked for, of this space alone.
+    it('weighs the texts of its cases, as characters or as what a PDF has to lay out', async () => {
+      const company = await owner.company.findFirstOrThrow({ where: { spaceId: 3 } });
+      const create = (spaceId: number, companyId: number, number: number, description: string) =>
+        owner.ticket.create({ data: { spaceId, companyId, number, date: new Date(Date.UTC(2026, 11, 1)), description, searchText: '', status: 'PENDING' } });
+      const mine = await create(3, company.id, 900_001, 'añadió\ndos-東京');
+      const foreign = await owner.company.findFirstOrThrow({ where: { spaceId: 2 } });
+      const other = await create(2, foreign.id, 900_001, 'de otro espacio');
+      await owner.ticketNote.create({ data: { spaceId: 3, ticketId: mine.id, text: 'a b', searchText: '' } });
+      /** True when the texts weigh `weight`: they pass that limit, and not one less. */
+      const weighs = async (weight: number, options: TextOptions): Promise<boolean> => {
+        const passes = (limit: number): Promise<boolean> =>
+          inSpace(3, () => prisma.tenantTransaction((tx) => textLimit(limit, 'demasiado', options)(tx, [mine.id, other.id]))).then(
+            () => true,
+            () => false,
+          );
+        return (await passes(weight)) && !(await passes(weight - 1));
+      };
+
+      expect(await weighs(13, { notes: false, layout: false })).toBe(true);
+      expect(await weighs(16, { notes: true, layout: false })).toBe(true);
+      // Two breaks, the end of a line and two letters that a PDF writes as "?" in the description, and one break in the observation.
+      expect(await weighs(16 + 5 * 10 + 20, { notes: true, layout: true })).toBe(true);
+      await owner.ticket.deleteMany({ where: { number: 900_001 } });
+    });
+
+    const exported = (filters: TicketFilters) =>
+      inSpace(3, () => exportRows(prisma, spaceWhere(filters), filters, { limit: XLSX_TEXT_LIMIT, refusal: 'Demasiado texto', layout: false }));
   });
 
-  // README.md, "Restaurar un respaldo": pg_restore --no-owner --no-privileges, and the API starts.
+  // README.md, "Restaurar": pg_restore --no-owner --no-privileges, and the API starts.
   describe('after restoring a backup', () => {
     let restored: TestDatabase | undefined;
 

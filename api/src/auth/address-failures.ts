@@ -14,7 +14,7 @@ interface Window {
 
 /** A login counted as failed before its password is compared: one of the two is called once it is known. */
 export interface Attempt {
-  /** The password was right: it does not count. */
+  /** The password was right, or none was compared: it does not count. */
   takeBack(): void;
   /** It did fail. `blocked` for the one that makes the limit with failures alone, once per window of the address. */
   failed(): 'blocked' | undefined;

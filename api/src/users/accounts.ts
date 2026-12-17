@@ -57,7 +57,7 @@ export function refuseAssistantRole(user: { isAssistant: boolean }, role: { syst
 }
 
 /** The 403 of an edit that only a superadmin may do. */
-export const PROTECTED_ACCOUNT_MESSAGE = 'Solo un superadministrador puede cambiar esta cuenta.';
+const PROTECTED_ACCOUNT_MESSAGE = 'Solo un superadministrador puede cambiar esta cuenta.';
 
 /** Which parts of an account an edit writes. */
 export interface AccountEdit {

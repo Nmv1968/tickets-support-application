@@ -227,6 +227,22 @@ describe('DashboardPage', () => {
       expect(indicator('Total')).toBe('3');
     });
 
+    // The numbers of a space with many cases take seconds: with a read cancelled for each change, they would never come.
+    it('are shown though a case changes while they are read', async () => {
+      await open();
+      const events = TestBed.inject(TicketEvents);
+      events.outdated(null);
+      fixture.detectChanges();
+      const onItsWay = read();
+      events.outdated(null);
+      fixture.detectChanges();
+      expect(onItsWay.cancelled).toBeFalse();
+
+      onItsWay.flush(fewer);
+      await show();
+      expect(indicator('Total')).toBe('3');
+    });
+
     it('of another period: the ones on screen stay until they arrive', async () => {
       await open();
       pick('Desde', '2026-01-01');

@@ -12,13 +12,13 @@ export const MORE_MESSAGES = 'Hay más errores en los datos enviados';
 export const NOT_AN_OBJECT = 'Los datos enviados deben ser un objeto JSON';
 export const MALFORMED_JSON = 'Los datos enviados no son un JSON válido';
 /** A body over the limit of its parser, `limit` bytes (100 KB unless the parser is given another). */
-export const tooLargeBody = (limit?: number): string =>
+const tooLargeBody = (limit?: number): string =>
   `Los datos enviados pesan más de ${limit ? `${Math.round(limit / 1024)} KB` : 'lo permitido'}, lo máximo que el sistema recibe en una solicitud.`;
-export const TOO_MANY_FIELDS = 'Los datos enviados tienen más campos de los que el sistema recibe en una solicitud.';
-export const TOO_DEEP = 'Los datos enviados tienen más niveles de los que el sistema lee.';
-export const UNSUPPORTED_CHARSET = 'Los datos enviados están en una codificación de caracteres que el sistema no lee. Envíalos en UTF-8.';
-export const UNSUPPORTED_ENCODING = 'Los datos enviados están comprimidos de una forma que el sistema no lee.';
-export const UNREADABLE_BODY = 'No se pudieron leer los datos enviados.';
+const TOO_MANY_FIELDS = 'Los datos enviados tienen más campos de los que el sistema recibe en una solicitud.';
+const TOO_DEEP = 'Los datos enviados tienen más niveles de los que el sistema lee.';
+const UNSUPPORTED_CHARSET = 'Los datos enviados están en una codificación de caracteres que el sistema no lee. Envíalos en UTF-8.';
+const UNSUPPORTED_ENCODING = 'Los datos enviados están comprimidos de una forma que el sistema no lee.';
+const UNREADABLE_BODY = 'No se pudieron leer los datos enviados.';
 
 /**
  * A text PostgreSQL can hold: without the NUL character nor half of a surrogate pair, with which a query
@@ -108,7 +108,7 @@ function fieldMessages(error: ValidationError, path: string): string[] {
  * The 400 of a body that breaks the rules of its DTO, one Spanish sentence per problem, each
  * naming its field (`items.0.hours` inside a list). A decorator's own message is kept as written.
  */
-export function validationMessages(errors: ValidationError[]): string[] {
+function validationMessages(errors: ValidationError[]): string[] {
   const messages = new Set<string>();
   let more = false;
   const visit = (error: ValidationError, parent?: string): void => {

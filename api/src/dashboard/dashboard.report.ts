@@ -1,6 +1,6 @@
 import { Priority, Prisma, TicketStatus } from '@prisma/client';
 import ExcelJS from 'exceljs';
-import type { CanvasRect, Content, TDocumentDefinitions, TableCell } from 'pdfmake/interfaces';
+import type { CanvasRect, Content, TableCell } from 'pdfmake/interfaces';
 import {
   NO_MODULE,
   NO_SUPPORT_TYPE,
@@ -16,12 +16,14 @@ import {
   ticketCode,
 } from '../common/labels';
 import { PDF_COLOR, PDF_HEADER_CELL, PDF_STATUS_COLOR, pdfFrame, pdfSafe } from '../common/pdf';
+import type { PdfDocument, PdfTableLayout } from '../common/pdf';
 import { EXCEL_FORMAT, excelMoment, paintHeader } from '../common/xlsx';
+import type { CaseRow } from '../tickets/every-case';
 
 // The numbers of the dashboard and the two files of its report. Everything here works on cases
 // already loaded: it reads no database and no clock, so the same cases always give the same report.
 
-/** What the numbers need from a case. */
+/** The columns the numbers need from a case. The names of its company, module, people and types come with it (`CaseRow`). */
 export const summarySelect = {
   date: true,
   status: true,
@@ -31,11 +33,6 @@ export const summarySelect = {
   dueAt: true,
   estimatedMinutes: true,
   spentMinutes: true,
-  company: { select: { name: true } },
-  assignees: { select: { assignee: { select: { name: true } } } },
-  // The full name, as the case shows it everywhere else: two submodules can share their own name.
-  module: { select: { name: true, parent: { select: { name: true } } } },
-  supportTypes: { select: { supportType: { select: { name: true, color: true } } } },
 } satisfies Prisma.TicketSelect;
 
 /** What the "Datos" sheet adds: the rest of what a person may want to group or filter the cases by. */
@@ -49,8 +46,8 @@ export const reportSelect = {
   createdBy: { select: { name: true } },
 } satisfies Prisma.TicketSelect;
 
-export type SummaryRow = Prisma.TicketGetPayload<{ select: typeof summarySelect }>;
-export type ReportRow = Prisma.TicketGetPayload<{ select: typeof reportSelect }>;
+export type SummaryRow = Omit<CaseRow<typeof summarySelect>, 'id'>;
+export type ReportRow = Omit<CaseRow<typeof reportSelect>, 'id'>;
 
 export interface StatusCount {
   name: string;
@@ -99,7 +96,7 @@ function byTotal(a: { name: string; total: number }, b: { name: string; total: n
 }
 
 /** True for an open case past its SLA deadline at the moment `now`. */
-export function isOverdue(t: { status: TicketStatus; dueAt: Date | null }, now: Date): boolean {
+function isOverdue(t: { status: TicketStatus; dueAt: Date | null }, now: Date): boolean {
   return t.status !== 'RESOLVED' && !!t.dueAt && t.dueAt < now;
 }
 
@@ -108,9 +105,23 @@ function resolutionHours(t: { status: TicketStatus; createdAt: Date; resolvedAt:
   return t.status === 'RESOLVED' && t.resolvedAt ? (t.resolvedAt.getTime() - t.createdAt.getTime()) / 3_600_000 : null;
 }
 
-/** Counts the cases every way the dashboard shows them. `now` decides which open cases are overdue. */
+/** What counts cases: it is handed them in parts, and keeps none. */
+export interface CaseCounter {
+  add: (rows: SummaryRow[]) => void;
+  /** The numbers of the cases handed to it so far. */
+  summary: () => Summary;
+}
+
+/** The numbers of cases already loaded (see `caseCounter`). */
 export function summarize(rows: SummaryRow[], now: Date): Summary {
-  const totals = { total: rows.length, unresolved: 0, pending: 0, resolved: 0, overdue: 0 };
+  const counter = caseCounter(now);
+  counter.add(rows);
+  return counter.summary();
+}
+
+/** Counts the cases every way the dashboard shows them. `now` decides which open cases are overdue. */
+export function caseCounter(now: Date): CaseCounter {
+  const totals = { total: 0, unresolved: 0, pending: 0, resolved: 0, overdue: 0 };
   const assignees = new Map<string, StatusCount>();
   const companies = new Map<string, StatusCount>();
   const modules = new Map<string, number>();
@@ -126,9 +137,10 @@ export function summarize(rows: SummaryRow[], now: Date): Summary {
   let estimatedMinutes = 0;
   let spentMinutes = 0;
 
-  for (const t of rows) {
+  const addCase = (t: SummaryRow): void => {
     const statusKey = STATUS_KEY[t.status];
     const resolved = t.status === 'RESOLVED';
+    totals.total++;
     totals[statusKey]++;
 
     const people = t.assignees.length ? t.assignees.map((link) => link.assignee.name) : [NOBODY];
@@ -174,10 +186,10 @@ export function summarize(rows: SummaryRow[], now: Date): Summary {
       estimatedMinutes += t.estimatedMinutes;
       spentMinutes += t.spentMinutes;
     }
-  }
+  };
 
-  return {
-    totals,
+  const summary = (): Summary => ({
+    totals: { ...totals },
     avgResolutionHours: resolutionCount ? Math.round((resolutionSum / resolutionCount) * 10) / 10 : null,
     slaCompliance: slaMet + slaBreached ? Math.round((slaMet / (slaMet + slaBreached)) * 100) : null,
     estimatedMinutes,
@@ -191,7 +203,8 @@ export function summarize(rows: SummaryRow[], now: Date): Summary {
     monthly: [...months.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([month, m]) => ({ month, total: m.total, resolved: m.resolved, open: m.total - m.resolved })),
-  };
+  });
+  return { add: (rows) => rows.forEach(addCase), summary };
 }
 
 /** What the report says about itself: the cases it was asked for, and when. */
@@ -447,15 +460,13 @@ function breakdown(title: string, headers: string[], widths: (number | string)[]
       headerRows: 2,
       keepWithHeaderRows: 1,
       widths,
-      body: [[{ text: title, colSpan: headers.length, bold: true, fontSize: 11, margin: [0, 0, 0, 2] }, ...headers.slice(1).map(() => ({}))], headers.map(headerCell), ...rows],
+      body: [
+        [{ text: title, colSpan: headers.length, bold: true, fontSize: 11, margin: [0, 0, 0, 2] }, ...headers.slice(1).map(() => ({}))],
+        headers.map(headerCell),
+        ...rows,
+      ],
     },
-    layout: {
-      hLineWidth: (index: number) => (index > 1 ? 0.5 : 0),
-      vLineWidth: () => 0,
-      hLineColor: () => PDF_COLOR.rule,
-      paddingTop: () => 4,
-      paddingBottom: () => 4,
-    },
+    layout: 'titledRows' satisfies PdfTableLayout,
   };
 }
 
@@ -497,7 +508,7 @@ function countBreakdown(title: string, first: string, counts: { name: string; to
  * The report of the dashboard as a document to read or print: the indicators of the screen and
  * each breakdown as a table with bars. `summary` holds the numbers of the cases it is about.
  */
-export function reportPdf(summary: Summary, options: ReportOptions): TDocumentDefinitions {
+export function reportPdf(summary: Summary, options: ReportOptions): PdfDocument {
   const { totals } = summary;
   const hours = summary.avgResolutionHours;
   const indicator = (label: string, value: string, hint = ''): TableCell => ({
@@ -528,9 +539,7 @@ export function reportPdf(summary: Summary, options: ReportOptions): TDocumentDe
   const companies = summary.byCompany.slice(0, PDF_COMPANIES);
   const left = summary.byCompany.slice(PDF_COMPANIES);
   const leftCases = left.reduce((sum, company) => sum + company.total, 0);
-  const moreCompanies = left.length
-    ? `y ${left.length} ${left.length === 1 ? 'empresa' : 'empresas'} más, con ${leftCases} ${leftCases === 1 ? 'caso' : 'casos'}`
-    : null;
+  const moreCompanies = left.length ? `y ${left.length} ${left.length === 1 ? 'empresa' : 'empresas'} más, con ${leftCases} ${leftCases === 1 ? 'caso' : 'casos'}` : null;
   const monthBar = 200;
   const monthMax = Math.max(...summary.monthly.map((m) => m.total), 0);
 
@@ -587,7 +596,7 @@ export function reportPdf(summary: Summary, options: ReportOptions): TDocumentDe
       },
       {
         table: { widths: ['*', '*', '*', '*'], body: [indicators.slice(0, 4), indicators.slice(4)] },
-        layout: { hLineWidth: () => 4, vLineWidth: () => 4, hLineColor: () => '#ffffff', vLineColor: () => '#ffffff' },
+        layout: 'tiles' satisfies PdfTableLayout,
       },
       ...(totals.total ? breakdowns : [nothing]),
     ],

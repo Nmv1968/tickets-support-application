@@ -9,6 +9,7 @@ import { SAID_MS } from '../core/announcer';
 import type { Permission, Ticket, TicketStatus } from '../core/api';
 import { Auth } from '../core/auth';
 import { Catalogs } from '../core/catalogs';
+import { FOLLOW_PAUSE_MS } from '../core/loading';
 import { STATUS_DELAY_MS } from '../core/status';
 import { TicketEvents } from '../core/ticket-events';
 import { ASSIGNEES, ticket, ticketPage } from '../testing/fixtures';
@@ -255,6 +256,30 @@ describe('BoardPage', () => {
       settle();
     }));
   });
+
+  // With several people at work, a read cancelled for each change would never end: the board would go on "Actualizando…".
+  it('shows the answer of a read on its way though someone else changes a case meanwhile, and reads the columns once more after a pause', fakeAsync(() => {
+    open();
+    events.outdated(null);
+    render();
+    const onItsWay = read();
+    events.outdated(7);
+    events.outdated(8);
+    render();
+    expect(cancelled(onItsWay)).toBeFalse();
+
+    answer(onItsWay, [OF_ANA]);
+    settle();
+    expect(cards()).toEqual(['SOP-00008']);
+    expect(el.querySelector('[aria-busy="true"]')).toBeNull();
+    http.expectNone((request) => request.url === '/api/tickets');
+
+    tick(FOLLOW_PAUSE_MS);
+    render();
+    answer(read(), [ticket(), OF_ANA]);
+    settle();
+    expect(cards()).toEqual(['SOP-00007', 'SOP-00008']);
+  }));
 
   describe('a read that fails', () => {
     it('says why, and leaves the cards it had on the board', fakeAsync(() => {

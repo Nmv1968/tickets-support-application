@@ -23,7 +23,7 @@ import { TenantPrisma } from '../tenant-prisma';
 import type { ScopedTx } from '../tenant-prisma';
 
 /** How many rows are read, and held in memory, at a time. */
-export const ROWS_PER_PAGE = 1000;
+const ROWS_PER_PAGE = 1000;
 
 /** How long the reading of the rows may take: 50,000 cases with everything of them take well under a minute. The files come after it. */
 const READ_TIMEOUT_MS = 15 * 60_000;

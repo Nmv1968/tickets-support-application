@@ -32,7 +32,7 @@ import { DEFAULT_SPACE_SETTING } from '../spaces/default-space';
 import { spaceContext } from '../spaces/space-context';
 import type { SpaceStore } from '../spaces/space-context';
 import { SPACE_NOT_FOUND, SPACE_NOT_FOUND_MESSAGE, SpaceNotFoundException } from '../spaces/space-errors';
-import { PASSWORD_COST, hashPassword } from '../users/credentials';
+import { BUSY_MESSAGE, PASSWORD_COST, hashPassword, passwordWork } from '../users/credentials';
 import { COMMON_PASSWORD_MESSAGE, USERNAME_PASSWORD_MESSAGE } from '../users/passwords';
 import { MAX_ADDRESSES } from './address-failures';
 import { AuthController } from './auth.controller';
@@ -236,7 +236,10 @@ describe('login', () => {
       [{ where: { username: 'ana' }, select: { id: true, active: true, passwordHash: true, tokenVersion: true } }],
       [{ where: { id: 5 }, select: SESSION_USER }],
     ]);
-    expect(contexts).toEqual([expect.objectContaining({ allSpaces: true, spaceId: null }), expect.objectContaining({ ownUser: true, userId: 5, spaceId: null, allSpaces: false })]);
+    expect(contexts).toEqual([
+      expect.objectContaining({ allSpaces: true, spaceId: null }),
+      expect.objectContaining({ ownUser: true, userId: 5, spaceId: null, allSpaces: false }),
+    ]);
     // Only whether theirs is the default one is looked up, and not which one it is.
     expect(db.space.findFirst.mock.calls).toEqual([[{ where: { id: 1, deletedAt: null }, select: { id: true } }]]);
     expect(db.space.findMany).not.toHaveBeenCalled();
@@ -514,6 +517,40 @@ describe('login', () => {
       expect(dummyHash(4)).toMatch(/^\$2b\$04\$.{53}$/);
       await expect(jest.requireActual<typeof import('bcryptjs')>('bcryptjs').compare('secreto1', dummyHash(4))).resolves.toBe(false);
     });
+
+    // Their password is right and they have nowhere to work: the rest of the work comes after looking for it.
+    it('answers the same 401 to who may enter no space, with no place left to do the rest of the work too', async () => {
+      const { db, controller } = setup();
+      users.vieja = { ...users.vieja, memberships: [] };
+      const findUnique = db.user.findUnique.getMockImplementation()!;
+      let open!: () => void;
+      const gate = new Promise<void>((resolve) => (open = resolve));
+      const places: Promise<void>[] = [];
+      db.user.findUnique.mockImplementation((query) => {
+        // The second read: between the two turns.
+        if (query.where.id !== undefined) places.push(...Array.from({ length: 50 }, () => passwordWork(IP, () => gate)));
+        return findUnique(query);
+      });
+
+      const refused = await refusal(controller.login({ username: 'vieja', password: 'secreto1' }, IP));
+
+      expect(refused.getStatus()).toBe(HttpStatus.UNAUTHORIZED);
+      expect(places).toHaveLength(50);
+      open();
+      await Promise.all(places);
+      users.vieja = { ...users.vieja, memberships: agent };
+    });
+
+    it('does all of that work in one turn: in two, it would wait behind the other logins twice', async () => {
+      const { controller } = setup();
+
+      const wrong = refusal(controller.login({ username: 'vieja', password: 'mal' }, IP));
+      while (!compareMock.mock.calls.length) await new Promise((resolve) => setImmediate(resolve));
+      const before = await passwordWork('10.0.0.2', () => Promise.resolve(compareMock.mock.calls.length));
+
+      expect(before).toBe(9);
+      await wrong;
+    });
   });
 
   describe('takes the same work for every username', () => {
@@ -571,7 +608,7 @@ describe('login', () => {
       const { db, controller } = setup();
       await controller.changePassword(ana, { current: 'secreto1', next: 'secreto3' });
       expect(db.user.update).toHaveBeenCalledTimes(1);
-      await hashPassword('secreto2');
+      await hashPassword('secreto2', 'prueba');
 
       // The change of the own password, and what the users of Configuración and the seed store with.
       expect(hashMock.mock.calls).toEqual([
@@ -889,6 +926,30 @@ describe('login', () => {
       expect(audit.events.slice(1)).toEqual([{ action: 'auth.address_blocked', details: { failures: ADDRESS_LIMIT }, ...anonymous }]);
       expect((await refusal(controller.login({ username: 'jefa', password: 'secreto1' }, IP))).message).toBe(ADDRESS_LIMIT_MESSAGE);
       now += 60_000;
+    });
+  });
+
+  // The passwords are compared one at a time (users/credentials.ts), and each address has a number of places.
+  describe('too many logins at once', () => {
+    it('compares none of the ones that find no place: 429, with nothing counted as a failure', async () => {
+      const { audit, controller } = setup();
+      let open!: () => void;
+      const gate = new Promise<void>((resolve) => (open = resolve));
+      const places = [IP, ana.id].flatMap((owner) => Array.from({ length: 50 }, () => passwordWork(owner, () => gate)));
+
+      for (let i = 0; i < ADDRESS_LIMIT; i++) {
+        const refused = await refusal(controller.login({ username: 'ana', password: i % 2 ? 'secreto1' : 'mal' }, IP));
+        expect(refused).toMatchObject({ message: BUSY_MESSAGE, retryAfter: 5 });
+        expect(await refusal(controller.changePassword(ana, { current: 'mal', next: 'secreto9-largo' }))).toMatchObject({ message: BUSY_MESSAGE });
+      }
+      expect(compareMock).not.toHaveBeenCalled();
+      open();
+      await Promise.all(places);
+
+      // Neither the username nor the address is locked.
+      expect((await controller.login({ username: 'ana', password: 'secreto1' }, IP)).user.id).toBe(5);
+      expect(audit.events.map(({ action }) => action)).not.toContain('auth.login_failed');
+      expect(audit.events.map(({ action }) => action)).not.toContain('auth.username_locked');
     });
   });
 
