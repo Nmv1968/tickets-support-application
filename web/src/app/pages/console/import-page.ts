@@ -6,6 +6,7 @@ import { Say } from '../../core/announcer';
 import { Confirm } from '../../core/confirm';
 import { focusProblem } from '../../core/focus';
 import { Icon } from '../../core/icon';
+import { PasswordReveal } from '../../core/password-reveal';
 import { liveResource } from '../../core/loading';
 import { SoftDisabled } from '../../core/soft-disabled';
 import { CONSOLE_URL, SpaceSession } from '../../core/space';
@@ -43,7 +44,7 @@ const STEPS: readonly { id: ImportStep; label: string }[] = [
  */
 @Component({
   selector: 'app-console-import',
-  imports: [FormsModule, RouterLink, Icon, ImportPreviewForm, ImportSource, ImportUploadCard, ListState, ProgressBar, Say, SoftDisabled, Status],
+  imports: [FormsModule, RouterLink, Icon, PasswordReveal, ImportPreviewForm, ImportSource, ImportUploadCard, ListState, ProgressBar, Say, SoftDisabled, Status],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="mx-auto flex max-w-4xl flex-col gap-4 p-3 md:p-5">
@@ -90,17 +91,19 @@ const STEPS: readonly { id: ImportStep; label: string }[] = [
               </div>
               <div class="max-w-md">
                 <label class="label" for="import-passphrase">Frase de paso</label>
-                <input
-                  id="import-passphrase"
-                  class="input aria-[invalid=true]:border-danger"
-                  name="passphrase"
-                  type="password"
-                  autocomplete="off"
-                  required
-                  [(ngModel)]="passphrase"
-                  [attr.aria-invalid]="passphraseProblem() ? 'true' : null"
-                  [attr.aria-describedby]="passphraseProblem() ? 'import-passphrase-error import-passphrase-hint' : 'import-passphrase-hint'"
-                />
+                <app-password-reveal what="frase de paso">
+                  <input
+                    id="import-passphrase"
+                    class="input aria-[invalid=true]:border-danger"
+                    name="passphrase"
+                    type="password"
+                    autocomplete="off"
+                    required
+                    [(ngModel)]="passphrase"
+                    [attr.aria-invalid]="passphraseProblem() ? 'true' : null"
+                    [attr.aria-describedby]="passphraseProblem() ? 'import-passphrase-error import-passphrase-hint' : 'import-passphrase-hint'"
+                  />
+                </app-password-reveal>
                 @if (passphraseProblem(); as problem) {
                   <p class="field-error" id="import-passphrase-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
                 }

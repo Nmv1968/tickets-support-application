@@ -28,7 +28,7 @@ test.describe('en el navegador', () => {
     });
     await page.goto('/login');
     await page.getByLabel('Usuario').fill(user.username);
-    await page.getByLabel('Contraseña').fill(user.password);
+    await page.getByLabel('Contraseña', { exact: true }).fill(user.password);
     const answer = page.waitForResponse('**/api/auth/login');
     await page.getByRole('button', { name: 'Ingresar', exact: true }).click();
     expect(await (await answer).text()).not.toMatch(TOKEN);

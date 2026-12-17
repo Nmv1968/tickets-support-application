@@ -187,7 +187,7 @@ test.describe('con la sesión desde la pantalla de ingreso', () => {
       await page.goto('/');
       await expect(page).toHaveURL(/\/login$/);
       await page.getByLabel('Usuario').fill(admin.username);
-      await page.getByLabel('Contraseña').fill(admin.password);
+      await page.getByLabel('Contraseña', { exact: true }).fill(admin.password);
       await page.getByRole('button', { name: 'Ingresar', exact: true }).click();
       await expect(page.getByRole('heading', { name: 'Casos de soporte' })).toBeVisible();
       await clean('ingreso');

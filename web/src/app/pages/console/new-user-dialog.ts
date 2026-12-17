@@ -5,6 +5,7 @@ import { Say } from '../../core/announcer';
 import { AdminApi, isOpen } from '../../core/admin-api';
 import { focusProblem } from '../../core/focus';
 import { Icon } from '../../core/icon';
+import { PasswordReveal } from '../../core/password-reveal';
 import { liveResource } from '../../core/loading';
 import { SELECT } from '../../core/select';
 import { SoftDisabled } from '../../core/soft-disabled';
@@ -33,7 +34,7 @@ interface TextField {
 /** Makes a user: who they are, the password they log in with the first time, and the space they start in, if any. */
 @Component({
   selector: 'app-new-user-dialog',
-  imports: [FormsModule, ...SELECT, ConsoleDialog, Icon, Say, SoftDisabled],
+  imports: [FormsModule, ...SELECT, ConsoleDialog, Icon, PasswordReveal, Say, SoftDisabled],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <app-console-dialog title="Nuevo usuario" icon="account-outline" (closed)="closed.emit()">
@@ -44,20 +45,22 @@ interface TextField {
               @let problem = problems()[field.id];
               <div [class.xs:col-span-2]="field.id === 'password'">
                 <label class="label" [for]="'new-' + field.id">{{ field.label }}</label>
-                <input
-                  class="input aria-[invalid=true]:border-danger"
-                  required
-                  [attr.cdkFocusInitial]="$first ? '' : null"
-                  [id]="'new-' + field.id"
-                  [name]="field.id"
-                  [type]="field.type"
-                  [placeholder]="field.placeholder"
-                  [attr.autocomplete]="field.autocomplete"
-                  [attr.maxlength]="field.max"
-                  [(ngModel)]="field.value"
-                  [attr.aria-invalid]="problem ? 'true' : null"
-                  [attr.aria-describedby]="problem ? 'new-' + field.id + '-error' : field.id === 'password' ? 'new-password-hint' : null"
-                />
+                <app-password-reveal>
+                  <input
+                    class="input aria-[invalid=true]:border-danger"
+                    required
+                    [attr.cdkFocusInitial]="$first ? '' : null"
+                    [id]="'new-' + field.id"
+                    [name]="field.id"
+                    [type]="field.type"
+                    [placeholder]="field.placeholder"
+                    [attr.autocomplete]="field.autocomplete"
+                    [attr.maxlength]="field.max"
+                    [(ngModel)]="field.value"
+                    [attr.aria-invalid]="problem ? 'true' : null"
+                    [attr.aria-describedby]="problem ? 'new-' + field.id + '-error' : field.id === 'password' ? 'new-password-hint' : null"
+                  />
+                </app-password-reveal>
                 @if (problem) {
                   <p class="field-error" [id]="'new-' + field.id + '-error'"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
                 }

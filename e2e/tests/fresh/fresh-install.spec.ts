@@ -41,7 +41,7 @@ test.describe('instalación nueva', () => {
     await page.goto('/');
     await expect(page).toHaveURL(/\/login$/);
     await page.getByLabel('Usuario').fill(ADMIN_USERNAME);
-    await page.getByLabel('Contraseña').fill(ADMIN_PASSWORD);
+    await page.getByLabel('Contraseña', { exact: true }).fill(ADMIN_PASSWORD);
     await page.getByRole('button', { name: 'Ingresar', exact: true }).click();
 
     await expect(page).toHaveURL(/\/casos$/);

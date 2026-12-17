@@ -7,6 +7,7 @@ import { Auth } from '../core/auth';
 import type { LoginState } from '../core/auth';
 import { focusProblem } from '../core/focus';
 import { Icon } from '../core/icon';
+import { PasswordReveal } from '../core/password-reveal';
 import { SoftDisabled } from '../core/soft-disabled';
 import { errorMessage } from '../core/ui';
 
@@ -15,7 +16,7 @@ const MISSING = { username: 'Escribe tu usuario.', password: 'Escribe tu contras
 
 @Component({
   selector: 'app-login',
-  imports: [FormsModule, AppLogo, Icon, Say, SoftDisabled],
+  imports: [FormsModule, AppLogo, Icon, PasswordReveal, Say, SoftDisabled],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <main class="grid min-h-dvh place-items-center p-4">
@@ -46,18 +47,20 @@ const MISSING = { username: 'Escribe tu usuario.', password: 'Escribe tu contras
         </div>
         <div>
           <label class="label" for="password">Contraseña</label>
-          <input
-            #passwordBox
-            id="password"
-            class="input aria-[invalid=true]:border-danger"
-            name="password"
-            type="password"
-            autocomplete="current-password"
-            required
-            [(ngModel)]="password"
-            [attr.aria-invalid]="missing().password || error() ? 'true' : null"
-            [attr.aria-describedby]="missing().password ? 'password-error' : error() ? 'login-error' : null"
-          />
+          <app-password-reveal>
+            <input
+              #passwordBox
+              id="password"
+              class="input aria-[invalid=true]:border-danger"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              required
+              [(ngModel)]="password"
+              [attr.aria-invalid]="missing().password || error() ? 'true' : null"
+              [attr.aria-describedby]="missing().password ? 'password-error' : error() ? 'login-error' : null"
+            />
+          </app-password-reveal>
           @if (missing().password) {
             <p class="field-error" id="password-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ missingText.password }}</p>
           }
