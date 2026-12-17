@@ -11,7 +11,7 @@ import { LOGIN_KINDS, SPACE_KINDS, alertText } from './alerts';
 import type { AlertSpace } from './alerts';
 
 /** The alerts of the last days, and the newest of them: what is older is in the audit. */
-export const SHOWN_DAYS = 30;
+const SHOWN_DAYS = 30;
 export const MAX_SHOWN = 20;
 /** The ones of failed logins, apart from those: somebody without an account can cause as many as they want, and pushes out none of the others. */
 export const MAX_LOGINS_SHOWN = 10;

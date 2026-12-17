@@ -14,7 +14,8 @@
 //                                         --admin-username: the ADMIN_USERNAME of the installation a copy comes from
 //   node scripts/stack.mjs psql [args]    psql in its database; `-f <file>` reads a file of this machine
 //   node scripts/stack.mjs backup-check   runs the backup service of the stack once, over copies left as v1 left them,
-//                                         checks what it left, and that as it starts it waits for the API
+//                                         checks what it left, and that as it starts it waits for the API; then
+//                                         the same folder with a key of age, and what that backup restores
 //   node scripts/stack.mjs entrypoint-check
 //                                         starts containers of its api image with other variables (a command of
 //                                         its own, the migrations of the README with either URL, no URL, a pool
@@ -31,7 +32,8 @@
 // with, written by the setup project of playwright.config.ts) and .upgrade-<project>.json (what the
 // database held before the upgrade, written by `upgrade`) and .importar-<project>/ (the import folder of
 // its API, where the tests put what a person would put in importar/). `down` removes them with the stack.
-// .backup-check-<project>/ holds the backup `backup-check` makes, and is gone when that command ends.
+// .backup-check-<project>/ holds the backup `backup-check` makes, and .backup-check-<project>-clear/ what
+// it decrypts of it; both are gone when that command ends.
 //
 // `down` and `up` act only on a project this script made. Without its .stack.<project>.env, `down`
 // removes it only if every container and volume of it carries the label of docker-compose.e2e.yml,
@@ -40,8 +42,8 @@
 //
 // In Node and not in a shell script: it runs the same in PowerShell, Git Bash and Linux.
 import { spawnSync } from 'node:child_process';
-import { createDecipheriv, createHash, createHmac, randomBytes, scryptSync } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createDecipheriv, createHash, createHmac, randomBytes, randomUUID, scryptSync } from 'node:crypto';
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -82,6 +84,8 @@ const snapshotFile = join(e2eDir, `.upgrade-${project}.json`);
  * one folder per project, so two runs of `backup-check` at once do not empty or mix each other's.
  */
 const BACKUP_CHECK_DIR = join(e2eDir, `.backup-check-${project}`);
+/** Where `backup.sh decrypt` leaves the encrypted backup of `backup-check` in clear. */
+const CLEAR_CHECK_DIR = `${BACKUP_CHECK_DIR}-clear`;
 /** The import folder of the stack (E2E_IMPORT_DIR of docker-compose.e2e.yml), in place of IMPORT_DIR: the one of an installation holds real backups. */
 const importDir = join(e2eDir, `.importar-${project}`);
 
@@ -228,7 +232,7 @@ function existingStack() {
  */
 function composeEnv(fileValues) {
   const env = { ...process.env };
-  for (const key of [...Object.keys(fileValues), 'COMPOSE_PROJECT_NAME', 'COMPOSE_FILE', 'COMPOSE_PROFILES', 'BACKUP_DIR', 'IMPORT_DIR']) delete env[key];
+  for (const key of [...Object.keys(fileValues), 'COMPOSE_PROJECT_NAME', 'COMPOSE_FILE', 'COMPOSE_PROFILES', 'BACKUP_DIR', 'BACKUP_KEEP_DAYS', 'BACKUP_AGE_RECIPIENT', 'IMPORT_DIR']) delete env[key];
   // The folders of this project, from the root of the repository as in docker-compose.e2e.yml.
   env.E2E_BACKUP_CHECK_DIR = `./e2e/${basename(BACKUP_CHECK_DIR)}`;
   env.E2E_IMPORT_DIR = `./e2e/${basename(importDir)}`;
@@ -276,9 +280,9 @@ function docker(args) {
  * headers or command tags). `variables` are psql variables: the SQL reads one as `:'name'`, which psql
  * writes as a quoted literal, so no value is ever joined into the SQL here.
  */
-function psqlQuery(values, sql, { singleTransaction = false, variables = {} } = {}) {
+function psqlQuery(values, sql, { singleTransaction = false, variables = {}, database = DB_NAME } = {}) {
   const settings = Object.entries(variables).flatMap(([name, value]) => ['-v', `${name}=${value}`]);
-  const args = ['exec', '-T', 'db', 'psql', '-U', DB_USER, '-d', DB_NAME, '-X', '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1', ...settings, ...(singleTransaction ? ['-1'] : []), '-f', '-'];
+  const args = ['exec', '-T', 'db', 'psql', '-U', DB_USER, '-d', database, '-X', '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1', ...settings, ...(singleTransaction ? ['-1'] : []), '-f', '-'];
   const result = compose(args, values, { capture: true, input: sql });
   if (result.status !== 0) fail(`psql falló:\n${result.stderr.trim()}`);
   return result.stdout.trim();
@@ -994,6 +998,44 @@ const LINKS_OF_BACKUP = 'cd /backups/adjuntos && find . -type f -exec stat -c "%
 const V1_SPACE = '1';
 
 /**
+ * `docker compose run` of the backup service of the stack. Its standard input is `input`, closed
+ * without one: on a stack made before the e2e labels, Compose asks whether to recreate its volumes, and
+ * a closed input answers no, as in up().
+ */
+function inBackup(values, args, { env = {}, input = '', volumes = [] } = {}) {
+  const flags = [...Object.entries(env).flatMap(([key, value]) => ['-e', `${key}=${value}`]), ...volumes.flatMap((volume) => ['-v', volume])];
+  return compose(['run', '--rm', '--no-deps', '-T', ...flags, 'backup', ...args], values, { capture: true, input });
+}
+
+/** The same, for a run that must end well. Answers what it wrote. */
+function inBackupOk(values, args, what, options) {
+  const run = inBackup(values, args, options);
+  if (run.status !== 0) fail(`${what}:\n${`${run.stdout}${run.stderr}`.trim()}`);
+  return run.stdout;
+}
+
+/** The folder of this machine `dir`, empty. The container writes as root: on Linux, only it can empty it. */
+function emptyFolder(values, dir) {
+  if (existsSync(dir)) inBackup(values, ['find', '/vaciar', '-mindepth', '1', '-delete'], { volumes: [`${dir}:/vaciar`] });
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** The inode and the number of links of each file of adjuntos/, as the container sees them: `1/<name>` → { inode, links }. */
+function backupLinks(values) {
+  const listed = inBackupOk(values, ['sh', '-c', LINKS_OF_BACKUP], 'No se pudieron leer los enlaces de la carpeta del respaldo');
+  return Object.fromEntries(
+    listed
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const match = /^(\d+) (\d+) \.\/(.+)$/.exec(line);
+        if (!match) fail(`Una línea de stat que no se entiende: "${line}".`);
+        return [match[3], { inode: match[1], links: Number(match[2]) }];
+      }),
+  );
+}
+
+/**
  * The backup service of docker-compose.yml on this stack: the folder it writes to is
  * e2e/.backup-check-<project> (docker-compose.e2e.yml), never the BACKUP_DIR of an installation.
  *
@@ -1010,36 +1052,25 @@ const V1_SPACE = '1';
  *   - no copy cut short (.tmp, .adjunto-en-copia).
  * Last, the service as it starts (`backup.sh` without `once`): its first backup waits until the API
  * of the stack answers at the address of docker-compose.yml, and an API that does not answer holds
- * it back. Then removes the folder.
+ * it back. Then the same folder with a key (encryptedBackupCheck). Removes it in the end.
  */
 function backupCheck() {
   const values = existingStack();
-  // Every run below gets a closed standard input: on a stack made before the e2e labels, Compose
-  // asks whether to recreate its volumes, and a closed input answers no, as in up().
-  const inBackup = (args, env = {}) =>
-    compose(['run', '--rm', '--no-deps', '-T', ...Object.entries(env).flatMap(([key, value]) => ['-e', `${key}=${value}`]), 'backup', ...args], values, { capture: true, input: '' });
-  // The container writes as root: on Linux, what it makes in a folder it creates cannot be removed
-  // here. Made here first, the folders are of this user, and the container empties them at the end.
-  const clean = () => inBackup(['sh', '-c', 'find /backups -mindepth 1 -delete']);
-  if (existsSync(BACKUP_CHECK_DIR)) {
-    clean();
-    rmSync(BACKUP_CHECK_DIR, { recursive: true, force: true });
-  }
+  // Its image first, with the profile that holds the service: what the build prints goes to the terminal.
+  if (compose(['--profile', 'never', 'build', 'backup'], values).status !== 0) fail('No se pudo construir la imagen del servicio backup.');
+  emptyFolder(values, BACKUP_CHECK_DIR);
+  // Made here, and not by the container: on Linux, a folder of root could not be removed here in the end.
   mkdirSync(join(BACKUP_CHECK_DIR, 'adjuntos'), { recursive: true });
   try {
-    // Its image first, with the profile that holds the service: what the build prints goes to the terminal.
-    if (compose(['--profile', 'never', 'build', 'backup'], values).status !== 0) fail('No se pudo construir la imagen del servicio backup.');
-
     // The copies of v1: every file of the folder of space 1 of the volume but the first, at the root of adjuntos/.
     const seed = `set -e; first=1; for file in /data/uploads/${V1_SPACE}/*; do [ -f "$file" ] || continue; if [ $first = 1 ]; then first=0; continue; fi; cp "$file" /backups/adjuntos/; done`;
-    const seeded = inBackup(['sh', '-c', seed]);
-    if (seeded.status !== 0) fail(`No se pudieron dejar las copias de la v1 en la carpeta del respaldo:\n${seeded.stderr.trim()}`);
+    inBackupOk(values, ['sh', '-c', seed], 'No se pudieron dejar las copias de la v1 en la carpeta del respaldo');
     const v1Copies = Object.keys(folderHashes(join(BACKUP_CHECK_DIR, 'adjuntos')));
 
     log(`Un respaldo con el servicio backup del proyecto "${project}", en ${shownPath(BACKUP_CHECK_DIR)}, con ${v1Copies.length} copia(s) de la v1 en adjuntos/…`);
-    const run = inBackup(['backup.sh', 'once']);
-    if (run.stdout.trim()) log(`backup.sh: ${run.stdout.trim()}`);
-    if (run.status !== 0) fail(`backup.sh once falló:\n${run.stderr.trim()}`);
+    const once = inBackupOk(values, ['backup.sh', 'once'], 'backup.sh once falló');
+    log(`backup.sh: ${once.trim()}`);
+    if (!once.includes('AVISO: los respaldos van sin cifrar')) fail('Sin BACKUP_AGE_RECIPIENT, el respaldo no avisó que va sin cifrar.');
 
     const names = readdirSync(BACKUP_CHECK_DIR);
     const dumps = names.filter((name) => /^soporte-\d{4}-\d{2}-\d{2}\.dump$/.test(name));
@@ -1048,23 +1079,20 @@ function backupCheck() {
     if (names.includes('.adjunto-en-copia')) fail('Quedó un adjunto a medio copiar (.adjunto-en-copia).');
     if (statSync(join(BACKUP_CHECK_DIR, dumps[0])).size === 0) fail(`${dumps[0]} está vacío.`);
 
-    const list = inBackup(['pg_restore', '--list', `/backups/${dumps[0]}`]);
-    if (list.status !== 0) fail(`pg_restore --list no lee ${dumps[0]}:\n${list.stderr.trim()}`);
+    const list = inBackupOk(values, ['pg_restore', '--list', `/backups/${dumps[0]}`], `pg_restore --list no lee ${dumps[0]}`);
     // The memberships and their roles with the users: without them, nobody logs in to what it restores.
     // With the audit too, whose rows are nowhere else.
     const tables = ['Ticket', 'Attachment', 'User', 'Membership', 'SpaceRole', 'AuditLog', '_prisma_migrations'];
-    const withoutData = tables.filter((table) => !new RegExp(`TABLE DATA public "?${table}"?(\\s|$)`, 'm').test(list.stdout));
+    const withoutData = tables.filter((table) => !new RegExp(`TABLE DATA public "?${table}"?(\\s|$)`, 'm').test(list));
     if (withoutData.length) fail(`${dumps[0]} no tiene los datos de: ${withoutData.join(', ')}.`);
     // Without grants (pg_dump --no-privileges): they name the role of the API, and a dump with them
     // fails to restore on a server that does not have that role yet.
-    const grants = list.stdout.split('\n').filter((line) => /^\d+; \d+ \d+ (?:DEFAULT )?ACL /.test(line));
+    const grants = list.split('\n').filter((line) => /^\d+; \d+ \d+ (?:DEFAULT )?ACL /.test(line));
     if (grants.length) fail(`${dumps[0]} trae permisos (GRANT) que pg_restore intentaría aplicar: ${grants.length} entrada(s) ACL.`);
 
     // The volume, and on top of it the copies of v1 at the root. Each file at the root of adjuntos/
     // (a copy of v1, or a file still at the root of the volume) also takes its name in adjuntos/1/.
-    const listed = inBackup(['sh', '-c', SHA256_OF_TREE.replace('%s', '/data/uploads')]);
-    if (listed.status !== 0) fail(`No se pudo leer el volumen de adjuntos:\n${listed.stderr.trim()}`);
-    const inVolume = sha256sumList(listed.stdout);
+    const inVolume = sha256sumList(inBackupOk(values, ['sh', '-c', SHA256_OF_TREE.replace('%s', '/data/uploads')], 'No se pudo leer el volumen de adjuntos'));
     const expected = { ...inVolume };
     for (const name of v1Copies) expected[name] = inVolume[`${V1_SPACE}/${name}`];
     for (const name of Object.keys(expected).filter((path) => !path.includes('/'))) expected[`${V1_SPACE}/${name}`] = expected[name];
@@ -1073,18 +1101,7 @@ function backupCheck() {
     if (differ.length) fail(`La copia de los adjuntos no es la del volumen: ${differ.join(', ')}.`);
 
     // Without taking the disk twice: each copy of v1 and its name in adjuntos/1/ are one file.
-    const linked = inBackup(['sh', '-c', LINKS_OF_BACKUP]);
-    if (linked.status !== 0) fail(`No se pudieron leer los enlaces de la carpeta del respaldo:\n${linked.stderr.trim()}`);
-    const inodes = Object.fromEntries(
-      linked.stdout
-        .split(/\r?\n/)
-        .filter(Boolean)
-        .map((line) => {
-          const match = /^(\d+) (\d+) \.\/(.+)$/.exec(line);
-          if (!match) fail(`Una línea de stat que no se entiende: "${line}".`);
-          return [match[3], { inode: match[1], links: Number(match[2]) }];
-        }),
-    );
+    const inodes = backupLinks(values);
     const twice = v1Copies.filter((name) => inodes[name]?.inode !== inodes[`${V1_SPACE}/${name}`]?.inode);
     if (twice.length) fail(`Copias de la v1 duplicadas en adjuntos/${V1_SPACE}/ en lugar de enlazadas: ${twice.join(', ')}.`);
     const notCopied = Object.keys(inVolume).filter((path) => path.startsWith(`${V1_SPACE}/`) && !v1Copies.includes(path.slice(V1_SPACE.length + 1)));
@@ -1099,12 +1116,13 @@ function backupCheck() {
     // docker-compose.yml. Stopped once it said what it did, or after `seconds`.
     const started = (seconds, env = {}) =>
       inBackup(
+        values,
         [
           'sh',
           '-c',
           `backup.sh > /tmp/registro 2>&1 & i=0; until grep -q "Respaldo listo" /tmp/registro || [ $i -ge ${seconds} ]; do sleep 1; i=$((i + 1)); done; kill $!; cat /tmp/registro`,
         ],
-        env,
+        { env },
       );
     const waited = started(120);
     if (!waited.stdout.includes('Respaldo listo')) fail(`Al arrancar, el servicio backup no hizo su primer respaldo con el API respondiendo:\n${waited.stdout.trim()}`);
@@ -1113,10 +1131,163 @@ function backupCheck() {
       fail(`Al arrancar, el servicio backup no esperó a un API que no responde:\n${held.stdout.trim()}`);
     }
     log('Al arrancar, el servicio backup espera a que el API responda antes de su primer respaldo, y respalda en cuanto responde.');
+
+    encryptedBackupCheck(values, { dump: dumps[0], attachments: expected, v1Copies, onlyInVolume: notCopied });
   } finally {
-    clean();
-    rmSync(BACKUP_CHECK_DIR, { recursive: true, force: true });
+    // This one last: every run of the service mounts it, and Docker would make it again.
+    emptyFolder(values, CLEAR_CHECK_DIR);
+    emptyFolder(values, BACKUP_CHECK_DIR);
   }
+}
+
+/** The database a backup is restored to, next to the one of the stack, and dropped after. */
+const RESTORED_DB = 'respaldo_restaurado';
+
+/** SQL: each table of the schema public, with its rows and the md5 of all of them, as one JSON. */
+const TABLES_SQL = `SELECT json_object_agg(tablename, (xpath('/row/found/text()', query_to_xml(
+  format('SELECT count(*) || '' '' || coalesce(md5(string_agg(t::text, E''\\n'' ORDER BY t::text)), '''') AS found FROM public.%I t', tablename),
+  false, true, '')))[1]::text ORDER BY tablename) FROM pg_tables WHERE schemaname = 'public';`;
+
+/** What every file age encrypted begins with. */
+const AGE_HEADER = 'age-encryption.org/v1\n';
+
+/**
+ * The same folder, once its installation gives BACKUP_AGE_RECIPIENT a key (docs/multi-tenant.md 10.7):
+ *   - with one that is no public key, or the private one, no backup is made, the folder stays as it was
+ *     and the log says so, without the private key;
+ *   - with a good one, the dump and the attachment the folder did not have are written encrypted, and
+ *     nothing in clear; what was there stays, and the log names it, with the command that replaces it;
+ *   - BACKUP_KEEP_DAYS counts for the dumps of both names, and not for the copy made before an update;
+ *   - `backup.sh encrypt` leaves nothing in clear, not even an attachment whose own name ends in .age, and
+ *     the copies of v1 as one file with two names;
+ *   - `backup.sh decrypt` refuses another key, and with its own gives back every attachment with its bytes
+ *     and a dump that, restored as the README says, has the same rows as the stack in every table;
+ *   - with another key, the folder names the one in use, for a new machine, and the log the one before,
+ *     until adjuntos/ starts again;
+ *   - without the key again, the next dump is in clear, and no attachment is copied twice.
+ */
+function encryptedBackupCheck(values, { dump, attachments, v1Copies, onlyInVolume }) {
+  const keyPair = (kind) => {
+    const written = inBackupOk(values, ['age-keygen', kind], 'age-keygen falló');
+    return { recipient: /age1[0-9a-z]+/.exec(written)[0], identity: /AGE-SECRET-KEY-[0-9A-Z-]+/.exec(written)[0] };
+  };
+  // As the README makes them: post-quantum, with a public key of about 2,000 characters.
+  const { recipient, identity } = keyPair('-pq');
+  const withKey = { env: { BACKUP_AGE_RECIPIENT: recipient } };
+  const inFolder = (name) => join(BACKUP_CHECK_DIR, name);
+  const isEncrypted = (path) => readFileSync(path).subarray(0, AGE_HEADER.length).toString('latin1') === AGE_HEADER;
+  /** What the folder has in clear, by its name. A dot begins the note of the key, which is public. */
+  const inClear = () => Object.keys(folderHashes(BACKUP_CHECK_DIR)).filter((name) => !basename(name).startsWith('.') && !isEncrypted(inFolder(name)));
+  const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+
+  // Dumps of other days, with the date BACKUP_KEEP_DAYS (14) looks at. One attachment the folder no
+  // longer has, so the next backup has one to copy.
+  const DAY_MS = 24 * 3600 * 1000;
+  const oldDump = (name, days) => {
+    const when = new Date(Date.now() - days * DAY_MS);
+    const path = inFolder(`${name}-${when.toISOString().slice(0, 10)}`);
+    return (extension) => {
+      writeFileSync(`${path}${extension}`, extension.endsWith('.age') ? `${AGE_HEADER}de otro día` : 'de otro día');
+      utimesSync(`${path}${extension}`, when, when);
+      return basename(`${path}${extension}`);
+    };
+  };
+  const expired = ['.dump', '.dump.age'].map(oldDump('soporte', 20));
+  const recent = oldDump('soporte', 3)('.dump.age');
+  const beforeUpdate = oldDump('antes-de-actualizar', 20)('.dump');
+  const [newAttachment] = onlyInVolume;
+  if (newAttachment) inBackupOk(values, ['rm', `/backups/adjuntos/${newAttachment}`], 'No se pudo quitar un adjunto de la carpeta del respaldo');
+
+  // A file called notas.age, which is no file of age: the API keeps its extension, and the backup of v1 copied it.
+  const ownAge = `${randomUUID()}.age`;
+  const attach = `cd /backups/adjuntos && mkdir -p ${V1_SPACE} && echo "notas sin cifrar" > ${ownAge} && cp -l ${ownAge} ${V1_SPACE}/`;
+  inBackupOk(values, ['sh', '-c', attach], 'No se pudo dejar un adjunto que se llama .age');
+  v1Copies = [...v1Copies, ownAge];
+  const ownAgeHash = folderHashes(inFolder('adjuntos'))[ownAge];
+  attachments = { ...attachments, [ownAge]: ownAgeHash, [`${V1_SPACE}/${ownAge}`]: ownAgeHash };
+
+  const before = JSON.stringify(folderHashes(BACKUP_CHECK_DIR));
+  for (const [what, value] of Object.entries({ 'una clave que no existe': 'age1noesunaclave', 'la clave privada': identity })) {
+    const refused = inBackup(values, ['backup.sh', 'once'], { env: { BACKUP_AGE_RECIPIENT: value } });
+    const said = `${refused.stdout}${refused.stderr}`;
+    if (said.includes(identity)) fail('Con la clave privada en BACKUP_AGE_RECIPIENT, el log del respaldo la muestra.');
+    if (refused.status === 0 || !said.includes('ERROR: ') || !said.includes('BACKUP_AGE_RECIPIENT')) fail(`Con ${what} en BACKUP_AGE_RECIPIENT, el respaldo no se detuvo con un error claro:\n${said.trim()}`);
+    if (JSON.stringify(folderHashes(BACKUP_CHECK_DIR)) !== before) fail(`Con ${what} en BACKUP_AGE_RECIPIENT, el respaldo cambió la carpeta.`);
+  }
+  log('Con un BACKUP_AGE_RECIPIENT que no sirve, el respaldo se detiene y la carpeta queda como estaba.');
+
+  const clearBefore = inClear().filter((name) => !expired.includes(name));
+  const first = inBackupOk(values, ['backup.sh', 'once'], 'El respaldo cifrado falló', withKey);
+  if (!existsSync(inFolder(`${dump}.age`)) || !isEncrypted(inFolder(`${dump}.age`))) fail(`El respaldo con clave no dejó ${dump}.age cifrado.`);
+  if (newAttachment && !existsSync(inFolder(`adjuntos/${newAttachment}.age`))) fail(`El adjunto nuevo no quedó en adjuntos/${newAttachment}.age.`);
+  if (!same(inClear(), clearBefore)) fail(`Con clave, lo que está sin cifrar en la carpeta ya no es lo de antes: ${inClear().join(', ')}.`);
+  if (!first.includes(`quedan ${clearBefore.length} archivo(s) sin cifrar: `) || !first.includes('backup.sh encrypt')) fail(`El respaldo no dijo lo que queda sin cifrar ni cómo reemplazarlo:\n${first.trim()}`);
+  const left = expired.filter((name) => existsSync(inFolder(name)));
+  if (left.length) fail(`Siguen en la carpeta respaldos de más de 14 días: ${left.join(', ')}.`);
+  const lost = [recent, beforeUpdate].filter((name) => !existsSync(inFolder(name)));
+  if (lost.length) fail(`El respaldo borró lo que no debía: ${lost.join(', ')}.`);
+
+  inBackupOk(values, ['backup.sh', 'encrypt'], 'backup.sh encrypt falló', withKey);
+  if (inClear().length) fail(`Después de backup.sh encrypt siguen sin cifrar: ${inClear().join(', ')}.`);
+  const dated = statSync(inFolder(`${beforeUpdate}.age`)).mtimeMs;
+  if (Math.abs(Date.now() - 20 * DAY_MS - dated) > DAY_MS) fail(`${beforeUpdate}.age no conservó la fecha del original.`);
+  const links = backupLinks(values);
+  const apart = v1Copies.filter((name) => links[`${name}.age`]?.inode !== links[`${V1_SPACE}/${name}.age`]?.inode || !links[`${name}.age`]);
+  if (apart.length) fail(`Al cifrarlas, estas copias de la v1 dejaron de ser un solo archivo: ${apart.join(', ')}.`);
+  log(`Con la clave, el respaldo va cifrado; lo de antes lo nombra el log y lo reemplaza backup.sh encrypt. Los de más de 14 días se borran con los dos nombres.`);
+
+  const decrypt = (key) => {
+    emptyFolder(values, CLEAR_CHECK_DIR);
+    mkdirSync(CLEAR_CHECK_DIR);
+    return inBackup(values, ['backup.sh', 'decrypt', `${dump}.age`], { input: `${key}\n`, volumes: [`${CLEAR_CHECK_DIR}:/descifrado`] });
+  };
+  const wrong = decrypt(keyPair('-pq=false').identity);
+  if (wrong.status === 0 || !wrong.stdout.includes('esa clave privada no abre') || readdirSync(CLEAR_CHECK_DIR).length) fail(`Con otra clave privada, backup.sh decrypt no se detuvo sin dejar nada:\n${wrong.stdout.trim()}`);
+  const opened = decrypt(identity);
+  if (opened.status !== 0) fail(`backup.sh decrypt no abrió el respaldo:\n${`${opened.stdout}${opened.stderr}`.trim()}`);
+  const clear = folderHashes(join(CLEAR_CHECK_DIR, 'adjuntos'));
+  const differ = [...new Set([...Object.keys(attachments), ...Object.keys(clear)])].filter((name) => attachments[name] !== clear[name]);
+  if (differ.length) fail(`Los adjuntos descifrados no son los del volumen: ${differ.join(', ')}.`);
+
+  psqlQuery(values, `DROP DATABASE IF EXISTS ${RESTORED_DB};`);
+  psqlQuery(values, `CREATE DATABASE ${RESTORED_DB};`);
+  try {
+    inBackupOk(
+      values,
+      ['pg_restore', `--dbname=${RESTORED_DB}`, '--clean', '--if-exists', '--no-owner', '--no-privileges', `/descifrado/${dump}`],
+      'pg_restore no restauró el respaldo descifrado',
+      { volumes: [`${CLEAR_CHECK_DIR}:/descifrado:ro`] },
+    );
+    const [live, restored] = [DB_NAME, RESTORED_DB].map((database) => JSON.parse(psqlQuery(values, TABLES_SQL, { database })));
+    const tables = Object.keys(live);
+    const changed = [...new Set([...tables, ...Object.keys(restored)])].filter((table) => live[table] !== restored[table]);
+    if (!tables.length || changed.length) fail(`La base restaurada del respaldo cifrado no es la de la pila: ${changed.join(', ') || 'no tiene tablas'}.`);
+    log(`Descifrado con su clave (otra no lo abre): ${Object.keys(clear).length} archivo(s) de adjuntos con sus bytes y, restauradas en otra base, ${tables.length} tablas con las mismas filas que la pila.`);
+  } finally {
+    psqlQuery(values, `DROP DATABASE IF EXISTS ${RESTORED_DB};`);
+  }
+
+  const other = keyPair('-pq=false').recipient;
+  /** A backup with the key `key`: the one before it that its log names, and the one the folder says is in use. */
+  const changed = (key) => {
+    const said = inBackupOk(values, ['backup.sh', 'once'], 'El respaldo falló al cambiar de clave', { env: { BACKUP_AGE_RECIPIENT: key } });
+    const before = /la clave pública cambió, .* con la anterior \((.+?)…\)/.exec(said)?.[1];
+    return { before: [recipient, other].find((one) => before && one.startsWith(before)), inUse: readFileSync(inFolder('.clave-publica'), 'utf8').trim() };
+  };
+  const keys = [changed(other), changed(recipient)];
+  if (newAttachment) {
+    if (keys[0].before !== recipient || keys[1].before !== other) fail('Al cambiar de clave, el log del respaldo no dijo cuál era la anterior.');
+  }
+  if (keys[0].inUse !== other || keys[1].inUse !== recipient) fail('Al cambiar de clave, .clave-publica no quedó con la que se usa.');
+  inBackupOk(values, ['mv', '/backups/adjuntos', '/backups/adjuntos-anteriores'], 'No se pudo apartar la carpeta de los adjuntos');
+  const fresh = changed(other);
+  if (fresh.before || fresh.inUse !== other) fail('Con adjuntos/ empezada de nuevo, el log del respaldo sigue nombrando la clave anterior.');
+  inBackupOk(values, ['sh', '-c', 'rm -r /backups/adjuntos && mv /backups/adjuntos-anteriores /backups/adjuntos'], 'No se pudo devolver la carpeta de los adjuntos');
+  log('Al cambiar de clave, la carpeta dice cuál se usa, y el log, cuál era la anterior mientras adjuntos/ tenga copias suyas.');
+
+  const again = inBackupOk(values, ['backup.sh', 'once'], 'El respaldo sin clave, después de uno con clave, falló');
+  if (!same(inClear(), [dump]) || !again.includes('AVISO: los respaldos van sin cifrar')) fail(`Al quitar la clave, se esperaba sin cifrar solo ${dump}: ${inClear().join(', ')}.\n${again.trim()}`);
+  log('Al quitar la clave, el respaldo siguiente va sin cifrar, con su aviso, y los adjuntos no se copian otra vez.');
 }
 
 // ---------------------------------------------------------------------------------------------

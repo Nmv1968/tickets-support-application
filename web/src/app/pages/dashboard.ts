@@ -390,7 +390,7 @@ export class DashboardPage {
 
   constructor() {
     // Any change to cases, here or elsewhere (see TicketEvents), can change the numbers.
-    caseEvents('dashboard.ver').subscribe(() => this.numbers.reread());
+    caseEvents('dashboard.ver').subscribe(() => this.numbers.follow());
   }
 
   protected applyPreset(preset: 'all' | 'year' | 'month'): void {

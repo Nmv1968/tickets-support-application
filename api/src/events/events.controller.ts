@@ -34,7 +34,7 @@ const SESSION: MessageEvent = { type: 'session', data: '' };
 const ALERTS: MessageEvent = { type: 'alerts', data: '' };
 
 /** A change as a stream sends it: what the browsers read. Its space (`SpaceEvent`) is not in it: only the server uses it. */
-export function changeMessage({ scope, ticketId, created, clientId }: ChangeEvent): MessageEvent {
+function changeMessage({ scope, ticketId, created, clientId }: ChangeEvent): MessageEvent {
   return { type: 'change', data: { scope, ticketId, created, clientId } };
 }
 

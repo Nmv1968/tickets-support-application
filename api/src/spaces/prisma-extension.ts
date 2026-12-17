@@ -148,7 +148,7 @@ function relationRefusal(what: string, from: string, field: string, to: string, 
  * row of another space. No query of the API pages a relation; the top-level cursor gets the space in
  * `scopedArgs`.
  */
-export function refuseGlobalToTenant(what: string, model: string, args: unknown, access = false): void {
+function refuseGlobalToTenant(what: string, model: string, args: unknown, access = false): void {
   walkRelations(what, model, args, undefined, access);
 }
 

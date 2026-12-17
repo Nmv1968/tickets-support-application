@@ -1,6 +1,8 @@
 import { BadRequestException, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { Priority, TicketStatus } from '@prisma/client';
+import { hash } from 'node:crypto';
+import { setImmediate as turn } from 'node:timers/promises';
 import { ASSIGNEES, ASSIGNEE_NAME_MAX, meansNobody } from '../assignees/assignees.service';
 import type { AuditEventOf } from '../audit/actions';
 import type { AuditService } from '../audit/audit.service';
@@ -18,12 +20,14 @@ import { allocateTicketNumbers } from '../spaces/ticket-numbers';
 import type { TicketSlot } from '../spaces/ticket-numbers';
 import { SUPPORT_TYPES, SUPPORT_TYPE_NAME_MAX, meansNoType } from '../support-types/support-types.service';
 import { originalName } from '../tickets/attachment-files';
+import { CASE_PAGE } from '../tickets/every-case';
 import { MAX_ASSIGNEES, MAX_SUPPORT_TYPES, TEXT_MAX } from '../tickets/ticket-input';
 import { requiredTicketPermissions } from '../tickets/ticket-permissions';
 import { activityStamp, slaDueAt } from '../tickets/ticket-update';
 import { ModuleCatalog, NameCatalog, moduleKey } from './name-catalogs';
 import type { CatalogEntry } from './name-catalogs';
-import { HEADER_ROWS, MAX_IMPORT_ROWS, cellText, readTable, timeOfDateCell, toDateOnly, toStatus, toTimeOnly } from './sheet-reading';
+import { HEADER_ROWS, MAX_IMPORT_ROWS } from './sheet-cells';
+import { cellText, readTable, timeOfDateCell, toDateOnly, toStatus, toTimeOnly } from './sheet-reading';
 import type { DateOrder, SheetFile } from './sheet-reading';
 
 // The import of a sheet of cases: what each row says, checked against the catalogs, and the cases
@@ -111,8 +115,20 @@ const HEADER_PATTERNS: Record<ColumnKey, RegExp> = {
 
 /** Rejected rows the answer of the import lists with their reasons. The count covers them all. */
 const REJECTED_SAMPLE = 20;
+/**
+ * Characters read of a cell that holds one name: a company, a module, a priority or a status. More than twice the
+ * longest of them, for a file that writes each accent apart from its letter, or leaves spaces around.
+ */
+const NAME_CELL_MAX = 500;
+/** Rows compared, or stored, in one go: the requests of the other spaces are answered in between. */
+const ROWS_AT_ONCE = 1_000;
+/**
+ * Names one import may add to a catalog: as many as companies there can be in its rows. A cell holds up to
+ * `MAX_ASSIGNEES` people, so a sheet of 3 MB can name 400,000, and nobody could open that catalog again.
+ */
+const MAX_NEW_NAMES = MAX_IMPORT_ROWS;
 /** Colour of a support type the import creates. A person gives it its own in Configuración. */
-export const NEW_SUPPORT_TYPE_COLOR = '#64748b';
+const NEW_SUPPORT_TYPE_COLOR = '#64748b';
 
 /**
  * Time limits of the transaction that stores an import. A `tenantTransaction` gets 5 s unless it is
@@ -139,7 +155,7 @@ export const IMPORT_STATEMENT_TIMEOUT = `${IMPORT_TRANSACTION.timeout}ms`;
 
 /**
  * Time limit of the transaction that reads what an import compares the sheet with, in the preview
- * too: every case of the space and the catalogs, five reads. Not the 5 s of a `tenantTransaction`:
+ * too: the four catalogs, and every case of the space (`storedCases`). Not the 5 s of a `tenantTransaction`:
  * those reads used to be queries of their own, each with the 30 s of the role (db-roles.ts), and a
  * space with many cases must not lose its import to the default. They keep those 30 s each
  * (`readTransaction`), one after the other on the connection of the transaction. They hold no lock a
@@ -164,6 +180,30 @@ function outOfTime(error: unknown): boolean {
 /** The priorities by the `searchKey` of their label, which is how a sheet writes them: "Crítica", "critica". */
 const PRIORITY_BY_LABEL = new Map(PRIORITIES.map((priority) => [searchKey(PRIORITY_LABEL[priority]), priority]));
 
+/**
+ * What makes two cases the same one for the import: their day, their company and their description. A digest, because the
+ * texts of every case of a space do not fit in the memory of the API.
+ */
+const caseKey = (date: string, companyKey: string | undefined, description: string): string =>
+  hash('sha256', `${date}|${companyKey}|${searchKey(description)}`, 'base64');
+
+/** The `caseKey` of every case of the space, read `CASE_PAGE` at a time. `companyKeys` has the key of the name of each company by its id. */
+async function storedCases(tx: ScopedTx, companyKeys: Map<number, string>): Promise<Set<string>> {
+  const keys = new Set<string>();
+  for (let last = 0; ; ) {
+    const page = await tx.ticket.findMany({
+      where: { number: { gt: last } },
+      orderBy: { number: 'asc' },
+      take: CASE_PAGE,
+      // Not the name of the company: Prisma would look them up one by one (see `eachCasePage`).
+      select: { number: true, date: true, companyId: true, description: true },
+    });
+    for (const { date, companyId, description } of page) keys.add(caseKey(formatDateOnly(date), companyKeys.get(companyId), description));
+    if (page.length < CASE_PAGE) return keys;
+    last = page[page.length - 1].number;
+  }
+}
+
 /** Why a row is rejected: it names something that is in no catalog. */
 const notFound = (what: string, value: string): string => `${what} «${value}» no existe`;
 
@@ -175,15 +215,24 @@ const notAllowed = (permission: PermissionKey): string =>
  * The support types a row names in its "tipo" cells, or the responsibles in its "responsable"
  * cells, each once. A cell may hold several, separated by commas or semicolons, which is how the
  * export writes them. `isEntry` says whether a text is the name of an entry of the catalog: a cell
- * that is one is not split, so a name with a comma in it can be written. `max` is the longest name
- * the catalog keeps.
+ * that is one is not split, so a name with a comma in it can be written. `longest` is the longest name
+ * the catalog keeps, and `means` says which texts are no name ("Sin asignar"). Null with more than
+ * `most`, without reading on: the row is rejected, and its names are nobody's to look for.
  */
-function namesWritten(cells: string[], isEntry: (text: string) => boolean, max: number): string[] {
+function namesWritten(
+  cells: string[],
+  isEntry: (text: string) => boolean,
+  { longest, most, means = () => false }: { longest: number; most: number; means?: (text: string) => boolean },
+): string[] | null {
   const written = new Map<string, string>();
   for (const cell of cells) {
-    const names = isEntry(cell) ? [cell] : cell.split(/[,;]/);
-    for (const name of names.map((text) => tidyName(text).slice(0, max))) {
-      if (name && !written.has(searchKey(name))) written.set(searchKey(name), name);
+    const whole = cell.length <= NAME_CELL_MAX && isEntry(cell);
+    for (const [text] of whole ? [[cell]] : cell.matchAll(/[^,;]+/g)) {
+      const name = tidyName(text.slice(0, NAME_CELL_MAX)).slice(0, longest);
+      const key = searchKey(name);
+      if (!name || means(name) || written.has(key)) continue;
+      if (written.size === most) return null;
+      written.set(key, name);
     }
   }
   return [...written.values()];
@@ -222,8 +271,8 @@ async function reserveCounterBlock(prisma: TenantPrisma, spaceId: number, count:
 }
 
 /**
- * Stores the cases of an import in `tx`, in the space `spaceId`: four statements for the whole
- * sheet, the cases, their responsibles, their support types and their observations, where one
+ * Stores the cases of an import in `tx`, in the space `spaceId`: four statements for every
+ * `ROWS_AT_ONCE` rows, the cases, their responsibles, their support types and their observations, where one
  * `create` per case took several for each. The cases take their numbers in the order of the sheet,
  * so their codes follow it, as they did case by case: the block `counterBlock` reserved for them,
  * or, in a space that numbers by id, the ids reserved here (`allocateTicketNumbers`).
@@ -249,15 +298,30 @@ async function storeCases(
   }
   // As in a case registered by hand, the deadline of the priority runs from the registration: from now.
   const now = new Date();
+  for (let from = 0; from < rows.length; from += ROWS_AT_ONCE) {
+    const page = rows.slice(from, from + ROWS_AT_ONCE).map((row, index) => ({ ...row, id: ids[from + index], number: slots[from + index].number }));
+    await storePage(tx, spaceId, page, now, createdById, links);
+  }
+}
+
+/** Stores some of the cases of an import, each with the id and the number reserved for it. */
+async function storePage(
+  tx: ScopedTx,
+  spaceId: number,
+  rows: (ParsedRow & { id: number; number: number })[],
+  now: Date,
+  createdById: number,
+  links: CaseLinks,
+): Promise<void> {
   // Midday UTC keeps the calendar day of the case stable in any time zone.
   const reportedAt = (row: ParsedRow): Date => new Date(`${row.date}T12:00:00.000Z`);
 
   await tx.ticket.createMany({
     // The registration moment (`createdAt`) is left to the database: it is now, the time of the import.
-    data: rows.map((row, index) => ({
-      id: ids[index],
+    data: rows.map((row) => ({
+      id: row.id,
       spaceId,
-      number: slots[index].number,
+      number: row.number,
       date: parseDateOnly(row.date),
       time: row.time,
       companyId: links.company(row.company),
@@ -273,17 +337,13 @@ async function storeCases(
     })),
   });
   // Each row in the space of its case: a row of another space could not point at it (docs/multi-tenant.md 3.7).
-  const assignees = rows.flatMap((row, index) =>
-    row.assignees.map((person) => ({ spaceId, ticketId: ids[index], assigneeId: links.assignee(person) })),
-  );
+  const assignees = rows.flatMap((row) => row.assignees.map((person) => ({ spaceId, ticketId: row.id, assigneeId: links.assignee(person) })));
   if (assignees.length) await tx.ticketAssignee.createMany({ data: assignees });
-  const supportTypes = rows.flatMap((row, index) =>
-    row.supportTypes.map((type) => ({ spaceId, ticketId: ids[index], supportTypeId: links.supportType(type) })),
-  );
+  const supportTypes = rows.flatMap((row) => row.supportTypes.map((type) => ({ spaceId, ticketId: row.id, supportTypeId: links.supportType(type) })));
   if (supportTypes.length) await tx.ticketSupportType.createMany({ data: supportTypes });
   // The sheet does not date its observations; the day of the case is the closest known date.
-  const notes = rows.flatMap((row, index) =>
-    row.note ? [{ spaceId, ticketId: ids[index], text: row.note, searchText: noteSearchKey(row.note), createdAt: reportedAt(row) }] : [],
+  const notes = rows.flatMap((row) =>
+    row.note ? [{ spaceId, ticketId: row.id, text: row.note, searchText: noteSearchKey(row.note), createdAt: reportedAt(row) }] : [],
   );
   if (notes.length) await tx.ticketNote.createMany({ data: notes });
 }
@@ -317,11 +377,11 @@ export async function importSheet(
 ): Promise<ImportResult> {
   const table = await readTable(file);
 
-  const headerIndex = table.findIndex((row) => {
+  const headerIndex = table.slice(0, HEADER_ROWS).findIndex((row) => {
     const cells = row.cells.map((cell) => searchKey(cellText(cell)));
     return cells.some((c) => HEADER_PATTERNS.company.test(c)) && cells.some((c) => HEADER_PATTERNS.description.test(c));
   });
-  if (headerIndex < 0 || headerIndex >= HEADER_ROWS) {
+  if (headerIndex < 0) {
     throw new BadRequestException('No se encontró la fila de encabezados. Se necesitan al menos las columnas "Empresa" y "Descripción".');
   }
 
@@ -336,25 +396,21 @@ export async function importSheet(
   }
 
   const named = { select: { id: true, name: true } } as const;
-  // One transaction for the five reads, one connection for them all (docs/multi-tenant.md 3.3).
-  const [existing, companyRows, personRows, typeRows, moduleRows] = await prisma.tenantTransaction(
-    (tx) =>
-      Promise.all([
-        // The name of the company comes from the catalog below: Prisma would look them up one by one (see `everyCase`).
-        tx.ticket.findMany({ select: { date: true, companyId: true, description: true } }),
-        tx.company.findMany(named),
-        tx.assignee.findMany(named),
-        tx.supportType.findMany(named),
-        tx.systemModule.findMany({
-          select: { id: true, name: true, parent: { select: { name: true } } },
-          // Of two modules with the same name, a sheet means the active one.
-          orderBy: [{ active: 'desc' }, { id: 'asc' }],
-        }),
-      ]),
-    IMPORT_READS,
-  );
-  const companyKeys = new Map(companyRows.map(({ id, name }) => [id, searchKey(name)]));
-  const seen = new Set(existing.map((t) => `${formatDateOnly(t.date)}|${companyKeys.get(t.companyId)}|${searchKey(t.description)}`));
+  // One transaction for all the reads, one connection for them all (docs/multi-tenant.md 3.3).
+  const [companyRows, personRows, typeRows, moduleRows, seen] = await prisma.tenantTransaction(async (tx) => {
+    const catalogs = await Promise.all([
+      tx.company.findMany(named),
+      tx.assignee.findMany(named),
+      tx.supportType.findMany(named),
+      tx.systemModule.findMany({
+        select: { id: true, name: true, parent: { select: { name: true } } },
+        // Of two modules with the same name, a sheet means the active one.
+        orderBy: [{ active: 'desc' }, { id: 'asc' }],
+      }),
+    ]);
+    const companyKeys = new Map(catalogs[0].map(({ id, name }) => [id, searchKey(name)]));
+    return [...catalogs, await storedCases(tx, companyKeys)] as const;
+  }, IMPORT_READS);
   const companies = new NameCatalog(companyRows);
   const people = new NameCatalog(personRows);
   const types = new NameCatalog(typeRows);
@@ -378,10 +434,12 @@ export async function importSheet(
     );
   }
 
-  for (const { number, cells } of dataRows) {
+  for (const [index, { number, cells }] of dataRows.entries()) {
+    if (index % ROWS_AT_ONCE === 0) await turn();
     const at = (key: ColumnKey): unknown => (positions[key].length ? cells[positions[key][0]] : null);
-    const company = tidyName(cellText(at('company'))).slice(0, COMPANY_NAME_MAX);
-    const description = cellText(at('description'));
+    const nameAt = (key: ColumnKey): string => cellText(at(key)).slice(0, NAME_CELL_MAX).trim();
+    const company = tidyName(nameAt('company')).slice(0, COMPANY_NAME_MAX);
+    const description = cellText(at('description')).slice(0, TEXT_MAX);
     if (!company || !description) {
       skippedEmpty++;
       continue;
@@ -390,7 +448,7 @@ export async function importSheet(
     lastDate = toDateOnly(at('date'), options.dateOrder) ?? lastDate;
 
     // Before anything else: a case that is already stored is left alone, whatever else its row says.
-    const key = `${lastDate}|${searchKey(company)}|${searchKey(description)}`;
+    const key = caseKey(lastDate, searchKey(company), description);
     if (seen.has(key)) {
       duplicates++;
       continue;
@@ -411,26 +469,26 @@ export async function importSheet(
     const peopleOfRow = namesWritten(
       positions.assignees.map((index) => cellText(cells[index])),
       (text) => people.has(text),
-      ASSIGNEE_NAME_MAX,
+      // "Sin asignar" in a cell is the same as leaving it empty: it is not a person to look for, or to add.
+      { longest: ASSIGNEE_NAME_MAX, most: MAX_ASSIGNEES, means: meansNobody },
     );
-    // "Sin asignar" in a cell is the same as leaving it empty: it is not a person to look for, or to add.
-    const assigneeNames = peopleOfRow.filter((person) => !meansNobody(person)).map((person) => nameIn(people, person, 'El responsable'));
-    if (assigneeNames.length > MAX_ASSIGNEES) reasons.push(`Un caso no puede tener más de ${MAX_ASSIGNEES} responsables`);
+    const assigneeNames = (peopleOfRow ?? []).map((person) => nameIn(people, person, 'El responsable'));
+    if (!peopleOfRow) reasons.push(`Un caso no puede tener más de ${MAX_ASSIGNEES} responsables`);
     const typeNames: string[] = [];
     const typesOfRow = namesWritten(
       positions.supportTypes.map((index) => cellText(cells[index])),
       (text) => types.has(text),
-      SUPPORT_TYPE_NAME_MAX,
+      { longest: SUPPORT_TYPE_NAME_MAX, most: MAX_SUPPORT_TYPES },
     );
-    for (const type of typesOfRow) {
+    for (const type of typesOfRow ?? []) {
       // "Sin tipo" is how the reports name the cases without a type. It is no type to look for,
       // and it cannot become one: the catalog refuses that name, whoever asks for it.
       if (meansNoType(type) && !types.has(type)) reasons.push(`«${type}» no es un tipo de soporte: deja la celda vacía si el caso no tiene ninguno`);
       else typeNames.push(nameIn(types, type, 'El tipo de soporte'));
     }
-    if (typesOfRow.length > MAX_SUPPORT_TYPES) reasons.push(`Un caso no puede tener más de ${MAX_SUPPORT_TYPES} tipos de soporte`);
+    if (!typesOfRow) reasons.push(`Un caso no puede tener más de ${MAX_SUPPORT_TYPES} tipos de soporte`);
 
-    const moduleText = cellText(at('module'));
+    const moduleText = nameAt('module');
     const module = moduleText ? modules.find(moduleText) : null;
     if (moduleText && module === null) {
       if (!unknownModules.has(moduleKey(moduleText))) unknownModules.set(moduleKey(moduleText), moduleText);
@@ -440,14 +498,14 @@ export async function importSheet(
       reasons.push(`Hay más de un módulo llamado «${moduleText}»: escribe su nombre completo, por ejemplo «${module[0]}»`);
     }
 
-    const priorityText = cellText(at('priority'));
+    const priorityText = nameAt('priority');
     const priority = PRIORITY_BY_LABEL.get(searchKey(priorityText)) ?? null;
     if (priorityText && !priority) {
       if (!unknownPriorities.has(searchKey(priorityText))) unknownPriorities.set(searchKey(priorityText), priorityText);
       reasons.push(notFound('La prioridad', priorityText));
     }
 
-    const statusText = cellText(at('status'));
+    const statusText = nameAt('status');
     const status = toStatus(statusText);
     if (status === null) {
       if (!unknownStatuses.has(searchKey(statusText))) unknownStatuses.set(searchKey(statusText), statusText);
@@ -473,7 +531,7 @@ export async function importSheet(
       // taken from the row above.
       time: toTimeOnly(at('time')) ?? timeOfDateCell(at('date')),
       company: companyName,
-      description: description.slice(0, TEXT_MAX),
+      description,
       status,
       priority,
       module: module && !Array.isArray(module) ? module.fullName : null,
@@ -481,6 +539,15 @@ export async function importSheet(
       supportTypes: typeNames,
       note: cellText(at('note')).slice(0, TEXT_MAX) || null,
     });
+  }
+
+  const created = { companies: companies.toCreate, assignees: people.toCreate, supportTypes: types.toCreate };
+  // In the preview too: it is where a person learns that a column is not the one they thought.
+  for (const [names, what] of [[created.companies, 'empresas'], [created.assignees, 'responsables'], [created.supportTypes, 'tipos de soporte']] as const) {
+    if (names.length <= MAX_NEW_NAMES) continue;
+    throw new BadRequestException(
+      `El archivo nombra ${names.length} ${what} que no existen y se pueden agregar hasta ${MAX_NEW_NAMES} a la vez. Revisa que esa columna tenga solo nombres.`,
+    );
   }
 
   const result: ImportResult = {
@@ -501,7 +568,7 @@ export async function importSheet(
       priorities: [...unknownPriorities.values()],
       statuses: [...unknownStatuses.values()],
     },
-    created: { companies: companies.toCreate, assignees: people.toCreate, supportTypes: types.toCreate },
+    created,
     sample: rows.slice(0, 5),
   };
   if (options.dryRun) return result;
@@ -609,7 +676,7 @@ async function addMissing(
   names: string[],
   table: {
     stored: () => Promise<CatalogEntry[]>;
-    /** One statement for them all, which skips a name whose key another entry has. */
+    /** One statement for the names given, which skips one whose key another entry has. */
     add: (names: string[]) => Promise<CatalogEntry[]>;
   },
 ): Promise<string[]> {
@@ -618,7 +685,8 @@ async function addMissing(
     .map((name) => ({ name, key: searchKey(name) }))
     .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
     .map((each) => each.name);
-  const added = await table.add(inKeyOrder);
+  const added: CatalogEntry[] = [];
+  for (let from = 0; from < inKeyOrder.length; from += ROWS_AT_ONCE) added.push(...(await table.add(inKeyOrder.slice(from, from + ROWS_AT_ONCE))));
   const isAdded = new Set(added.map((entry) => searchKey(entry.name)));
   // The names that someone else registered: read now that they are in.
   const others = added.length < names.length ? await table.stored() : [];

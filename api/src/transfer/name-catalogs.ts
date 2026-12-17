@@ -68,9 +68,12 @@ export class NameCatalog {
   }
 }
 
-/** `searchKey` of the name of a module, with its ">" spaced the same however the sheet writes it: "Ventas>Facturas". */
+/**
+ * `searchKey` of the name of a module, with its ">" spaced the same however the sheet writes it: "Ventas>Facturas".
+ * It leaves single spaces, so none is looked for here: `\s*>` takes a time that grows with the square of a run of spaces.
+ */
 export function moduleKey(name: string): string {
-  return searchKey(name.replace(/\s*>\s*/g, ' > '));
+  return searchKey(name.replace(/>/g, ' > '));
 }
 
 /**

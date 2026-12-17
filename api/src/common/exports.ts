@@ -1,7 +1,8 @@
 import { BadRequestException, StreamableFile } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { Response } from 'express';
-import type { ScopedClient } from '../spaces/tenant-prisma';
+import { currentSpaceId } from '../spaces/current-space';
+import type { ScopedClient, ScopedTx } from '../spaces/tenant-prisma';
 import { formatDateOnly, todayDateOnly } from './labels';
 
 // What the files the API makes share: the exports of the list (transfer/), the import template and
@@ -44,4 +45,41 @@ export function download(res: Response, file: Buffer, filename: FileName): Strea
 export async function refuseOverLimit(prisma: ScopedClient, where: Prisma.TicketWhereInput, limit: number, refusal: (total: number) => string): Promise<void> {
   const total = await prisma.ticket.count({ where });
   if (total > limit) throw new BadRequestException(refusal(total));
+}
+
+/** Which texts of a case a file has, and what weighs in it. */
+export interface TextOptions {
+  /** Whether the observations go in the file, besides the description. */
+  notes: boolean;
+  /**
+   * False, the weight of a text is its characters. True, so are the places where its lines may break,
+   * 10 each, and the ends of its lines, 20 more: a PDF is laid out piece by piece, and a million
+   * characters in one-letter words take it as long as five million in words of 33. Such a place is every
+   * character that is not a letter or a digit of Latin-1: `pdfSafe` writes a "?" for the others.
+   */
+  layout: boolean;
+}
+
+/**
+ * The `before` of `eachCasePage` for a file made of its cases: a 400 that says `refusal` once their
+ * texts weigh more than `limit`. The number of cases does not bound the memory of a file, nor the time:
+ * the observations of a case have no end. Weighed by the database, so that a page of cases that goes
+ * over the limit is never loaded.
+ */
+export function textLimit(limit: number, refusal: string, { notes, layout }: TextOptions): (tx: ScopedTx, ids: number[]) => Promise<void> {
+  let total = 0;
+  return async (tx, ids) => {
+    const spaceId = currentSpaceId();
+    const [page] = await tx.$queryRaw<{ weight: number }[]>`
+      SELECT COALESCE(sum(length(body) + CASE WHEN ${layout}::boolean THEN
+        10 * length(regexp_replace(body, '[0-9A-Za-zÀ-ÿ]+', '', 'g')) + 20 * (length(body) - length(replace(body, E'\\n', '')))
+      ELSE 0 END), 0)::float8 AS weight
+      FROM (
+        SELECT "description" AS body FROM "Ticket" WHERE "spaceId" = ${spaceId}::int AND "id" = ANY(${ids}::int[])
+        UNION ALL
+        SELECT "text" FROM "TicketNote" WHERE ${notes}::boolean AND "spaceId" = ${spaceId}::int AND "ticketId" = ANY(${ids}::int[])
+      ) AS texts`;
+    total += page.weight;
+    if (total > limit) throw new BadRequestException(refusal);
+  };
 }

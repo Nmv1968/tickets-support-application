@@ -2,7 +2,7 @@ import { ForbiddenException, HttpStatus } from '@nestjs/common';
 
 /** The code of the 403 of who has to change their password first: the web takes them to the screen that does it. */
 export const PASSWORD_CHANGE_REQUIRED = 'PASSWORD_CHANGE_REQUIRED';
-export const PASSWORD_CHANGE_REQUIRED_MESSAGE = 'Cambia tu contraseña para continuar.';
+const PASSWORD_CHANGE_REQUIRED_MESSAGE = 'Cambia tu contraseña para continuar.';
 
 /**
  * The 403 of every route but the ones a change of password takes, for who has the password the console

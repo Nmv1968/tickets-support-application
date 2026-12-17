@@ -9,7 +9,7 @@ import { SESSION_USER, hasSeveralSpaces, spaceAccess, spaceSummaries } from '../
 import type { SessionUser, SpaceAccess, SpaceSummary } from '../spaces/access';
 import { fillRequestStore, forUser } from '../spaces/space-context';
 import type { RequestSpace, RequestWithStore } from '../spaces/space-context';
-import { SpaceRequiredException } from '../spaces/space-errors';
+import { SpaceNotFoundException, SpaceRequiredException } from '../spaces/space-errors';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import type { ScopedClient } from '../spaces/tenant-prisma';
 import { changesSomething, requireOwnSite } from './own-site';
@@ -92,8 +92,8 @@ export const ADMIN_ONLY_MESSAGE = 'Solo un administrador puede hacer esto.';
  * The same for a role the team made, where it is not only an administrator who may: some other role can have the
  * permission. The space is named only where there is more than one.
  */
-export const NO_PERMISSION_MESSAGE = 'No tienes permiso para hacer esto.';
-export const NO_PERMISSION_IN_SPACE_MESSAGE = 'No tienes permiso para hacer esto en este espacio.';
+const NO_PERMISSION_MESSAGE = 'No tienes permiso para hacer esto.';
+const NO_PERMISSION_IN_SPACE_MESSAGE = 'No tienes permiso para hacer esto en este espacio.';
 
 /** The same, on a route of the console: the administrator of a space is told who may, not that they are not one. */
 export const SUPERADMIN_ONLY_MESSAGE = 'Solo un superadministrador puede hacer esto.';
@@ -110,7 +110,11 @@ export async function noPermission(db: Pick<ScopedClient, 'space'>, role: RoleKi
 }
 
 /** Refuses, with the 403 of the guard, what asks for a permission of `needed` that `user` lacks: for what the decorator of a route cannot say. */
-export async function requirePermissions(db: Pick<ScopedClient, 'space'>, user: Pick<AuthUser, 'permissions' | 'spaceRole'>, needed: readonly PermissionKey[]): Promise<void> {
+export async function requirePermissions(
+  db: Pick<ScopedClient, 'space'>,
+  user: Pick<AuthUser, 'permissions' | 'spaceRole'>,
+  needed: readonly PermissionKey[],
+): Promise<void> {
   if (!needed.every((key) => user.permissions.includes(key))) throw await noPermission(db, user.spaceRole);
 }
 
@@ -329,6 +333,43 @@ function allowed(required: RouteAccess, user: AuthUser): boolean {
     case 'superadmin':
       return user.superadmin;
   }
+}
+
+/**
+ * Who asked for a work that waits for its turn (`Turns`), with their session and what the route asks of
+ * them: what `stillAllowed` needs to look at them again when the turn comes.
+ */
+export interface Asker {
+  user: AuthUser;
+  session: TokenPayload;
+  required: RouteAccess;
+  /** Whether they closed the connection, or nginx did for them: nobody waits for the answer. */
+  left: () => boolean;
+}
+
+const reflector = new Reflector();
+
+/** The `Asker` of the request: what its route asks comes from the decorator of the route, so it is never written twice. */
+export const Asking = createParamDecorator((_data: unknown, ctx: ExecutionContext): Asker => {
+  const { user, session, socket } = ctx.switchToHttp().getRequest<AuthedRequest>();
+  const required = routeAccess(reflector, ctx);
+  if (!user || !session || !required) throw sessionOver();
+  return { user, session, required, left: () => socket.destroyed };
+});
+
+/**
+ * What the two guards checked when the request came, checked again now, with their same answers: 401 to a
+ * session that is over, 404 to who is no longer in the space or to a suspended one, 403 to who lost what
+ * the route asks. Answers who they are now: their role may have changed. Not inside `tenantTransaction`.
+ */
+export async function stillAllowed(prisma: TenantPrisma, { user, session, required }: Asker): Promise<AuthUser> {
+  const now = await sessionUser(prisma, session, user.space?.slug);
+  if (!now) throw sessionOver();
+  if (now.mustChangePassword) throw new PasswordChangeRequiredException();
+  // Another space may have taken the slug of theirs meanwhile.
+  if (now.space?.id !== user.space?.id) throw new SpaceNotFoundException();
+  if (!allowed(required, now)) throw await noPermission(prisma, now.spaceRole);
+  return now;
 }
 
 /**

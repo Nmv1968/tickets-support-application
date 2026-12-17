@@ -1,19 +1,22 @@
-import { Controller, Get, Query, Res, StreamableFile } from '@nestjs/common';
+import { Controller, Get, Query, Res, StreamableFile, UseFilters } from '@nestjs/common';
 import type { Response } from 'express';
-import { Permission } from '../common/auth';
+import { Asking, Permission } from '../common/auth';
+import type { Asker } from '../common/auth';
 import { download } from '../common/exports';
+import { RetryAfterFilter } from '../common/retry-after';
 import { DashboardService } from './dashboard.service';
 import type { DashboardDto } from './dashboard.service';
 
 @Controller('dashboard')
+@UseFilters(RetryAfterFilter)
 export class DashboardController {
   constructor(private readonly dashboard: DashboardService) {}
 
   /** The numbers of the cases dated in the range. `archived=exclude` leaves the archived ones out. */
   @Permission('dashboard.ver')
   @Get()
-  get(@Query('from') from?: string, @Query('to') to?: string, @Query('archived') archived?: string): Promise<DashboardDto> {
-    return this.dashboard.summary({ from, to, archived });
+  get(@Asking() asker: Asker, @Query('from') from?: string, @Query('to') to?: string, @Query('archived') archived?: string): Promise<DashboardDto> {
+    return this.dashboard.summary({ from, to, archived }, asker);
   }
 
   // The two files of the report cover the same cases as the screen: same period, same choice about
@@ -23,12 +26,13 @@ export class DashboardController {
   @Permission('dashboard.ver', 'exportar', 'casos.ver')
   @Get('export/xlsx')
   async xlsx(
+    @Asking() asker: Asker,
     @Res({ passthrough: true }) res: Response,
     @Query('from') from?: string,
     @Query('to') to?: string,
     @Query('archived') archived?: string,
   ): Promise<StreamableFile> {
-    const { file, filename } = await this.dashboard.xlsx({ from, to, archived });
+    const { file, filename } = await this.dashboard.xlsx({ from, to, archived }, asker);
     return download(res, file, filename);
   }
 
@@ -36,12 +40,13 @@ export class DashboardController {
   @Permission('dashboard.ver', 'exportar')
   @Get('export/pdf')
   async pdf(
+    @Asking() asker: Asker,
     @Res({ passthrough: true }) res: Response,
     @Query('from') from?: string,
     @Query('to') to?: string,
     @Query('archived') archived?: string,
   ): Promise<StreamableFile> {
-    const { file, filename } = await this.dashboard.pdf({ from, to, archived });
+    const { file, filename } = await this.dashboard.pdf({ from, to, archived }, asker);
     return download(res, file, filename);
   }
 }

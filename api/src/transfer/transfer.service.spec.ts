@@ -1,5 +1,7 @@
 import ExcelJS from 'exceljs';
-import { ADMIN_USER, TEST_SPACE, fakeAudit, fakeTenantPrisma } from '../common/testing';
+import { FileQueue } from '../common/file-queue';
+import { ADMIN_USER, TEST_SPACE, askerOf, caseTables, fakeAudit, fakeTenantPrisma } from '../common/testing';
+import type { FakeCase } from '../common/testing';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
 import type { SettingsService } from '../settings/settings.service';
 import { CASE_PAGE } from '../tickets/every-case';
@@ -14,11 +16,11 @@ describe('export', () => {
 
   // Outside a request, or in one without a space, there are no cases to choose from: nothing is read.
   it.each(['xlsx', 'pdf'] as const)('%s: reads nothing without the context of a space', async (format) => {
-    const db = fakeTenantPrisma({ ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow()]) } });
+    const db = fakeTenantPrisma(caseTables([exportRow()]));
     const settings = { reminderRules: () => Promise.resolve({ staleBefore: null, promiseSoonDays: 0 }) };
-    const service = new TransferService(db.client, settings as unknown as SettingsService, fakeAudit().service);
+    const service = new TransferService(db.client, settings as unknown as SettingsService, fakeAudit().service, new FileQueue(db.client));
 
-    await expect(service[format]({})).rejects.toThrow('currentSpaceId() necesita el contexto de un espacio');
+    await expect(service[format]({}, askerOf())).rejects.toThrow('currentSpaceId() necesita el contexto de un espacio');
 
     expect(db.ticket.count).not.toHaveBeenCalled();
     expect(db.ticket.findMany).not.toHaveBeenCalled();
@@ -29,22 +31,21 @@ describe('export', () => {
   it.each(['xlsx', 'pdf'] as const)('%s: loads the whole selection when it is at the limit, page after page, without a cut', async (format) => {
     const limit = { xlsx: XLSX_EXPORT_LIMIT, pdf: PDF_EXPORT_LIMIT }[format];
     const audit = fakeAudit();
-    const findMany = jest.fn().mockResolvedValueOnce(Array.from({ length: CASE_PAGE }, () => exportRow())).mockResolvedValueOnce([exportRow()]);
-    const db = { ticket: { count: jest.fn().mockResolvedValue(limit), findMany } };
+    const cases = Array.from({ length: CASE_PAGE + 1 }, (_, index) => exportRow({ id: index + 1 }));
+    const db = caseTables(cases, { total: limit });
 
     await expect(serviceOn(db, TEST_SPACE, audit)[format]({})).resolves.toBeInstanceOf(Buffer);
 
-    expect(findMany.mock.calls.map(([query]: [{ skip: number; take: number }]) => [query.skip, query.take])).toEqual([
-      [0, CASE_PAGE],
-      [CASE_PAGE, CASE_PAGE],
-    ]);
+    // The ids, all of them, and then the cases.
+    expect(db.ticket.findMany.mock.calls.map(([{ where }]) => where?.id?.in.length ?? 'todos')).toEqual(['todos', CASE_PAGE, 1]);
+    expect(db.ticket.findMany.mock.calls[0][0]).not.toHaveProperty('take');
     expect(audit.events).toMatchObject([{ action: 'export.cases', details: { format, count: CASE_PAGE + 1 } }]);
   });
 
   describe('in the audit', () => {
     it.each(['xlsx', 'pdf'] as const)('%s: leaves one row with the filters and how many cases the file has', async (format) => {
       const audit = fakeAudit();
-      const db = { ticket: { count: jest.fn().mockResolvedValue(2), findMany: jest.fn().mockResolvedValue([exportRow(), exportRow({ id: 8 })]) } };
+      const db = caseTables([exportRow(), exportRow({ id: 8 })]);
       // The page of the list is no part of the file, which has every page.
       const filters = parseTicketFilters({ status: ['PENDING'], from: '2026-11-01', archived: 'all', page: '3', pageSize: '50' });
 
@@ -89,31 +90,19 @@ describe('export', () => {
       // Archived: its row says so in a column the import does not read.
       exportRow({ id: 2, description: 'Pide un reporte', status: 'RESOLVED', assignees: [], priority: null, module: null, archivedAt: new Date(2026, 10, 5, 9, 0) }),
     ];
-    /** A system with the catalogs the cases above use, and the cases given: the export reads the name of their company, the import its id. */
-    const database = (storedCases: Record<string, unknown>[]) => ({
-      ticket: {
-        count: jest.fn().mockResolvedValue(storedCases.length),
-        findMany: jest.fn().mockResolvedValue(storedCases.map((row) => ({ ...row, companyId: 2 }))),
-        createMany: jest.fn(),
-      },
-      company: { findMany: jest.fn().mockResolvedValue([{ id: 2, name: 'ACME' }]), createManyAndReturn: jest.fn() },
-      assignee: {
-        findMany: jest.fn().mockResolvedValue([
-          { id: 3, name: 'Ana' },
-          { id: 4, name: 'Luis' },
-        ]),
-        createManyAndReturn: jest.fn(),
-      },
-      supportType: {
-        findMany: jest.fn().mockResolvedValue([
-          { id: 11, name: 'Capacitación' },
-          { id: 12, name: 'Falla del sistema' },
-        ]),
-        createManyAndReturn: jest.fn(),
-      },
-      systemModule: { findMany: jest.fn().mockResolvedValue([{ id: 22, name: 'Facturas', parent: { name: 'Ventas' } }]) },
-      slaPolicy: { findMany: jest.fn().mockResolvedValue([]) },
-    });
+    /** A system with the catalogs the cases above use, and the cases given. */
+    const database = (storedCases: FakeCase[]) => {
+      const tables = caseTables(cases);
+      const addMissing = { createManyAndReturn: jest.fn() };
+      return {
+        ...tables,
+        ticket: { ...caseTables(storedCases).ticket, createMany: jest.fn() },
+        company: { ...tables.company, ...addMissing },
+        assignee: { ...tables.assignee, ...addMissing },
+        supportType: { ...tables.supportType, ...addMissing },
+        slaPolicy: { findMany: jest.fn().mockResolvedValue([]) },
+      };
+    };
     const exported = async (): Promise<{ buffer: Buffer; originalname: string }> => ({
       buffer: await serviceOn(database(cases)).xlsx({ archived: 'all' }),
       originalname: 'casos-soporte-2026-11-12.xlsx',

@@ -14,6 +14,7 @@ import {
 } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
+import { readFile } from 'node:fs/promises';
 import { AnyPermission, CurrentUser, Member, Permission } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
@@ -21,13 +22,14 @@ import { RetryAfterFilter, TooManyAttemptsException } from '../common/retry-afte
 import { Slots } from '../common/slots';
 import { FEW_FIELDS, MB, Uploads } from '../common/uploads';
 import { currentSpaceId } from '../spaces/current-space';
+import { incomingStorage, removeFiles } from '../tickets/attachment-files';
 import { TicketsService } from '../tickets/tickets.service';
 import type { TicketDetailDto } from '../tickets/ticket-mappers';
 import { AiService } from './ai.service';
 import type { ProviderConfigDto, TicketDraft } from './ai.service';
 import { RefusedAddressError } from './guarded-fetch';
 import { AiError, isProviderId } from './types';
-import type { AiModelInfo, ProviderId } from './types';
+import type { AiImage, AiModelInfo, ProviderId } from './types';
 
 class SaveConfigDto {
   @IsOptional() @IsString() @MaxLength(500) apiKey?: string;
@@ -61,6 +63,16 @@ function providerId(value: string): ProviderId {
  */
 export const MAX_CALLS = 10;
 
+/**
+ * Bytes of images that may be at the AI at once: of one space, the most that one analysis sends, and of all of them.
+ * They are in memory until it answers, in base64, inside the JSON and on their way out: up to six times their size.
+ * Without this, ten analyses at once ended the API. The web sends each image with some hundreds of KB.
+ */
+export const MAX_SPACE_IMAGE_BYTES = MAX_IMAGES * MAX_IMAGE_BYTES;
+export const MAX_API_IMAGE_BYTES = 2 * MAX_SPACE_IMAGE_BYTES;
+/** Whose place the ones of the whole API take. */
+const API = 0;
+
 /** What the 429 of a call too many says to wait. */
 const RETRY_MS = 10_000;
 
@@ -68,6 +80,8 @@ const RETRY_MS = 10_000;
 @UseFilters(RetryAfterFilter)
 export class AiController {
   private readonly calls = new Slots(MAX_CALLS);
+  private readonly spaceImages = new Slots(MAX_SPACE_IMAGE_BYTES);
+  private readonly apiImages = new Slots(MAX_API_IMAGE_BYTES);
 
   constructor(
     private readonly ai: AiService,
@@ -144,23 +158,40 @@ export class AiController {
   @Permission('casos.editar')
   @Post('analyze')
   @HttpCode(HttpStatus.OK)
-  @Uploads(ANALYZE_LIMITS, FilesInterceptor('images', MAX_IMAGES, { limits: ANALYZE_LIMITS }))
-  analyze(@UploadedFiles() files: Express.Multer.File[] | undefined, @CurrentUser() user: AuthUser, @Body('text') text?: unknown): Promise<TicketDraft> {
+  @Uploads(ANALYZE_LIMITS, FilesInterceptor('images', MAX_IMAGES, { storage: incomingStorage, limits: ANALYZE_LIMITS }))
+  async analyze(@UploadedFiles() files: Express.Multer.File[] | undefined, @CurrentUser() user: AuthUser, @Body('text') text?: unknown): Promise<TicketDraft> {
     const images = files ?? [];
-    // Nothing checks a single value of the body before it gets here: a form field sent twice
-    // arrives as an array, and a JSON body can carry a number or an object.
-    if (text !== undefined && typeof text !== 'string') throw new BadRequestException('El campo "text" no es válido. Debe ser un solo texto.');
-    const cleanText = (text ?? '').trim().slice(0, 8000);
-    if (!images.length && !cleanText) throw new BadRequestException('Envía una imagen o un texto');
-    if (images.some((file) => !IMAGE_TYPES.includes(file.mimetype))) {
-      throw new BadRequestException('Solo se aceptan imágenes JPG, PNG, WEBP o GIF');
+    try {
+      // Nothing checks a single value of the body before it gets here: a form field sent twice
+      // arrives as an array, and a JSON body can carry a number or an object.
+      if (text !== undefined && typeof text !== 'string') throw new BadRequestException('El campo "text" no es válido. Debe ser un solo texto.');
+      const cleanText = (text ?? '').trim().slice(0, 8000);
+      if (!images.length && !cleanText) throw new BadRequestException('Envía una imagen o un texto');
+      if (images.some((file) => !IMAGE_TYPES.includes(file.mimetype))) {
+        throw new BadRequestException('Solo se aceptan imágenes JPG, PNG, WEBP o GIF');
+      }
+      return await this.run(() => this.withImages(images, (read) => this.ai.analyze(cleanText, read, user)));
+    } finally {
+      await removeFiles(images.map(({ path }) => path));
     }
-    return this.run(() =>
-      this.ai.analyze(
-        cleanText,
-        images.map((file) => ({ mime: file.mimetype, base64: file.buffer.toString('base64') })),
-        user,
-      ),
-    );
+  }
+
+  /** Does `work` with the images read from the disk, where multer left them, once there is room in memory for them. */
+  private async withImages<T>(images: Express.Multer.File[], work: (read: AiImage[]) => Promise<T>): Promise<T> {
+    const bytes = images.reduce((sum, { size }) => sum + size, 0);
+    const ofSpace = this.spaceImages.claim(currentSpaceId(), bytes);
+    const ofApi = ofSpace && this.apiImages.claim(API, bytes);
+    try {
+      if (!ofApi) {
+        throw new TooManyAttemptsException('Ya se están analizando muchas imágenes a la vez. Espera a que termine algún análisis e intenta de nuevo.', RETRY_MS);
+      }
+      const read: AiImage[] = [];
+      // One after another, so that only the base64 of each one stays.
+      for (const { mimetype, path } of images) read.push({ mime: mimetype, base64: await readFile(path, 'base64') });
+      return await work(read);
+    } finally {
+      ofApi?.();
+      ofSpace?.();
+    }
   }
 }

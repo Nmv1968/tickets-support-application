@@ -6,7 +6,7 @@ import { NO_RECORD_MESSAGE } from './prisma-exception.filter';
 export const MAX_ID = 2_147_483_647;
 
 /** The 400 of an id in the URL that is not a whole number. ParseIntPipe's own text is English. */
-export const notAnId = (name = 'id'): string => `El identificador «${name}» debe ser un número entero`;
+const notAnId = (name = 'id'): string => `El identificador «${name}» debe ser un número entero`;
 
 /**
  * Id of a record taken from the URL. A number no record can have (zero, negative, or beyond

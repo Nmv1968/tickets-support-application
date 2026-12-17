@@ -1,11 +1,19 @@
 import { inflateSync } from 'node:zlib';
 import { BadRequestException } from '@nestjs/common';
 import PdfPrinter from 'pdfmake';
-import { TEST_SPACE, fakeTenantPrisma } from '../common/testing';
+import type { PdfDocument } from '../common/pdf';
+import { TEST_SPACE, caseTables, fakeTenantPrisma } from '../common/testing';
 import { readTransaction } from '../spaces/tenant-prisma';
 import { parseTicketFilters } from '../tickets/ticket-filters';
-import { PDF_EXPORT_LIMIT } from './pdf-export';
+import { PDF_EXPORT_LIMIT, PDF_TEXT_LIMIT } from './pdf-export';
 import { active, exportRow, inTransactionCalls, serviceOn } from './testing';
+
+// Drawn in this process, where the tests see what pdfmake gets, and from a copy, as the process of the API gets it: a
+// function in it would fail. The process itself is in common/draw-pdf.spec.ts.
+jest.mock('../common/draw-pdf', () => {
+  const { renderPdf } = jest.requireActual<typeof import('../common/pdf')>('../common/pdf');
+  return { drawPdf: (document: PdfDocument) => renderPdf(structuredClone(document)) };
+});
 
 afterEach(() => jest.restoreAllMocks());
 // The exports ask for the cases of the space of the request: serviceOn calls them in TEST_SPACE.
@@ -35,6 +43,22 @@ describe('pdf', () => {
     expect(db.ticket.findMany).not.toHaveBeenCalled();
   });
 
+  // The layout takes the only process of the API: what it costs is the text, not the cases.
+  it('refuses the cases whose texts would take too long to lay out, without loading them', async () => {
+    const db = caseTables([exportRow()], { weight: PDF_TEXT_LIMIT + 1 });
+
+    const refused = serviceOn(db).pdf({});
+
+    await expect(refused).rejects.toBeInstanceOf(BadRequestException);
+    await expect(refused).rejects.toThrow(
+      'Las descripciones y observaciones de la selección actual son demasiado largas para un solo PDF. ' +
+        'Acota los filtros (por ejemplo, por fechas, estado o responsable) o exporta a Excel.',
+    );
+    // Only the ids.
+    expect(db.ticket.findMany).toHaveBeenCalledTimes(1);
+    expect(db.ticketNote.findMany).not.toHaveBeenCalled();
+  });
+
   it('does not offer Excel for a selection that Excel would refuse too', async () => {
     const db = { ticket: { count: jest.fn().mockResolvedValue(20001), findMany: jest.fn() } };
 
@@ -46,9 +70,10 @@ describe('pdf', () => {
 
   it('builds the document for 5000 cases or fewer, headed by the filters its query ran with', async () => {
     const paragraphs = watchDocument();
+    const tables = caseTables([exportRow()], { total: 5000 });
     const db = fakeTenantPrisma({
-      ticket: { count: jest.fn().mockResolvedValue(5000), findMany: jest.fn().mockResolvedValue([exportRow()]) },
-      systemModule: { findUnique: jest.fn().mockResolvedValue({ name: 'Facturas', parent: { name: 'Ventas' } }) },
+      ...tables,
+      systemModule: { ...tables.systemModule, findUnique: jest.fn().mockResolvedValue({ name: 'Facturas', parent: { name: 'Ventas' } }) },
     });
     const [inTransactionOfCases, nameInTransaction] = [db.ticket.findMany, db.systemModule.findUnique].map(inTransactionCalls);
 
@@ -62,14 +87,14 @@ describe('pdf', () => {
     expect(paragraphs()).toContain('Total: 1   ·   Resueltos: 0   ·   Pendientes: 1   ·   Sin resolver: 0');
     // One name to look up goes by itself, as any query: a transaction would only make it slower. The
     // one there is, is of the cases (`everyCase`).
-    expect(inTransactionOfCases).toEqual([true]);
+    expect(inTransactionOfCases).toEqual([true, true]);
     expect(nameInTransaction).toEqual([false]);
     expect(db.tenantTransaction).toHaveBeenCalledTimes(1);
   });
 
   // In the order of the list it was asked from. By company is by the key of its name, as the list orders.
   it('orders the cases as the list does, by company too', async () => {
-    const db = { ticket: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]) } };
+    const db = caseTables([]);
 
     await serviceOn(db).pdf({ sort: 'company', dir: 'desc' });
 
@@ -78,7 +103,7 @@ describe('pdf', () => {
 
   it('says that there are no filters only when there are none, and that the archived cases are not in it', async () => {
     const paragraphs = watchDocument();
-    const db = { ticket: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]) } };
+    const db = caseTables([]);
 
     // The order is not a filter.
     await serviceOn(db).pdf(parseTicketFilters({ sort: 'date', dir: 'asc' }));
@@ -90,7 +115,7 @@ describe('pdf', () => {
   it('lists the support types of each case in a column of their own', async () => {
     const print = jest.spyOn(PdfPrinter.prototype, 'createPdfKitDocument');
     const types = [{ supportType: { name: 'Falla del sistema' } }, { supportType: { name: 'Capacitación' } }];
-    const db = { ticket: { count: jest.fn().mockResolvedValue(2), findMany: jest.fn().mockResolvedValue([exportRow({ supportTypes: types }), exportRow({ id: 8 })]) } };
+    const db = caseTables([exportRow({ supportTypes: types }), exportRow({ id: 8 })]);
 
     await serviceOn(db).pdf({});
 
@@ -113,7 +138,7 @@ describe('pdf', () => {
   it('keeps the table inside the page when a description has a long word without spaces: it goes on in the next line', async () => {
     const address = `https://erp.example.com/${'a'.repeat(200)}`;
     const cases = [exportRow({ description: `No abre ${address}`, notes: [{ text: 'Se revisó con el cliente', createdAt: new Date(2026, 10, 2, 10, 0) }] }), exportRow({ id: 8 })];
-    const db = { ticket: { count: jest.fn().mockResolvedValue(2), findMany: jest.fn().mockResolvedValue(cases) } };
+    const db = caseTables(cases);
 
     // The file keeps what it draws compressed. Inflated, it says in plain text where each
     // rectangle and each line of text is put.
@@ -154,7 +179,7 @@ describe('pdf', () => {
   it('marks each archived case under its code, and no other', async () => {
     const print = jest.spyOn(PdfPrinter.prototype, 'createPdfKitDocument');
     const cases = [exportRow({ id: 31, number: 7, archivedAt: new Date(2026, 10, 5, 9, 0) }), exportRow({ id: 32, number: 8 })];
-    const db = { ticket: { count: jest.fn().mockResolvedValue(2), findMany: jest.fn().mockResolvedValue(cases) } };
+    const db = caseTables(cases);
 
     const file = await serviceOn(db).pdf({ archived: 'all' });
 
@@ -173,10 +198,11 @@ describe('pdf', () => {
   it('names in its header the company, the support type and the user its filters point at', async () => {
     const paragraphs = watchDocument();
     const named = (name: string): { findUnique: jest.Mock } => ({ findUnique: jest.fn().mockResolvedValue({ name }) });
+    const tables = caseTables([exportRow()]);
     const db = fakeTenantPrisma({
-      ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow()]) },
-      company: named('ACME'),
-      supportType: named('Capacitación'),
+      ...tables,
+      company: { ...tables.company, ...named('ACME') },
+      supportType: { ...tables.supportType, ...named('Capacitación') },
       membership: { findFirst: jest.fn().mockResolvedValue({ user: { name: 'José Pérez' } }) },
     });
     const lookups = [db.company.findUnique, db.supportType.findUnique, db.membership.findFirst].map(inTransactionCalls);

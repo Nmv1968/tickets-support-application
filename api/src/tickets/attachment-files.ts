@@ -50,11 +50,12 @@ export function storedName(filename: string): string {
 }
 
 /**
- * Multer writes each file of an attachment upload to disk as it arrives, under its stored name in
- * `incomingDir()`, instead of holding the whole request in memory (up to 10 files of 15 MB). If the
- * upload fails on the way (a file over the limit, a request cut short), multer removes what it wrote.
+ * Multer writes each file of an upload, the attachments of a case or the sheet of an import, to disk as it
+ * arrives, under its stored name in `incomingDir()`, instead of holding the whole request in memory (up to
+ * 10 files of 15 MB, or a sheet of 20 MB for each person who sends one). If the upload fails on the way (a
+ * file over the limit, a request cut short), multer removes what it wrote.
  */
-export const attachmentStorage = diskStorage({
+export const incomingStorage = diskStorage({
   destination: (_req, _file, done) => {
     const dir = incomingDir();
     mkdir(dir, { recursive: true }).then(

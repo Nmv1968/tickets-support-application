@@ -5,6 +5,9 @@ import { APP_GUARD, Reflector } from '@nestjs/core';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { defer, lastValueFrom, of, tap } from 'rxjs';
 import { Test } from '@nestjs/testing';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { AiController } from '../ai/ai.controller';
@@ -62,16 +65,20 @@ describe('the errors of an upload, in Spanish', () => {
 });
 
 /**
- * The upload routes that keep the file in memory, over fakes of their services: the limits are
- * those of the routes, and the messages are what multer really says, through Nest, put in Spanish.
+ * The upload routes of one file, over fakes of their services: the limits are those of the routes,
+ * and the messages are what multer really says, through Nest, put in Spanish.
  */
-describe('the upload routes that keep the file in memory', () => {
+describe('the upload routes of one file', () => {
   let app: INestApplication<App>;
+  // The import and the AI keep what arrives on disk, and here nobody takes away the sheets.
+  const uploads = process.env.UPLOAD_DIR;
+  let folder: string;
   const transfer = { import: jest.fn().mockResolvedValue({ toCreate: 0 }) };
   const ai = { analyze: jest.fn().mockResolvedValue({ description: 'Borrador' }) };
   const branding = { setLogo: jest.fn().mockResolvedValue({ version: 'v1' }) };
 
   beforeAll(async () => {
+    process.env.UPLOAD_DIR = folder = await mkdtemp(join(tmpdir(), 'soporte-subidas-'));
     const moduleRef = await Test.createTestingModule({
       controllers: [TransferController, AiController, BrandingController],
       providers: [
@@ -86,7 +93,12 @@ describe('the upload routes that keep the file in memory', () => {
     }).compile();
     app = await startedApp(moduleRef);
   });
-  afterAll(() => app.close());
+  afterAll(async () => {
+    await app.close();
+    if (uploads === undefined) delete process.env.UPLOAD_DIR;
+    else process.env.UPLOAD_DIR = uploads;
+    await rm(folder, { recursive: true, force: true });
+  });
   beforeEach(() => jest.clearAllMocks());
 
   const bytes = (size: number): Buffer => Buffer.alloc(size, 'a');

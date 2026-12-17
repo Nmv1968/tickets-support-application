@@ -252,6 +252,8 @@ export class TicketsPage {
   }
 
   private onTicketEvent(event: TicketEvent): void {
+    // Cases changed elsewhere: the page is read again, in silence.
+    if (event.kind === 'outdated') return this.list.follow();
     if (event.kind === 'saved' && !event.created) {
       // An edited case keeps its row, as in a spreadsheet, even if it stops matching the filters.
       this.replace(event.ticket);
@@ -265,7 +267,7 @@ export class TicketsPage {
     // A deleted case leaves its row at once, before the page read again comes: the panel that
     // deleted it closes now, and gives the focus to the row of its case while there is one.
     if (event.kind === 'removed') this.drop(event.id);
-    // A new or deleted case, or cases changed elsewhere: the page is read again, in silence.
+    // A new or deleted case: the page is read again, in silence.
     this.list.reread();
   }
 
@@ -395,7 +397,7 @@ export class TicketsPage {
 
   /**
    * The "Exportar" button opens its menu, or closes it. Under the right edge of the button, unless
-   * that takes the menu off the screen: on a narrow screen the row of buttons wraps, and the button
+   * that takes the menu out of sight: on a narrow screen the row of buttons wraps, and the button
    * can start a line of its own at the left edge (see popoverSide).
    */
   protected toggleExport(): void {

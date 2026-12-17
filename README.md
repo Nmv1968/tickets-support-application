@@ -34,17 +34,33 @@ Se instala en tu propia máquina o servidor con un comando. Tus datos no salen d
 
 - [Características](#características)
 - [Instalación con Docker](#instalación-con-docker) (recomendada para usarla)
+  - [Uso diario](#uso-diario)
+  - [Actualizar](#actualizar)
+  - [Actualizar a la versión 2.0](#actualizar-a-la-versión-20)
+  - [Acceso desde otras máquinas](#acceso-desde-otras-máquinas)
 - [Desarrollo en local](#desarrollo-en-local) (para modificarla)
 - [Configuración](#configuración)
+  - [Base de datos](#base-de-datos)
+  - [Personalizar](#personalizar)
 - [Respaldos](#respaldos)
+  - [Cifrar los respaldos](#cifrar-los-respaldos)
+  - [Restaurar](#restaurar)
+  - [Restaurar un respaldo anterior a una actualización](#restaurar-un-respaldo-anterior-a-una-actualización)
 - [Inteligencia artificial](#inteligencia-artificial)
 - [Asistentes de IA: MCP y skills](#asistentes-de-ia-mcp-y-skills)
+  - [Actualizar el servidor MCP](#actualizar-el-servidor-mcp)
 - [Importar una hoja de cálculo](#importar-una-hoja-de-cálculo)
 - [Exportar casos y reportes](#exportar-casos-y-reportes)
 - [Cómo funciona un caso](#cómo-funciona-un-caso)
 - [Usuarios y roles](#usuarios-y-roles)
+  - [Roles y permisos](#roles-y-permisos)
+  - [Espacios y superadmin](#espacios-y-superadmin): varios equipos en una instalación
 - [Arquitectura](#arquitectura)
 - [Seguridad](#seguridad)
+  - [Auditoría](#auditoría)
+  - [Alertas](#alertas)
+  - [Cambiar los secretos](#cambiar-los-secretos)
+  - [Límites conocidos](#límites-conocidos)
 - [Contribuir](#contribuir)
 - [Licencia](#licencia)
 
@@ -87,10 +103,11 @@ Se instala en tu propia máquina o servidor con un comando. Tus datos no salen d
 - **Tu logo.** Sube el logo de tu empresa y reemplaza el icono del menú, de la pantalla de ingreso y
   de la pestaña del navegador.
 - **Varios equipos, si hace falta.** Una instalación puede tener varios espacios, uno por equipo, sin
-  que ninguno vea nada de los demás (ver [Espacios y superadmin](#espacios-y-superadmin)). Con un solo equipo no hay
-  nada que configurar ni que elegir. Un espacio entero se exporta a un archivo, y la instalación de otro
-  equipo se importa como un espacio más.
-- **Respaldos automáticos** de la base de datos y los adjuntos, con restauración documentada.
+  que ninguno vea nada de los demás (ver [Espacios y superadmin](#espacios-y-superadmin)). Con un solo
+  equipo no hay nada que configurar ni que elegir. Un espacio entero se exporta a un archivo, y la
+  instalación de otro equipo se importa como un espacio más.
+- **Respaldos automáticos** de la base de datos y los adjuntos, [cifrados](#cifrar-los-respaldos) si quieres,
+  con restauración documentada.
 - **Tema claro y oscuro**, y diseño que se adapta al teléfono.
 
 Sin la IA configurada, todo lo demás funciona igual.
@@ -138,9 +155,11 @@ pesada que acepta necesita con margen.
 5. Abre <http://localhost:4300> e ingresa con el `ADMIN_USERNAME` y el `ADMIN_PASSWORD` que pusiste
    en `.env`.
 
-El primer arranque crea las tablas, el usuario inicial (administrador y superadministrador), un
-catálogo de módulos de ejemplo y los SLA por defecto. Desde **Configuración** se crean los demás
-usuarios y se ajusta el resto (ver [Usuarios y roles](#usuarios-y-roles)).
+El primer arranque crea las tablas, el usuario inicial (administrador del equipo y
+superadministrador de la instalación), un catálogo de módulos de ejemplo y los SLA por defecto. Desde
+**Configuración** se crean los demás usuarios y se ajusta el resto (ver
+[Usuarios y roles](#usuarios-y-roles)). Guarda una copia de `.env` en otro lugar: los
+[respaldos](#respaldos) no la incluyen.
 
 Si el API no arranca, `docker compose logs api` dice por qué. Lo habitual es un valor de `.env` que
 sigue en `change-me`: el API se niega a iniciar así.
@@ -171,141 +190,173 @@ Desktop when you sign in" para que la aplicación vuelva sola después de reinic
 ### Actualizar
 
 ```bash
-# 1. La versión instalada, por si hay que volver a ella: anótala
-git rev-parse --short HEAD
+# 1. La versión instalada: anótala, por si hay que volver a ella
+git describe --tags --always
 
 # 2. Un respaldo de este momento, y una copia suya con otro nombre
-docker compose run --rm backup sh -c 'backup.sh once && cp /backups/soporte-$(date +%F).dump /backups/antes-de-actualizar-$(date +%F).dump'
+docker compose run --rm backup sh -c 'backup.sh once && for f in /backups/soporte-$(date +%F).dump*; do cp $f /backups/antes-de-actualizar-$(date +%F-%H%M).dump${f#*.dump}; done'
 
-# 3. Actualizar: el código, la imagen de PostgreSQL y las de la aplicación, construidas de cero
-git pull
+# 3. Detener los respaldos: uno hecho mientras tanto dejaría esperando a la actualización
+docker compose stop backup
+
+# 4. El código de la versión nueva, la imagen de PostgreSQL y las de la aplicación, construidas de cero
+git fetch --tags
+git checkout v2.0.0
 docker compose pull db
 docker compose build --pull --no-cache
+
+# 5. Encender la aplicación sin los respaldos, y comprobar que el API quede "healthy"
+docker compose up -d db api web
+docker compose ps api
+
+# 6. Encender los respaldos, con su imagen nueva
 docker compose up -d
 ```
 
+En el paso 4, cambia `v2.0.0` por la versión a la que pasas. Las que hay están en
+[Releases](https://github.com/Nmv1968/tickets-support-application/releases), y lo que trae cada una, en el
+[CHANGELOG](CHANGELOG.md). Para pasar de la 1.0.0 a la 2.0.0, lee antes
+[Actualizar a la versión 2.0](#actualizar-a-la-versión-20).
+
 Los comandos se escriben igual en bash y en PowerShell; el del paso 2, con sus comillas simples.
 
-El paso 3 baja la versión actual de las imágenes base (Node, nginx y PostgreSQL, la de la base de
-datos incluida) y construye las de la aplicación de cero, sin reusar nada de construcciones
-anteriores: así llegan los arreglos de seguridad publicados hasta hoy, también los de los paquetes
-de Alpine que la imagen web actualiza al construirse. Construir de cero tarda unos
-minutos más; mientras tanto la aplicación sigue en marcha, y `docker compose up -d` la vuelve a
-encender con las imágenes nuevas.
+- **El respaldo.** La copia del paso 2 se llama `antes-de-actualizar-AAAA-MM-DD-HHMM.dump`, con la fecha y la
+  hora (y `.age` al final si los respaldos van [cifrados](#cifrar-los-respaldos)), y queda en la misma carpeta.
+  Hace falta porque el del día, `soporte-AAAA-MM-DD.dump`, se vuelve a escribir cada 6 horas y cada vez que
+  arranca el servicio de respaldos: después de actualizar ya tendría los datos de la versión nueva. El
+  servicio no toca la copia. Bórrala tú cuando ya no la necesites.
+- **El código.** `git checkout` avisa que quedas en un "detached HEAD": es lo esperado, porque usas una
+  versión y no una rama. Si cambiaste algún archivo del proyecto, como `mcp/GUIA.md`, y la versión nueva
+  también, se detiene y lo nombra: guarda tus cambios con `git stash`, repite el `git checkout` y recupéralos
+  con `git stash pop` antes de construir. Si los dos cambiaron las mismas líneas, Git las marca en el archivo
+  para que elijas. Si nombra `mcp/package-lock.json`, en Windows, lo cambió `npm` al instalar y no tú:
+  `git restore mcp/package-lock.json`, y repite. `.env` no está en Git y queda como lo tienes.
+- **Las imágenes.** Se construyen de cero sobre las versiones de hoy de Node, nginx y PostgreSQL: así llegan
+  los arreglos de seguridad publicados hasta ahora. Tarda unos minutos más, y mientras tanto la aplicación
+  sigue en marcha. Aunque no haya una versión nueva, conviene repetirlo cada mes: los mismos pasos, con la
+  versión que ya tienes.
+- **Las migraciones** de la base de datos se aplican solas al arrancar el API. El paso 5 espera a que termine
+  antes de encender la web, hasta dos minutos y medio. Si no lo logra, avisa que el API no quedó "healthy", y
+  `docker compose logs api` dice por qué.
+- **Los asistentes de IA** usan el servidor MCP desde una copia del proyecto, que se actualiza aparte: ver
+  [Actualizar el servidor MCP](#actualizar-el-servidor-mcp).
 
-Las migraciones de la base de datos se aplican solas al arrancar el API, y `docker compose up`
-espera a que termine y responda antes de encender la web (hasta dos minutos y medio; si no lo logra,
-avisa que el API no quedó "healthy" y `docker compose logs api` dice por qué). Algunas reorganizan los
-datos: la que trajo el catálogo de empresas, por ejemplo, convierte la empresa escrita en cada caso
-en una entrada del catálogo y une en una sola las que solo se distinguían por mayúsculas, tildes o
-espacios. Por eso los dos primeros pasos: son lo que permite volver atrás.
+#### Si la actualización falla
 
-Al actualizar desde una versión en la que la base de datos no impedía repetir un nombre, la
-migración revisa las empresas, los responsables, los tipos de soporte y los módulos. Si dos se
-llaman igual salvo mayúsculas, tildes o espacios (dos registros al mismo tiempo podían dejarlos
-así; en los módulos, dentro del mismo lugar), uno conserva el nombre (el activo, o el más antiguo
-de los activos) y los demás pasan a llamarse "Nombre (2)", "Nombre (3)"…; sus casos no cambian, y
-luego puedes renombrarlos o desactivarlos. Una preferencia de vista guardada con un texto que no
-es JSON, que solo deja una edición a mano de la base de datos, se borra: ya se leía como no
-guardada. Si dos adjuntos compartieran el mismo archivo guardado (no debería haber ninguno), el más
-reciente pasa a buscarlo como `dup-<id>-<nombre>`: en la carpeta de adjuntos, copia el archivo
-`<nombre>` con ese nombre nuevo.
+Si una migración falla, el API no arranca: se reinicia una y otra vez, y en su log está el error `P3009` de
+Prisma. Los datos de antes están en la copia del paso 2.
 
-Al actualizar desde una versión en la que un caso tenía un solo responsable, la migración
-`20261118090000_ticket_assignees` pasa el responsable de cada caso a la lista de responsables del
-caso, activo o no, y los casos sin responsable quedan sin ninguno. Nada más cambia: los casos, los
-responsables y su historial quedan como estaban. Un asistente conectado por MCP puede seguir
-enviando un solo `responsable`; las respuestas traen ahora `responsables`, una lista.
+1. Guarda el log: `docker compose logs api > error.txt`.
+2. Vuelve a la versión que tenías, con los pasos de
+   [Restaurar un respaldo anterior a una actualización](#restaurar-un-respaldo-anterior-a-una-actualización).
+3. [Reporta el problema](https://github.com/Nmv1968/tickets-support-application/issues) con las líneas del
+   error. Léelas antes de enviarlas: PostgreSQL puede citar el nombre de un cliente o el texto de un caso, y
+   eso no debe quedar en un issue público.
 
-Al actualizar desde una versión sin roles, todos los usuarios que ya existían quedan como
-administradores, así que nadie pierde lo que podía hacer; el usuario asistente queda como agente.
-Después, en **Configuración > Usuarios**, pasa a agente a quien no deba administrar.
+No ejecutes `prisma migrate resolve` ni cambies las tablas a mano: marcarían como hecha una migración que
+quedó a medias, y la siguiente fallaría peor. Con los mismos pasos se vuelve también si la versión nueva
+arranca y no es lo que esperabas.
 
-Al actualizar desde una versión cuyas sesiones duraban 7 días, todos vuelven a ingresar una vez: las
-sesiones abiertas antes no se aceptan (el servidor MCP ingresa de nuevo solo). Si `JWT_SECRET` o
-`APP_SECRET` tienen menos de 32 caracteres, el API no inicia hasta que los cambies. Cambiar
-`JWT_SECRET` solo cierra las sesiones; cambiar `APP_SECRET` deja ilegibles las API keys de IA
-guardadas, que hay que ingresar otra vez en **Configuración > IA**.
+### Actualizar a la versión 2.0
 
-Al actualizar desde una versión en la que el API se conectaba a la base de datos como el dueño de
-las tablas (el usuario `support` de PostgreSQL), el primer arranque crea un usuario propio para el
-API, `support_app`, que no es superusuario ni dueño de ninguna tabla (ver
-[Base de datos](#base-de-datos)). El arranque aplica las migraciones como `support`, como antes,
-le da a `support_app` lo que el API necesita y solo entonces inicia el API, conectado como
-`support_app`. No hay que cambiar nada en `.env`: su contraseña sale de `APP_SECRET`.
-`docker compose logs api` cuenta lo que hizo en las líneas que empiezan con `[db-roles]`. Desde
-ese arranque, el API usa como máximo 10 conexiones a la base de datos, una consulta suya que tarda
-más de 30 segundos se corta (en una importación, más de 120), una transacción abierta sin
-actividad se cierra a los 60 segundos, y los respaldos ya no guardan permisos (ver
-[Restaurar](#restaurar)). Una instalación con un `docker-compose.yml` propio que le da al API
-`DATABASE_URL` con el usuario `support` sigue funcionando como antes, con un aviso en el log; para
-pasar al usuario propio, cambia el nombre de esa variable a `DIRECT_DATABASE_URL`. Si ese
-`docker-compose.yml` le pone al servicio `api` un `command:` propio, como el
-`migrate deploy && node dist/main.js` de antes, cámbialo por `sh docker-entrypoint.sh`, el arranque:
-el CLI de Prisma ya no corre con una sola de las dos URLs (error P1012). Para aplicar las
-migraciones a mano, sin iniciar el API, el comando es `sh docker-entrypoint.sh --migrate-only`
-(`docker compose run --rm --no-deps api sh docker-entrypoint.sh --migrate-only`).
+Con los pasos de [Actualizar](#actualizar), desde la 1.0.0. La 2.0 permite tener
+[varios espacios](#espacios-y-superadmin), uno por equipo, en una misma instalación. Después de actualizar hay
+uno solo, «Espacio 1», con todos los datos, y para quien trabaja los casos nada cambia: las direcciones y las
+pantallas son las de siempre, quien tenía la sesión abierta sigue en ella, cada caso conserva su código
+(`SOP-00012`) y el siguiente sigue la numeración.
 
-Al actualizar desde una versión sin espacios, como la v1.0.0, la migración
-`20261209120000_spaces` prepara la base de datos para que una instalación pueda tener [varios
-espacios](#espacios-y-superadmin) de trabajo, cada uno con sus casos, sus catálogos y su configuración.
-Después de actualizar hay uno solo, «Espacio 1», con todos los datos, y en la aplicación nada
-cambia: las direcciones y las pantallas son las de siempre, quien tenía la sesión abierta sigue en
-ella, cada caso conserva su código (`SOP-00012`) y el siguiente sigue la numeración. La migración
-vuelve a escribir cada caso, así que tarda más cuantos más casos haya (en las pruebas, con 20 000
-casos, la actualización entera tomó unos segundos). Al arrancar, el API pasa los adjuntos a la
-carpeta del espacio dentro del volumen, `/data/uploads/1/`, y lo dice en su log; desde entonces el
-servicio de respaldos los copia a `backups/adjuntos/1/` (ver [Respaldos](#respaldos)). Un servidor
-MCP de una versión anterior sigue funcionando con este API mientras haya un solo espacio (ver
-[Espacios y superadmin](#espacios-y-superadmin)).
+#### Antes de actualizar
 
-Si la IA de tu equipo es un servidor compatible de la propia red que no es un Ollama en esta misma
-máquina, agrégalo a `AI_ALLOWED_HOSTS` en `.env`: sin eso, el API ya no lo llama (ver [Inteligencia
-artificial](#inteligencia-artificial)).
+- **Quién será el superadministrador.** Es una cuenta nueva que solo otro superadministrador puede cambiar
+  (ver [Usuarios y roles](#usuarios-y-roles)), y el arranque la toma de `ADMIN_USERNAME`. Revisa en `.env`
+  que nombre a quien debe serlo: un administrador que pueda ingresar. Si quedó un nombre que nadie usa, el
+  arranque crea ese usuario.
 
-Al actualizar desde una versión sin superadministrador, como la v1.0.0, nadie pierde su rol ni su
-sesión: la migración `20261215120000_roles_memberships` deja a cada usuario en «Espacio 1» con el
-rol que tenía, activo o no. Lo nuevo es el **superadministrador**, la cuenta que solo otro
-superadministrador puede cambiar (ver [Usuarios y roles](#usuarios-y-roles)). El arranque lo busca
-en el usuario de `ADMIN_USERNAME` siempre que ningún superadministrador pueda ingresar, y eso pasa
-en el primer arranque después de actualizar. Lo que hace depende de cómo está ese usuario:
+  | El usuario de `ADMIN_USERNAME` | Qué hace el arranque |
+  | --- | --- |
+  | Es un administrador activo y con contraseña | Pasa a superadministrador. Su contraseña y sus sesiones siguen igual. |
+  | No existe | Lo crea, con `ADMIN_PASSWORD`, como administrador y superadministrador. |
+  | Está desactivado, es agente o no tiene contraseña, y otro administrador puede ingresar | No lo toca: el equipo sigue igual, pero la instalación queda sin superadministrador, y el log lo avisa. |
+  | Lo mismo, y ningún administrador puede ingresar | Vuelve a ser un administrador activo, ahora superadministrador, con la contraseña que tenía o, si no tenía, con `ADMIN_PASSWORD`. Sus sesiones se cierran. |
 
-| El usuario de `ADMIN_USERNAME` | Qué hace el arranque |
-| --- | --- |
-| Es un administrador activo y con contraseña | Pasa a superadministrador. Su contraseña y sus sesiones siguen igual. |
-| No existe | Lo crea, con `ADMIN_PASSWORD`, como administrador y superadministrador. |
-| Está desactivado, es agente o no tiene contraseña, y otro administrador puede ingresar | No lo toca: el equipo sigue igual, pero la instalación queda sin superadministrador, y el log lo avisa. |
-| Lo mismo, y ningún administrador puede ingresar | Vuelve a ser un administrador activo, ahora superadministrador, con la contraseña que tenía o, si no tenía, con `ADMIN_PASSWORD`. Sus sesiones se cierran. |
+- **Una IA en un servidor propio.** Si tu proveedor de IA es un servidor de tu red que no es un Ollama en esta
+  misma máquina, agrégalo a `AI_ALLOWED_HOSTS` en `.env`: sin eso, el API ya no lo llama (ver
+  [Inteligencia artificial](#inteligencia-artificial)).
+- **Un proxy delante.** Tiene que pasar el `Host` que usó el navegador, o decirlo en `X-Forwarded-Host` (ver
+  [Acceso desde otras máquinas](#acceso-desde-otras-máquinas)). Sin eso, al guardar aparece «Esta petición no
+  viene de la página de la aplicación».
+- **Un `docker-compose.yml` propio.** Si le da al API `DATABASE_URL` con el usuario `support`, sigue
+  funcionando, con un aviso en el log. Para pasar al usuario propio del API, cambia el nombre de esa variable a
+  `DIRECT_DATABASE_URL`. Si le pone al servicio `api` un `command:`, como el
+  `migrate deploy && node dist/main.js` de antes, cámbialo por `sh docker-entrypoint.sh`: sin eso no arranca
+  (ver [Base de datos](#base-de-datos)).
 
-Antes de actualizar, revisa que `ADMIN_USERNAME` nombre a quien debe ser el superadministrador: si en
-`.env` quedó un nombre que nadie usa, el arranque crea ese usuario. Después,
-`docker compose logs api` dice qué hizo. Si avisa que la instalación quedó sin superadministrador,
-pon en `ADMIN_USERNAME` el usuario de un administrador activo y vuelve a crear el contenedor con
-`docker compose up -d`. No lo dejes para después: mientras no haya superadministrador, cualquier
-administrador puede, en **Configuración > Usuarios**, activar la cuenta que nombra `ADMIN_USERNAME`,
-ponerle una contraseña y pasarla a administrador, y el siguiente arranque la hace superadministrador.
-De eso queda una fila en la [auditoría](#auditoría) y, si no es el primer arranque después de actualizar,
-una [alerta](#alertas) para los superadministradores. Mientras un superadministrador pueda ingresar, los
-demás arranques no cambian a nadie por esto, aunque cambies `ADMIN_USERNAME`.
+#### Al arrancar
 
-La v1.0.0 no tenía auditoría ni alertas. Para un agente, tenerlas no cambia nada en la aplicación. Los
-administradores tienen **Configuración > Auditoría** y, en la campana, las [alertas](#alertas), que solo
-se ven cuando hay alguna; el superadministrador tiene además **Consola > Auditoría**. La migración
-`20261215140000_audit_log` crea la tabla de la [auditoría](#auditoría), que empieza vacía: guarda lo que
-pasa desde ese arranque, y lo de antes sigue solo en el historial de cada caso.
-La migración `20261215160000_row_level_security` activa la seguridad por filas de PostgreSQL (ver
-[Base de datos](#base-de-datos)). Si otro usuario de PostgreSQL lee las tablas, por ejemplo para
-informes, deja de poder leerlas hasta que le des BYPASSRLS, como dice esa sección.
+El primer arranque tarda más que los demás, porque vuelve a escribir cada caso y pasa los adjuntos a la carpeta
+del espacio: unos segundos, también con 100 000 casos. `docker compose logs api` cuenta lo que hizo con el
+usuario de la base de datos, con los adjuntos y con el superadministrador.
 
-El paso 2 hace un respaldo (ver [Respaldos](#respaldos)) y lo copia, dentro del contenedor, a
-`antes-de-actualizar-AAAA-MM-DD.dump`, con la fecha de hoy, en la misma carpeta de respaldos. La
-copia hace falta porque el respaldo del día, `soporte-AAAA-MM-DD.dump`, se vuelve a escribir cada 6
-horas y cada vez que arranca el servicio de respaldos: después de actualizar ya tendría los datos
-reorganizados. De la base de datos, ese servicio solo escribe y borra archivos `soporte-*.dump`,
-así que la copia queda como está hasta que la borres tú.
+**Si avisa que la instalación quedó sin superadministrador**, pon en `ADMIN_USERNAME` el usuario de un
+administrador activo y vuelve a crear el contenedor con `docker compose up -d`. No lo dejes para después:
+mientras no haya uno, cualquier administrador puede, en **Configuración > Usuarios**, activar la cuenta que
+nombra `ADMIN_USERNAME`, ponerle una contraseña y pasarla a administrador, y el siguiente arranque la hace
+superadministrador. Cuando ya hay uno que puede ingresar, los arranques no cambian a nadie por esto, aunque
+cambies `ADMIN_USERNAME`.
 
-Si la actualización no salió como esperabas, se vuelve a ese respaldo con los pasos de
-[Restaurar un respaldo anterior a una actualización](#restaurar-un-respaldo-anterior-a-una-actualización).
+#### Qué cambia
+
+- **Para los administradores.** **Configuración** tiene dos pestañas nuevas, **Roles** y **Auditoría**, y la
+  campana muestra [alertas](#alertas) cuando hay alguna. La [auditoría](#auditoría) empieza vacía: guarda lo
+  que pasa desde ese arranque.
+- **Para el superadministrador.** Una **Consola**, en el menú de su cuenta, con los espacios y los usuarios de
+  toda la instalación.
+- **Para todos.** Una contraseña nueva tiene al menos 10 caracteres y no es de las más usadas. Las de antes
+  siguen sirviendo. Un Excel o un PDF con demasiado texto ya no se genera, y pide acotar los filtros (ver
+  [Exportar casos y reportes](#exportar-casos-y-reportes)).
+- **En la base de datos.** El API se conecta con un usuario propio, `support_app`, que el arranque crea sin que
+  haya que cambiar nada en `.env`, y PostgreSQL separa los datos de cada espacio (ver
+  [Base de datos](#base-de-datos)). Si otro usuario de PostgreSQL lee las tablas, por ejemplo para informes,
+  deja de poder leerlas hasta que le des BYPASSRLS, como dice esa sección.
+- **En los respaldos.** Los adjuntos van a `backups/adjuntos/1/`, la carpeta del espacio, sin ocupar el doble.
+  Cada respaldo sin cifrar deja un aviso en el log, que dice cómo [cifrarlos](#cifrar-los-respaldos). Es
+  opcional.
+- **Con un asistente de IA.** Un servidor MCP de la 1.0.0 sigue funcionando sin cambiar nada mientras haya un
+  solo espacio. [Actualízalo](#actualizar-el-servidor-mcp) [antes de crear el
+  segundo](#antes-de-crear-el-segundo).
+
+Nada de esto obliga a tener varios espacios. La lista completa de lo que cambió está en el
+[CHANGELOG](CHANGELOG.md).
+
+#### Volver a la 1.0.0
+
+Es restaurar el respaldo de antes de actualizar con el código de la 1.0.0, como en
+[Restaurar un respaldo anterior a una actualización](#restaurar-un-respaldo-anterior-a-una-actualización). Se
+pierde lo que se registró después de actualizar, también la auditoría, que la 1.0.0 no tiene:
+[expórtala](#auditoría) antes a un archivo CSV. El servidor MCP de la 2.0 funciona también con la 1.0.0, así que
+puede quedarse como está.
+
+<details>
+<summary>Desde una versión anterior a la 1.0.0</summary>
+
+Se actualiza igual, directamente a la versión nueva. Además de lo anterior:
+
+- **Empresas.** La empresa escrita en cada caso pasa a ser una entrada del catálogo, y las que solo se
+  distinguían por mayúsculas, tildes o espacios quedan en una sola.
+- **Nombres repetidos.** Si dos empresas, responsables, tipos de soporte o módulos del mismo lugar se llaman
+  igual salvo mayúsculas, tildes o espacios, uno conserva el nombre (el activo, o el más antiguo de los
+  activos) y los demás pasan a llamarse "Nombre (2)", "Nombre (3)"… Sus casos no cambian, y luego puedes
+  renombrarlos o desactivarlos.
+- **Responsables.** El responsable de cada caso pasa a la lista de responsables del caso. Por MCP, las
+  respuestas traen `responsables`, una lista, en lugar de `responsable`.
+- **Roles.** Todos los usuarios que ya existían quedan como administradores, y el asistente, como agente.
+  Después, en **Configuración > Usuarios**, pasa a agente a quien no deba administrar.
+- **Sesiones.** Todos vuelven a ingresar una vez. Si `JWT_SECRET` o `APP_SECRET` tienen menos de 32 caracteres,
+  el API no inicia hasta que los cambies (ver [Cambiar los secretos](#cambiar-los-secretos)).
+- **Adjuntos.** Si dos compartían el mismo archivo guardado, el más reciente pasa a buscarlo como
+  `dup-<id>-<nombre>`: en la carpeta de adjuntos, copia el archivo `<nombre>` con ese nombre nuevo.
+
+</details>
 
 ### Acceso desde otras máquinas
 
@@ -488,10 +539,10 @@ de la última corrida.
 
 `stack:up` y `stack:upgrade` comprueban además que el API de la pila se conecta a la base de datos
 como `support_app`, sin SUPERUSER ni BYPASSRLS, que su proceso no tiene la URL del dueño de las
-tablas y que el arranque no dejó procesos zombi en el contenedor. Sobre una pila ya levantada, `node scripts/stack.mjs entrypoint-check` arranca contenedores
-de su imagen del API con otras variables (solo la URL del dueño, un usuario propio en
-`DATABASE_URL`, `APP_DB_USER` y `APP_DB_PASSWORD`, ninguna URL) y comprueba cada arranque, y el de
-las migraciones a mano (`--migrate-only`) con cada una de las dos URLs.
+tablas y que el arranque no dejó procesos zombi en el contenedor. Sobre una pila ya levantada,
+`node scripts/stack.mjs entrypoint-check` arranca contenedores de su imagen del API con otras variables (solo
+la URL del dueño, un usuario propio en `DATABASE_URL`, `APP_DB_USER` y `APP_DB_PASSWORD`, ninguna URL) y
+comprueba cada arranque, y el de las migraciones a mano (`--migrate-only`) con cada una de las dos URLs.
 
 En GitHub, cada push y cada pull request a `main` o a `develop` pasa por
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml): las pruebas del API, de la web y del
@@ -524,8 +575,8 @@ entradas inactivas):
   campo vacío, el aviso de un cambio hecho en otra pantalla, sus dos preguntas y la imagen ampliada,
   un aviso de la aplicación, la importación con filas rechazadas, los dos pasos del caso con IA, la
   campana, el tablero, el dashboard y cada pestaña de Configuración, con un desplegable abierto en
-  la lista y en el panel. La consola de superadmin, con sus diálogos, y «Cambia tu contraseña» pasan por
-  axe en el escritorio y en el teléfono. En un teléfono de 375 × 812 (emulado como tal: táctil, sin pasar el
+  la lista y en el panel. El selector de espacio, el aviso «Estás en … como superadmin», la consola, con sus
+  diálogos, y «Cambia tu contraseña» pasan por axe en el escritorio y en el teléfono. En un teléfono de 375 × 812 (emulado como tal: táctil, sin pasar el
   puntero por encima) pasa otra vez por lo que solo un teléfono muestra: la lista en tarjetas con el
   encabezado y la barra de pestañas, el enlace "Saltar al contenido" con el foco, el panel del caso
   y la campana. Falla con cada infracción grave o crítica, y dice el elemento y lo que encontró axe.
@@ -537,8 +588,9 @@ entradas inactivas):
   desplaza de lado, si un control queda cortado o fuera de la pantalla sin forma de llegar a él, o si
   un botón que muestra solo su icono (un SVG, o un signo escrito como "×" o "?") mide menos de 24 px
   por lado (44 px por debajo de 768 px de ancho, salvo el "?" de una ayuda, el "×" de un chip y el
-  "×" que vacía un select, que se quedan en 24 a propósito). También abre con un toque, en un teléfono de 390 × 844 emulado como tal, cada desplegable
-  del panel del caso, y falla si su lista se cierra sola o pasa del borde de la pantalla.
+  "×" que vacía un select, que se quedan en 24 a propósito). También abre con un toque, en un teléfono de
+  390 × 844 emulado como tal, cada desplegable del panel del caso, y falla si su lista se cierra sola o pasa
+  del borde de la pantalla.
 
 ```bash
 cd e2e
@@ -568,9 +620,9 @@ texto del botón que trabaja, "Actualizando…" junto al botón del tablero).
 En una pantalla baja (un teléfono de lado, el zoom al 400 %) las cuatro pantallas están en el botón
 "Menú" del encabezado, y la lista de un select siempre cabe: se abre del lado con más espacio, tan alta
 como ese lado permite (una opción como mínimo) y, si ni eso cabe, sobre el select. Por debajo de
-416 px de ancho (`xs:`) los formularios de dos columnas pasan a una, y el valor elegido de un select y los chips de los tipos de
-soporte se escriben enteros. Lo que explica una etiqueta o una columna está en un "?" a su lado, que
-se abre con un clic, un toque o el teclado. La consola de superadmin, que tiene tres pantallas, las
+416 px de ancho (`xs:`) los formularios de dos columnas pasan a una, y el valor elegido de un select y los
+chips de los tipos de soporte se escriben enteros. Lo que explica una etiqueta o una columna está en un "?" a su lado, que
+se abre con un clic, un toque o el teclado. La consola de superadmin, que tiene cuatro pantallas, las
 muestra en una barra sobre el contenido. `e2e/tests/short-screens.spec.ts` lo comprueba en el
 navegador.
 
@@ -584,6 +636,10 @@ cd api && npx prisma migrate dev --name describe_el_cambio
 
 La integración continua aplica todas las migraciones en una base vacía y falla si el resultado no
 es lo que dice `schema.prisma`: un cambio del esquema sin su migración no pasa.
+
+Una tabla nueva con datos de un equipo lleva `spaceId`, sus claves foráneas lo incluyen, y su migración le
+pone la seguridad por filas, que Prisma no escribe. Las pruebas de la base de datos fallan con una que no la
+tenga. Cómo se hace está en [CONTRIBUTING.md](CONTRIBUTING.md#api-api).
 
 Si `migrate dev` borra la base para empezar de nuevo (lo pregunta cuando las migraciones no
 coinciden con la base), o si corres `npx prisma migrate reset`, las tablas se crean otra vez sin los
@@ -601,10 +657,13 @@ configuración y adjuntos. La base de desarrollo debe estar encendida.
 docker compose up -d db
 docker compose run --rm --no-deps api sh docker-entrypoint.sh --migrate-only
 
-# 2. Datos, leídos con un cliente de la versión de la base de desarrollo (PostgreSQL 18)
-docker run --rm postgres:18-alpine pg_dump "postgresql://support:support@host.docker.internal:5433/support" --data-only --disable-triggers --inserts --on-conflict-do-nothing --exclude-table-data=_prisma_migrations --no-owner > datos.sql
+# 2. Quitar las filas que crean las migraciones, y cargar los datos, leídos con un cliente de la versión
+#    de la base de desarrollo (PostgreSQL 18)
+docker compose exec -T db psql -U support -d support -v ON_ERROR_STOP=1 -c 'SET session_replication_role = replica' -c 'DELETE FROM "SpaceRole"' -c 'DELETE FROM "InstanceSetting"' -c 'DELETE FROM "Space"'
+docker run --rm postgres:18-alpine pg_dump "postgresql://support:support@host.docker.internal:5433/support" --data-only --disable-triggers --exclude-table-data=_prisma_migrations --no-owner > datos.sql
 docker compose exec -T db psql -U support -d support -v ON_ERROR_STOP=1 < datos.sql
 docker compose exec -T db psql -U support -d support -c 'ALTER TABLE "AuditLog" ENABLE ALWAYS TRIGGER "AuditLog_immutable", ENABLE ALWAYS TRIGGER "AuditLog_no_truncate", ENABLE ALWAYS TRIGGER "AuditLog_global_row"'
+docker compose exec -T db psql -U support -d support -c 'ALTER TABLE "Alert" ENABLE ALWAYS TRIGGER "Alert_immutable", ENABLE ALWAYS TRIGGER "Alert_no_truncate"'
 docker compose exec -T db psql -U support -d support -c 'ANALYZE'
 
 # 3. El resto de la aplicación, y los adjuntos
@@ -618,13 +677,15 @@ migraciones como el dueño de las tablas (`DIRECT_DATABASE_URL`, o `DATABASE_URL
 `docker-compose.yml` de antes) y termina, sin preparar el usuario del API ni iniciarlo. El CLI de
 Prisma solo no serviría: exige las dos URLs, y el servicio `api` define una. El `psql` del paso 2
 entra como `support`, el superusuario de la base de datos de Docker: los comandos que agrega
-`--disable-triggers` solo los puede ejecutar un superusuario, y con otro usuario la carga falla. Su
-`ALTER TABLE` deja los triggers que protegen la [auditoría](#auditoría) como los puso su migración:
-la carga los vuelve a encender, pero de una forma que un superusuario puede saltarse en su sesión.
+`--disable-triggers` solo los puede ejecutar un superusuario, y con otro usuario la carga falla. Los dos
+`ALTER TABLE` dejan los triggers que protegen la [auditoría](#auditoría) y las [alertas](#alertas) como los
+puso su migración: la carga los vuelve a encender, pero de una forma que un superusuario puede saltarse en su
+sesión.
 `ANALYZE` calcula las estadísticas de lo cargado, como al [restaurar](#restaurar) un respaldo. Las
-migraciones del paso 1 ya crean el espacio de la instalación («Espacio 1»), que la base de desarrollo
-también tiene: con `--inserts --on-conflict-do-nothing`, cada fila va en un `INSERT` que se omite si
-ya existe, en lugar de detener la carga. Las demás tablas están vacías, así que no se omite nada más.
+migraciones del paso 1 ya crean el primer espacio («Espacio 1»), sus dos roles y la configuración de la
+instalación. El primer comando del paso 2 quita esas filas para que entren las de la base de desarrollo, con
+el nombre de cada espacio y el número de su último caso; `session_replication_role` apaga mientras tanto los
+triggers que lo impiden. Las demás tablas están vacías.
 El `docker compose up -d` del paso 3 inicia el API, cuyo arranque prepara su usuario y le da acceso a
 lo cargado. Los adjuntos de desarrollo están en `api/uploads/1/`, la carpeta del espacio, y el paso 3
 los copia a la misma carpeta del volumen. Si alguno sigue suelto en `api/uploads/` (de antes de los
@@ -649,8 +710,8 @@ Todo va en el archivo `.env` de la raíz, que nunca se sube al repositorio.
 | `JWT_SECRET` | Firma las sesiones. Cadena larga y aleatoria, de 32 caracteres o más. | obligatoria |
 | `JWT_EXPIRES_IN` | Cuánto dura una sesión antes de volver a ingresar: un número entero y `s`, `m`, `h` o `d` (segundos, minutos, horas o días), como `8h` o `7d`. | `12h` |
 | `APP_SECRET` | Cifra las API keys de IA guardadas. Cadena larga y aleatoria, de 32 caracteres o más. Si la cambias, hay que ingresar las keys otra vez. | obligatoria |
-| `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_NAME` | Primer usuario, administrador y superadministrador. Se crea en el primer arranque; después, el arranque solo lo mira si ningún superadministrador puede ingresar (ver la tabla de [Actualizar](#actualizar)), y si ya tiene contraseña la conserva. | `admin`, obligatoria, `Administrador` |
-| `MCP_USERNAME`, `MCP_NAME`, `MCP_PASSWORD` | Usuario para asistentes de IA por MCP, con rol de agente. Deja `MCP_PASSWORD` vacía para no crearlo. Nadie puede crear en **Configuración > Usuarios** un usuario con este nombre ni con el de `ADMIN_USERNAME`: son del arranque. | `claude`, `Claude`, vacía |
+| `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_NAME` | Primer usuario, administrador y superadministrador. Se crea en el primer arranque; después, el arranque solo lo mira si ningún superadministrador puede ingresar (ver la tabla de [Antes de actualizar](#antes-de-actualizar)), y si ya tiene contraseña la conserva. | `admin`, obligatoria, `Administrador` |
+| `MCP_USERNAME`, `MCP_NAME`, `MCP_PASSWORD` | Usuario para asistentes de IA por MCP, agente del [espacio predeterminado](#el-espacio-predeterminado). Deja `MCP_PASSWORD` vacía para no crearlo. Nadie puede crear en **Configuración > Usuarios** un usuario con este nombre ni con el de `ADMIN_USERNAME`: son del arranque. | `claude`, `Claude`, vacía |
 | `WEB_PORT` | Puerto donde se publica la web. | `4300` |
 | `LOGIN_RATE_LIMIT` | Ingresos fallidos por minuto desde una misma dirección IP; pasado ese número, se rechaza todo ingreso desde ella hasta que termine el minuto. Los ingresos correctos no cuentan. Con Docker Desktop, todos los equipos llegan desde una sola dirección y el límite es de toda la instalación (ver [Seguridad](#seguridad)). | `20` |
 | `API_RATE_LIMIT` | Solicitudes por minuto a todo el API: de cada usuario, con su sesión; de cada dirección IP, las que llegan sin sesión (el ingreso entre ellas). Un token que el API ya no acepta (de antes de un cambio de contraseña, por ejemplo) cuenta aparte del de las sesiones vigentes. | `1000` |
@@ -668,6 +729,7 @@ Todo va en el archivo `.env` de la raíz, que nunca se sube al repositorio.
 | `BACKUP_DIR` | Carpeta de la máquina que recibe los respaldos. | `./backups` |
 | `BACKUP_KEEP_DAYS` | Días que se conserva un respaldo de la base de datos. | `14` |
 | `BACKUP_INTERVAL_HOURS` | Horas entre respaldos mientras la máquina está encendida. | `6` |
+| `BACKUP_AGE_RECIPIENT` | Clave pública de age con la que se [cifran los respaldos](#cifrar-los-respaldos). | vacía: sin cifrar |
 | `IMPORT_DIR` | Carpeta de la máquina con los archivos que la consola ofrece para [importar como espacio](#importar-otra-instalación-como-espacio). El API solo la lee. | `./importar` |
 
 El API revisa estos valores al arrancar. No inicia sin `JWT_SECRET` y `APP_SECRET`, ni, en producción
@@ -839,11 +901,11 @@ un `docker-compose.override.yml`):
 - Si `DATABASE_URL` tiene el mismo usuario dueño de las tablas, como en las instalaciones de antes
   del usuario propio del API, el arranque no prepara ningún usuario, el API se conecta como dueño y el
   log lo avisa en cada arranque. Solo les quita a los demás usuarios del servidor el permiso de llamar
-  a las funciones de la aplicación, que un respaldo restaurado les devuelve. Tampoco cambia su `connection_limit` ni su `pool_timeout`, y si no son un
-  número entero desde 1 pero Prisma los acepta (como `0`), solo lo avisa. Uno que ni siquiera es un
-  número entero, como `diez`, con el que el API no podría conectarse, detiene el arranque antes de
-  aplicar las migraciones, con una línea `[db-roles] ERROR: …`. Si también está
-  `DIRECT_DATABASE_URL` (la de `docker-compose.yml`, con `DB_CONNECTION_LIMIT` y `DB_POOL_TIMEOUT`),
+  a las funciones de la aplicación, que un respaldo restaurado les devuelve. Tampoco cambia su
+  `connection_limit` ni su `pool_timeout`, y si no son un número entero desde 1 pero Prisma los acepta
+  (como `0`), solo lo avisa. Uno que ni siquiera es un número entero, como `diez`, con el que el API no
+  podría conectarse, detiene el arranque antes de aplicar las migraciones, con una línea
+  `[db-roles] ERROR: …`. Si también está `DIRECT_DATABASE_URL` (la de `docker-compose.yml`, con `DB_CONNECTION_LIMIT` y `DB_POOL_TIMEOUT`),
   sus `connection_limit` y `pool_timeout` tienen que ser un número entero desde 1, como sin
   `DATABASE_URL`. Para pasar al usuario propio, cambia el nombre de esa variable a
   `DIRECT_DATABASE_URL`.
@@ -878,7 +940,9 @@ un `docker-compose.override.yml`):
 
 - **Logo.** En **Configuración > Logo** sube el logo de tu empresa (PNG, JPG, WebP o SVG). Se
   guarda reducido y se usa en el menú, en la pantalla de ingreso y como icono de la pestaña del
-  navegador. Va en la base de datos, así que entra en los respaldos.
+  navegador. Va en la base de datos, así que entra en los respaldos. Con varios
+  [espacios](#espacios-y-superadmin), cada uno tiene el suyo, y la pantalla de ingreso muestra el icono de la
+  aplicación.
 - **Empresas.** En **Configuración > Empresas** está el catálogo de tus clientes: cada caso es de
   una de ellas. También se puede crear una empresa en el momento de registrar un caso, desde su
   mismo selector.
@@ -907,8 +971,9 @@ un `docker-compose.override.yml`):
 El servicio `backup` copia los datos a la carpeta `backups/` del proyecto, fuera de los volúmenes de
 Docker:
 
-- `soporte-AAAA-MM-DD.dump`: la base de datos, un archivo por día. Se vuelve a escribir cada 6 horas,
-  así que el de hoy tiene el estado del último respaldo del día.
+- `soporte-AAAA-MM-DD.dump`: la base de datos entera, con todos los
+  [espacios](#espacios-y-superadmin), un archivo por día. Se vuelve a escribir cada 6 horas, así que el
+  de hoy tiene el estado del último respaldo del día.
 - `adjuntos/1/`: copia de todos los adjuntos. Solo se copian los nuevos. Un adjunto eliminado en la
   aplicación se conserva aquí. Los archivos que todavía se están subiendo (la carpeta `.incoming` del
   volumen) no se copian, ni los de una exportación o una importación en curso (`.exports` e `.imports`). La
@@ -939,15 +1004,127 @@ docker compose run --rm backup backup.sh once   # hacer uno ahora
 > [!IMPORTANT]
 > `backups/` está en el mismo disco que la aplicación: protege de un borrado o de un error, no de un
 > disco dañado. Para eso, apunta `BACKUP_DIR` a una carpeta que se sincronice a otro lugar (OneDrive,
-> Google Drive, un disco de red) y ejecuta `docker compose up -d backup`.
+> Google Drive, un disco de red) y ejecuta `docker compose up -d backup`. Si los respaldos salen de la
+> máquina, [cífralos](#cifrar-los-respaldos).
+
+El archivo `.env` no está en los respaldos. Guarda una copia en otro lugar: sin el `APP_SECRET` con el
+que se guardaron, las API keys de IA no se pueden leer.
+
+Un respaldo es siempre de la instalación entera. Para guardar un solo espacio, o llevarlo a otra
+instalación, está [Exportar un espacio](#exportar-un-espacio).
+
+### Cifrar los respaldos
+
+Sin cifrar, quien llegue a la carpeta de los respaldos lee todos los datos, y el log lo recuerda en cada
+uno con una línea "AVISO". Para cifrarlos se usa un par de claves de [age](https://age-encryption.org/): la
+pública va en `.env`, y el servicio cifra con ella el respaldo de la base de datos y cada adjunto antes de
+escribirlos en la carpeta. La privada es la única que los abre, y no debe estar en esta máquina: así, quien
+se lleve los respaldos no puede leerlos. Los datos con los que trabaja la aplicación siguen sin cifrar en
+los volúmenes de Docker.
+
+> [!WARNING]
+> Sin la clave privada nadie puede abrir esos respaldos, tampoco tú, y no hay forma de recuperarla.
+
+1. Crea las claves. El comando las muestra en la pantalla y no las guarda en ningún archivo:
+
+   ```bash
+   docker compose run --rm --no-deps backup age-keygen -pq
+   ```
+
+   ```text
+   # created: 2026-01-31T10:00:00-05:00
+   # public key: age1pq1…
+   AGE-SECRET-KEY-PQ-1…
+   ```
+
+   La pública tiene unos 2 000 caracteres, en una sola línea. Con `-pq` las claves resisten también a un
+   computador cuántico, que es lo que age recomienda. Una clave corta de las de antes (62 caracteres)
+   funciona igual, con un aviso de age en el log de cada respaldo.
+
+2. Guarda la línea `AGE-SECRET-KEY-PQ-1…` en dos lugares fuera de esta máquina, por ejemplo en el gestor de
+   contraseñas del equipo y en un papel bajo llave. No la pongas en `.env`, ni en la misma nube que los
+   respaldos.
+
+3. Pon la pública, entera y desde `age1`, en `.env`:
+
+   ```text
+   BACKUP_AGE_RECIPIENT=age1pq1…
+   ```
+
+   y vuelve a crear el servicio, que hace un respaldo al encenderse:
+
+   ```bash
+   docker compose up -d backup
+   docker compose logs backup
+   ```
+
+   La línea "Respaldo listo" nombra ahora un archivo que termina en `.dump.age`. Los adjuntos nuevos
+   también llevan `.age` al final.
+
+4. Lo que la carpeta ya tenía sigue sin cifrar, y cada respaldo dice en el log cuántos archivos son. Este
+   comando los reemplaza: cifra los `.dump` (también los `antes-de-actualizar-*`) y los adjuntos, y borra
+   cada original cuando su copia cifrada está completa.
+
+   ```bash
+   docker compose run --rm backup backup.sh encrypt
+   ```
+
+   No toca los demás archivos de la carpeta, como un CSV de la [auditoría](#auditoría). Si la carpeta se
+   sincroniza con otro lugar, borra también de ahí las copias anteriores.
+
+5. Comprueba que la clave que guardaste los abre. Descifra el respaldo de hoy como en
+   [Si los respaldos están cifrados](#si-los-respaldos-están-cifrados) y borra después la carpeta
+   `descifrado/`. No cambia nada en la aplicación.
+
+Si el valor de `BACKUP_AGE_RECIPIENT` no es una clave pública, el servicio no hace ningún respaldo, ni
+cifrado ni sin cifrar: el log lo dice con una línea "ERROR", y los que ya había se conservan. Si quitas la
+variable, los siguientes van sin cifrar, y para abrir los anteriores sigue haciendo falta la clave.
+
+Cada archivo `.age` se abre también sin esta aplicación, en cualquier máquina que tenga age (1.3 o
+posterior) y la clave privada en un archivo:
+
+```bash
+age -d -i clave.txt -o soporte-2026-01-31.dump soporte-2026-01-31.dump.age
+```
+
+#### Cambiar de clave
+
+Crea otras claves y cambia `BACKUP_AGE_RECIPIENT` como en los pasos 1 a 3. Los respaldos de la base de datos
+van desde entonces con la nueva. Los adjuntos que ya estaban en la carpeta siguen con la anterior, porque
+cada uno se copia una sola vez, y el log lo recuerda en cada respaldo: conserva la clave privada anterior
+mientras los necesites. La carpeta guarda en `.clave-publica` la clave pública que se usa ahora.
+
+Si la perdiste, si alguien más la tiene, o si prefieres una sola, cambia el nombre de la carpeta de los
+adjuntos: el siguiente respaldo copia otra vez, con la clave nueva, todos los que tiene la aplicación. Si
+cambiaste `BACKUP_DIR`, escribe esa carpeta en lugar de `backups` en el comando `mv`.
+
+```bash
+docker compose stop backup
+mv backups/adjuntos backups/adjuntos-anteriores
+docker compose up -d backup
+```
+
+En Linux, la carpeta la escribió el contenedor y `mv` necesita `sudo`. En `adjuntos-anteriores/` quedan
+además los adjuntos que se eliminaron en la aplicación y las copias sueltas de la versión anterior. Bórrala
+cuando ya no los necesites.
 
 ### Restaurar
 
-Restaurar reemplaza todo lo que hay en la base de datos por lo que había el día del respaldo:
+Restaurar devuelve la instalación entera, con todos sus espacios, al día del respaldo: reemplaza todo lo
+que hay en la base de datos. Si puedes llegar a necesitar lo de hoy, haz antes un respaldo y una copia suya
+con otro nombre, como en el paso 2 de [Actualizar](#actualizar).
+
+Si cambiaste `BACKUP_DIR`, escribe esa carpeta en lugar de `./backups` en los comandos que la nombran.
+`/backups`, sin el punto, es la misma carpeta dentro del contenedor, y no cambia.
+
+Si los archivos terminan en `.age`, empieza por
+[Si los respaldos están cifrados](#si-los-respaldos-están-cifrados). Si es en una máquina nueva, por
+[En otra máquina](#en-otra-máquina).
 
 ```bash
-# 1. Detener el API para que nadie escriba mientras tanto
-docker compose stop api
+# 1. Detener el API para que nadie escriba mientras tanto, y los respaldos para que no guarden la base
+#    de datos a medio restaurar
+docker compose stop api backup
 
 # 2. Base de datos (cambia la fecha por la del respaldo que quieres)
 docker compose run --rm backup pg_restore --dbname=support --clean --if-exists --no-owner --no-privileges /backups/soporte-2026-01-31.dump
@@ -958,7 +1135,7 @@ docker compose cp ./backups/adjuntos/1 api:/data/uploads/
 docker compose run --rm --no-deps -u root api chown -R node:node /data/uploads
 
 # 4. Encender de nuevo
-docker compose start api
+docker compose up -d
 
 # 5. Comprobar: el API "healthy", y en su log los permisos que le dio el arranque
 docker compose ps api
@@ -979,7 +1156,14 @@ encuentre sueltos al arrancar.
 
 Si la instalación tiene [varios espacios](#espacios-y-superadmin), repite el paso 3 con la carpeta de cada uno.
 Un respaldo hecho antes de crear un espacio no lo trae, y el API no arranca mientras el volumen tenga
-archivos suyos: su log dice cuáles, y qué hacer con ellos.
+archivos suyos: su log dice los números de esas carpetas. Para que ese espacio vuelva, restaura un respaldo que
+lo traiga. Para seguir sin él, borra la suya (aquí, la 3), que **no se puede deshacer**:
+
+```bash
+docker compose stop api
+docker compose run --rm --no-deps -u root api rm -r /data/uploads/3
+docker compose up -d
+```
 
 En el paso 2, `ANALYZE` calcula las estadísticas con las que PostgreSQL decide cómo leer las tablas,
 que un respaldo no trae. Sin ellas, la lista de una instalación con miles de casos puede no responder
@@ -1001,27 +1185,84 @@ En Windows, ejecuta los comandos de restauración en PowerShell. Git Bash convie
 empiezan con `/` (`/backups/...`, `/data/uploads`) en rutas de Windows, y el contenedor no las
 encuentra.
 
+#### Si los respaldos están cifrados
+
+Antes del paso 1, descífralos en una carpeta aparte (cambia la fecha por la del respaldo que quieres):
+
+```bash
+docker compose run --rm --no-deps -v "$PWD/descifrado:/descifrado" backup backup.sh decrypt soporte-2026-01-31.dump.age
+```
+
+El comando pide la clave privada: pega la línea `AGE-SECRET-KEY-…` y pulsa Enter. No se ve al pegarla ni
+queda guardada en la máquina. Si la tienes en un archivo, también la lee de ahí:
+`cat clave.txt | docker compose run --rm -T …`, con el resto igual. Si la clave no es la de ese respaldo, o
+el archivo está dañado, el comando lo dice y no deja nada.
+
+En `descifrado/`, dentro de la carpeta del proyecto, quedan el respaldo `soporte-2026-01-31.dump` y todos
+los adjuntos, con sus nombres de siempre. Sigue los pasos de arriba, con estos dos comandos en lugar de los
+que leen `backups/`:
+
+```bash
+# 2. Base de datos
+docker compose run --rm -v "$PWD/descifrado:/descifrado" backup pg_restore --dbname=support --clean --if-exists --no-owner --no-privileges /descifrado/soporte-2026-01-31.dump
+
+# 3. Adjuntos
+docker compose cp ./descifrado/adjuntos/1 api:/data/uploads/
+```
+
+Al terminar, borra la carpeta, donde todo está sin cifrar: `rm -r descifrado` (en Linux, con `sudo`,
+porque la escribió el contenedor).
+
+Si algunos adjuntos son de antes de [cambiar de clave](#cambiar-de-clave), el comando dice cuáles no se
+abrieron: repítelo con las dos claves, separadas por un espacio.
+
+#### En otra máquina
+
+1. Sigue [Instalación con Docker](#instalación-con-docker) hasta el paso 3, con la versión que hizo los
+   respaldos y, si lo guardaste, el mismo `.env`. Con otro `APP_SECRET`, las API keys de IA que trae el
+   respaldo no se pueden leer, y se ingresan otra vez en **Configuración > IA**. Los demás valores pueden
+   ser nuevos: los usuarios y sus contraseñas son los del respaldo. Si los respaldos van cifrados, pon
+   también `BACKUP_AGE_RECIPIENT`, o los siguientes irían sin cifrar: la clave pública que se usaba está en
+   el archivo `.clave-publica` de la carpeta de los respaldos.
+2. Levanta la aplicación sin el servicio de respaldos. Al encenderse, escribiría un respaldo de la
+   instalación vacía sobre el que tenga la fecha de hoy, y borraría los de más de 14 días.
+
+   ```bash
+   docker compose up -d --build db api web
+   ```
+
+3. Pon la carpeta de los respaldos en `backups/`, dentro de la del proyecto, o en la de `BACKUP_DIR`, y
+   sigue los pasos de arriba. El paso 4 enciende también los respaldos.
+
 ### Restaurar un respaldo anterior a una actualización
 
 Un respaldo guarda la base de datos con las tablas de la versión que lo escribió. Si una
 actualización posterior las cambió, los pasos de arriba no sirven para ese respaldo:
 `pg_restore --clean` solo quita lo que el respaldo conoce, tropieza con las tablas nuevas y deja la
 base de datos a medio restaurar. Para volver a como estaba todo antes de actualizar hay que regresar
-también al código de esa versión, y restaurar sobre una base de datos vacía. El paso 3 borra también
-la auditoría, que la versión de antes puede no tener: [expórtala](#auditoría) a un archivo CSV antes
-de empezar. En Windows, también estos comandos van en PowerShell y no en Git Bash, por lo que dice el
-último párrafo de [Restaurar](#restaurar):
+también al código de esa versión, y restaurar sobre una base de datos vacía. Se pierde lo que se registró
+desde ese respaldo, también la auditoría: si la necesitas, [expórtala](#auditoría) antes de empezar.
+
+> [!WARNING]
+> Un respaldo de la 1.0.0 tiene un solo equipo. Si la instalación ya tiene [varios
+> espacios](#espacios-y-superadmin), no lo restaures sobre ella: borra a todos los demás, y el API no arranca
+> al ver sus adjuntos sin su espacio. Para traer solo lo de ese equipo, [impórtalo como un
+> espacio](#importar-otra-instalación-como-espacio). Si lo que quieres es volver a la 1.0.0, antes
+> [exporta](#exportar-un-espacio) los demás espacios: esa versión no los tiene.
+
+En Windows, también estos comandos van en PowerShell y no en Git Bash, por lo que dice el último párrafo de
+[Restaurar](#restaurar). Si cambiaste `BACKUP_DIR`, escribe esa carpeta en lugar de `./backups` en el paso 4.
 
 ```bash
 # 1. Detener el API, y los respaldos para que no guarden la base de datos a medio restaurar
 docker compose stop api backup
 
-# 2. Volver al código de antes de actualizar (cambia a1b2c3d por la versión que anotaste)
-git checkout a1b2c3d
+# 2. Volver al código de antes de actualizar (cambia v1.0.0 por la versión que anotaste)
+git checkout v1.0.0
 
-# 3. Vaciar la base de datos y restaurar el respaldo en ella (cambia la fecha por la de tu copia)
+# 3. Vaciar la base de datos y restaurar el respaldo en ella (cambia la fecha y la hora por las de tu copia)
 docker compose run --rm backup psql -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;'
-docker compose run --rm backup pg_restore --dbname=support --no-owner --no-privileges /backups/antes-de-actualizar-2026-01-31.dump
+docker compose run --rm backup pg_restore --dbname=support --no-owner --no-privileges /backups/antes-de-actualizar-2026-01-31-0900.dump
 
 # 4. Adjuntos
 docker compose cp ./backups/adjuntos/. api:/data/uploads/
@@ -1032,20 +1273,28 @@ docker compose build --pull --no-cache
 docker compose up -d
 ```
 
-- Si no anotaste la versión, `git reflog` muestra en qué versión estaba el código antes del
-  `git pull`.
-- `git checkout` con una versión deja el código fuera de su rama, y Git lo avisa: es lo esperado.
-  Para actualizar de nuevo más adelante, vuelve antes a la rama con `git checkout main`.
+- Si no anotaste la versión, `git reflog` muestra en cuál estaba el código antes de actualizar.
+- Si `git checkout` se detiene porque cambiaste un archivo del proyecto, guarda tus cambios con `git stash` y
+  recupéralos con `git stash pop`, como al [actualizar](#actualizar).
+- Para actualizar de nuevo más adelante, sigue otra vez los pasos de [Actualizar](#actualizar).
 - Lo mismo sirve con un `soporte-AAAA-MM-DD.dump` de un día anterior a la actualización.
-- Para recuperar los datos de un respaldo viejo sin dejar la versión nueva, omite el paso 2: al
-  arrancar, el API aplica otra vez las migraciones a lo restaurado y le da otra vez los permisos a
-  su usuario. El paso 4 deja sueltas en el volumen las copias de la versión anterior; el API las pasa
-  a la carpeta `1/` al arrancar, y borra las que ya estaban ahí con los mismos bytes. Si alguna no
-  se puede pasar porque en `1/` hay otro archivo distinto con su nombre, la deja donde está y lo
-  dice en su log.
+- Si el respaldo está cifrado (termina en `.age`), descífralo antes del paso 2, como en
+  [Si los respaldos están cifrados](#si-los-respaldos-están-cifrados): una versión anterior a los respaldos
+  cifrados, como la 1.0.0, no sabe abrirlo, y los que haga irán otra vez sin cifrar. Después, en el paso 3, el
+  segundo comando lleva `-v "$PWD/descifrado:/descifrado"` antes de `backup` y el archivo de
+  `/descifrado/`, y el paso 4 copia `./descifrado/adjuntos/.`.
+- Para recuperar los datos de un respaldo viejo sin dejar la versión nueva, en una instalación de un solo
+  espacio, omite los comandos del paso 2 y del 5, y enciende todo con `docker compose up -d`. Al arrancar, el
+  API aplica otra vez las migraciones a lo restaurado y le da otra vez los permisos a su usuario. El
+  paso 4 deja sueltas en el volumen las copias de la versión anterior; el API las pasa a la carpeta `1/` al
+  arrancar, y borra las que ya estaban ahí con los mismos bytes. Si alguna no se puede pasar porque en `1/`
+  hay otro archivo distinto con su nombre, la deja donde está y lo dice en su log.
 - El paso 4 de una vuelta a la versión anterior lleva al volumen también la carpeta `adjuntos/1/`:
   esa versión no la usa, y lee las copias sueltas, que el respaldo conserva para esto. Lo que se
   adjuntó después de actualizar no vuelve, como el resto de lo creado después.
+- Si la instalación llegó a tener varios espacios, las carpetas de los demás siguen en el volumen. La 1.0.0 no
+  las mira, pero al actualizar otra vez el API no arranca hasta que las borres, como dice
+  [Restaurar](#restaurar).
 - Después del paso 3, el usuario del API no tiene acceso a nada (el esquema vacío no tiene
   permisos): el arranque del paso 5 se lo devuelve, sin nada a mano. Compruébalo como en el paso 5
   de [Restaurar](#restaurar). Una versión de antes del usuario propio del API, como la v1.0.0, no
@@ -1148,12 +1397,13 @@ Cómo se comporta el asistente:
 
 ### 1. Preparar el servidor MCP
 
-Hace falta [Node.js 22](https://nodejs.org/) en la máquina donde corre el asistente, y la aplicación
-encendida.
+Si ya lo usabas y quieres pasar a la versión nueva, sigue
+[Actualizar el servidor MCP](#actualizar-el-servidor-mcp). La primera vez hace falta
+[Node.js 22](https://nodejs.org/) en la máquina donde corre el asistente, y la aplicación encendida.
 
 ```bash
 cd mcp
-npm install
+npm ci
 ```
 
 El servidor se configura con variables de entorno, todas opcionales:
@@ -1177,7 +1427,8 @@ dice. En cada solicitud, también al ingresar, se identifica con la cabecera
 atiende sin ella lo que el usuario asistente pida de un caso. Funciona también con el API de la v1.0.0,
 que no tiene esa ruta: ahí lee el caso por el número de su código. Al revés, un servidor MCP de la
 versión 1 sigue funcionando con este API, sin cambiar nada, mientras haya un solo espacio. Con dos deja
-de servir, así que actualízalo [antes de crear el segundo](#antes-de-crear-el-segundo).
+de servir, así que [actualízalo](#actualizar-el-servidor-mcp) [antes de crear el
+segundo](#antes-de-crear-el-segundo).
 
 El asistente puede tomar la ruta de un archivo de lo que lee, por ejemplo de un mensaje que le pides
 registrar. Si quieres que solo adjunte lo que guardas para eso, define `SUPPORT_ATTACH_DIRS`, por
@@ -1358,7 +1609,7 @@ En PowerShell:
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
-Copy-Item -Recurse skills\soporte-casos "$HOME\.claude\skills\"
+Copy-Item -Recurse -Force skills\soporte-casos "$HOME\.claude\skills\"
 ```
 
 En la **aplicación de Claude** (escritorio y web) las skills se suben: comprime la carpeta
@@ -1367,6 +1618,28 @@ En la **aplicación de Claude** (escritorio y web) las skills se suben: comprime
 Si tu asistente no usa skills, no pasa nada: el servidor MCP ya le indica que lea la guía antes de
 registrar o cerrar un caso. La skill solo le ayuda a reconocer antes cuándo le estás hablando de
 casos de soporte.
+
+### Actualizar el servidor MCP
+
+El servidor MCP es parte del proyecto y corre desde la carpeta donde lo clonaste, en la máquina de cada
+persona que lo usa. Actualizar la instalación no actualiza esas copias. En cada una, con la versión que tiene
+la instalación:
+
+```bash
+git fetch --tags
+git checkout v2.0.0
+cd mcp
+npm ci
+```
+
+Si es la misma carpeta de la instalación, los dos primeros comandos ya están hechos. Si `git checkout` se
+detiene y nombra `mcp/package-lock.json`, en Windows, lo cambió `npm` al instalar: ejecuta
+`git restore mcp/package-lock.json` y repítelo. Si nombra `mcp/GUIA.md`, es porque la adaptaste: haz lo que dice
+**El código** en [Actualizar](#actualizar).
+
+Después, reinicia el asistente: sigue con el servidor anterior hasta que se cierra y se vuelve a abrir. Lo que
+registraste en el asistente no cambia, ni su usuario. Si copiaste la skill,
+[cópiala otra vez](#3-instalar-la-skill).
 
 ## Importar una hoja de cálculo
 
@@ -1424,6 +1697,12 @@ Cómo se importa:
   contar las filas. 20.000 casos con descripción y observación de unos 1.000 caracteres cada una
   ocupan unos 47 MB. Uno más grande se rechaza con el tamaño que tiene, antes de abrirlo; divídelo en
   varios archivos.
+- De una hoja se leen las primeras 256 columnas y, de cada celda, hasta 32.767 caracteres, los que admite
+  Excel. Un `.xlsx` que necesita demasiada memoria, o más de 30 segundos para abrirse, se rechaza. Suele ser
+  uno con formatos o celdas combinadas en columnas enteras: copia solo las filas de los casos en un libro
+  nuevo.
+- Una importación agrega como máximo 20.000 nombres a cada catálogo. Si son más, casi siempre es porque una
+  columna no tiene lo que dice su encabezado.
 - No se crean usuarios: un responsable es solo un nombre. Una celda de Responsable vacía, o con
   "Sin asignar", no le da ninguno al caso; un caso sin ninguno queda sin asignar.
 - La fecha de registro de un caso importado es el momento de la importación. Si la fila trae
@@ -1456,8 +1735,18 @@ que está en pantalla, con los casos archivados o sin ellos según la casilla **
   con sus barras. De las empresas muestra las 15 con más casos y dice cuántas más hay.
 
 Las exportaciones tienen un límite: el PDF de casos admite hasta 5.000, y el Excel de casos y el del
-reporte, hasta 20.000. Con más, el archivo no se genera y avisa que hay que acotar los filtros o el
-periodo; nunca entrega un archivo incompleto.
+reporte, hasta 20.000. También lo tiene el texto de sus descripciones y observaciones. En un Excel, 40
+millones de caracteres (unos 2.000 por caso si van 20.000). En un PDF, unos 3 millones de texto corriente
+(unos 600 por caso si van 5.000), porque también cuentan los espacios, los signos y los saltos de línea. Con
+más, el archivo no se genera y avisa que hay que acotar los filtros o el periodo; nunca entrega un archivo
+incompleto. Lo mismo pasa con un PDF que necesita más de 30 segundos o demasiada memoria para escribirse. Los más
+pesados que se admiten tardan unos 15 segundos, sin detener a los demás.
+
+El servidor genera los archivos de uno en uno, y también lee así las hojas que se importan. Si hay otros
+delante, el tuyo espera su turno, y los equipos se turnan: uno que pide varios no hace esperar a los demás por
+todos. Un equipo puede tener hasta 5 en proceso a la vez; al siguiente se le pide que espere a que termine
+alguno. Si en dos minutos no llega el turno, porque varios equipos generan archivos muy pesados, el archivo no
+se genera y un aviso pide intentarlo más tarde.
 
 ## Cómo funciona un caso
 
@@ -1577,7 +1866,8 @@ en **Consola > Usuarios**.
   también quien la puso: al ingresar, cámbiala en **Configuración > Mi cuenta**. Después, vuelve a
   nombrar a los demás.
 - Si nadie puede, esto les quita la contraseña a todos los superadministradores, y
-  `docker compose restart api` le pone al usuario de `ADMIN_USERNAME` la de `ADMIN_PASSWORD`:
+  `docker compose restart api` le pone al usuario de `ADMIN_USERNAME` la de `ADMIN_PASSWORD` (si la cambias
+  antes en `.env`, usa `docker compose up -d` en su lugar: `restart` no lee el archivo otra vez):
 
   ```sql
   UPDATE "User" SET "passwordHash" = NULL WHERE "isSuperadmin";
@@ -1602,6 +1892,8 @@ UPDATE "User" SET "isAssistant" = false WHERE username = 'persona';
 ```
 
 ### Roles y permisos
+
+![Los roles de un equipo, con los permisos de cada uno](docs/img/roles.png)
 
 Un rol es una lista de permisos, de estos 11. En **Configuración > Roles** tienen el mismo nombre; el
 código es el que usa el API.
@@ -1659,6 +1951,10 @@ su configuración y sus usuarios, sin ver nada de los demás. Los maneja un supe
 **Consola**, en `/consola`, que abre desde el menú de su cuenta. Nadie más la ve ni puede usar sus rutas
 del API.
 
+| Consola de superadmin | Lo que ve quien está en varios espacios |
+| --- | --- |
+| ![Los espacios, en la consola](docs/img/consola.png) | ![El selector de espacio](docs/img/espacios.png) |
+
 **Con un solo espacio, lo único nuevo es esa entrada**, y solo en el menú del superadministrador: las
 direcciones son `/casos`, `/tablero`, `/dashboard` y `/configuracion`, y ninguna otra pantalla habla de
 espacios. Desde el segundo:
@@ -1682,8 +1978,8 @@ espacios. Desde el segundo:
 
 #### Antes de crear el segundo
 
-- **Actualiza el servidor MCP** de cada persona que lo use a la versión que viene con esta
-  aplicación. Desde que hay dos espacios, el número de un caso ya no es su id, y un servidor MCP de la
+- **[Actualiza el servidor MCP](#actualizar-el-servidor-mcp)** de cada persona que lo use a la versión que
+  viene con esta aplicación. Desde que hay dos espacios, el número de un caso ya no es su id, y un servidor MCP de la
   versión 1 confundiría un caso con otro. Al usuario asistente el API le responde 409 a lo que pida de
   un caso, y dice que hay que actualizarlo. **A los demás usuarios no**: un servidor de la versión 1
   conectado con el de una persona cambiaría otro caso sin avisar, así que actualízalo o detenlo antes.
@@ -1824,7 +2120,6 @@ seguir trabajando mientras tanto.
 No viajan las API keys de la IA, que se escriben otra vez en el espacio nuevo, ni la auditoría, ni las
 alertas. Cada exportación queda en la [auditoría](#auditoría) y les da una [alerta](#alertas) a los
 administradores del espacio.
-
 
 > [!IMPORTANT]
 > Un paquete tiene todos los datos del equipo. Sin cifrar, lo abre cualquiera que tenga el archivo: guárdalo
@@ -2002,15 +2297,17 @@ api/
   src/transfer/            importación, plantilla y exportación (Excel, PDF)
   src/dashboard/           métricas y su reporte (Excel, PDF)
   src/users/               usuarios del espacio, sus roles y quién puede cambiar cada cuenta
-  src/admin/               la consola de superadmin: los espacios, sus miembros, los usuarios de la instalación y los asistentes, y lo que borra un espacio eliminado
+  src/admin/               la consola de superadmin: espacios, usuarios de la instalación y asistentes, y lo que borra un espacio eliminado
+  src/audit/               la auditoría: lo que se guarda, quién la lee y sus filtros
+  src/alerts/              las alertas, el conteo de los ingresos fallidos y el envío a otro sistema
   src/preferences/         preferencias de cada usuario (las columnas de la lista de casos…)
   src/settings/            recordatorios
   src/branding/            logo de la empresa
   src/events/              aviso en vivo de cada cambio (Server-Sent Events)
   src/health/              GET /api/health: el API está en marcha y llega a su base de datos
-  src/spaces/              el espacio de cada solicitud y el que usa la instalación por defecto, los clientes de la base de datos, la numeración de los casos, lo que se revisa de los espacios al arrancar, y la exportación y la importación de un espacio entero
+  src/spaces/              el espacio de cada solicitud, los clientes de la base de datos, la numeración de los casos, y la exportación y la importación de un espacio entero
   src/cli.ts               los comandos del servidor: listar, exportar e importar espacios
-  src/common/              sesión, permisos de cada ruta, límites de solicitudes, validación de la entrada, cifrado, fechas, revisión de la configuración al arrancar, lo común a los catálogos de nombres, a los PDF, a las hojas de Excel y a los archivos que se descargan
+  src/common/              lo común: sesión, permisos, límites, validación, cifrado, fechas, revisión de la configuración al arrancar, catálogos de nombres y archivos que se descargan
 web/
   src/app/core/            cliente del API, sesión, tema, utilidades
   src/app/layout/          menú y campana de avisos
@@ -2027,8 +2324,9 @@ docker-compose.yml
 
 ## Seguridad
 
-- **Pensada para un equipo de confianza.** El acceso es con usuario y contraseña. Toda persona con
-  cuenta ve y edita todos los casos y los catálogos de su espacio, y nada de los demás.
+- **Pensada para un equipo de confianza.** El acceso es con usuario y contraseña. Un administrador o un
+  agente ve y edita todos los casos y los catálogos de su espacio; con un rol propio, lo que ese rol permite.
+  Nadie ve nada de los espacios en los que no está, salvo un superadministrador, que puede entrar a todos.
 - **Espacios separados.** Cada solicitud corre en un solo espacio, en el que el API comprueba cada
   vez que la persona trabaja. El id de un caso, un adjunto o una entrada de un catálogo de otro
   espacio responde lo mismo que uno que no existe, y la base de datos separa los datos por su cuenta
@@ -2048,8 +2346,9 @@ docker-compose.yml
   por minuto como máximo. Los nombres de usuario de `ADMIN_USERNAME` y
   `MCP_USERNAME` no se pueden crear desde la aplicación: quien los creara sabría la contraseña de una
   cuenta que un arranque posterior toma como suya. Una instalación que quedó sin superadministrador
-  no tiene esta protección hasta que haya uno (ver [Actualizar](#actualizar)).
-- **HTTP sin cifrar.** Úsala en una red interna o detrás de un proxy con HTTPS.
+  no tiene esta protección hasta que haya uno (ver [Al arrancar](#al-arrancar)).
+- **HTTP sin cifrar.** Úsala en una red interna o detrás de un proxy con HTTPS (ver
+  [Límites conocidos](#límites-conocidos)).
 - **Cabeceras de seguridad** en cada respuesta del nginx de la web (`web/security-headers.conf`):
   una `Content-Security-Policy` que solo deja correr los scripts de la propia aplicación (ni
   scripts en línea ni de otros sitios) y solo conectarse a su propio API, sin dejar que otra página
@@ -2098,12 +2397,18 @@ docker-compose.yml
   dice cuántos segundos faltan. La dirección es la que ve el nginx de la web: la que un cliente
   escribe en `X-Forwarded-For` no cuenta. Un usuario tiene como máximo 10 flujos de la actualización
   en vivo abiertos a la vez (`EVENTS_MAX_STREAMS`).
+- **Lo que más trabajo da se hace por turnos**, para que ni un equipo ni un desconocido detengan a los demás.
+  Las contraseñas se comprueban de una en una: muchos ingresos a la vez se esperan entre ellos, y lo que
+  hace quien ya ingresó tarda a lo sumo unas décimas de segundo más. El dashboard de un equipo se calcula como
+  máximo dos veces a la vez, y el de todos los equipos, con la mitad de las conexiones a la base de datos
+  (`DB_CONNECTION_LIMIT`): así quedan para lo demás. Los archivos van de uno en uno (ver
+  [Exportar casos y reportes](#exportar-casos-y-reportes)). A quien espera demasiado se le pide intentarlo en
+  un momento.
 - **Antes del API, el nginx de la web** corta una avalancha: hasta 30 000 solicitudes y 120 ingresos
   por minuto, y 500 solicitudes a la vez, desde cada dirección (`NGINX_API_RATE_LIMIT`,
   `NGINX_LOGIN_RATE_LIMIT` y `NGINX_MAX_CONNECTIONS`). Pasado un límite responde 429, también con
   `Retry-After`. Una conexión que no termina de enviar lo suyo se cierra a los pocos segundos.
-  Contra un ataque desde muchas direcciones no alcanza: eso se frena antes de que llegue al
-  servidor.
+  Contra un ataque desde muchas direcciones no alcanza (ver [Límites conocidos](#límites-conocidos)).
 - **Con Docker Desktop (Windows, macOS)**, el nginx de la web ve llegar a todos los equipos de la red
   desde una sola dirección interna, la de Docker. Los 20 ingresos fallidos por minuto son entonces de
   toda la instalación: cualquier equipo de la red que los gaste deja a todos sin poder ingresar
@@ -2121,8 +2426,9 @@ docker-compose.yml
   revisó, sin seguir redirecciones. Solo pasan los que quien administra la instalación puso en
   `AI_ALLOWED_HOSTS` (ver [Inteligencia artificial](#inteligencia-artificial)). De su respuesta lee
   hasta 5 MB, y cada equipo tiene como máximo 10 solicitudes a la IA en curso, con cualquier
-  proveedor: así, un servidor que responde sin fin no agota la memoria del API, que es la de todos
-  los equipos.
+  proveedor. Las imágenes que se analizan a la vez suman como máximo 32 MB por equipo y 64 MB en toda la
+  instalación. Así, ni un servidor que responde sin fin ni muchos análisis a la vez agotan la memoria del
+  API, que es la de todos los equipos.
 - **Adjuntos** servidos siempre como descarga, nunca interpretados por el navegador.
 - **Datos de entrada revisados** antes de que el API haga nada con ellos: cada campo contra las
   reglas de su ruta, y un campo que la ruta no admite se rechaza, de modo que nadie escribe lo que
@@ -2133,11 +2439,12 @@ docker-compose.yml
   codificación que UTF-8, y una dirección con caracteres mal codificados.
 - **Subidas con límites de memoria.** Los adjuntos se escriben en disco a medida que llegan, en una
   carpeta aparte (`.incoming`), y pasan a la de los adjuntos solo si el caso existe; sus registros
-  se guardan juntos, y si algo falla no queda ningún archivo suelto. Una importación o las imágenes
-  para la IA se leen en memoria, con su límite de tamaño. Antes de abrir un `.xlsx`, el API
-  comprueba cuánto ocupa descomprimido y que cada parte descomprima a lo que dice (un archivo
-  pequeño hecho para inflarse a gigas se rechaza), y deja de leer un CSV pasadas las filas que se
-  pueden importar. El nginx de la web no acepta solicitudes de más de 1 MB, salvo en las rutas que
+  se guardan juntos, y si algo falla no queda ningún archivo suelto. La hoja que se importa espera en esa
+  misma carpeta a que le toque, y las imágenes para la IA pasan por ella y se borran al terminar. Antes
+  de abrir un `.xlsx`, el API comprueba cuánto ocupa descomprimido y que cada parte descomprima a lo que dice
+  (un archivo pequeño hecho para inflarse a gigas se rechaza). Lo abre en un proceso aparte, con un límite de
+  memoria y de tiempo, sin las claves de la instalación: uno hecho para agotar cualquiera de los dos no detiene
+  a los demás. De un CSV deja de leer pasadas las filas que se pueden importar. El nginx de la web no acepta solicitudes de más de 1 MB, salvo en las rutas que
   reciben archivos: 151 MB para los adjuntos y la importación de casos (el envío más grande: 10
   adjuntos de 15 MB), 34 MB para las imágenes de la IA y el logo, y 9 MB para cada parte de un espacio
   que se importa. El contenedor del API tiene 1,5 GB de memoria como máximo, sin swap. Los límites se
@@ -2168,8 +2475,11 @@ docker-compose.yml
   quitar esa protección, y restaurar un respaldo deja la auditoría que traía el respaldo. No se borra
   sola con el tiempo. Quién la ve y cómo, abajo, en [Auditoría](#auditoría).
 - **Alertas.** Muchos ingresos fallidos seguidos, un superadministrador en un espacio que no es suyo, un
-  superadministrador nuevo o un espacio que se suspende, se elimina o se exporta avisan a quien administra, en la
-  aplicación y, si quieres, en otro sistema (ver [Alertas](#alertas)).
+  superadministrador nuevo o un espacio que se suspende, se elimina o se exporta avisan a quien
+  administra, en la aplicación y, si quieres, en otro sistema (ver [Alertas](#alertas)).
+- **Respaldos.** Tienen todos los datos, y van sin cifrar salvo que les pongas una clave pública en
+  `BACKUP_AGE_RECIPIENT`. Con ella, solo los abre la clave privada, que se guarda fuera de la máquina (ver
+  [Cifrar los respaldos](#cifrar-los-respaldos)).
 - **Contenedores.** El API corre sin privilegios de administrador y la base de datos no publica su
   puerto fuera de Docker.
 - **Base de datos.** El API se conecta a PostgreSQL con un usuario propio, `support_app`, que no es
@@ -2192,6 +2502,8 @@ Si encuentras una vulnerabilidad, repórtala en privado con **Security > Report 
 el repositorio de GitHub, no en un issue público.
 
 ### Auditoría
+
+![La auditoría de un equipo](docs/img/auditoria.png)
 
 Los administradores de un espacio ven la suya en **Configuración > Auditoría**: lo que pasó en ese
 espacio, y nada de los demás ni de la instalación. Es del rol Administrador, no de un permiso: un rol
@@ -2327,9 +2639,9 @@ dirección, en un POST con este JSON:
 
 `text` es lo mismo que dice la aplicación. `space` es `null` en lo que es de toda la instalación.
 `kind` es `login.user_failures`, `login.address_failures`, `login.many_failures`, `space.entered`,
-`superadmin.granted`, `superadmin.revoked`, `space.suspended` o `space.deleted`, y `details` trae sus
-datos: cuántos ingresos fallidos y en cuántos minutos, el usuario o la dirección, o cuántos son. Nunca una contraseña, ni lo que alguien escribió
-como un usuario que no existe.
+`superadmin.granted`, `superadmin.revoked`, `space.suspended`, `space.deleted` o `space.exported`, y
+`details` trae sus datos: cuántos ingresos fallidos y en cuántos minutos, el usuario o la dirección, o
+cuántos son. Nunca una contraseña, ni lo que alguien escribió como un usuario que no existe.
 
 El envío va aparte: nadie lo espera, y si ese servidor no responde, la aplicación sigue igual. Espera 5
 segundos, hace hasta tres intentos, no sigue redirecciones y, si no puede, lo dice el log del API una vez
@@ -2337,6 +2649,52 @@ por minuto como máximo, sin la dirección, que suele llevar una clave. Guarda h
 de ingresos fallidos solo mientras haya menos de 50. La alerta queda siempre en la consola.
 Si ese servidor está en tu red interna, ponlo también en `ALERT_WEBHOOK_ALLOWED_HOSTS`, con su puerto: sin
 eso, el API solo llama a direcciones de internet, como con la [IA](#inteligencia-artificial).
+
+### Cambiar los secretos
+
+Hay que hacerlo si alguien pudo leer `.env`, y conviene cuando deja la instalación quien la administraba.
+Cambia el valor en `.env` (`openssl rand -hex 32` da uno nuevo para `JWT_SECRET` y `APP_SECRET`) y vuelve a
+crear los contenedores que lo usan:
+
+```bash
+docker compose up -d
+```
+
+| Secreto | Qué pasa al cambiarlo |
+| --- | --- |
+| `JWT_SECRET` | Se cierran todas las sesiones, de todos los usuarios y en todos los espacios. Quien conoce este secreto puede hacerse una sesión de cualquiera, sin su contraseña: si se filtró, es lo primero que hay que cambiar, y después revisa la [auditoría](#auditoría). Cada persona vuelve a ingresar con su contraseña de siempre, y el servidor MCP ingresa solo. No cambia nada más. |
+| `APP_SECRET` | Las API keys de IA guardadas ya no se pueden leer, en ningún espacio: hay que ingresarlas otra vez en **Configuración > IA**. Si `APP_DB_PASSWORD` está vacía, la contraseña del usuario del API en la base de datos sale de él, y el arranque la cambia. |
+| `MCP_PASSWORD` | El arranque se la pone al usuario asistente y cierra sus sesiones. El servidor MCP la lee al iniciar: reinicia el asistente de IA. |
+| `ADMIN_PASSWORD` | Nada, si el usuario ya existe. Su contraseña se cambia en **Configuración > Mi cuenta**. |
+| `POSTGRES_PASSWORD` | PostgreSQL solo la lee al crear la base de datos. Cámbiala primero ahí, con `docker compose exec db psql -U support -d support` y `\password support`, y después en `.env`. |
+
+Quien pudo leer `.env` pudo leer también los respaldos de la misma máquina y la base de datos. Cambiar los
+secretos no recupera lo que ya se llevó.
+
+### Límites conocidos
+
+- **No trae HTTPS.** En la misma red se pueden capturar las contraseñas y las sesiones de quien usa la
+  aplicación por HTTP. Un proxy con HTTPS lo evita (ver
+  [Acceso desde otras máquinas](#acceso-desde-otras-máquinas)), y es lo que hay que poner antes de publicarla
+  en internet. Que lo traiga la propia instalación queda para otra versión.
+- **No hay segundo factor.** Quien tiene la contraseña de un superadministrador entra a todos los espacios.
+  Que sea larga y no se use en otro sitio. El segundo factor para esa cuenta queda también para otra versión.
+- **Un superadministrador puede leer y cambiar todo**, en todos los espacios. Cada entrada queda en la
+  auditoría y avisa a los administradores del espacio, pero nada se lo impide. Lo mismo, y sin dejar rastro,
+  quien tiene acceso a Docker en la máquina: puede leer `.env`, los respaldos y la base de datos. Si un equipo
+  no debe quedar al alcance de esa persona, dale su propia instalación.
+- **Un ataque desde miles de direcciones a la vez** llena la conexión antes de que la aplicación pueda
+  rechazar nada. Se frena fuera del servidor: no publicándola en internet, o con un servicio de mitigación
+  delante. Desde unas quince, quien prueba contraseñas sin parar no detiene la aplicación, pero ingresar tarda
+  varios segundos mientras dura. Quien ya tiene la sesión abierta sigue trabajando.
+- **Los nombres de usuario son de toda la instalación.** Quien crea un usuario con un nombre que ya tiene
+  alguien de otro espacio recibe que ya existe, sin saber de quién es ni dónde está. Las veces que se puede
+  probar están limitadas, y cada una queda en la auditoría.
+- **Los números internos también.** El código de un caso es de su espacio, pero el `id` con el que lo nombra el
+  API sale de una sola cuenta. Con él no se llega a nada de otro espacio, aunque quien lo mira puede calcular
+  cuántos casos se registran en toda la instalación.
+- **Un Excel con miles de casos** detiene las demás solicitudes mientras se escribe: cerca de un segundo y medio
+  con el más grande que se admite.
 
 ## Contribuir
 

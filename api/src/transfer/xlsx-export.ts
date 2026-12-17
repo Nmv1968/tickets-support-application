@@ -2,7 +2,7 @@ import type { Prisma, TicketStatus } from '@prisma/client';
 import ExcelJS from 'exceljs';
 import { refuseOverLimit } from '../common/exports';
 import { PRIORITY_LABEL, STATUS_LABEL, moduleFullName, namesText, ticketCode } from '../common/labels';
-import { EXCEL_FORMAT, XLSX_EXPORT_LIMIT, excelMoment, paintHeader } from '../common/xlsx';
+import { EXCEL_FORMAT, XLSX_EXPORT_LIMIT, XLSX_TEXT_LIMIT, excelMoment, paintHeader } from '../common/xlsx';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
 import type { TicketFilters } from '../tickets/ticket-filters';
 import { exportRows, notesText } from './export-cases';
@@ -22,7 +22,13 @@ export async function xlsxExport(prisma: TenantPrisma, filters: TicketFilters, w
       `La exportación a Excel admite hasta ${XLSX_EXPORT_LIMIT} casos y la selección actual tiene ${total}. ` +
       'Acota los filtros (por ejemplo, por fechas, estado o responsable) y exporta por partes.',
   );
-  const rows = await exportRows(prisma, where, filters);
+  const rows = await exportRows(prisma, where, filters, {
+    limit: XLSX_TEXT_LIMIT,
+    refusal:
+      'Las descripciones y observaciones de la selección actual son demasiado largas para un solo archivo de Excel. ' +
+      'Acota los filtros (por ejemplo, por fechas, estado o responsable) y exporta por partes.',
+    layout: false,
+  });
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet('Casos de Soporte', { views: [{ state: 'frozen', ySplit: 1 }] });
 

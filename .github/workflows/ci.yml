@@ -303,8 +303,8 @@ jobs:
   # Known vulnerabilities of what an installation runs: the packages npm installs and the images
   # Docker builds (docs/multi-tenant.md, 10.8). Dependabot proposes the updates; this job says when
   # one is due. An advisory published today can turn it red without a change in the code, so every
-  # check runs even after another failed, and the run shows all there is to fix at once. It is not
-  # one of the required checks of the branches (docs/multi-tenant.md, 7).
+  # check runs even after another failed, and the run shows all there is to fix at once. It is one of
+  # the required checks of the branches, as the rest: until it is green again, nothing is merged.
   security:
     name: Dependencias e imágenes
     runs-on: ubuntu-latest
@@ -351,8 +351,9 @@ jobs:
       # without cache, so the apk steps of the Dockerfiles run again. An installation that only runs
       # `docker compose up -d --build` gets the current base images (pull: true in
       # docker-compose.yml) but can keep older apk layers built on an unchanged one. The backup
-      # image is postgres:17-alpine with one script on top, so its scan also covers the image of the
-      # db service of docker-compose.yml, which nothing here builds and the update pulls.
+      # image is postgres:17-alpine with a script and the Alpine package age on top, so its scan also
+      # covers the image of the db service of docker-compose.yml, which nothing here builds and the
+      # update pulls.
       - name: Build the API image
         id: api-image
         if: ${{ !cancelled() }}

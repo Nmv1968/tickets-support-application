@@ -65,7 +65,7 @@ export const COLUMNS: readonly Column[] = [
 ];
 
 /** The column that says which case a row is: it cannot be hidden. */
-export const FIXED_COLUMN: ColumnId = 'code';
+const FIXED_COLUMN: ColumnId = 'code';
 
 /** What a person who never chose sees: the columns the list always had, and the support types. */
 export const DEFAULT_COLUMNS: readonly ColumnId[] = ['code', 'date', 'createdAt', 'company', 'description', 'status', 'assignee', 'supportTypes', 'lastNote'];
@@ -76,7 +76,7 @@ export interface ColumnChoice {
 }
 
 /** These columns as a choice: in the order of the table, each once, and never without the fixed one. */
-export function choiceOf(ids: readonly unknown[]): ColumnChoice {
+function choiceOf(ids: readonly unknown[]): ColumnChoice {
   return { visible: COLUMNS.filter((column) => column.id === FIXED_COLUMN || ids.includes(column.id)).map((column) => column.id) };
 }
 

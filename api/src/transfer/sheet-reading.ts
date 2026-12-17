@@ -1,11 +1,13 @@
 import { BadRequestException } from '@nestjs/common';
 import type { TicketStatus } from '@prisma/client';
-import ExcelJS from 'exceljs';
 import { formatDateOnly, searchKey } from '../common/labels';
-import { UNREADABLE_XLSX, checkXlsxSize } from './xlsx-size';
+import { MAX_CELL_TEXT, MAX_COLUMNS, MAX_SHEET_ROWS, TOO_MANY_ROWS, cellValue, isDate } from './sheet-cells';
+import type { SheetRow } from './sheet-cells';
+import { xlsxRows } from './xlsx-rows';
 
 // Reading the file of an import: its rows, and what each of its cells says. Nothing here knows the
-// catalogs or the database: see sheet-import.ts.
+// catalogs or the database: see sheet-import.ts. A CSV is read here, in the thread of every space, so
+// each step of it takes a time and a memory in proportion to the file, whatever it says.
 
 export type DateOrder = 'mdy' | 'dmy';
 
@@ -15,84 +17,22 @@ export interface SheetFile {
   originalname: string;
 }
 
-/** A row of the sheet, with the number it has there: it is how a person finds it again. */
-export interface SheetRow {
-  number: number;
-  cells: unknown[];
-}
-
-/**
- * Rows a sheet may have below its headers, blank ones included. The cases of a sheet are stored in
- * one transaction, and a transaction needs a time limit; the size of the file is no bound for it:
- * the 20 MB the upload admits hold a million short rows of CSV. It is as many cases as an export to
- * Excel carries (`XLSX_EXPORT_LIMIT`), so a whole export can be imported back.
- */
-export const MAX_IMPORT_ROWS = 20_000;
-
-/** Rows at the top of a sheet where the import looks for its headers. */
-export const HEADER_ROWS = 21;
-
-/**
- * Rows of a CSV the import reads at most: the headers as far down as they may be, the rows it
- * imports, and one more. With them it knows the file has too many; reading on would only take
- * memory, and a CSV of 20 MB made of empty lines has twenty million rows.
- */
-export const MAX_CSV_ROWS = HEADER_ROWS + MAX_IMPORT_ROWS + 1;
-
 /** The rows of the file of an import: the records of a CSV, or the rows of the first sheet of an Excel file. */
 export async function readTable(file: SheetFile): Promise<SheetRow[]> {
-  if (/\.csv$/i.test(file.originalname)) {
-    const records = parseCsv(decodeCsv(file.buffer), MAX_CSV_ROWS);
-    if (records.length === MAX_CSV_ROWS) {
-      throw new BadRequestException(
-        `El archivo tiene más de ${MAX_IMPORT_ROWS} filas debajo de los encabezados y se pueden importar hasta ${MAX_IMPORT_ROWS} a la vez. Divídelo en varios archivos.`,
-      );
-    }
-    // A spreadsheet program shows each record of a CSV as one row, in order from the first.
-    return records.map((cells, index) => ({ number: index + 1, cells }));
-  }
-  if (!/\.xlsx$/i.test(file.originalname)) {
+  if (/\.xlsx$/i.test(file.originalname)) return xlsxRows(file.buffer);
+  if (!/\.csv$/i.test(file.originalname)) {
     throw new BadRequestException('Formato no soportado. Usa un archivo .xlsx o .csv');
   }
-
-  // Before ExcelJS, which inflates the whole file into memory before a row can be counted.
-  await checkXlsxSize(file.buffer);
-  const workbook = new ExcelJS.Workbook();
-  try {
-    await workbook.xlsx.load(file.buffer as unknown as Parameters<typeof workbook.xlsx.load>[0]);
-  } catch {
-    throw new BadRequestException(UNREADABLE_XLSX);
-  }
-  const sheet = workbook.worksheets[0];
-  if (!sheet) throw new BadRequestException('El archivo no tiene hojas');
-
-  const table: SheetRow[] = [];
-  sheet.eachRow({ includeEmpty: false }, (row, number) => {
-    // ExcelJS row values are 1-based and sparse.
-    table.push({ number, cells: Array.from(row.values as unknown[]).slice(1) });
-  });
-  return table;
-}
-
-/** Flattens the shapes ExcelJS uses for a cell value. */
-export function cellValue(value: unknown): string | number | Date | null {
-  if (value === null || value === undefined) return null;
-  if (value instanceof Date || typeof value === 'number') return value;
-  if (typeof value === 'string') return value.trim();
-  if (typeof value === 'boolean') return String(value);
-  if (typeof value === 'object') {
-    const cell = value as { richText?: { text: string }[]; text?: unknown; result?: unknown; error?: unknown };
-    if (cell.richText) return cell.richText.map((part) => part.text).join('').trim();
-    if (cell.result !== undefined) return cellValue(cell.result);
-    if (cell.text !== undefined) return cellValue(cell.text);
-  }
-  return null;
+  const records = parseCsv(decodeCsv(file.buffer), MAX_SHEET_ROWS);
+  if (records.length === MAX_SHEET_ROWS) throw new BadRequestException(TOO_MANY_ROWS);
+  // A spreadsheet program shows each record of a CSV as one row, in order from the first.
+  return records.map((cells, index) => ({ number: index + 1, cells }));
 }
 
 export function cellText(value: unknown): string {
   const flat = cellValue(value);
   if (flat === null) return '';
-  return flat instanceof Date ? formatDateOnly(flat) : String(flat).trim();
+  return isDate(flat) ? formatDateOnly(flat) : String(flat).trim();
 }
 
 /**
@@ -111,38 +51,70 @@ export function decodeCsv(file: Buffer): string {
   }
 }
 
-/** The records of a CSV, at most `maxRows` of them: the text after the last one is not read. */
+/** How many times `char` is in `text`. */
+function occurrences(text: string, char: string): number {
+  let count = 0;
+  for (let at = text.indexOf(char); at >= 0; at = text.indexOf(char, at + 1)) count++;
+  return count;
+}
+
+/**
+ * The records of a CSV, at most `maxRows` of them: the text after the last one is not read. Nor are the cells
+ * of a record beyond `MAX_COLUMNS`, nor what a cell has beyond `MAX_CELL_TEXT`.
+ */
 export function parseCsv(text: string, maxRows = Infinity): string[][] {
   const clean = text.replace(/^\uFEFF/, '');
   const firstLine = clean.slice(0, clean.indexOf('\n') >>> 0);
-  const delimiter = (firstLine.match(/;/g)?.length ?? 0) > (firstLine.match(/,/g)?.length ?? 0) ? ';' : ',';
+  const delimiter = occurrences(firstLine, ';') > occurrences(firstLine, ',') ? ';' : ',';
 
   const rows: string[][] = [];
   let row: string[] = [];
-  let field = '';
+  /** The pieces of the cell being read, and their length. Joined at its end: added one character at a time, a text takes 32 bytes for each. */
+  let pieces: string[] = [];
+  let length = 0;
+  /** Where the next piece starts: after the last quote, delimiter or line break that is no part of a text. */
+  let from = 0;
+  const endPiece = (to: number): void => {
+    const piece = clean.slice(from, Math.min(to, from + MAX_CELL_TEXT - length));
+    if (piece) pieces.push(piece);
+    length += piece.length;
+  };
+  const endCell = (): void => {
+    if (row.length < MAX_COLUMNS) row.push(pieces.join(''));
+    pieces = [];
+    length = 0;
+  };
   let quoted = false;
-  for (let i = 0; i < clean.length; i++) {
+  let i = 0;
+  for (; i < clean.length; i++) {
     const char = clean[i];
     if (quoted) {
-      if (char === '"' && clean[i + 1] === '"') {
-        field += '"';
-        i++;
-      } else if (char === '"') quoted = false;
-      else field += char;
-    } else if (char === '"') quoted = true;
-    else if (char === delimiter) {
-      row.push(field);
-      field = '';
-    } else if (char === '\n') {
-      row.push(field);
-      rows.push(row);
-      if (rows.length === maxRows) return rows;
-      row = [];
-      field = '';
-    } else if (char !== '\r') field += char;
+      if (char !== '"') continue;
+      if (clean[i + 1] === '"') {
+        // Two quotes are one of the text: the first goes in the piece, and the second one out.
+        endPiece(++i);
+      } else {
+        endPiece(i);
+        quoted = false;
+      }
+    } else if (char === '"') {
+      endPiece(i);
+      quoted = true;
+    } else if (char === delimiter || char === '\n') {
+      endPiece(i);
+      endCell();
+      if (char === '\n') {
+        rows.push(row);
+        if (rows.length === maxRows) return rows;
+        row = [];
+      }
+    } else if (char === '\r') endPiece(i);
+    else continue;
+    from = i + 1;
   }
-  if ((field || row.length) && rows.length < maxRows) {
-    row.push(field);
+  endPiece(i);
+  if ((length || row.length) && rows.length < maxRows) {
+    endCell();
     rows.push(row);
   }
   return rows;
@@ -151,7 +123,7 @@ export function parseCsv(text: string, maxRows = Infinity): string[][] {
 export function toDateOnly(value: unknown, order: DateOrder): string | null {
   const flat = cellValue(value);
   if (flat === null || flat === '') return null;
-  if (flat instanceof Date) return Number.isNaN(flat.getTime()) ? null : formatDateOnly(flat);
+  if (isDate(flat)) return Number.isNaN(flat.getTime()) ? null : formatDateOnly(flat);
   if (typeof flat === 'number') {
     // Excel serial date: days since 1899-12-30.
     return flat > 20_000 && flat < 80_000 ? formatDateOnly(new Date(Date.UTC(1899, 11, 30) + flat * 86_400_000)) : null;
@@ -191,7 +163,7 @@ function clock(minutes: number): string | null {
 export function toTimeOnly(value: unknown): string | null {
   const flat = cellValue(value);
   if (flat === null || flat === '') return null;
-  if (flat instanceof Date) {
+  if (isDate(flat)) {
     if (Number.isNaN(flat.getTime())) return null;
     // Rounded to the minute: 14:35 can arrive as 14:34:59.999.
     const seconds = flat.getUTCHours() * 3600 + flat.getUTCMinutes() * 60 + flat.getUTCSeconds() + flat.getUTCMilliseconds() / 1000;
@@ -213,7 +185,7 @@ export function toTimeOnly(value: unknown): string | null {
 /** The time a date cell carries besides its day ("27/07/2023 14:35"). Null at midnight: a plain date. */
 export function timeOfDateCell(value: unknown): string | null {
   const flat = cellValue(value);
-  if (!(flat instanceof Date) || Number.isNaN(flat.getTime())) return null;
+  if (!isDate(flat) || Number.isNaN(flat.getTime())) return null;
   const time = toTimeOnly(flat);
   return time === '00:00' ? null : time;
 }

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { PrismaClient } from '@prisma/client';
 import { ticketCode } from '../common/labels';
 import { readDefaultSpaceId } from '../spaces/default-space';
-import { MIGRATIONS, SCHEMA, createTestDatabase, describeDatabase, pgRestore, prismaCli, withClient } from './testing';
+import { MIGRATIONS, SCHEMA, createTestDatabase, describeDatabase, pgRestore, prismaCli, withClient, withSettings } from './testing';
 import type { CommandRun, TestDatabase } from './testing';
 
 // The migrations as an installation runs them: `prisma migrate deploy` when the API container starts
@@ -116,6 +116,12 @@ describeDatabase(__filename, 'the migrations', () => {
 
     beforeAll(async () => {
       db = await createTestDatabase('empty');
+      // As docker-compose.yml starts the server: in the time zone of the team, and not in UTC.
+      await withSettings(
+        db.url,
+        { database: db.name },
+        (client) => client.$executeRaw`DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET timezone TO %L', current_setting('test.database'), 'America/Guayaquil'); END $$`,
+      );
       deployed = deploy(db);
     }, SLOW_MS);
 
@@ -136,6 +142,13 @@ describeDatabase(__filename, 'the migrations', () => {
       },
       COMMAND_MS,
     );
+
+    it('say when space 1 was made in UTC, as the API reads every date', async () => {
+      const space = await withClient(db!.url, (client) => client.space.findUniqueOrThrow({ where: { id: 1 }, select: { createdAt: true } }));
+
+      const age = Date.now() - space.createdAt.getTime();
+      expect(Math.abs(age)).toBeLessThan(SLOW_MS);
+    });
   });
 
   describe('over the backup of a v1 installation, as an update', () => {

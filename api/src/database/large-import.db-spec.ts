@@ -1,12 +1,13 @@
 import { PrismaClient } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { requestSpace } from '../common/auth';
-import { inSpace, testUser } from '../common/testing';
+import { askerOf, inSpace, openQueue, testUser } from '../common/testing';
 import { EventsService } from '../events/events.service';
 import { SettingsService } from '../settings/settings.service';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TicketListDto } from '../tickets/ticket-mappers';
 import { TicketsService } from '../tickets/tickets.service';
+import { uploaded } from '../transfer/testing';
 import { TransferService } from '../transfer/transfer.service';
 import { SCHEMA, createTestDatabase, describeDatabase, prismaCli } from './testing';
 import type { TestDatabase } from './testing';
@@ -49,10 +50,10 @@ describeDatabase(__filename, 'the cases right after a large import, without stat
     // Old enough for the bell to say that they are forgotten: the last activity is the day of the case.
     const lines = ['Fecha,Empresa,Descripción,Observación'];
     for (let i = 0; i < CASES; i++) lines.push(`11/${1 + (i % 28)}/2025,Empresa ${i % 50},Caso ${i},Nota del caso ${i}`);
-    const file = { buffer: Buffer.from(lines.join('\n')), originalname: 'casos.csv' } as Express.Multer.File;
+    const file = await uploaded({ buffer: Buffer.from(lines.join('\n')), originalname: 'casos.csv' });
     const ana = testUser({ id, username: 'ana', name: 'Ana' });
-    const transfer = new TransferService(prisma, settings, audit);
-    const imported = await inSpace(1, () => transfer.import(file, { dryRun: false, dateOrder: 'mdy', createMissing: true }, ana), requestSpace(ana));
+    const transfer = new TransferService(prisma, settings, audit, openQueue());
+    const imported = await inSpace(1, () => transfer.import(file, { dryRun: false, dateOrder: 'mdy', createMissing: true }, askerOf(ana)), requestSpace(ana));
     expect(imported.toCreate).toBe(CASES);
   }, SLOW_MS);
 

@@ -1,7 +1,8 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, UseFilters } from '@nestjs/common';
 import { CurrentSession, CurrentUser, Member, Permission } from '../common/auth';
 import type { AuthUser } from '../common/auth';
 import { IdPipe } from '../common/id.pipe';
+import { RetryAfterFilter } from '../common/retry-after';
 import type { RequestSession } from '../common/session-token';
 import { CreateUserDto, UpdateUserDto, UsersService } from './users.service';
 import type { UserDto, UserName } from './users.service';
@@ -11,6 +12,7 @@ import type { UserDto, UserName } from './users.service';
  * names who registered each case, with nothing but the names for who does not manage them. The rest
  * is for who does, as far as their own role goes (`refuseBeyond`).
  */
+@UseFilters(RetryAfterFilter)
 @Controller('users')
 export class UsersController {
   constructor(private readonly users: UsersService) {}
