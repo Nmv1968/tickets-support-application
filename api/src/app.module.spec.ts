@@ -178,7 +178,7 @@ describe('configureApp and the context of the spaces', () => {
     configureApp(app as unknown as NestExpressApplication, {});
 
     const order = calls.map(([name, first]) => (name === 'use' ? first : name === 'useBodyParser' ? first : name));
-    expect(order.slice(order.indexOf('json'))).toEqual(['json', 'urlencoded', bodyErrorsInSpanish, spaceContextMiddleware, 'useGlobalPipes']);
+    expect(order.slice(order.indexOf('json'))).toEqual(['json', 'json', 'urlencoded', bodyErrorsInSpanish, spaceContextMiddleware, 'useGlobalPipes']);
   });
 
   describe('through HTTP', () => {

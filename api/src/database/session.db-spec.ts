@@ -98,7 +98,7 @@ describeDatabase(__filename, 'the session of a user of several spaces', () => {
 
     const { answer, session } = await login('una');
 
-    expect(answer).toMatchObject({ user: { id: ids.una, role: 'AGENT' }, space: spaceOf(1), multiSpace: true });
+    expect(answer).toMatchObject({ user: { id: ids.una, role: 'AGENT' }, space: spaceOf(1), multiSpace: true, defaultSpace: true });
     expect(await verifiedPayload(jwt, session.token)).toEqual({ sub: ids.una, ver: 0, iat: session.iat, exp: session.exp });
     const after = await owner.user.findUniqueOrThrow({ where: { id: ids.una } });
     expect([getRounds(before.passwordHash!), getRounds(after.passwordHash!)]).toEqual([4, PASSWORD_COST]);
@@ -119,6 +119,7 @@ describeDatabase(__filename, 'the session of a user of several spaces', () => {
       space: null,
       spaces: [summary(1, 'Agente'), summary(2, 'Administrador'), summary(3, 'Agente', { status: 'SUSPENDED', enter: false })],
       multiSpace: true,
+      defaultSpace: false,
     });
     expect(getRounds((await owner.user.findUniqueOrThrow({ where: { id: ids.varias } })).passwordHash!)).toBe(PASSWORD_COST);
   });

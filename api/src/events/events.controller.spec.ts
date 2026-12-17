@@ -576,6 +576,10 @@ describe('the places that end the sessions of a user', () => {
   // A write of its own, without END_SESSIONS, is a place that ends sessions the test above never
   // sees: the streams of those sessions would stay open. END_SESSIONS itself is the one write.
   it('write tokenVersion only through END_SESSIONS', () => {
-    expect(tokenVersionWrites()).toEqual(['common/session-token.ts: tokenVersion: { increment: 1 }']);
+    expect(tokenVersionWrites()).toEqual([
+      'common/session-token.ts: tokenVersion: { increment: 1 }',
+      // Why a package leaves the column out, which writes nothing.
+      "spaces/package/package-format.ts: tokenVersion: 'It is of the sessions of the source.'",
+    ]);
   });
 });

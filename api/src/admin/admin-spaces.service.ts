@@ -57,7 +57,7 @@ export class AdminSpacesService {
     private readonly purge: SpacePurge,
   ) {}
 
-  /** Every space, the suspended ones and the ones being deleted too, in the order they were made. */
+  /** Every space, the suspended ones and the ones being imported or deleted too, in the order they were made. */
   async list(): Promise<AdminSpaceDto[]> {
     const [spaces, defaultId] = await Promise.all([this.prisma.space.findMany({ select: SPACE, orderBy: { id: 'asc' } }), readDefaultSpaceId(this.prisma)]);
     const [members, cases] = await allSpaces(() =>
@@ -262,10 +262,11 @@ function spaceDto({ deletedAt, ...space }: SpaceRow, counts: Pick<AdminSpaceDto,
   return { ...space, deleting: deletedAt !== null, ...counts };
 }
 
-/** The space `id`; 404 for one that is not there or was deleted. */
+/** The space `id`; 404 for one that is not there or was deleted, and 409 for one that is being imported: until that ends, nothing of it changes. */
 export async function spaceOf(tx: ScopedTx, id: number): Promise<SpaceRow> {
   const space = await tx.space.findUnique({ where: { id, deletedAt: null }, select: SPACE });
   if (!space) throw new NotFoundException('El espacio no existe');
+  if (space.status === SpaceStatus.IMPORTING) throw new ConflictException(`El espacio «${space.name}» se está importando. Espera a que termine, o cancela la importación.`);
   return space;
 }
 
@@ -274,7 +275,7 @@ export async function spaceOf(tx: ScopedTx, id: number): Promise<SpaceRow> {
  * to enter, to put somebody in and to delete. One being deleted is nobody's any more. The lock of the
  * superadmins, which every change of a name is under, keeps two from taking it at once.
  */
-async function refuseTakenName(tx: ScopedTx, id: number, name: string): Promise<void> {
+export async function refuseTakenName(tx: ScopedTx, id: number, name: string): Promise<void> {
   const others = await tx.space.findMany({ where: { id: { not: id }, deletedAt: null }, select: { name: true } });
   if (others.some((other) => searchKey(other.name) === searchKey(name))) throw new ConflictException('Ya existe un espacio con ese nombre.');
 }

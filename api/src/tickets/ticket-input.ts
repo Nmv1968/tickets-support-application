@@ -39,7 +39,8 @@ export const MISSING_ENTRY = {
 } as const;
 
 // Texts of the 400 the person reads when a value of a case is too long or out of range.
-const MAX_MINUTES = 1_000_000;
+/** The most minutes a person may write in a case. A timer may take the time spent past them. */
+export const MAX_MINUTES = 1_000_000;
 const minutesRange = (field: string): { message: string } => ({ message: `${field} debe estar entre 0 y ${MAX_MINUTES} minutos` });
 // An id that no record can have. Passed on, the database rejects the number and the answer is a 500.
 const noCompany = { message: MISSING_ENTRY.company };

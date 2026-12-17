@@ -199,6 +199,29 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
   recorre lo que ve y puede hacer cada rol; `tests/audit.spec.ts` prueba también las dos pantallas de la
   auditoría, y `tests/alerts.spec.ts`, nueva, las alertas en la campana, en la consola y en un webhook de
   mentira que la pila de pruebas tiene ahora (`webhook`).
+- Exportar un espacio entero en un archivo, e importarlo como un espacio nuevo en esta instalación o en otra
+  ([docs/multi-tenant.md](docs/multi-tenant.md), fase 6; README, **Exportar un espacio** e **Importar otra
+  instalación como espacio**): casos con su código, observaciones, historial, fechas, autores, adjuntos,
+  catálogos, configuración, roles y usuarios. También se importa el respaldo de una instalación 1.0.0, así que
+  varias, una por equipo, pueden quedar en una. Se puede cifrar con una frase de paso, y solo así lleva las
+  contraseñas, sin las de los superadministradores; las API keys de la IA no viajan nunca. Lo que falla a la mitad no deja nada. Cada una queda en la
+  auditoría, y una exportación da una alerta.
+  - En **Consola > Espacios**: **Exportar** en la fila de cada uno, e **Importar instalación**, que muestra lo
+    que trae el archivo y pregunta quién es cada usuario antes de escribir nada. Un archivo de hasta 20 GB
+    se sube por partes y, si se corta, sigue desde donde iba.
+  - Uno más grande se copia en la carpeta `importar/` del proyecto, o en la de `IMPORT_DIR` (nueva y
+    opcional), que el API solo lee.
+  - Desde la terminal, con `node dist/cli.js` en el contenedor del API: `space:list`, `space:export` y
+    `space:import`.
+- Varios servidores MCP a la vez, uno por espacio ([docs/multi-tenant.md](docs/multi-tenant.md), fase 7; README,
+  **Varios espacios**): cada uno trabaja en el de `SUPPORT_SPACE`, o en el de `MCP_SPACE` del archivo de
+  `SUPPORT_ENV_FILE`, que ya lo trae el que descarga la consola. Con un usuario que está en varios y sin esa
+  variable, no hace nada y dice cuáles son. Si pasan a su usuario a otro espacio mientras trabaja, lo dice y
+  no hace nada más hasta que se reinicie.
+- `npm run test:db` prueba también esos paquetes y el respaldo de la v1.0.0 (`space-package`), y las rutas de
+  la consola con las que se exporta y se importa (`space-transfer`). En `e2e/`, `tests/space-import.spec.ts` y
+  `tests/mcp-space.spec.ts`, y `npm run fixture:package`, que hace el paquete que importan; hace falta
+  `npm ci` también en `mcp/`.
 - Pruebas e2e nuevas: `spaces-isolation` (nada de un espacio se ve, se encuentra ni se cambia desde
   otro), `space-selector`, `session-cookie`, `limits` y `mcp-version`; y `single-space`, en las
   suites `fresh` y `upgrade`, que una instalación con un solo espacio muestra lo mismo que la v1. La
@@ -206,6 +229,15 @@ en [CONTRIBUTING.md](CONTRIBUTING.md#ramas-y-versiones).
 
 ### Cambiado
 
+- El servidor MCP pasa a la versión 2.0.0. Una configuración anterior sigue igual, sin cambiar nada, mientras
+  haya un solo espacio. Lo que el API responde sobre un espacio (que hay que elegir uno, que está suspendido o
+  que ya no es del usuario) le llega al asistente como es, y no se reintenta.
+- La guía de estilo propia (`api/assets/estilo-respuestas.local.md`) vale solo en el espacio predeterminado,
+  para la IA de la aplicación y para los asistentes; los demás espacios usan la general. Con un solo
+  espacio, nada cambia.
+- La pregunta de confirmar se desplaza cuando no cabe en la pantalla: con un nombre largo en una pantalla
+  muy baja, o al 400 % de zoom, sus botones quedaban fuera.
+- La imagen del API trae el cliente de PostgreSQL 17, que lee los respaldos de la v1.0.0 (8 MB más).
 - En `e2e/`, `npm test` corre solo la suite principal, `chromium`, y `npm run test:ui` muestra solo
   esa; antes corrían todas las pruebas. `fresh` y `upgrade` se corren con `npm run test:fresh` y
   `npm run test:upgrade`, cada una sobre una pila hecha para ella.

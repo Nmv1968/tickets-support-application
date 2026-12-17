@@ -630,7 +630,7 @@ describe('a case is found by its code', () => {
 // v1.0.0 has no route by code, and there the code of a case is made of its id.
 describe('an API from before spaces', () => {
   test('without the route by code, the case is read by the digits of its code, which were its id', async () => {
-    api.state.withoutCodeRoute = true;
+    api.state.beforeSpaces = true;
     api.data.tickets.find((t) => t.number === 7).id = 7;
     const updated = ok(await mcp.call('agregar_observacion', { caso: 'SOP-00007', texto: 'Se llamó al cliente.' }));
     assert.equal(updated.codigo, 'SOP-00007');
@@ -645,7 +645,7 @@ describe('an API from before spaces', () => {
   });
 
   test('a case read so with another code is not used', async () => {
-    api.state.withoutCodeRoute = true;
+    api.state.beforeSpaces = true;
     // The id 12 is the one of SOP-00007 here: SOP-00012 must not lead to it.
     api.data.tickets.find((t) => t.number === 7).id = 12;
     fails(await mcp.call('cerrar_caso', { caso: 'SOP-00012', respuesta_cliente: 'Listo.', solucion: 'x' }), 'respondió con el caso SOP-00007 cuando se pidió el SOP-00012');

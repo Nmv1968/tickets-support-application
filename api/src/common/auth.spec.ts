@@ -405,6 +405,22 @@ describe('the inventory of the routes', () => {
     'POST /admin/spaces/:id/assistant': 'superadmin',
     'POST /admin/spaces/:id/assistant/password': 'superadmin',
     'DELETE /admin/spaces/:id/assistant': 'superadmin',
+    'GET /admin/exports': 'superadmin',
+    'POST /admin/exports': 'superadmin',
+    'GET /admin/exports/:id': 'superadmin',
+    'GET /admin/exports/:id/file': 'superadmin',
+    'DELETE /admin/exports/:id': 'superadmin',
+    'GET /admin/imports': 'superadmin',
+    'POST /admin/imports': 'superadmin',
+    'GET /admin/imports/files': 'superadmin',
+    'POST /admin/imports/uploads': 'superadmin',
+    'GET /admin/imports/uploads/:id': 'superadmin',
+    'PUT /admin/imports/uploads/:id/parts/:part': 'superadmin',
+    'DELETE /admin/imports/uploads/:id': 'superadmin',
+    'GET /admin/imports/:id': 'superadmin',
+    'POST /admin/imports/:id/passphrase': 'superadmin',
+    'POST /admin/imports/:id/start': 'superadmin',
+    'DELETE /admin/imports/:id': 'superadmin',
   };
 
   /** "METHOD /path" of every route of a controller, with its method name. */

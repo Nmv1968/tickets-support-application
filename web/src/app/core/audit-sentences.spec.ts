@@ -109,11 +109,31 @@ describe('The sentences of the audit', () => {
     expect(says('config.ai.updated', { provider: 'openai', before: {}, after: {}, keyChange: 'removed', deactivatedProvider: null })).toBe('Quitó la clave de la IA de OpenAI');
   });
 
+  it('say what left the installation whole, and what came to it', () => {
+    const exported = { slug: 'sur', name: 'Equipo Sur', cases: 42, attachments: 7, missingFiles: 0, encrypted: true, passwords: false };
+    expect(says('space.exported', exported)).toBe('Exportó una copia completa de los datos de «Equipo Sur», con 42 casos');
+    expect(facts('space.exported', exported)).toEqual(['Código del espacio: sur', 'Adjuntos: 7', 'Cifrado: Sí, con una frase de paso', 'Contraseñas de los usuarios: No incluidas']);
+
+    const imported = { slug: 'centro', name: 'Equipo Centro', cases: 1 };
+    expect(says('space.import_started', { ...imported, source: 'package', from: 'Centro' })).toBe('Empezó a importar el paquete de «Centro» en el espacio nuevo «Equipo Centro»');
+    expect(says('space.import_completed', { ...imported, source: 'v1', from: null })).toBe('Terminó de importar el respaldo de una instalación 1.0.0 en el espacio «Equipo Centro», con 1 caso');
+    expect(facts('space.import_completed', { ...imported, attachments: 3, missingFiles: 2, damagedFiles: 1, usersCreated: 4, usersLinked: 1 })).toEqual([
+      'Código del espacio: centro',
+      'Adjuntos: 3',
+      'Adjuntos sin su archivo: 2',
+      'Adjuntos con el archivo incompleto o dañado: 1',
+      'Usuarios creados: 4',
+      'Usuarios vinculados: 1',
+    ]);
+    expect(facts('space.import_completed', { ...imported, attachments: 3, missingFiles: 0, damagedFiles: 0, usersCreated: 0, usersLinked: 1 })).toEqual(['Código del espacio: centro', 'Adjuntos: 3', 'Usuarios creados: 0', 'Usuarios vinculados: 1']);
+    expect(says('space.import_failed', { ...imported, reason: 'cancelled' })).toBe('No se terminó de importar el espacio «Equipo Centro»: alguien la canceló');
+  });
+
   // A row is kept for good: an update may be undone, and what an action says may change.
   it('show the code and the details, in lines, of an action they do not know', () => {
     const later = { file: 'norte.zip', cases: 12, withLogo: true, kept: null, spaces: ['norte', 'sur'], after: { name: 'Norte' }, people: [{ username: 'ana' }, { username: 'luis' }] };
-    expect(says('space.exported', later)).toBe('Evento «space.exported», que esta versión de Soporte no conoce');
-    expect(facts('space.exported', later)).toEqual(['file: norte.zip', 'cases: 12', 'withLogo: sí', 'kept: ninguno', 'spaces: norte · sur', 'after.name: Norte', 'people: username: ana · username: luis']);
+    expect(says('space.merged', later)).toBe('Evento «space.merged», que esta versión de Soporte no conoce');
+    expect(facts('space.merged', later)).toEqual(['file: norte.zip', 'cases: 12', 'withLogo: sí', 'kept: ninguno', 'spaces: norte · sur', 'after.name: Norte', 'people: username: ana · username: luis']);
     expect(says('constructor')).toContain('«constructor»');
   });
 

@@ -21,6 +21,8 @@ export interface SessionAnswer {
   /** The ones to choose from, only when `space` is null. */
   spaces?: SpaceSummary[];
   multiSpace: boolean;
+  /** Whether `space` is the default one of the installation: the MCP server gives the style guide of its team only there (docs/multi-tenant.md, Q11). */
+  defaultSpace: boolean;
 }
 
 /** What a change of the own password answers: the new token of the session, only for who is not the web. */

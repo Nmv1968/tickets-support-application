@@ -47,6 +47,8 @@
   - **Fase 4, solo para los administradores:** Configuración tiene la pestaña "Roles", con Administrador y Agente aunque el equipo no haga otros. En Usuarios, el rol de cada persona es un select, en lugar de los botones «Hacer administrador» y «Hacer agente»; sus demás acciones son las de siempre. Para un agente no cambia nada.
   - **Fase 4, para quien usa el API con un script propio:** `POST` y `PATCH /users` reciben el rol en `roleId`, y ya no en `role` (400). Un `PATCH /tickets/:id` que no cambia nada del caso ya no cuenta como movimiento.
   - **Fase 5, solo para los administradores:** Configuración tiene la pestaña "Auditoría". La campana muestra las alertas del espacio y las cuenta, solo mientras hay alguna (10.9). El superadmin tiene además la sección Auditoría de la consola. Con un solo espacio, ninguna de esas pantallas lo nombra. Para un agente no cambia nada.
+  - **Fase 6, solo para el superadmin:** en la consola, cada espacio tiene «Exportar», y la lista, «Importar instalación». Los administradores solo ven la alerta de una exportación, si la hay. La guía de estilo propia sigue valiendo en el espacio que hay (Q11).
+  - **Fase 7:** nada. El servidor MCP de antes sigue igual, y el nuevo, con la configuración de antes, también.
 - **Ramas.** `develop` es la rama de desarrollo y `main` la de versiones validadas; la CI corre en ambas. La v2.0.0 se publica con CI en verde, la migración probada sobre una copia de una base real y el OK del dueño. Los hotfixes van a `main` y luego se fusionan en `develop`.
 
 ---
@@ -64,7 +66,7 @@
 | Modelo | Alcance | Columnas nuevas o cambiadas | Claves | Notas |
 |---|---|---|---|---|
 | **Space** (nuevo) | global, sin RLS | `id`, `slug`, `name`, `status SpaceStatus` (ACTIVE, SUSPENDED; IMPORTING llega en la fase 6), `lastTicketNumber Int?`, `logoHash String?`, `createdAt`, `suspendedAt?`, `deletedAt?` | `slug @unique`, `@@index([logoHash])` | Si `lastTicketNumber` es NULL, el espacio numera por id (sección 3.9). La migración inserta `(1,'espacio-1','Espacio 1')` con NULL. `logoHash` permite servir el logo público sin `allSpaces`. |
-| **InstanceSetting** (nuevo) | global, sin RLS | `key`, `value Json` | `@id key` | La clave `defaultSpaceId` define el espacio por defecto (1B), del que depende el seed. Las claves `purgedSpaceFolder:<id>` anotan la carpeta de adjuntos de un espacio ya eliminado, hasta el arranque siguiente (fase 3, ver 3.8). La clave `envAssistantId` anota qué usuario es el asistente del `.env`, para distinguirlo de los creados en la consola (fase 3, ver 6.1). La clave `inUse` la deja el primer arranque con alguien que administre, para que las alertas cuenten a quién hace superadmin uno posterior (fase 5, ver 6.1). El logo de instancia se agrega aquí si Q13 lo pide. |
+| **InstanceSetting** (nuevo) | global, sin RLS | `key`, `value Json` | `@id key` | La clave `defaultSpaceId` define el espacio por defecto (1B), del que depende el seed. Las claves `purgedSpaceFolder:<id>` anotan la carpeta de adjuntos de un espacio ya eliminado, hasta el arranque siguiente (fase 3, ver 3.8). La clave `envAssistantId` anota qué usuario es el asistente del `.env`, para distinguirlo de los creados en la consola (fase 3, ver 6.1). La clave `inUse` la deja el primer arranque con alguien que administre, para que las alertas cuenten a quién hace superadmin uno posterior (fase 5, ver 6.1). Las claves `spaceImport:<id>` anotan lo que hay que deshacer de una importación a medias: el espacio y las cuentas que creó (fase 6, ver 6.2). El logo de instancia se agrega aquí si Q13 lo pide. |
 | **User** | global, con RLS desde 1F | se quita `role`; se agregan `isSuperadmin`, `isAssistant` (1D) y `mustChangePassword` (fase 3), todos `Bool @default(false)` | `username @unique` (global) | `tokenVersion` sigue siendo global. Un trigger solo deja cambiar `isSuperadmin` e `isAssistant` en contexto de consola o de seed (sección 3.5). |
 | **SpaceRole** (nuevo) | espacio | `name`, `nameKey`, `systemKey SystemRole?` (ADMIN, AGENT), `permissions Permission[]` | `@@unique([spaceId,nameKey])`, `@@unique([spaceId,systemKey])`, `@@unique([id,spaceId])` | Se llama SpaceRole y no Role para no chocar con `enum Role`, que importan 6 archivos (5 de código y `app.http.spec.ts`). Los permisos de los roles de sistema salen de código (`SYSTEM_PERMISSIONS`). Un trigger bloquea el UPDATE de las filas con `systemKey` y permite su DELETE solo si el Space padre tiene `deletedAt`. La migración de la fase 6 que agrega `SpaceStatus.IMPORTING` reemplaza el trigger para aceptar también ese estado. |
 | **Membership** (nuevo) | espacio (ver la política en 3.5) | `userId`, `roleId`, `active`, `removedAt?`, `createdAt` | `@@id([userId,spaceId])`; FK `(roleId,spaceId)` a `SpaceRole(id,spaceId)` | La FK compuesta impide asignar un rol de otro espacio. "Quitar del espacio" es una baja lógica (`removedAt`): el usuario sale de las listas, pero su nombre sigue visible como autor. |
@@ -195,8 +197,8 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
 
   | Helper | Quién lo puede usar |
   |---|---|
-  | `allSpaces` | auth (la búsqueda del usuario por su nombre en el login, antes de conocerlo; sus membresías se leen después, con `forUser`), lecturas de la consola, exportador, mover de adjuntos (lectura), auditoría y alertas del superadmin, y `AlertService` para volver a leer la alerta que acaba de guardar (fase 5) |
-  | `asConsole`, y `withSpace` con `{ console: true }` | servicios de la consola, la purga, seed e importador |
+  | `allSpaces` | auth (la búsqueda del usuario por su nombre en el login, antes de conocerlo; sus membresías se leen después, con `forUser`), lecturas de la consola, mover de adjuntos (lectura), auditoría y alertas del superadmin, `AlertService` para volver a leer la alerta que acaba de guardar (fase 5), y la vista previa de una importación y su comando, que buscan si un nombre de usuario ya existe en algún espacio (fase 6) |
+  | `asConsole`, y `withSpace` con `{ console: true }` | servicios de la consola, la purga, seed, importador y exportador (fase 6: un paquete lleva a quien escribió en el espacio y ya no está en él, que un espacio no ve) |
   | `inOtherSpace` (fase 3) | solo `AuditService`: la copia, en cada espacio de un usuario, de lo que la consola hace con su cuenta, dentro de la misma transacción |
   | `forUser` | auth y JwtGuard |
 
@@ -257,6 +259,7 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
   - Se guardan en `UPLOAD_DIR/<spaceId>/<storedName>`; `.incoming` queda en la raíz.
   - `spaceUploadDir` valida `storedName` con `^[0-9a-f-]{36}(\.[a-z0-9]*)?$`, que acepta todo lo que genera `storedName()` (`attachment-files.ts:26-28`; la extensión no tiene tope y puede quedar en un solo "."), y comprueba que `resolve()` quede dentro de la carpeta del espacio. Si se quiere un tope de largo, se aplica también en `storedName()`, y los nombres de la v1 se siguen aceptando. Lo aplican `find()` y `unlink` (`attachments.service.ts:62-72`) y `tickets.service.ts:170`.
   - Un mover al arrancar reubica los archivos planos de la v1, y la lectura vuelve a la ruta plana si no encuentra el archivo.
+- **Carpetas de trabajo** (fase 6): `UPLOAD_DIR/.exports`, con los paquetes que esperan su descarga, e `UPLOAD_DIR/.imports`, con `work/` (lo que lee la importación en curso) y `uploads/` (las subidas por partes). Como `.incoming`, empiezan por un punto: el control del arranque, la purga y el respaldo las saltan. Las tres se vacían al arrancar.
 - **Cachés en memoria** con clave por espacio: `settings.service.ts:25` y `branding.service.ts:47`.
 - **SSE.** Los eventos llevan `spaceId` y se filtran por flujo. Ante un cambio de rol o de membresía, el servidor cierra los flujos del usuario afectado.
 - **Web.**
@@ -278,7 +281,7 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
   - En el alta de un caso corre dentro de la misma transacción del INSERT.
   - La importación reserva su bloque en una transacción corta antes de la larga (`sheet-import.ts:406`, que dura hasta 120 s), para no bloquear la fila de Space.
   - Los huecos en la numeración se aceptan.
-- **Cambio de modo.** Ocurre al crear el segundo espacio (fase 2, bajo candado consultivo): `lastTicketNumber = GREATEST(MAX(number), pg_sequence_last_value(...))`. No hay vuelta atrás. En modo contador, el API rechaza a los MCP v1 (fase 2).
+- **Cambio de modo.** Ocurre al crear el segundo espacio (fase 2, bajo candado consultivo): `lastTicketNumber = GREATEST(MAX(number), pg_sequence_last_value(...))`. No hay vuelta atrás. En modo contador, el API rechaza a los MCP v1 (fase 2). Una importación (fase 6) crea un espacio, así que cambia el modo al empezar, y se queda cambiado aunque después falle: sus casos ya tomaron ids de la secuencia.
 
 ---
 
@@ -311,7 +314,7 @@ Hay además una función SECURITY DEFINER, `app_user_other_spaces(uid, space)`, 
 | Exportar | `GET /export/xlsx` (:60), `/export/pdf` (:66) | `casos.ver` y `exportar` |
 | Tablero | `GET /dashboard` (dashboard.controller.ts:12, solo agregados); `/dashboard/export/xlsx` (:21); `/dashboard/export/pdf` (:33) | El GET pide `dashboard.ver`. El xlsx pide `dashboard.ver`, `exportar` y **`casos.ver`**, porque contiene todas las filas con descripción y autor (`dashboard.report.ts:42-49`). El PDF pide `dashboard.ver` y `exportar` (solo números). |
 | Auditoría y alertas del espacio | `GET /audit` y `/audit/actors`, `GET /alerts` y `PUT /alerts/read` (nuevas, fase 5) | rol de sistema Administrador o superadmin (Q3): `@SpaceAdmin` |
-| Consola | `/admin/spaces*` (también los roles, los miembros y el asistente de un espacio), `/admin/users*`, `/admin/assistants` y `/admin/default-space` (fase 3); `/admin/audit*` y `/admin/alerts*` (fase 5); `/admin/import*` y `/admin/export*` (fase 6) | `@Superadmin` |
+| Consola | `/admin/spaces*` (también los roles, los miembros y el asistente de un espacio), `/admin/users*`, `/admin/assistants` y `/admin/default-space` (fase 3); `/admin/audit*` y `/admin/alerts*` (fase 5); `/admin/imports*` y `/admin/exports*` (fase 6) | `@Superadmin` |
 
 **Aplicación en 1D:**
 - Se aplican 1:1 los requisitos por ruta de la matriz. Las reglas por campo (RESOLVED o archivado al crear, `requiredTicketPermissions` en el PATCH y en las filas importadas, y `createMissing` en la importación) llegan en la fase 4. Las rutas que hoy son `@AdminOnly` pasan a permisos que solo tiene Administrador (`usuarios.gestionar`, `config.sla`, `config.ia`), y el logo queda reservado al rol de sistema Administrador o al superadmin; el resto, a permisos que tienen ambos roles.
@@ -422,6 +425,7 @@ La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ti
 - `manifest.json`: versión del formato y de la app, última migración, espacio de origen, contador, conteos por tabla, sha256 por archivo y qué datos sensibles incluye.
 - `data/*.jsonl`, un archivo por tabla.
 - `attachments/<storedName>`.
+- `attachments.jsonl`, con el nombre, el tamaño y el sha256 de cada adjunto. (El plan los ponía en el manifiesto, que se lee entero en memoria: con cientos de miles, o con uno hecho para eso, agotaba la del API. Ahora el manifiesto solo lleva el sha256 de esta lista, y su límite es de 1 MB.)
 
 **Origen del paquete.** Lo genera un exportador v2, desde la consola o por CLI. Un origen v1 no necesita paquete: la consola importa su respaldo directamente. Restaurarlo en una pila desechable (`e2e/scripts/stack.mjs upgrade --dump …` o los pasos de Docker documentados), migrarlo a Espacio 1 al arrancar la v2 y exportarlo queda solo como procedimiento de respaldo.
 
@@ -435,7 +439,7 @@ La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ti
   - Fuerza `isSuperadmin=false`, ignora `tokenVersion` y `active` del paquete, y crea membresías solo en el espacio nuevo.
   - Marca `isAssistant` solo en el asistente que crea para el espacio nuevo, al que se mapea el usuario MCP de origen.
   - Las colisiones de nombre de usuario se resuelven con un mapeo explícito en la vista previa, nunca por fusión automática.
-- **Contraseñas.** Por defecto, el paquete no las incluye, y las de un respaldo v1 se descartan: los usuarios importados quedan sin contraseña y con `mustChangePassword`. Incluirlas solo es posible en un paquete cifrado con frase de paso (Q9).
+- **Contraseñas.** Por defecto, el paquete no las incluye, y las de un respaldo v1 se descartan: los usuarios importados quedan sin contraseña y con `mustChangePassword`. Incluirlas solo es posible en un paquete cifrado con frase de paso (Q9). Solo van las de quienes están en el espacio: la de un superadministrador, la de quien salió de él y la de quien solo es autor de algo no viajan, porque con ellas quien recibe el paquete podría probar a entrar en las demás instalaciones de esas personas. Un paquete sin cifrar con contraseñas se rechaza: cualquiera lo puede escribir.
 - **Claves de IA.** Nunca se exportan: `apiKeyEnc` se excluye (y se descarta la de un respaldo v1), y el proveedor se importa inactivo, con aviso.
 - **Adjuntos.**
   - El `storedName` se **regenera siempre** (UUID nuevo) y se mapea por id de adjunto.
@@ -443,6 +447,21 @@ La fase 1 trae cinco migraciones escritas a mano, después de `20261118090000_ti
   - Se verifica el sha256 y se escribe con la validación de `spaceUploadDir`.
 - No copia la auditoría de origen.
 - Audita el inicio, el fin y el fallo, con lo que se incluyó. Ante un fallo, purga el espacio nuevo y su carpeta; el estado IMPORTING le permite al trigger de SpaceRole aceptar el borrado.
+
+**Hecho en la fase 6** (`src/spaces/package`, `export` e `import`, las rutas de la consola en `src/admin`, y la CLI):
+- El formato está en un solo archivo, `package-format.ts`: tablas, columnas con su tipo, versiones y límites. Una prueba falla con una tabla o una columna del esquema que nadie haya decidido si viaja, y con una migración más nueva que la del paquete.
+- El paquete se escribe primero en un archivo, dentro de una transacción `REPEATABLE READ`, y se descarga después: la transacción no espera a una conexión lenta. Los adjuntos van sin comprimir otra vez. Un paquete listo se borra después de una hora.
+- El cifrado es propio y pequeño (`package-cipher.ts`): scrypt (N = 2^17, r = 8, p = 1, escritos en la cabecera) y AES-256-GCM en trozos de 64 KiB, con su número y la marca del último en el nonce, y la cabecera autenticada en cada uno. Un archivo cortado, reordenado o con la cabecera cambiada se rechaza.
+- Los dos orígenes llegan al importador como el mismo flujo de filas. Antes de preguntar nada se lee todo: hashes, tamaños, tipos, que cada fila nombrada exista, que quepa en su columna, que ninguna clave única se repita, que el último número deje lugar para más casos, y los roles propios, con las reglas de `RolesService`. De un respaldo v1, también que estén todas sus tablas: uno hecho a mano con solo algunas llegaría sin historial o sin observaciones, y nada lo diría. Hay un tope de filas para lo que se muestra o se escribe de a una (5 000 usuarios, 1 000 roles, 50 000 empresas, 5 000 módulos, tipos o responsables, 100 000 preferencias). Las filas de un respaldo v1 se escriben en la carpeta de trabajo, porque `pg_restore` las da en el orden del dump.
+- **Desde la consola.** Un archivo sube en partes de 8 MB (`PUT /admin/imports/uploads/:id/parts/:n`), que nginx deja pasar en una `location` aparte (9 MB), hasta 20 GB y 3 subidas a la vez. El navegador recuerda cuál era: con el mismo archivo, envía solo las partes que faltan, también después de cerrar la página. Con la primera parte, el API ya dice si el archivo es de los que se importan. Uno más grande se elige de la carpeta `importar/` (`IMPORT_DIR`), montada en modo lectura. La importación y la exportación siguen en el servidor aunque se cierre la pantalla, que pregunta cómo van.
+- De un respaldo v1 solo se acepta el de la última migración de la 1.0.0. Uno anterior responde que se actualice primero, y uno de la v2, que se exporte el espacio desde su consola.
+- **Los adjuntos incompletos se dicen.** La v1 guarda el tamaño de cada adjunto y ningún hash, así que se compara lo que pesa cada archivo con lo que dice su fila. Los que no coinciden llegan como están, y su fila dice lo que pesan: la vista previa, el resultado, la CLI y la auditoría (`damagedFiles`) dicen cuántos son, y la persona decide. De un `.zip` se comprueba además el CRC de cada parte: uno dañado se rechaza.
+- **Un archivo alterado no tumba el API.** Cada línea tiene el límite de la fila más larga de su tabla (70 KB para una empresa, 6 MB para el logo), y se cuentan sus valores antes de interpretarla: dos filas de 16 MB hechas de objetos vacíos, en un paquete de 32 MB, agotaban la memoria. Ningún texto pasa de 20 000 caracteres (el logo, de 1 000 000), cuatro veces lo que acepta la aplicación, y un lote termina también cuando sus textos suman 8 millones: con lotes contados solo por filas, 480 casos de 300 KB en un paquete de 1,6 MB agotaban su memoria. Con los textos más largos que pasan (6 000 casos y 6 000 observaciones, 600 MB en un paquete de 7 MB), importar llega a 315 MB, y volver a exportar ese espacio, a 616 MB, de los 1 536. Las horas del SLA y los recordatorios que la aplicación no podría guardar no se toman, y queda el valor inicial: con ellos, las listas de casos del espacio nuevo respondían 500. Y se rechazan los valores con los que un caso no podría seguir: más minutos de los que se pueden sumar, una hora que no existe, o un caso registrado después del año 2999, cuyo plazo no se podría escribir. Las fechas mal escritas que la aplicación sí acepta, como el año 1026 o el 9026 en una hoja de cálculo, pasan.
+- Un solo espacio se importa a la vez en la instalación. Los usuarios entran con su cuenta activa, porque la cuenta es de la instalación; quien no podía entrar en el origen queda con la membresía inactiva. Quien solo aparece como autor gana una membresía inactiva, para que el espacio lo siga viendo.
+- Una nota en `InstanceSetting` (`spaceImport:<id>`) dice qué deshacer si el proceso se corta: las cuentas que creó, además del espacio. Una importación de la consola la deshace el arranque siguiente; una de la CLI, cuando lleva 10 minutos sin dar señales: la siguiente importación, de la consola o de la CLI, o el API, que la busca cada 5 minutos. Mientras tanto, otra recibe un 409 que dice cuánto falta.
+- El sitio en el disco se comprueba antes de escribir y mientras se escribe: el `.dump` de un `.zip` de la v1, sus filas (cada 32 MB) y los adjuntos. Con menos de la reserva, `pg_restore` se detiene y no queda nada. También se detiene si pasa 60 segundos sin dar datos: con un byte dañado en el respaldo puede releer lo mismo sin terminar nunca, y solo lo cortaba el límite de 30 minutos. Para leer la versión tiene 2 minutos.
+- Medido en un contenedor, con 50 000 casos, 100 000 observaciones, 200 000 filas de historial y 1 000 adjuntos (2 GB): exportar, 20 s; importar, 59 s; en los dos, menos de 240 MB de memoria. Por la consola, con un paquete cifrado de 323 MB que se sube, el API llega a 276 MB, de los 1 536 de su límite.
+- La imagen del API con `postgresql17-client` pesa 8 MB más (706 MB, y 161 MB comprimida). Trivy no encuentra en ella nada alto ni crítico con corrección.
 
 ### 6.3 Respaldo, restauración y reversión
 
@@ -1372,7 +1391,9 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 - Por defecto el paquete excluye `passwordHash` y `apiKeyEnc`. Incluir contraseñas exige una frase de paso (Q9).
 - La pila desechable para un origen v1 se documenta solo como procedimiento de respaldo.
 
-**Web.** Secciones de la consola "Importar instalación" (subir por partes o elegir un archivo de la carpeta del servidor, paquete v2 o respaldo v1, vista previa, mapeo de usuarios, confirmar, resumen) y "Exportar espacio".
+(Hecho todo, con lo que decidió cada punto en 6.2.)
+
+**Web.** Secciones de la consola "Importar instalación" (subir por partes o elegir un archivo de la carpeta del servidor, paquete v2 o respaldo v1, vista previa, mapeo de usuarios, confirmar, resumen) y "Exportar espacio". (Hecho: la importación es una pantalla, `/consola/espacios/importar`, y la exportación, un diálogo de la lista de espacios.)
 
 **Pruebas.**
 - Unitarias del remapeo de ids.
@@ -1388,13 +1409,15 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
   - las contraseñas no están, salvo en un paquete cifrado.
 - Limpieza después de un fallo a mitad de la importación, con los roles de sistema presentes.
 
-**Documentación.** README "Importar otra instalación como espacio".
+(Hechas: `space-package.db-spec.ts`, con el respaldo v1 y la ida y vuelta; `space-transfer.db-spec.ts`, con el API entero; `space-import.spec`; y las de cada archivo que se rechaza, junto a su código. El paquete de `npm run fixture:package` está en `e2e/fixtures/v2/espacio-1.zip`.)
+
+**Documentación.** README "Importar otra instalación como espacio". (Hecho, y "Exportar un espacio" y "Exportar e importar desde la terminal"; en CONTRIBUTING, el formato del paquete y qué hacer con una tabla o una columna nueva.)
 
 **Criterios de aceptación**
-- [ ] Importar desde la consola el fixture v1 y su paquete v2 crea, en cada caso, un espacio nuevo con los mismos conteos y los mismos códigos SOP, sin tocar `espacio-1`.
-- [ ] Un archivo por encima de los límites de nginx se importa desde la consola.
-- [ ] Ningún archivo del paquete se escribe fuera de `UPLOAD_DIR/<nuevoId>/`.
-- [ ] Ningún usuario importado tiene poderes globales.
+- [x] Importar desde la consola el fixture v1 y su paquete v2 crea, en cada caso, un espacio nuevo con los mismos conteos y los mismos códigos SOP, sin tocar `espacio-1`. (En local, el 2026-12-16: `space-import.spec`, con los conteos de `fixture.json`. Y a mano, sobre la v1 ya actualizada: con los dos importados, ninguna fila ni ningún archivo de `espacio-1` cambió, comparados uno por uno antes y después, salvo el contador, que pasa a valer con el segundo espacio, 3.9. Que no cambia ningún otro espacio lo comprueba también `space-package.db-spec.ts`.)
+- [x] Un archivo por encima de los límites de nginx se importa desde la consola. (En local: `space-import.spec` sube uno de 160 MB, lo corta en la parte 4, vuelve a abrir la página y sigue solo con las que faltan; el respaldo v1 llega además desde la carpeta del servidor.)
+- [x] Ningún archivo del paquete se escribe fuera de `UPLOAD_DIR/<nuevoId>/`. (En local: `space-import.spec` sube un `.zip` con una ruta hacia la carpeta de otro espacio y otro con un enlace, que se rechazan sin escribir nada; `zip-file.spec.ts`, con las demás formas; y cada adjunto recibe un nombre nuevo.)
+- [x] Ningún usuario importado tiene poderes globales. (En local: `space-import.spec` lee en la base las cuentas que creó, y `space-package.db-spec.ts`, con un superadmin en el paquete.)
 
 **Riesgos.**
 - Memoria y tiempo: streaming, transacciones por lote y el estado IMPORTING.
@@ -1410,20 +1433,22 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
 **MCP** (`server.mjs`)
 - `:1`: encabezado.
 - `:47-50`: `SUPPORT_SPACE`, y `MCP_SPACE` leído desde `SUPPORT_ENV_FILE`.
-- `:56`: recuerda el espacio ligado.
-- `:68-85`: **ligado en el login.**
-  - Un token ya ligado se usa tal cual; si no coincide, falla con un mensaje claro.
-  - Un token sin ligar con un solo espacio ofrecido vuelve a hacer login con ese slug.
-  - Con varios espacios, falla con la lista de slugs y una pista sobre `SUPPORT_SPACE`.
-- `:106`: el nuevo login vuelve a ligar el mismo espacio. Un 403 se transmite tal cual y nunca se reintenta.
+- **El espacio de cada petición.** (El plan decía que un token quedaba ligado a un espacio en el login. Los tokens no llevan espacio, 10.2: no hay nada que ligar.)
+  - Con `SUPPORT_SPACE` o `MCP_SPACE`, el ingreso lleva `space` y cada petición, `X-Space`; un ingreso nuevo, cuando el token vence, es al mismo.
+  - Sin él y con un usuario que está en uno, cada petición lleva en `X-Space` el espacio del primer ingreso, también cuando la instalación tiene uno solo. (El plan decía que con uno solo no se enviaba nada. Un servidor que ingresó entonces seguía sin enviarlo después de crear el segundo, hasta su siguiente ingreso, y si pasaban a su usuario, cerraba el caso del mismo código del otro equipo.) Si pasan al usuario a otro con el servidor en marcha, no se hace nada más hasta que se reinicie, y la respuesta dice en cuál trabajaba. El API de la v1, cuyo ingreso no dice ningún espacio, no recibe ninguno.
+  - Sin él y con un usuario que está en varios, no hace nada: responde con la lista de slugs y cómo definir `SUPPORT_SPACE`.
+  - Un 403 y un 404 `SPACE_NOT_FOUND` llegan al asistente con lo que hay que decirle a la persona, y nunca se reintentan. Con su único espacio suspendido, el ingreso responde 401, y el texto lo dice si la configuración nombra el espacio o si un ingreso anterior dijo que hay varios. El primer ingreso de una configuración que no lo nombra dice lo mismo que con una contraseña mala, porque el API responde igual a las dos cosas y quien tiene un solo espacio no lee nunca de espacios.
 - `:609`: versión 2.0.0 e instrucciones.
-- `:631`: `listar_catalogos.espacio`.
+- `:631`: `listar_catalogos.espacio`, solo con `SUPPORT_SPACE` o varios espacios: con uno solo, ninguna respuesta lo nombra.
+
+(Hecho, y además: la guía de estilo `.local` se lee solo en el espacio predeterminado, Q11.)
 
 **Pruebas y simulador.**
 - `fake-api.mjs` simula varios espacios: un mapa de tokens, datos por espacio, `request.space`, `dataOf`, `suspendSpace` y `removeMembership`.
 - Pruebas según el mapa del MCP. `connection.test.mjs:34-41` queda sin cambios, como guarda del espacio único implícito.
+- (Hecho: `mcp/test/spaces.test.mjs`.)
 
-**API.** Ningún cambio.
+**API.** Ningún cambio, salvo `defaultSpace` en la respuesta del ingreso, que dice si el espacio es el predeterminado (Q11).
 
 **Documentación**
 - `mcp/GUIA.md`: trabajar solo dentro de un espacio; los códigos son únicos solo dentro de un espacio; nunca copiar datos entre espacios.
@@ -1433,12 +1458,14 @@ Son seis PRs, fusionados en orden, y cada uno deja `develop` en verde. Juntos en
   - un ejemplo con dos espacios (`soporte-acme`, `soporte-beta`) y un archivo env por espacio;
   - la nota de que un MCP v1 sigue funcionando sin cambios con un solo espacio y deja de funcionar en espacios en modo contador, así que se actualiza antes de crear el segundo espacio.
 - `.env.example:31` y `CONTRIBUTING.md:432`.
-- e2e opcional `mcp-space.spec` (definir `MCP_PASSWORD` en `stack.mjs:75-76`).
+- e2e opcional `mcp-space.spec` (definir `MCP_PASSWORD` en `stack.mjs:75-76`). (Hecho, con asistentes que crea la consola; corre el servidor MCP del proyecto, no un simulador.)
+
+(Hecho todo.)
 
 **Criterios de aceptación**
-- [ ] Una configuración existente funciona sin cambios.
-- [ ] Un usuario con varias membresías y sin `SUPPORT_SPACE` recibe el error con la lista de slugs.
-- [ ] Dos servidores corriendo a la vez quedan aislados.
+- [x] Una configuración existente funciona sin cambios. (En local, el 2026-12-16: en la suite `fresh`, el servidor MCP con el `.env` de la instalación, como en la v1, trabaja y ninguna respuesta nombra un espacio; y `connection.test.mjs`, sin cambios.)
+- [x] Un usuario con varias membresías y sin `SUPPORT_SPACE` recibe el error con la lista de slugs. (En local: `mcp-space.spec` y `spaces.test.mjs`.)
+- [x] Dos servidores corriendo a la vez quedan aislados. (En local: `mcp-space.spec`, cada uno con el archivo que la consola descarga para su espacio.)
 
 ---
 
@@ -1531,7 +1558,7 @@ Cada pregunta abierta trae el default que asume el plan; el trabajo avanza con �
    - Pregunta: ¿inmutables una vez creados, o renombrables con alias?
    - **Default: inmutables**; `SUPPORT_SPACE` del MCP y los marcadores dependen de ellos.
 8. **Autenticación del MCP en cada espacio (decidido).** Cada espacio tiene su usuario asistente (`isAssistant`, rol Agente, con contraseña), que reutiliza los límites de login, las versiones de sesión y la auditoría. No hay tokens de API.
-9. **Importar instalaciones.**
+9. **Importar instalaciones.** (Implementado en la fase 6, con todos sus defaults.)
    - ¿Formato? **Default: la consola acepta las dos entradas**: el paquete de espacio v2 y el respaldo de una instalación v1 (`.dump` más `adjuntos/`), que el importador convierte por su cuenta (lee el `.dump` con `pg_restore --data-only`, sin restaurarlo en otra base; 6.2). La pila desechable queda solo como procedimiento de respaldo.
    - ¿Contraseñas? **Default: el paquete no las incluye**; los usuarios importados quedan sin contraseña y con `mustChangePassword`. Opción: incluirlas solo en un paquete cifrado con frase de paso.
    - ¿Colisiones de nombres de usuario? **Default: mapeo obligatorio en la vista previa.**
@@ -1541,7 +1568,7 @@ Cada pregunta abierta trae el default que asume el plan; el trabajo avanza con �
     - Opciones: sembrar los 19 módulos de `seed.service.ts:12-32`, que están pensados para ERP; empezar vacío; o usar una lista genérica corta.
     - **Default: empezar vacío.** Solo aplica a los espacios creados desde la consola; el Espacio 1 de una instalación nueva siembra los 19 módulos, como la v1 (Q1).
 11. **Guía de estilo de respuestas** (`api/assets/estilo-respuestas*.md`, que leen `ai.service.ts:320-333` y `mcp/server.mjs:28`).
-    - **Default nuevo:** la guía `.local` (la del equipo anfitrión) solo se usa en el espacio por defecto; los demás espacios usan la guía general.
+    - **Default nuevo, implementado en las fases 6 y 7:** la guía `.local` (la del equipo anfitrión) solo se usa en el espacio por defecto; los demás espacios usan la guía general. (En el API, `ai.service.ts`; en el servidor MCP, por `defaultSpace` de la respuesta del ingreso. Si el API rechaza el ingreso, o pide elegir entre varios espacios, `leer_guia` da la general y dice por qué. Con el API apagado y sin un espacio nombrado sigue valiendo la del anfitrión, como cuando había uno solo.)
     - Alternativa: una guía por espacio en Setting, con lo que `leer_guia` pasaría a llamar al API.
 12. **SSRF del proveedor de IA "compatible".**
     - **Default, implementado en la fase 2:** bloquear redes privadas, loopback, link-local y los servicios de compose, salvo los hosts de `AI_ALLOWED_HOSTS`.
@@ -1682,7 +1709,7 @@ Hoy la web guarda el token en `localStorage` (`web/src/app/core/auth.ts:62-68`):
   - un usuario o una IP superan un umbral de logins fallidos en una ventana (`auth.login_failed`);
   - un superadmin entra a un espacio del que no es miembro (`auth.space_entered` con `viaSuperadmin`);
   - se otorga o revoca superadmin, o se suspende o elimina un espacio;
-  - se exporta un espacio completo (con la fase 6, que trae la acción `space.exported`).
+  - se exporta un espacio completo (`space.exported`, hecho en la fase 6: la ven los administradores del espacio y los superadmins).
 - **Canales:** un aviso en la app (para los administradores del espacio afectado y para los superadmins) y, si está definido, un webhook (`ALERT_WEBHOOK_URL`) con un JSON sin secretos.
 - El webhook pasa por el mismo control de SSRF que el proveedor de IA (fase 2), con su propia lista de hosts permitidos.
 - Las alertas no se pueden silenciar desde un espacio; sí se ajustan los umbrales en el `.env`.

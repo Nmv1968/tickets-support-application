@@ -44,7 +44,9 @@
     "pdfmake": "^0.2.23",
     "prisma": "~6.19.3",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.1"
+    "rxjs": "^7.8.1",
+    "yauzl": "3.4.0",
+    "yazl": "3.3.1"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.2.0",
@@ -58,6 +60,8 @@
     "@types/node": "^24.0.0",
     "@types/pdfmake": "^0.2.13",
     "@types/supertest": "^7.0.0",
+    "@types/yauzl": "3.4.0",
+    "@types/yazl": "3.3.1",
     "eslint": "^9.18.0",
     "eslint-config-prettier": "^10.0.1",
     "globals": "^17.0.0",

@@ -21,6 +21,10 @@ services:
     environment:
       ALERT_WEBHOOK_URL: http://webhook:8080/alertas?clave=clave-del-webhook-de-pruebas
       ALERT_WEBHOOK_ALLOWED_HOSTS: webhook:8080
+    # In place of IMPORT_DIR, or its default, ./importar, which hold the backups of a real installation
+    # when this runs from its checkout: e2e/.importar-<project> (E2E_IMPORT_DIR, set by stack.mjs).
+    volumes:
+      - ${E2E_IMPORT_DIR:-./e2e/.importar}:/importar:ro
     depends_on:
       webhook:
         condition: service_started

@@ -28,6 +28,7 @@ import { THROTTLE_ENV } from '../common/throttle';
 import { EventsService } from '../events/events.service';
 import { SESSION_USER } from '../spaces/access';
 import type { SessionUser } from '../spaces/access';
+import { DEFAULT_SPACE_SETTING } from '../spaces/default-space';
 import { spaceContext } from '../spaces/space-context';
 import type { SpaceStore } from '../spaces/space-context';
 import { SPACE_NOT_FOUND, SPACE_NOT_FOUND_MESSAGE, SpaceNotFoundException } from '../spaces/space-errors';
@@ -119,6 +120,7 @@ describe('login', () => {
     const contexts: (SpaceStore | undefined)[] = [];
     const db = fakeTenantPrisma({
       space: spaceTable(...(spaces.length > 0 ? spaces : [storedSpace()])),
+      instanceSetting: { findUnique: jest.fn().mockResolvedValue({ key: DEFAULT_SPACE_SETTING, value: 1 }) },
       user: {
         // By the name, and then by the id of who it was.
         findUnique: jest.fn(({ where }: { where: { username?: string; id?: number }; select: object }) => {
@@ -194,6 +196,7 @@ describe('login', () => {
       },
       space: { id: 1, slug: 'espacio-1', name: 'Espacio 1' },
       multiSpace: false,
+      defaultSpace: true,
     });
   });
 
@@ -234,7 +237,8 @@ describe('login', () => {
       [{ where: { id: 5 }, select: SESSION_USER }],
     ]);
     expect(contexts).toEqual([expect.objectContaining({ allSpaces: true, spaceId: null }), expect.objectContaining({ ownUser: true, userId: 5, spaceId: null, allSpaces: false })]);
-    expect(db.space.findFirst).not.toHaveBeenCalled();
+    // Only whether theirs is the default one is looked up, and not which one it is.
+    expect(db.space.findFirst.mock.calls).toEqual([[{ where: { id: 1, deletedAt: null }, select: { id: true } }]]);
     expect(db.space.findMany).not.toHaveBeenCalled();
   });
 
@@ -261,7 +265,7 @@ describe('login', () => {
       const answer = await inSpace(null, () => routes.login({ username: 'ana', password: 'secreto1' }, IP, web, res as unknown as Response));
 
       expect(res.cookie.mock.calls).toEqual([[COOKIE, 'token-firmado', { httpOnly: true, sameSite: 'strict', path: '/api', secure: false, maxAge: LIFETIME }]]);
-      expect(Object.keys(answer)).toEqual(['user', 'space', 'multiSpace']);
+      expect(Object.keys(answer)).toEqual(['user', 'space', 'multiSpace', 'defaultSpace']);
       expect(JSON.stringify(answer)).not.toContain('token-firmado');
     });
 
@@ -283,7 +287,7 @@ describe('login', () => {
 
       const answer = await inSpace(1, () => routes.session(AGENT_USER, session, web, res as unknown as Response));
 
-      expect(answer).toEqual({ user: AGENT_USER, space: AGENT_USER.space, multiSpace: false });
+      expect(answer).toEqual({ user: AGENT_USER, space: AGENT_USER.space, multiSpace: false, defaultSpace: true });
       expect(res.cookie).toHaveBeenCalledWith(COOKIE, 'token-de-antes', expect.objectContaining({ maxAge: 1800 * 1000 }));
       expect(jwt.signAsync).not.toHaveBeenCalled();
     });
@@ -337,7 +341,18 @@ describe('login', () => {
         space: null,
         spaces: [summary(1, 'Administrador'), summary(2, 'Agente')],
         multiSpace: true,
+        defaultSpace: false,
       });
+    });
+
+    // docs/multi-tenant.md, Q11: the MCP server gives the style guide of its team only there. The default one is whichever the console chose.
+    it('says whether it is the default one of the installation', async () => {
+      const { controller, db } = setup(...TWO);
+      const isDefault = async (space: string) => (await controller.login({ username: 'varias', password: 'secreto1', space }, IP)).defaultSpace;
+
+      expect([await isDefault('espacio-1'), await isDefault('espacio-2')]).toEqual([true, false]);
+      db.instanceSetting.findUnique.mockResolvedValue({ key: DEFAULT_SPACE_SETTING, value: 2 });
+      expect([await isDefault('espacio-1'), await isDefault('espacio-2')]).toEqual([false, true]);
     });
 
     // docs/multi-tenant.md, Q16: whoever may go in everywhere says where.

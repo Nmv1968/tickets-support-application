@@ -302,6 +302,11 @@ export class Api {
     await this.send('PATCH', `/api/admin/users/${user.id}`, { superadmin: true });
   }
 
+  /** Makes the assistant of a space, with what its MCP server logs in with. */
+  async createAssistant(space: Space): Promise<{ username: string; password: string; space: string }> {
+    return (await body<{ credentials: { username: string; password: string; space: string } }>(await this.http.post(`/api/admin/spaces/${space.id}/assistant`))).credentials;
+  }
+
   /** What a GET answers, for a test that looks at it whole. */
   async get<T>(path: string): Promise<T> {
     return body<T>(await this.http.get(path));

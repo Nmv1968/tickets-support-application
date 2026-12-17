@@ -10,11 +10,16 @@ El sistema de casos se maneja con las herramientas del servidor MCP `soporte`
 `agregar_observacion`, `adjuntar_archivos`, `cerrar_caso`, `crear_empresa`, `crear_responsable`,
 `crear_modulo`, `crear_tipo_soporte`).
 
+Puede haber varios servidores, uno por equipo, con nombres como `soporte-acme` y `soporte-beta`. Cada
+uno trabaja en un espacio aparte: sus casos, sus empresas y sus códigos son otros. Usa el del equipo
+del que habla la persona, y si no lo dijo, pregúntale. No copies nada de un espacio a otro.
+
 Las reglas del equipo no están en este archivo: viven junto al servidor para que cualquier
 asistente las reciba igual. Por eso el primer paso siempre es el mismo:
 
 1. Llama a `leer_guia` una vez por conversación y sigue lo que dice. Trae las reglas para
-   registrar y cerrar casos y la guía de estilo para mensajes a clientes.
+   registrar y cerrar casos y la guía de estilo para mensajes a clientes. Con varios servidores,
+   una vez en cada uno que uses: la guía de estilo puede ser otra.
 2. Llama a `listar_catalogos` antes de registrar o modificar un caso.
 
 Recordatorios que la guía desarrolla:
@@ -36,5 +41,5 @@ Recordatorios que la guía desarrolla:
   persona lo pide. `buscar_casos` deja fuera los archivados salvo que se los pidas.
 
 Si las herramientas de `soporte` no están disponibles o responden que no pueden conectar, el
-sistema está apagado: dilo y no intentes otra vía. Se enciende con los comandos del `README.md`
-del proyecto.
+sistema está apagado: dilo y no intentes otra vía, tampoco el servidor de otro equipo. Se enciende
+con los comandos del `README.md` del proyecto.

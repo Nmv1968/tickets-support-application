@@ -5,7 +5,8 @@ la aplicación, cuando redacta la respuesta de un caso resuelto, y los asistente
 MCP.
 
 Es la guía general que trae el proyecto. Para usar la de tu equipo, crea junto a este archivo uno
-llamado `estilo-respuestas.local.md`: si existe, se usa ese y este se ignora.
+llamado `estilo-respuestas.local.md`: si existe, se usa ese y este se ignora. Con varios espacios, ese
+vale solo en el predeterminado, y los demás siguen con este.
 
 ## 1. Propósito
 

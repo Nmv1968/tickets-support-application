@@ -23,12 +23,15 @@ const CALLERS: Record<Use, Record<string, string>> = {
     'audit/audit-reader.ts': 'the console shows the audit of every space and of none',
     'alerts/alert.service.ts': 'an alert just stored is read again, of whatever space it is, to tell of it',
     'alerts/alert-reader.ts': 'the console shows the alerts of every space and of none',
+    'spaces/import/import-plan.ts': 'the preview of an import says which usernames of the file are taken here, of users of any space',
+    'spaces/space-commands.ts': 'the command that imports finds the account, of any space, that a user of the file is linked to',
   },
   asConsole: {
     'seed.service.ts': 'the start looks at the spaces, and at whether there are users',
     'spaces/boot-checks.ts': 'the start looks at the spaces, and at the role the API connects as, before anything else',
     'admin/admin-users.service.ts': 'the console changes the account of a user, which is of no space, and who is a superadmin',
     'audit/audit-reader.ts': 'the size of the table of the audit, which is of no space',
+    'spaces/import/space-importer.ts': 'the id of the space it is about to make, from the command line too, which has no request',
   },
   forUser: {
     'auth/auth.service.ts': 'the spaces of who logs in, to tell the audit of each',
@@ -39,6 +42,7 @@ const CALLERS: Record<Use, Record<string, string>> = {
     'auth/login-audit.ts': 'the summary of a minute of failed logins, written by a timer',
     'admin/space-purge.service.ts': 'what a deleted space had goes after the answer, with nothing of the request that deleted it',
     'alerts/alert.service.ts': 'the browsers and the webhook are told of an alert once its transaction is over',
+    'spaces/import/space-imports.ts': 'the start undoes the import that a stop left halfway',
   },
   inOtherSpace: {
     'audit/audit.service.ts': 'the copies, in the spaces of a user, of what the console does to their account',
@@ -49,6 +53,8 @@ const CALLERS: Record<Use, Record<string, string>> = {
     'admin/space-purge.service.ts': 'the purge empties a deleted space, its memberships of users of other spaces too',
     'admin/admin-users.service.ts': 'the console makes a user and puts them in a space, in one transaction',
     'admin/admin-assistants.service.ts': 'the assistant of a space is marked as it goes in to it, in one transaction',
+    'spaces/export/space-exporter.ts': 'a package has who wrote in the space, and some are in it no more',
+    'spaces/import/space-importer.ts': 'an import makes the users of its space, marks the assistant, and takes them away when it fails',
   },
   'spaceContext.run': {
     'spaces/space-context.ts': 'the middleware and the helpers',

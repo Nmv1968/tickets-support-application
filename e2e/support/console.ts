@@ -3,10 +3,12 @@ import type { Locator, Page } from '@playwright/test';
 import { FIRST_SPACE } from './accounts';
 import type { Api, Space, TestUser } from './api';
 import type { TestSpace } from './fixtures';
+import { walkTransfers } from './imports';
 import { trackApi } from './screens';
 import { chooseOption } from './ui';
 
-// The console of the superadmins (docs/multi-tenant.md, phases 3 and 5): its four screens, at /consola.
+// The console of the superadmins (docs/multi-tenant.md, phases 3, 5 and 6): its four screens, at /consola, and
+// the one of the import (support/imports.ts), which Espacios leads to.
 
 export type ConsoleScreen = 'Espacios' | 'Usuarios' | 'Asistentes' | 'Auditoría';
 
@@ -139,6 +141,7 @@ export async function walkConsole(page: Page, showcase: ConsoleShowcase, look: (
   await expect(question).toBeVisible();
   await look('la pregunta antes de suspender un espacio', '[role=alertdialog]');
   await cancel();
+  await walkTransfers(page, long, look);
 
   await openConsole(page, 'Usuarios');
   await page.getByRole('searchbox', { name: 'Buscar usuarios' }).fill(uid);

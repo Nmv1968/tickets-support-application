@@ -42,5 +42,8 @@ export const ADMIN_STATE = join(E2E_DIR, `.auth-${PROJECT}`, 'admin.json');
 /** What the database held before `npm run stack:upgrade` started the API of this checkout on it. */
 export const UPGRADE_SNAPSHOT = join(E2E_DIR, `.upgrade-${PROJECT}.json`);
 
+/** What the console of the stack offers to import from its server, in place of importar/: made by scripts/stack.mjs. */
+export const IMPORT_DIR = join(E2E_DIR, `.importar-${PROJECT}`);
+
 /** The zone the application runs in (TZ of docker-compose.yml): "today" must be the same day for the browser and the API. */
 export const TIME_ZONE = 'America/Guayaquil';

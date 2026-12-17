@@ -9,9 +9,12 @@ import { currentSpaceId } from '../spaces/current-space';
 import { lockEdit } from '../spaces/edit-lock';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 
+/** The most hours of a priority: a year. The least is one. */
+export const SLA_HOURS_MAX = 24 * 365;
+
 export class SlaItem {
   @IsEnum(Priority) priority!: Priority;
-  @IsInt() @Min(1) @Max(24 * 365) hours!: number;
+  @IsInt() @Min(1) @Max(SLA_HOURS_MAX) hours!: number;
 }
 
 export class SlaInput {

@@ -112,7 +112,7 @@ const SCREENS: readonly { path: string; label: string; icon: IconName }[] = [
           <span class="relative">
             <app-icon [name]="link.icon" class="text-xl leading-none" />
             @if (link.path === auditUrl && alerts.unread()) {
-              <span class="absolute -top-1 left-3 min-w-4 rounded-full bg-danger-fill px-1 text-center text-[10px] leading-4 font-semibold text-white" aria-hidden="true">{{ alerts.unread() }}</span>
+              <span class="absolute -top-1 left-3 min-w-4 rounded-full bg-danger-fill px-1 text-center text-[10px] leading-4 font-semibold whitespace-nowrap text-white" aria-hidden="true">{{ alerts.unread() }}</span>
             }
           </span>
           <span class="relative">

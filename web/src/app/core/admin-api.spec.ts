@@ -1,12 +1,14 @@
-import { provideHttpClient, withInterceptors } from '@angular/common/http';
+import { HttpEventType, provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { assistantEntry, adminSpace, adminUser, usersPage } from '../testing/admin';
+import { exportJob, importJob, importUpload } from '../testing/transfers';
 import { SPACE_ROLES, memberOf } from '../testing/users';
 import { AdminApi } from './admin-api';
 import { Auth } from './auth';
 import { authInterceptor } from './auth-interceptor';
+import type { ImportAnswers } from './space-transfer';
 
 // Each call at its address (docs/multi-tenant.md, phase 3). In a tab that is in a space, as a
 // superadmin who came to the console without leaving it would be: none of them names it.
@@ -55,6 +57,57 @@ describe('AdminApi', () => {
   it('puts a user in a space, and takes them out', async () => {
     expect(await sent(api.putMember(11, 7, 42), {})).toEqual(['PUT', '/api/admin/spaces/11/members/7', { roleId: 42 }]);
     expect(await sent(api.removeMember(11, 7), null)).toEqual(['DELETE', '/api/admin/spaces/11/members/7', null]);
+  });
+
+  it('takes a space out in a file', async () => {
+    const job = exportJob('norte');
+    expect(await sent(api.exports(abort), [job])).toEqual(['GET', '/api/admin/exports', null]);
+    const asked = { spaceId: 11, passphrase: 'cuatro palabras al azar', passwords: true };
+    expect(await sent(api.startExport(asked), job)).toEqual(['POST', '/api/admin/exports', asked]);
+    expect(await sent(api.removeExport('e1'), null)).toEqual(['DELETE', '/api/admin/exports/e1', null]);
+    expect(api.exportFileUrl('e1')).toBe('/api/admin/exports/e1/file');
+  });
+
+  it('makes a space from a file, and says nothing with no import', async () => {
+    const job = importJob();
+    const answers: ImportAnswers = { slug: 'centro', name: 'Equipo Centro', users: [{ sourceId: 1, action: 'create', username: 'marta' }], assistantSourceId: null };
+    expect(await sent(api.currentImport(abort), job)).toEqual(['GET', '/api/admin/imports', null]);
+    expect(await sent(api.openImport({ uploadId: 'u1' }), job)).toEqual(['POST', '/api/admin/imports', { uploadId: 'u1' }]);
+    // In the body, and never in the address.
+    expect(await sent(api.unlockImport('i1', 'cuatro palabras'), job)).toEqual(['POST', '/api/admin/imports/i1/passphrase', { passphrase: 'cuatro palabras' }]);
+    expect(await sent(api.startImport('i1', answers), job)).toEqual(['POST', '/api/admin/imports/i1/start', answers]);
+    expect(await sent(api.removeImport('i1'), null)).toEqual(['DELETE', '/api/admin/imports/i1', null]);
+    expect(await sent(api.importFiles(abort), [])).toEqual(['GET', '/api/admin/imports/files', null]);
+
+    // An empty answer, as the API gives it.
+    const none = api.currentImport(abort);
+    http.expectOne('/api/admin/imports').flush(null);
+    expect(await none).toBeNull();
+  });
+
+  it('sends a file in parts, and says how much of one is gone', async () => {
+    const upload = importUpload();
+    expect(await sent(api.createImportUpload({ name: 'paquete.zip', size: 25 }), upload)).toEqual(['POST', '/api/admin/imports/uploads', { name: 'paquete.zip', size: 25 }]);
+    expect(await sent(api.importUpload('u1'), upload)).toEqual(['GET', '/api/admin/imports/uploads/u1', null]);
+    expect(await sent(api.removeImportUpload('u1'), null)).toEqual(['DELETE', '/api/admin/imports/uploads/u1', null]);
+
+    const gone: number[] = [];
+    const bytes = new ArrayBuffer(10);
+    const part = api.sendImportPart('u1', 2, bytes, abort, (count) => gone.push(count));
+    const made = http.expectOne({ method: 'PUT', url: '/api/admin/imports/uploads/u1/parts/2' });
+    expect([made.request.body, made.request.headers.get('Content-Type')]).toEqual([bytes, 'application/octet-stream']);
+    made.event({ type: HttpEventType.UploadProgress, loaded: 4, total: 10 });
+    made.event({ type: HttpEventType.UploadProgress, loaded: 10, total: 10 });
+    made.flush(null, { status: 204, statusText: 'No Content' });
+    await part;
+    expect(gone).toEqual([4, 10]);
+
+    const stop = new AbortController();
+    const left = api.sendImportPart('u1', 3, bytes, stop.signal, () => undefined);
+    const leaving = http.expectOne('/api/admin/imports/uploads/u1/parts/3');
+    stop.abort();
+    await expectAsync(left).toBeRejected();
+    expect(leaving.cancelled).toBeTrue();
   });
 
   it('asks for the assistants, and makes and changes the one of a space', async () => {

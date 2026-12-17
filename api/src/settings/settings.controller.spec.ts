@@ -1,7 +1,7 @@
 import { fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
 import { EventsService } from '../events/events.service';
 import { SettingsController } from './settings.controller';
-import { SettingsService } from './settings.service';
+import { SettingsService, canBeSetting } from './settings.service';
 
 describe('reminder settings', () => {
   type Reminders = Parameters<SettingsController['saveReminders']>[0];
@@ -12,6 +12,14 @@ describe('reminder settings', () => {
     const audit = fakeAudit();
     return { db, audit, controller: new SettingsController(new SettingsService(db.client, audit.service, new EventsService())) };
   };
+
+  it('knows the values it could have saved, for an import', () => {
+    const keys = ['reminders.staleHours', 'reminders.promiseSoonDays'];
+    expect(['0', '60'].map((value) => keys.map((key) => canBeSetting(key, value)))).toEqual([[true, true], [true, true]]);
+    expect(['61', '8760'].map((value) => keys.map((key) => canBeSetting(key, value)))).toEqual([[true, false], [true, false]]);
+    for (const value of ['8761', '1e300', '-1', '1.5', '', ' 5', 'nada', 'Infinity', '9'.repeat(400)]) expect(keys.map((key) => [value, canBeSetting(key, value)])).toEqual(keys.map(() => [value, false]));
+    expect(canBeSetting('otro', '1e300')).toBe(true);
+  });
 
   // The checks of the request body let a null through. Stored, it turned the reminder off until the API restarted.
   it('reads a null as "not sent": nothing is stored and the reminders stay as they were', () =>

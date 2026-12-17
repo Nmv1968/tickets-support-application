@@ -46,7 +46,7 @@ describe('MembershipsDialog', () => {
     fixture.componentInstance.changed.subscribe(changed);
     el = fixture.nativeElement as HTMLElement;
     now(user);
-    http.expectOne('/api/admin/spaces').flush([adminSpace('norte'), adminSpace('sur')]);
+    http.expectOne('/api/admin/spaces').flush([adminSpace('norte'), adminSpace('sur'), adminSpace('sur', { id: 14, name: 'Equipo a medias', status: 'IMPORTING' })]);
     for (const { space } of user.memberships) rolesRead(space.id);
     render();
   }

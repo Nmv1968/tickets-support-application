@@ -73,6 +73,9 @@ services:
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       ALERT_WEBHOOK_ALLOWED_HOSTS: ${ALERT_WEBHOOK_ALLOWED_HOSTS:-}
       UPLOAD_DIR: /data/uploads
+      # The folder whose files the console offers to import, below. IMPORT_DIR of .env is where it is on
+      # this machine.
+      IMPORT_DIR: /importar
       PORT: 3000
       TZ: ${TZ:-America/Guayaquil}
     # Memory of the API, and no swap beyond it. The heaviest work is an import of 20,000 rows:
@@ -86,6 +89,9 @@ services:
     memswap_limit: 1536m
     volumes:
       - uploads:/data/uploads
+      # Packages of a space and backups of v1.0.0 to import, for files too large for the browser (README).
+      # Read only: the API takes nothing away from there. Docker makes the folder when it is missing.
+      - ${IMPORT_DIR:-./importar}:/importar:ro
     # Healthy while GET /api/health answers: the API is up and reaches its database. It starts by
     # applying the pending migrations, which an update can make take a while: the failures of the
     # first two minutes do not count.

@@ -88,7 +88,8 @@ Se instala en tu propia máquina o servidor con un comando. Tus datos no salen d
   de la pestaña del navegador.
 - **Varios equipos, si hace falta.** Una instalación puede tener varios espacios, uno por equipo, sin
   que ninguno vea nada de los demás (ver [Espacios y superadmin](#espacios-y-superadmin)). Con un solo equipo no hay
-  nada que configurar ni que elegir.
+  nada que configurar ni que elegir. Un espacio entero se exporta a un archivo, y la instalación de otro
+  equipo se importa como un espacio más.
 - **Respaldos automáticos** de la base de datos y los adjuntos, con restauración documentada.
 - **Tema claro y oscuro**, y diseño que se adapta al teléfono.
 
@@ -450,16 +451,19 @@ llega una alerta, también en el servidor de `ALERT_WEBHOOK_URL`, que en esa pil
 Y comprueban que nada de un espacio se vea, se encuentre ni se cambie desde otro: casos, catálogos,
 usuarios, roles, auditoría, alertas, exportaciones, configuración y avisos en vivo. Recorren también
 la consola de superadmin, desde crear un espacio hasta eliminarlo, y el cambio obligatorio de una
-contraseña temporal. Corren contra una instalación desechable que se construye con Docker Compose
-desde el código del repositorio, con su propio proyecto (`support-e2e`), sus propios volúmenes y su
-propio puerto (4321). No tocan la instalación con Docker de la máquina ni sus respaldos: el servicio
-`backup` de esa pila solo lo corre `npm run stack:backup-check`, mientras comprueba lo que deja,
-hacia una carpeta propia del proyecto (`e2e/.backup-check-<proyecto>/`) que borra al terminar.
+contraseña temporal. Exportan un espacio y lo vuelven a importar, importan el respaldo de una 1.0.0, y
+conectan dos servidores MCP a la vez, cada uno en su espacio. Corren contra una instalación
+desechable que se construye con Docker Compose desde el código del repositorio, con su propio
+proyecto (`support-e2e`), sus propios volúmenes y su propio puerto (4321). No tocan la instalación
+con Docker de la máquina ni sus respaldos: el servicio `backup` de esa pila solo lo corre
+`npm run stack:backup-check`, mientras comprueba lo que deja, hacia una carpeta propia del proyecto
+(`e2e/.backup-check-<proyecto>/`) que borra al terminar.
 
 ```bash
 cd e2e
 npm install
 npx playwright install chromium   # una sola vez
+npm ci --prefix ../mcp            # el servidor MCP, que las pruebas también corren
 npm run stack:up                  # construye db, api y web y espera a /api/health
 npm test                          # la suite chromium (fresh y upgrade van en sus propias pilas)
 npm run stack:down                # borra contenedores, volúmenes, red e imágenes de support-e2e
@@ -664,6 +668,7 @@ Todo va en el archivo `.env` de la raíz, que nunca se sube al repositorio.
 | `BACKUP_DIR` | Carpeta de la máquina que recibe los respaldos. | `./backups` |
 | `BACKUP_KEEP_DAYS` | Días que se conserva un respaldo de la base de datos. | `14` |
 | `BACKUP_INTERVAL_HOURS` | Horas entre respaldos mientras la máquina está encendida. | `6` |
+| `IMPORT_DIR` | Carpeta de la máquina con los archivos que la consola ofrece para [importar como espacio](#importar-otra-instalación-como-espacio). El API solo la lee. | `./importar` |
 
 El API revisa estos valores al arrancar. No inicia sin `JWT_SECRET` y `APP_SECRET`, ni, en producción
 (Docker), mientras `JWT_SECRET`, `APP_SECRET`, `ADMIN_PASSWORD` o `MCP_PASSWORD` sigan en `change-me`,
@@ -891,7 +896,9 @@ un `docker-compose.override.yml`):
 - **Guía de estilo de los mensajes a clientes.** La IA redacta siguiendo
   `api/assets/estilo-respuestas.md`. Para usar la guía de tu equipo sin tocar la del proyecto, crea
   junto a ella `api/assets/estilo-respuestas.local.md`: si existe, se usa esa. Git la ignora. Con
-  Docker, vuelve a construir la imagen después de cambiarla (`docker compose up -d --build api`).
+  Docker, vuelve a construir la imagen después de cambiarla (`docker compose up -d --build api`). Con
+  varios [espacios](#espacios-y-superadmin), esa guía vale solo en el predeterminado, y los demás usan la
+  general: un equipo no les escribe a sus clientes como otro.
 - **Reglas para asistentes.** `mcp/GUIA.md` dice a los asistentes cómo registrar y cerrar casos, y
   `skills/soporte-casos/SKILL.md`, cuándo usar las herramientas.
 
@@ -904,8 +911,9 @@ Docker:
   así que el de hoy tiene el estado del último respaldo del día.
 - `adjuntos/1/`: copia de todos los adjuntos. Solo se copian los nuevos. Un adjunto eliminado en la
   aplicación se conserva aquí. Los archivos que todavía se están subiendo (la carpeta `.incoming` del
-  volumen) no se copian. La carpeta lleva el número del espacio, como la carpeta donde el API guarda los
-  adjuntos dentro del volumen: el 1 es el de toda instalación, y cada espacio que se cree tiene la suya.
+  volumen) no se copian, ni los de una exportación o una importación en curso (`.exports` e `.imports`). La
+  carpeta lleva el número del espacio, como la carpeta donde el API guarda los adjuntos dentro del volumen:
+  el 1 es el de toda instalación, y cada espacio que se cree tiene la suya.
 - Las copias sueltas en `adjuntos/`, sin carpeta, son las que hacían los respaldos de las versiones
   anteriores. Se conservan, porque son las que usa la versión anterior si vuelves a ella (ver
   [Restaurar un respaldo anterior a una actualización](#restaurar-un-respaldo-anterior-a-una-actualización)),
@@ -1133,7 +1141,10 @@ Cómo se comporta el asistente:
   ciertas carpetas, usa `SUPPORT_ATTACH_DIRS`.
 - Antes de actuar lee las reglas del equipo con la herramienta `leer_guia`: `mcp/GUIA.md` (cómo
   registrar y cerrar un caso) y la guía de estilo de los mensajes a clientes. Editar esos archivos
-  cambia el comportamiento de todos los asistentes, sin tocar código.
+  cambia el comportamiento de todos los asistentes, sin tocar código. Con varios espacios, la guía de
+  estilo propia de tu equipo (`estilo-respuestas.local.md`) vale solo en el predeterminado, y los demás
+  usan la general. También la usa un servidor MCP al que el sistema no deja ingresar, porque entonces no
+  se sabe en qué espacio trabaja.
 
 ### 1. Preparar el servidor MCP
 
@@ -1152,20 +1163,21 @@ El servidor se configura con variables de entorno, todas opcionales:
 | `SUPPORT_API_URL` | Dirección del API. | `http://localhost:4300/api`, la instalación con Docker en la misma máquina |
 | `SUPPORT_USERNAME`, `SUPPORT_PASSWORD` | Usuario asistente. | `MCP_USERNAME` y `MCP_PASSWORD` del `.env` del proyecto |
 | `SUPPORT_ENV_FILE` | Archivo de donde leer ese usuario: el `.env` del proyecto, o el que descarga la consola para el asistente de [otro espacio](#un-asistente-por-espacio). | `../.env` |
+| `SUPPORT_SPACE` | El espacio donde trabaja, en una instalación con [varios](#varios-espacios): su identificador, lo que va después de `/o/` en sus direcciones. | `MCP_SPACE` del archivo de `SUPPORT_ENV_FILE`; sin él, el único espacio donde está el usuario |
 | `SUPPORT_ATTACH_DIRS` | Las únicas carpetas de donde el asistente puede adjuntar archivos, con sus subcarpetas. Rutas completas separadas por `;` en Windows y por `:` en Linux y macOS. | vacía: cualquier carpeta que no esté oculta |
 
 En desarrollo, el API está en `http://localhost:3300/api`. Si la aplicación corre en otra máquina,
 pon su dirección en `SUPPORT_API_URL` y el usuario asistente en `SUPPORT_USERNAME` y
-`SUPPORT_PASSWORD`. En una instalación con [varios espacios](#espacios-y-superadmin), cada uno tiene su
-propio usuario asistente, y el servidor trabaja en el espacio del suyo. Con el usuario de una persona,
-tiene que ser una que esté en un solo espacio: el servidor todavía no puede decir en cuál trabaja.
+`SUPPORT_PASSWORD`. Con un solo espacio no hay nada más que poner.
 
 Cuando el asistente nombra un caso por su código, el servidor lo busca por ese código
 (`GET /api/tickets/by-code/SOP-00012`) y, si el API responde con otro caso, no hace nada y lo
 dice. En cada solicitud, también al ingresar, se identifica con la cabecera
 `X-Soporte-Client: mcp/2`: en una instalación con [varios espacios](#espacios-y-superadmin), el API no
 atiende sin ella lo que el usuario asistente pida de un caso. Funciona también con el API de la v1.0.0,
-que no tiene esa ruta: ahí lee el caso por el número de su código.
+que no tiene esa ruta: ahí lee el caso por el número de su código. Al revés, un servidor MCP de la
+versión 1 sigue funcionando con este API, sin cambiar nada, mientras haya un solo espacio. Con dos deja
+de servir, así que actualízalo [antes de crear el segundo](#antes-de-crear-el-segundo).
 
 El asistente puede tomar la ruta de un archivo de lo que lee, por ejemplo de un mensaje que le pides
 registrar. Si quieres que solo adjunte lo que guardas para eso, define `SUPPORT_ATTACH_DIRS`, por
@@ -1282,6 +1294,42 @@ O en `~/.gemini/settings.json` (o `.gemini/settings.json` del proyecto), con el 
 Cualquier otro cliente MCP sirve igual: registra un servidor de tipo *stdio* con ese comando.
 
 Para comprobar la conexión, pídele al asistente: *"¿qué casos de soporte están pendientes?"*.
+
+#### Varios espacios
+
+Cada servidor MCP trabaja en un solo [espacio](#espacios-y-superadmin). Quien atiende a dos equipos
+registra dos, con nombres distintos, y cada uno lee el archivo que la consola descarga para el
+[asistente de ese espacio](#un-asistente-por-espacio), donde están su usuario, su contraseña y su espacio:
+
+```json
+{
+  "mcpServers": {
+    "soporte-acme": {
+      "command": "node",
+      "args": ["/ruta/al/proyecto/mcp/server.mjs"],
+      "env": { "SUPPORT_API_URL": "http://localhost:4300/api", "SUPPORT_ENV_FILE": "/ruta/privada/soporte-acme.env" }
+    },
+    "soporte-beta": {
+      "command": "node",
+      "args": ["/ruta/al/proyecto/mcp/server.mjs"],
+      "env": { "SUPPORT_API_URL": "http://localhost:4300/api", "SUPPORT_ENV_FILE": "/ruta/privada/soporte-beta.env" }
+    }
+  }
+}
+```
+
+- Los dos corren a la vez y por separado: ninguno ve los casos, los catálogos ni los códigos del otro.
+  `listar_catalogos` le dice al asistente en qué espacio está, y la guía, que no copie nada de uno a otro.
+- Con el usuario de una persona que está en varios espacios, pon el identificador de uno en
+  `SUPPORT_SPACE`. Sin él, las herramientas no hacen nada: responden con los espacios que puede elegir.
+- El usuario asistente del `.env` trabaja en su espacio sin nombrarlo, y la consola no lo pasa a otro: el
+  asistente de otro espacio se crea en [**Consola > Asistentes**](#un-asistente-por-espacio).
+- El usuario de una persona que está en un solo espacio tampoco necesita nombrarlo. Si la pasas a otro
+  mientras su servidor está en marcha, las herramientas no hacen nada en ninguno de los dos y lo dicen:
+  reinicia el servidor para que trabaje en el nuevo.
+- Si el usuario deja de estar en el espacio, o el espacio se suspende, las herramientas lo dicen y el
+  servidor no pasa a otro. Uno que no lo nombra y arranca con su único espacio suspendido solo ve que el
+  ingreso se rechaza, igual que con una contraseña equivocada.
 
 ### 3. Instalar la skill
 
@@ -1683,9 +1731,9 @@ crea en **Consola > Asistentes**:
 1. **Crear asistente** propone el usuario, `asistente-equipo-norte`, y le pone una contraseña al azar.
    **Se muestra una sola vez**, y nadie puede volver a leerla: si se pierde, **Nueva contraseña** pone
    otra, y el servidor MCP que usaba la anterior deja de entrar.
-2. **Descargar archivo** la guarda en `soporte-equipo-norte.env`, con el usuario. Tu navegador lo
-   escribe con lo que hay en la pantalla: el servidor no guarda ninguna copia. Es la llave de ese
-   equipo: ponlo en una carpeta que solo lea quien usa el asistente, fuera del repositorio.
+2. **Descargar archivo** la guarda en `soporte-equipo-norte.env`, con el usuario y el espacio. Tu
+   navegador lo escribe con lo que hay en la pantalla: el servidor no guarda ninguna copia. Es la llave
+   de ese equipo: ponlo en una carpeta que solo lea quien usa el asistente, fuera del repositorio.
 3. En la configuración del asistente de IA, dile al servidor MCP que lo lea con `SUPPORT_ENV_FILE`. Si
    la aplicación no está en `http://localhost:4300`, pon también su dirección en `SUPPORT_API_URL`:
 
@@ -1704,7 +1752,8 @@ crea en **Consola > Asistentes**:
    }
    ```
 
-Quien atiende a dos equipos registra dos servidores, con nombres distintos y cada uno con su archivo.
+Quien atiende a dos equipos registra dos servidores, con nombres distintos y cada uno con su archivo
+([Varios espacios](#varios-espacios)).
 Un asistente es de un solo espacio: no se puede agregar a otro ni hacer superadministrador. **Quitar**
 cierra su cuenta; los casos que registró conservan su nombre. Los de un espacio eliminado quedan sin
 espacio y ya no pueden entrar, y su nombre de usuario sigue ocupado: el siguiente se llama
@@ -1749,7 +1798,123 @@ volver a iniciar, y si algo falla, el log lo dice y el API lo intenta de nuevo.
 | Sus roles, el acceso de sus miembros, lo que cada uno eligió para su vista y las [alertas](#alertas) del espacio | Los [respaldos](#respaldos) de antes, con todos sus datos. La carpeta `backups/adjuntos/<número>/` no se borra sola: si tienes que deshacerte de ellos, bórrala a mano. |
 
 Para recuperarlo solo queda uno de esos respaldos, y restaurarlo devuelve la instalación entera a ese
-día. «Espacio 1» se puede eliminar como cualquier otro, si antes otro es el predeterminado.
+día. Si lo que quieres es guardar lo suyo, [expórtalo](#exportar-un-espacio) antes de eliminarlo. «Espacio 1»
+se puede eliminar como cualquier otro, si antes otro es el predeterminado.
+
+#### Exportar un espacio
+
+**Consola > Espacios > Exportar**, en la fila del espacio, prepara un **paquete**: un archivo `.zip` con todo
+lo del equipo. Lleva sus casos con su código, sus observaciones, su historial, sus fechas y sus adjuntos, sus
+catálogos, su configuración, sus roles y sus usuarios. Se [importa](#importar-otra-instalación-como-espacio)
+en otra instalación, o en esta, como un espacio nuevo. En el de origen no cambia nada, y su equipo puede
+seguir trabajando mientras tanto.
+
+1. Elige si va cifrado, que es lo que propone. Con una **frase de paso**, de 10 caracteres o más, el archivo
+   termina en `.zip.cifrado`, y sin la frase nadie lo puede abrir. No se guarda en ninguna parte ni se puede
+   recuperar: anótala en otro lugar.
+2. Elige si lleva las **contraseñas** de los usuarios, solo en un paquete cifrado. Van como las guarda el
+   sistema, así que nadie las puede leer, y cada persona entra con la suya en la otra instalación. Sin ellas,
+   un superadministrador le pone a cada una una temporal. Solo van las de quienes están en el espacio: nunca
+   la de un superadministrador, ni la de quien salió de él o solo aparece como autor.
+3. **Preparar el archivo.** Lo hace el servidor: puedes cerrar el diálogo y volver. Necesita sitio en el disco
+   para una copia de los adjuntos, y si no lo hay lo dice antes de empezar.
+4. **Descargar.** El archivo espera una hora en el servidor y después se borra solo. **Borrar del servidor**
+   lo quita antes.
+
+No viajan las API keys de la IA, que se escriben otra vez en el espacio nuevo, ni la auditoría, ni las
+alertas. Cada exportación queda en la [auditoría](#auditoría) y les da una [alerta](#alertas) a los
+administradores del espacio.
+
+
+> [!IMPORTANT]
+> Un paquete tiene todos los datos del equipo. Sin cifrar, lo abre cualquiera que tenga el archivo: guárdalo
+> como un respaldo, y bórralo cuando termines.
+
+#### Importar otra instalación como espacio
+
+Si cada equipo tiene su propia instalación, así quedan en una sola: lo de cada uno llega como un espacio
+nuevo, con sus mismos casos y sus mismos códigos, y nada de lo que ya hay cambia. Sirven dos cosas:
+
+- El **paquete** que da **Exportar** en la consola de la otra instalación.
+- El **respaldo de una 1.0.0**: la carpeta `backups/` de esa instalación, con su `soporte-AAAA-MM-DD.dump` y
+  sus `adjuntos/`, o un `.zip` con las dos cosas. También el `.dump` solo, y entonces los casos quedan sin sus
+  archivos. Tiene que ser de la base de datos completa: a uno hecho a mano con solo algunas tablas, la
+  consola le dice cuáles le faltan y no lo importa. De una versión anterior a la 1.0.0, actualiza antes esa
+  instalación a la 1.0.0.
+
+Antes de empezar, si este va a ser el segundo espacio, lee [Antes de crear el
+segundo](#antes-de-crear-el-segundo).
+
+1. En **Consola > Espacios > Importar instalación**, sube el archivo o elige uno del servidor:
+   - **Subirlo** sirve hasta 20 GB. Va por partes de 8 MB: si la conexión se corta o cierras la página, elige
+     el mismo archivo antes de 24 horas y sigue desde donde iba.
+   - **Elegir uno del servidor**, para uno muy grande: cópialo en la carpeta `importar/` del proyecto, junto a
+     `docker-compose.yml` (otra, con [`IMPORT_DIR`](#configuración)). De una 1.0.0 sirve la carpeta de sus
+     respaldos entera, de la que toma el más nuevo. El API solo lee de ahí: bórralo tú al terminar.
+2. Si está cifrado, escribe la frase de paso.
+3. La consola revisa el archivo entero y **muestra lo que trae, sin guardar nada todavía**: cuántos casos,
+   observaciones, adjuntos y usuarios, qué código tendrá el próximo caso, qué falta en el archivo y los roles
+   propios del equipo, con sus permisos. También cuántos adjuntos están incompletos o dañados, porque no pesan
+   lo que pesaban al subirlos: si tienes otra copia del respaldo, cancela e importa esa. Si algo no se puede
+   importar, como más de 5.000 usuarios, lo dice aquí.
+4. Escribe el nombre y el identificador del espacio nuevo, como al [crear
+   uno](#crear-un-espacio-y-darle-usuarios).
+5. Decide **quién es cada usuario**. A los que tienen un nombre de usuario libre aquí los crea. Cuando ya
+   existe, el sistema no decide si es la misma persona: **Vincular a** le da a esa cuenta lo que hizo y la
+   agrega al espacio, y **Crear**, con otro nombre de usuario, hace una cuenta nueva. **Crear sin acceso** es
+   para quien ya no trabaja ahí y solo aparece como autor. Nadie llega como superadministrador.
+6. **Importar espacio.** Sigue en el servidor aunque cierres la página, y nadie entra al espacio hasta que
+   termina. Si algo falla, o lo cancelas, se borra lo que se había escrito y no queda ningún espacio; lo único
+   que no vuelve atrás es la numeración, si iba a ser el segundo.
+
+Al terminar, la consola dice **lo que falta**: una contraseña temporal para cada persona que llegó sin ella
+(las de una 1.0.0 se descartan siempre), la del asistente del espacio para su
+[servidor MCP](#un-asistente-por-espacio) y la API key de la IA, que llega apagada.
+
+Cada caso conserva su código, sus fechas, sus autores y su historial, y el próximo sigue la cuenta de la otra
+instalación. Un enlace de allá, `/casos?caso=SOP-00012`, aquí es `/o/equipo-norte/casos?caso=SOP-00012`.
+
+En Linux, el API lee la carpeta `importar/` con un usuario que puede no ser el tuyo. Si la consola dice que no
+tiene permiso para leer el archivo, dáselo a todos con `chmod -R a+rX importar`. Git ignora lo que pongas en
+esa carpeta.
+
+La instalación de la que viene el respaldo sigue igual. Apágala cuando el equipo ya trabaje aquí: un caso que
+se registre allá después no llega.
+
+#### Exportar e importar desde la terminal
+
+Lo mismo, sin la consola, en la carpeta del proyecto:
+
+```bash
+docker compose exec api node dist/cli.js space:list      # los espacios y su identificador
+docker compose exec api node dist/cli.js --help          # todas las opciones
+
+# Exportar: el archivo queda en el contenedor, y el segundo comando lo trae a esta carpeta. El primero
+# termina diciendo cómo se llama.
+docker compose exec api node dist/cli.js space:export equipo-norte --out /tmp/paquete
+docker compose cp api:/tmp/paquete ./paquete
+docker compose exec api rm -r /tmp/paquete
+
+# Importar uno de la carpeta importar/: primero solo dice qué tiene y qué usuarios trae. Con --slug y
+# --name, lo importa.
+docker compose exec api node dist/cli.js space:import /importar/soporte-equipo-norte-2026-12-16.zip
+docker compose exec api node dist/cli.js space:import /importar/soporte-equipo-norte-2026-12-16.zip --slug equipo-norte --name "Equipo Norte"
+```
+
+- **Los usuarios** cuyo nombre ya existe aquí: `--link ana=ana.ruiz` vincula, y `--rename ana=ana.norte` crea
+  otra cuenta.
+- **Si se interrumpe** una importación, porque se reinicia el contenedor, por ejemplo, el espacio queda a
+  medias y nadie entra en él. Cuando lleva 10 minutos sin avanzar, el sistema la deshace por su cuenta, o al
+  empezar otra. Hasta entonces las demás esperan, y el mensaje dice cuántos minutos faltan.
+- **Cifrado**: `--encrypt` al exportar y, para llevar las contraseñas, también `--passwords`. La frase se
+  escribe en la entrada estándar (`docker compose exec -T api node dist/cli.js space:export equipo-norte --out
+  /tmp/paquete --encrypt --passphrase-stdin < frase.txt`) o en la variable `PACKAGE_PASSPHRASE` (`docker
+  compose exec -e PACKAGE_PASSPHRASE api …`), nunca en el comando. Al importar, igual.
+- El paquete que escribe `space:export` solo lo puede leer su dueño. Para importarlo de la carpeta
+  `importar/` de Linux, dale permiso como arriba.
+- **En Windows**, estos comandos van en PowerShell y no en Git Bash, que cambia las rutas que empiezan con
+  `/`. Ahí no hay `<`: escribe la frase con `$env:PACKAGE_PASSPHRASE = Read-Host` y agrega
+  `-e PACKAGE_PASSPHRASE` al comando, como arriba.
 
 #### Más de un superadministrador
 
@@ -1790,6 +1955,14 @@ y uno donde la persona no trabaja responden lo mismo.
 | `POST /api/admin/spaces/2/assistant` | Crea el del espacio, y responde su contraseña (`credentials`). |
 | `POST /api/admin/spaces/2/assistant/password` | Le pone otra, y la responde. |
 | `DELETE /api/admin/spaces/2/assistant` | Lo quita. |
+| `POST /api/admin/exports` con `{"spaceId": 2, "passphrase": "…", "passwords": true}` | Empieza a preparar el paquete del espacio. Sin `passphrase`, sin cifrar. |
+| `GET /api/admin/exports`, y `GET` o `DELETE /api/admin/exports/<id>` | Cómo van, uno solo, y borrarlo. `GET /api/admin/exports/<id>/file` lo descarga. |
+| `GET /api/admin/imports/files` | Lo que hay en la carpeta `importar/`. |
+| `POST /api/admin/imports/uploads` con `{"name": "paquete.zip", "size": 73400320}`, y `PUT /api/admin/imports/uploads/<id>/parts/1` | Empieza a subir un archivo, y envía sus partes: los bytes tal cual (`application/octet-stream`), de `partSize` cada una, y la última, lo que quede. `GET` dice cuáles llegaron. |
+| `POST /api/admin/imports` con `{"uploadId": "…"}` o `{"file": "respaldos"}` | Revisa el archivo. `GET /api/admin/imports` dice cómo va y, al terminar, qué trae. |
+| `POST /api/admin/imports/<id>/passphrase` con `{"passphrase": "…"}` | Abre uno cifrado. |
+| `POST /api/admin/imports/<id>/start` con `{"slug": "…", "name": "…", "users": [{"sourceId": 3, "action": "create", "username": "ana"}], "assistantSourceId": null}` | Lo importa, con una respuesta para cada usuario: `create`, `createInactive` o `link`, que lleva `userId` en lugar de `username`. |
+| `DELETE /api/admin/imports/<id>` | Lo descarta, o cancela la importación. |
 
 ## Arquitectura
 
@@ -1835,7 +2008,8 @@ api/
   src/branding/            logo de la empresa
   src/events/              aviso en vivo de cada cambio (Server-Sent Events)
   src/health/              GET /api/health: el API está en marcha y llega a su base de datos
-  src/spaces/              el espacio de cada solicitud y el que usa la instalación por defecto, los clientes de la base de datos, la numeración de los casos y lo que se revisa de los espacios al arrancar
+  src/spaces/              el espacio de cada solicitud y el que usa la instalación por defecto, los clientes de la base de datos, la numeración de los casos, lo que se revisa de los espacios al arrancar, y la exportación y la importación de un espacio entero
+  src/cli.ts               los comandos del servidor: listar, exportar e importar espacios
   src/common/              sesión, permisos de cada ruta, límites de solicitudes, validación de la entrada, cifrado, fechas, revisión de la configuración al arrancar, lo común a los catálogos de nombres, a los PDF, a las hojas de Excel y a los archivos que se descargan
 web/
   src/app/core/            cliente del API, sesión, tema, utilidades
@@ -1845,6 +2019,7 @@ web/
 mcp/                       servidor MCP y guía para asistentes
 skills/                    skill para asistentes de IA (formato Agent Skills)
 backup/                    contenedor de respaldos
+importar/                  archivos que la consola ofrece para importar como espacio (no van al repositorio)
 devdb/                     PostgreSQL local para desarrollo
 e2e/                       pruebas de extremo a extremo (Playwright) y su instalación desechable
 docker-compose.yml
@@ -1963,9 +2138,18 @@ docker-compose.yml
   comprueba cuánto ocupa descomprimido y que cada parte descomprima a lo que dice (un archivo
   pequeño hecho para inflarse a gigas se rechaza), y deja de leer un CSV pasadas las filas que se
   pueden importar. El nginx de la web no acepta solicitudes de más de 1 MB, salvo en las rutas que
-  reciben archivos: 151 MB para los adjuntos y la importación (el envío más grande: 10 adjuntos de
-  15 MB), y 34 MB para las imágenes de la IA y el logo. El contenedor del API tiene 1,5 GB de
-  memoria como máximo, sin swap. Los límites se explican en español al que los supera.
+  reciben archivos: 151 MB para los adjuntos y la importación de casos (el envío más grande: 10
+  adjuntos de 15 MB), 34 MB para las imágenes de la IA y el logo, y 9 MB para cada parte de un espacio
+  que se importa. El contenedor del API tiene 1,5 GB de memoria como máximo, sin swap. Los límites se
+  explican en español al que los supera.
+- **El archivo de otra instalación no se cree sin revisarlo.** Antes de escribir nada, el API comprueba
+  los nombres y el tamaño de cada parte (ni rutas hacia fuera, ni enlaces, ni un archivo que se infle a
+  gigas), el SHA-256 de cada adjunto de un paquete, cada campo, y que cada fila que otra nombra esté en el
+  archivo. Un respaldo de la 1.0.0 no trae hashes: de sus adjuntos compara lo que pesan. El
+  espacio nuevo recibe números nuevos en todo, los adjuntos también otro nombre, y nadie llega como
+  superadministrador ni con un permiso que su rol no tenía. Un paquete cifrado lo está con AES-256-GCM,
+  con la clave que sale de la frase de paso por scrypt: si falta o cambia un byte, no se abre. Las API
+  keys de la IA no salen nunca de su instalación, y las contraseñas, solo en un paquete cifrado.
 - **Archivos que adjunta el asistente.** El servidor MCP solo sube los de los tipos que acepta, de
   hasta 15 MB y con su ruta completa, nunca uno oculto o de una carpeta oculta (`.env`, `.ssh`...)
   ni de una ruta de red, y con `SUPPORT_ATTACH_DIRS` solo de esas carpetas (ver
@@ -1984,7 +2168,7 @@ docker-compose.yml
   quitar esa protección, y restaurar un respaldo deja la auditoría que traía el respaldo. No se borra
   sola con el tiempo. Quién la ve y cómo, abajo, en [Auditoría](#auditoría).
 - **Alertas.** Muchos ingresos fallidos seguidos, un superadministrador en un espacio que no es suyo, un
-  superadministrador nuevo o un espacio que se suspende o se elimina avisan a quien administra, en la
+  superadministrador nuevo o un espacio que se suspende, se elimina o se exporta avisan a quien administra, en la
   aplicación y, si quieres, en otro sistema (ver [Alertas](#alertas)).
 - **Contenedores.** El API corre sin privilegios de administrador y la base de datos no publica su
   puerto fuera de Docker.
@@ -2052,7 +2236,7 @@ lo que cambió, antes y después.
 | `users.…` y `memberships.…` | Un usuario creado, su nombre, otra contraseña (no cuál), su rol, si se desactivó o se volvió a activar, cuándo lo quitaron del espacio, y cuándo un superadministrador lo puso en uno o lo sacó de él. `users.create_conflict`, un usuario que alguien quiso crear y ya existía. |
 | `roles.…` | Un rol del espacio creado, cambiado (su nombre y los permisos que ganó o perdió) o eliminado. |
 | `user.…` y `superadmin.…` | Lo que un superadministrador hace con una cuenta de la instalación, que no es de un solo espacio. Una contraseña nueva (no cuál) queda además en cada espacio de esa persona. |
-| `space.…` | Un espacio creado, renombrado, suspendido, vuelto a abrir, hecho el predeterminado o eliminado: dos filas, una de toda la instalación y otra del espacio. `space.purged`, solo de la instalación, dice cuándo terminó de borrarse lo que tenía uno eliminado. |
+| `space.…` | Un espacio creado, renombrado, suspendido, vuelto a abrir, hecho el predeterminado, eliminado, exportado (si el paquete iba cifrado y si llevaba las contraseñas) o importado (cuándo empezó y cuándo terminó, o por qué no): dos filas, una de toda la instalación y otra del espacio. `space.purged`, solo de la instalación, dice cuándo terminó de borrarse lo que tenía uno eliminado. |
 | `catalog.…` | Lo que se agrega, se edita o se elimina en las empresas, los responsables, los tipos de soporte y los módulos. |
 | `config.…` | Los cambios del SLA, de los recordatorios, del logo y de la IA (de una API key, solo si se puso o se quitó). |
 | `import.completed` y `export.…` | Las hojas importadas, con cuántos casos, y los archivos de casos y del dashboard que alguien descargó, con sus filtros. |
@@ -2102,6 +2286,7 @@ apagarlas.
 | Alguien recibe o pierde el superadmin, también cuando es el arranque quien se lo da, se lo devuelve o se lo quita. No cuenta el que crea una instalación nueva, ni el que nombra el primer arranque después de actualizar desde la v1 | Los superadministradores |
 | Un espacio se suspende | Los superadministradores, y los administradores de ese espacio cuando se reactiva |
 | Un espacio se elimina | Los superadministradores |
+| Se exporta un espacio entero (no sus casos en Excel o PDF) | Los administradores de ese espacio y los superadministradores |
 
 **Dónde.** Los administradores de un espacio las tienen en la campana, en una sección propia que solo
 aparece cuando hay alguna, y el número de la campana cuenta también las que no han leído. Llegan solas,
