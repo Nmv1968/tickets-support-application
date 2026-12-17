@@ -3,9 +3,10 @@
 // number: SOP-00007 has the id 107, SOP-00012 the id 112, and a new case is SOP-00021 with the id
 // 121. The tools take codes; the routes that follow a case go by the id the API answered.
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { after, before, beforeEach, describe, test } from 'node:test';
 import { PNG_PIXEL, TEST_PASSWORD, TEST_USERNAME, startFakeApi } from './fake-api.mjs';
 import { startMcpOn } from './mcp-client.mjs';
@@ -76,7 +77,12 @@ describe('tool list', () => {
     const result = await mcp.call('leer_guia');
     assert.equal(result.isError, false);
     assert.ok(result.text.includes('# Guía de estilo para mensajes al cliente'));
-    assert.equal(api.requests.length, 0, 'the guide is read from disk');
+    // The checkout of an installation can have the own guide of its team, which Git does not track:
+    // then the server first asks the API whether this is the default space (spaces.test.mjs tests
+    // that from a copy of the folders). Without it, the guide is read from disk only.
+    const ownGuide = resolve(import.meta.dirname, '..', '..', 'api', 'assets', 'estilo-respuestas.local.md');
+    if (existsSync(ownGuide)) noWrites();
+    else assert.equal(api.requests.length, 0, 'the guide is read from disk');
   });
 
   test('a call with arguments the schema refuses sends nothing', async () => {
