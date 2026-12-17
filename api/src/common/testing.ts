@@ -120,13 +120,14 @@ export const memberOf = (spaceId: number, role: SystemRole = 'AGENT', overrides:
  * session asks of it. Every call is a mock.
  */
 export function spaceTable(...rows: StoredSpace[]) {
-  type Where = { id?: number; slug?: string; deletedAt?: null };
+  type Where = { id?: number; slug?: string; deletedAt?: null; status?: { not: SpaceStatus } };
   const found = (where: Where = {}): StoredSpace[] =>
     rows.filter(
       (row) =>
         (where.id === undefined || row.id === where.id) &&
         (where.slug === undefined || row.slug === where.slug) &&
-        (where.deletedAt === undefined || row.deletedAt === null),
+        (where.deletedAt === undefined || row.deletedAt === null) &&
+        (where.status === undefined || row.status !== where.status.not),
     );
   /** The columns the query asked for, all of them when it names none. */
   const picked = (row: StoredSpace, select?: Record<string, boolean>): Partial<StoredSpace> =>

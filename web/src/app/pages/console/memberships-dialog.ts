@@ -1,6 +1,6 @@
 import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, Injector, computed, inject, input, linkedSignal, output, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { AdminApi, letsIn } from '../../core/admin-api';
+import { AdminApi, isOpen, letsIn } from '../../core/admin-api';
 import type { AdminMembership, AdminUser } from '../../core/admin-api';
 import type { UserRole } from '../../core/api';
 import { Confirm } from '../../core/confirm';
@@ -132,7 +132,7 @@ export class MembershipsDialog {
 
   protected readonly writes = consoleWrites(() => this.changed.emit());
   protected readonly spaces = liveResource({
-    load: async (_, abort) => (await this.api.spaces(abort)).filter((space) => !space.deleting),
+    load: async (_, abort) => (await this.api.spaces(abort)).filter(isOpen),
     failed: (error) => this.toast.error(error),
   });
   /** The spaces they are not in. */

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
-import { listItem, seed } from './fake-api.mjs';
+import { FIRST_SPACE, TEST_PASSWORD, TEST_USERNAME, listItem, seed, startFakeApi } from './fake-api.mjs';
 
 const ROOT = resolve(import.meta.dirname, '..', '..');
 const API_SRC = join(ROOT, 'api', 'src');
@@ -140,6 +140,79 @@ describe('permissions', () => {
     const message = /ADMIN_ONLY_MESSAGE = '([^']+)'/.exec(read('api', 'src', 'common', 'auth.ts'))?.[1];
     assert.ok(message, 'ADMIN_ONLY_MESSAGE not found');
     assert.ok(read('mcp', 'GUIA.md').includes(`"${message}"`), `GUIA.md does not quote "${message}"`);
+  });
+});
+
+describe('the space of a request', () => {
+  const errors = read('api', 'src', 'spaces', 'space-errors.ts');
+  const session = read('api', 'src', 'auth', 'session.dto.ts');
+  /** What an `export const NAME = '...'` of space-errors.ts holds. */
+  const value = (name) => {
+    const found = new RegExp(`export const ${name} = '([^']+)';`).exec(errors)?.[1];
+    assert.ok(found, `${name} not found`);
+    return found;
+  };
+
+  test('the login takes it by its slug, and every other route in X-Space', () => {
+    assert.ok(fields(block(read('api', 'src', 'auth', 'auth.controller.ts'), 'class LoginDto {', '\n}\n')).includes('space'));
+    assert.match(SERVER, /JSON\.stringify\(\{ username: USERNAME, password: PASSWORD, space: SPACE \}\)/);
+    assert.match(read('api', 'src', 'common', 'auth.ts'), /req\.headers\['x-space'\]/);
+    assert.match(SERVER, /'X-Space': space/);
+    assert.match(SERVER, /space: requestSpace\(\)/);
+  });
+
+  test('server.mjs takes for a slug what the API does', () => {
+    const slug = (source) => /const SLUG = (\/.+\/);/.exec(source)?.[1];
+    assert.ok(slug(SERVER));
+    assert.equal(slug(SERVER), slug(read('api', 'src', 'admin', 'admin.dto.ts')));
+  });
+
+  test('the answers that need a space, or have none to give, keep their code', () => {
+    for (const name of ['SPACE_REQUIRED', 'SPACE_NOT_FOUND']) {
+      assert.ok(SERVER.includes(`const ${name} = '${value(name)}';`), name);
+      assert.ok(FAKE.includes(`const ${name}_MESSAGE = '${value(`${name}_MESSAGE`)}';`), `${name}_MESSAGE`);
+      assert.ok(FAKE.includes(`${name}_MESSAGE, '${value(name)}'`), `the fake answers ${name}_MESSAGE with its code`);
+    }
+    assert.match(errors, /class SpaceRequiredException extends ConflictException/);
+    assert.match(errors, /class SpaceNotFoundException extends NotFoundException/);
+    assert.match(errors, /\(\{ message, error, statusCode, code \}\)/);
+  });
+
+  test('the login of the fake answers what the API does, with one space and with several', async () => {
+    const api = await startFakeApi();
+    try {
+      const login = async () => {
+        const body = JSON.stringify({ username: TEST_USERNAME, password: TEST_PASSWORD });
+        return (await fetch(`${api.url}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })).json();
+      };
+      const one = await login();
+      api.addSpace('acme', 'Acme Norte');
+      api.addMember('acme');
+      const several = await login();
+      const declared = fields(block(session, 'export interface SessionAnswer {', '\n}\n'));
+      assert.deepEqual(sorted(Object.keys(several)), declared);
+      assert.deepEqual(sorted(Object.keys(one)), declared.filter((key) => key !== 'spaces'));
+      assert.deepEqual([one.space.slug, one.multiSpace, several.space, several.multiSpace], [FIRST_SPACE, false, null, true]);
+      const access = read('api', 'src', 'spaces', 'access.ts');
+      assert.deepEqual(sorted(Object.keys(several.spaces[0])), fields(block(access, 'export interface SpaceSummary {', '\n}\n')));
+      assert.match(access, /space: \{ id: number; slug: string; name: string \} \| null;/);
+      assert.deepEqual(sorted(Object.keys(one.space)), ['id', 'name', 'slug']);
+    } finally {
+      await api.close();
+    }
+  });
+
+  // Which style guide `leer_guia` gives (docs/multi-tenant.md, Q11).
+  test('the login says whether the space is the default one', () => {
+    assert.match(SERVER, /answer\.defaultSpace/);
+    assert.ok(fields(block(session, 'export interface SessionAnswer {', '\n}\n')).includes('defaultSpace'));
+  });
+
+  test('server.mjs reads the file the console gives for the assistant of a space', () => {
+    const file = read('web', 'src', 'app', 'pages', 'console', 'assistant-credentials-dialog.ts');
+    const names = all(file, /(MCP_[A-Z]+)=\$\{/g);
+    assert.deepEqual(sorted(names), ['MCP_PASSWORD', 'MCP_SPACE', 'MCP_USERNAME']);
+    for (const name of names) assert.ok(SERVER.includes(`fileEnv.${name}`), `server.mjs does not read ${name}`);
   });
 });
 

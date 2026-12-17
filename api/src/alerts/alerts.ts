@@ -21,6 +21,8 @@ export interface AlertDetails {
   'superadmin.revoked': { username: string };
   'space.suspended': { slug: string; name: string };
   'space.deleted': { slug: string; name: string; members: number; cases: number };
+  /** A whole copy of a space went out in a file (docs/multi-tenant.md 10.9). */
+  'space.exported': { slug: string; name: string; cases: number; passwords: boolean };
 }
 
 export type AlertKind = keyof AlertDetails;
@@ -40,6 +42,7 @@ export const ALERT_SCOPES: Readonly<Record<AlertKind, 'space' | 'global' | 'both
   'space.suspended': 'both',
   // Its administrators are out of it, and the copy would go with the space.
   'space.deleted': 'global',
+  'space.exported': 'both',
 };
 
 /** How the kinds of the failed logins start: the ones somebody without an account can cause. */
@@ -106,6 +109,9 @@ const SENTENCES: Record<AlertKind, (details: Said, who: string, space: string) =
   'space.suspended': (details, who) => `${who} suspendió el espacio «${text(details.name)}».`,
   'space.deleted': (details, who) =>
     `${who} eliminó el espacio «${text(details.name)}», con ${count(details.members, 'miembro', 'miembros')} y ${count(details.cases, 'caso', 'casos')}.`,
+  // Without the word "espacio": the only team of an installation may export its own.
+  'space.exported': (details, who) =>
+    `${who} exportó una copia completa de los datos de «${text(details.name)}», con ${count(details.cases, 'caso', 'casos')}${details.passwords === true ? ' y las contraseñas de sus usuarios' : ''}.`,
 };
 
 /** What an alert says, for the bell, the console and the webhook alike. */

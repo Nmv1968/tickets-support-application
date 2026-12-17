@@ -154,6 +154,8 @@ export class AlertService implements AuditWatcher, OnModuleInit {
         return [
           { draft: { kind: 'space.deleted', details: { ...name, members: numberOf(row, 'members'), cases: numberOf(row, 'cases') }, actor, dedupeKey: null } },
         ];
+      case 'space.exported':
+        return [{ draft: { kind: 'space.exported', details: { ...name, cases: numberOf(row, 'cases'), passwords: row.details?.passwords === true }, actor, dedupeKey: null } }];
       default:
         return [];
     }

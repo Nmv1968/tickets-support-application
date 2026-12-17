@@ -25,6 +25,10 @@ describe('alertText', () => {
     expect(say('superadmin.revoked', { username: 'beto' })).toBe('«ana» le quitó el superadmin a «beto».');
     expect(say('space.suspended', SPACE)).toBe('«ana» suspendió el espacio «Equipo Norte».');
     expect(say('space.deleted', { ...SPACE, members: 4, cases: 1 })).toBe('«ana» eliminó el espacio «Equipo Norte», con 4 miembros y 1 caso.');
+    expect(say('space.exported', { ...SPACE, cases: 12, passwords: false })).toBe('«ana» exportó una copia completa de los datos de «Equipo Norte», con 12 casos.');
+    expect(say('space.exported', { ...SPACE, cases: 1, passwords: true }, null)).toBe(
+      'El servidor exportó una copia completa de los datos de «Equipo Norte», con 1 caso y las contraseñas de sus usuarios.',
+    );
   });
 
   it('says one of a thing as one', () => {

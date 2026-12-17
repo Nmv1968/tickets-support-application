@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, ElementRef, Injector, computed, inj
 import type { WritableSignal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Say } from '../../core/announcer';
-import { AdminApi } from '../../core/admin-api';
+import { AdminApi, isOpen } from '../../core/admin-api';
 import { focusProblem } from '../../core/focus';
 import { Icon } from '../../core/icon';
 import { liveResource } from '../../core/loading';
@@ -149,7 +149,7 @@ export class NewUserDialog {
   protected readonly superadmin = signal(false);
 
   protected readonly spaces = liveResource({
-    load: async (_, abort) => (await this.api.spaces(abort)).filter((space) => !space.deleting),
+    load: async (_, abort) => (await this.api.spaces(abort)).filter(isOpen),
     failed: (error) => this.error.set(`No se pudieron cargar los espacios: ${errorMessage(error)}`),
   });
 

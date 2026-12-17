@@ -9,8 +9,11 @@
 //   SUPPORT_API_URL   base URL of the API. Default: the Docker Compose installation on this
 //                     machine, http://localhost:<WEB_PORT of .env, or 4300>/api.
 //                     In development (npm run start:dev) use http://localhost:3300/api.
-//   SUPPORT_ENV_FILE  .env file to read MCP_USERNAME and MCP_PASSWORD from. Default: ../.env
+//   SUPPORT_ENV_FILE  .env file to read MCP_USERNAME, MCP_PASSWORD and MCP_SPACE from. Default: ../.env
 //   SUPPORT_USERNAME / SUPPORT_PASSWORD  credentials given directly; they win over the file.
+//   SUPPORT_SPACE     the space it works in, by its slug (the one in /o/<slug>/casos), in an installation
+//                     with several. It wins over MCP_SPACE. Default: the only space its user is in when
+//                     the server logs in, and that one until it ends.
 //   SUPPORT_ATTACH_DIRS  the only folders files may be attached from, separated as in PATH (";" on
 //                     Windows, ":" elsewhere). Default: any folder that is not hidden.
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -22,16 +25,31 @@ import { z } from 'zod';
 
 const here = import.meta.dirname;
 const GUIDE_FILE = resolve(here, 'GUIA.md');
-// The writing guide for client messages. The API uses the same files for the replies it drafts:
-// a team's own guide (estilo-respuestas.local.md, not under version control) when it exists,
-// otherwise the general one the project ships.
-const STYLE_FILES = ['estilo-respuestas.local.md', 'estilo-respuestas.md'].map((name) => resolve(here, '..', 'api', 'assets', name));
+// The writing guide for client messages. The API uses the same files for the replies it drafts: the
+// general one the project ships and, instead of it, the own one of the team that hosts the installation
+// (not under version control) when it exists. That one is only of the default space: a team in another
+// space never writes to its clients as the host does.
+const [TEAM_STYLE_FILE, GENERAL_STYLE_FILE] = ['estilo-respuestas.local.md', 'estilo-respuestas.md'].map((name) => resolve(here, '..', 'api', 'assets', name));
 
-/** Read on every call, so edits to either file apply without restarting the assistant. */
-function guide() {
+/** The text of a file, empty when it has none or is not there. */
+function textOf(file) {
+  const text = existsSync(file) ? readFileSync(file, 'utf8') : '';
+  return text.trim() ? text : '';
+}
+
+/** Read on every call, so edits to any of the files apply without restarting the assistant. */
+async function guide() {
   const rules = readFileSync(GUIDE_FILE, 'utf8');
-  const style = STYLE_FILES.filter((file) => existsSync(file)).map((file) => readFileSync(file, 'utf8')).find((text) => text.trim()) ?? '';
-  return style ? `${rules}\n\n---\n\n# Guía de estilo para mensajes al cliente\n\n${style}` : rules;
+  const own = textOf(TEAM_STYLE_FILE);
+  const ownApplies = own !== '' && (await inDefaultSpace());
+  const style = ownApplies === true ? own : textOf(GENERAL_STYLE_FILE);
+  if (!style) return rules;
+  // Nothing to tell apart without a guide of the team, or with a single space.
+  let which = '';
+  if (ownApplies === undefined) which = 'No se pudo saber si este espacio es el predeterminado, así que vale la guía general, que es la que sigue. La guía propia del equipo que instaló el sistema es solo de ese espacio. Cuando el ingreso funcione, lee esta guía otra vez.';
+  else if (own && !ownApplies) which = 'En este espacio vale la guía general, que es la que sigue. La guía propia del equipo que instaló el sistema es solo del espacio predeterminado.';
+  else if (own && namedSpace()) which = 'Es la guía propia del equipo, que vale solo en este espacio, el predeterminado.';
+  return [rules, '---', '# Guía de estilo para mensajes al cliente', which, style].filter(Boolean).join('\n\n');
 }
 
 function loadEnvFile(path) {
@@ -44,10 +62,15 @@ function loadEnvFile(path) {
   return values;
 }
 
-const fileEnv = loadEnvFile(process.env.SUPPORT_ENV_FILE ?? resolve(here, '..', '.env'));
+const ENV_FILE = process.env.SUPPORT_ENV_FILE ?? resolve(here, '..', '.env');
+const fileEnv = loadEnvFile(ENV_FILE);
 const API_URL = (process.env.SUPPORT_API_URL ?? `http://localhost:${fileEnv.WEB_PORT || 4300}/api`).replace(/\/+$/, '');
 const USERNAME = process.env.SUPPORT_USERNAME ?? fileEnv.MCP_USERNAME ?? 'claude';
 const PASSWORD = process.env.SUPPORT_PASSWORD ?? fileEnv.MCP_PASSWORD;
+/** The slug of the space to work in. Undefined: the only one the user is in, which nobody has to name. */
+const SPACE = process.env.SUPPORT_SPACE?.trim() || fileEnv.MCP_SPACE?.trim() || undefined;
+/** What a slug is made of (`SLUG` of api/src/admin/admin.dto.ts). */
+const SLUG = /^(?=.{2,40}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 // ---------------------------------------------------------------------------
 // HTTP client with automatic login
@@ -60,41 +83,151 @@ const PASSWORD = process.env.SUPPORT_PASSWORD ?? fileEnv.MCP_PASSWORD;
  */
 const CLIENT = 'mcp/2';
 
-let token;
-/** The login under way: the calls that need a token at the same time wait for the same one. */
-let pendingLogin;
+/** The codes of the answers of the API about the space of a request (api/src/spaces/space-errors.ts). */
+const SPACE_REQUIRED = 'SPACE_REQUIRED';
+const SPACE_NOT_FOUND = 'SPACE_NOT_FOUND';
 
-async function request(url, init) {
+/** The session, undefined until the first login and once the API refuses it: `{ token }`. The token says who, never where: that is `X-Space`. */
+let session;
+/** The login under way: the calls that need a session at the same time wait for the same one. */
+let pendingLogin;
+/** The space this server works in, `{ slug, name, isDefault }`: the one its first login went in to, until it ends. Undefined before, and with an API from before spaces. */
+let place;
+/** Whether the installation had several at the last login. */
+let several = false;
+
+/**
+ * The space that every request names, once a login has said which one, also while it is the only one of the
+ * installation. Without naming it, the API goes wherever the user is: one moved to another team would take this
+ * server along, and what was read in one space would be written in the case of the same code of the other.
+ */
+const requestSpace = () => SPACE ?? place?.slug;
+/** The space that the answers name. Undefined where there is only one and nobody named it: who has one never hears of them. */
+const namedSpace = () => SPACE ?? (several ? place?.slug : undefined);
+
+async function request(url, { space, headers, ...init }) {
   try {
-    return await fetch(url, { ...init, headers: { ...init.headers, 'X-Soporte-Client': CLIENT }, signal: AbortSignal.timeout(60_000) });
+    return await fetch(url, {
+      ...init,
+      headers: { ...headers, ...(space && { 'X-Space': space }), 'X-Soporte-Client': CLIENT },
+      signal: AbortSignal.timeout(60_000),
+    });
   } catch {
     throw new Error(`No se pudo conectar con el sistema de soporte en ${API_URL}. Verifica que esté encendido.`);
   }
 }
 
+/** The message of an error of the API, which may be a list of them. */
+const messageOf = (data) => (Array.isArray(data?.message) ? data.message.join('. ') : data?.message);
+
+/** The space it works in is not there for the user. The API answers the same whatever the reason: the text says them all. */
+function spaceNotFound() {
+  if (!SPACE) {
+    return new Error(
+      `El usuario "${USERNAME}" ya no puede trabajar en el espacio "${place.slug}" (${place.name}), donde trabaja este servidor MCP desde que ingresó: lo pasaron a otro, o el espacio está suspendido o se eliminó. ${RESTART}`,
+    );
+  }
+  return new Error(
+    `El usuario "${USERNAME}" no puede trabajar en el espacio "${SPACE}": ya no pertenece a él, el espacio está suspendido o se eliminó, o ese identificador está mal escrito (SUPPORT_SPACE, o MCP_SPACE en el archivo de SUPPORT_ENV_FILE). No reintentes: dile a la persona que lo revise con quien administra el sistema de soporte.`,
+  );
+}
+
+const RESTART =
+  'No se hizo nada en otro espacio, ni se hará hasta que se reinicie. No reintentes: dile a la persona que confirme con quien administra el sistema de soporte en qué espacio trabaja ese usuario, y que reinicie el servidor MCP. Lo que leíste hasta ahora es del espacio anterior: no lo registres en el nuevo.';
+
+/** Without SUPPORT_SPACE, the login went in to another space than the one before: the user was moved while this server ran. */
+function spaceChanged(now) {
+  return new Error(`El usuario "${USERNAME}" cambió de espacio: este servidor MCP trabajaba en "${place.slug}" (${place.name}), y ahora ingresa en "${now.slug}" (${now.name}). ${RESTART}`);
+}
+
+/** `error`, marked as an answer of the API that lets the user in to no space: one that is off says nothing of them. */
+const loginRefused = (error) => Object.assign(error, { refused: true });
+
+/** A user of several spaces, and no SUPPORT_SPACE. As with a catalog, the choice is the person's. */
+function spaceNeeded(spaces) {
+  const list = spaces.filter((one) => one.enter).map((one) => `${one.slug} (${one.name})`);
+  return new Error(
+    `El usuario "${USERNAME}" puede trabajar en varios espacios, y este servidor MCP trabaja en uno solo: ${list.join(', ')}. ` +
+      'No elijas tú: pregunta a la persona cuál es, y que ponga su identificador en SUPPORT_SPACE, en la configuración del servidor MCP (o MCP_SPACE en el archivo de SUPPORT_ENV_FILE), y lo reinicie.',
+  );
+}
+
 async function login() {
   if (!PASSWORD) {
-    throw new Error('Falta la contraseña del usuario asistente. Define MCP_PASSWORD en el archivo .env del sistema de soporte y reinicia su API.');
+    throw new Error(
+      'Falta la contraseña del usuario asistente. Define MCP_PASSWORD en el archivo .env del sistema de soporte y reinicia su API.' +
+        (process.env.SUPPORT_ENV_FILE && !existsSync(ENV_FILE) ? ` El archivo de SUPPORT_ENV_FILE no existe: "${ENV_FILE}".` : ''),
+    );
+  }
+  if (SPACE && !SLUG.test(SPACE)) {
+    throw new Error(
+      `"${SPACE}" no es el identificador de un espacio (SUPPORT_SPACE, o MCP_SPACE en el archivo de SUPPORT_ENV_FILE). Es lo que va después de /o/ en sus direcciones: ` +
+        'letras minúsculas sin tildes, números y guiones, como equipo-norte. Dile a la persona que lo corrija y reinicie el servidor MCP.',
+    );
   }
   const res = await request(`${API_URL}/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: USERNAME, password: PASSWORD }),
+    space: SPACE,
+    // Without SPACE the field is left out: an API from before spaces refuses one it does not know.
+    body: JSON.stringify({ username: USERNAME, password: PASSWORD, space: SPACE }),
   });
+  const answer = await res.json().catch(() => null);
   if (res.status === 429) {
     // Too many attempts from this machine or with this user: the password may well be right.
-    const message = (await res.json().catch(() => null))?.message;
-    throw new Error(`El sistema de soporte no deja ingresar por ahora al usuario "${USERNAME}" (HTTP 429). ${message ?? 'Espera un minuto y vuelve a intentarlo.'}`);
+    throw loginRefused(new Error(`El sistema de soporte no deja ingresar por ahora al usuario "${USERNAME}" (HTTP 429). ${answer?.message ?? 'Espera un minuto y vuelve a intentarlo.'}`));
   }
+  if (answer?.code === SPACE_NOT_FOUND) throw loginRefused(spaceNotFound());
   if (!res.ok) {
-    throw new Error(`El sistema de soporte rechazó el ingreso del usuario "${USERNAME}" (HTTP ${res.status}). Revisa MCP_PASSWORD y que el usuario esté activo.`);
+    // The API says no more than that for a 401: a wrong password and a user without an open space get the same one.
+    const message = res.status === 401 ? undefined : messageOf(answer);
+    // Without a space to name, nor whether there are several, the text says nothing of them: most of the times it is the password.
+    const where = namedSpace();
+    const error = new Error(
+      `El sistema de soporte rechazó el ingreso del usuario "${USERNAME}" (HTTP ${res.status}${message ? `: ${message}` : ''}). ` +
+        (where
+          ? `Revisa MCP_PASSWORD, que el usuario esté activo y que siga en el espacio "${where}": si está suspendido o ya no es el suyo, el ingreso se rechaza igual. No reintentes: dile a la persona que lo revise con quien administra el sistema de soporte.`
+          : 'Revisa MCP_PASSWORD y que el usuario esté activo.'),
+    );
+    // Past 500 it is the proxy, with an API that is off behind it.
+    throw res.status < 500 ? loginRefused(error) : error;
   }
-  token = (await res.json()).token;
+  if (!answer?.token) throw new Error(`Lo que respondió al ingreso en ${API_URL} no es el sistema de soporte (HTTP ${res.status}). Revisa SUPPORT_API_URL.`);
+  let given = answer.space;
+  if (given === null) {
+    // Of several spaces. One who was put in another while this server ran goes on where it was: nothing moved.
+    const spaces = answer.spaces ?? [];
+    given = spaces.find((one) => one.enter && one.slug === place?.slug);
+    if (!given) throw loginRefused(spaceNeeded(spaces));
+  }
+  if (given && place && given.slug !== place.slug) throw spaceChanged(given);
+  if (given) place ??= { slug: given.slug, name: given.name, isDefault: answer.defaultSpace };
+  several = answer.multiSpace === true;
+  session = { token: answer.token };
+  return session;
+}
+
+/** The session, which logs in when there is none. */
+async function openSession() {
+  return session ?? (pendingLogin ??= login().finally(() => (pendingLogin = undefined)));
 }
 
 /**
- * Calls the API. Logs in on first use and once more when the token has expired. With `raw`, a
- * successful answer comes back as its bytes (a downloaded file) instead of parsed JSON.
+ * Whether the space it works in is the default one of the installation, as the login says. With an API that is
+ * off, or from before spaces, it is when no space was named, as while there was only one. Undefined when nobody
+ * can say: the one that was named may be another, and so may the one of a user who is let in to none.
+ */
+async function inDefaultSpace() {
+  const failure = await openSession().then(() => undefined, (error) => error);
+  return place?.isDefault ?? (SPACE || failure?.refused ? undefined : true);
+}
+
+/**
+ * Calls the API. Logs in on first use and once more when the session no longer serves: the token has
+ * expired or, when the API of that login knew of no spaces and has been updated since, the user is in
+ * several. Nothing was done then, so the request is repeated, in the same space: a login that goes in to
+ * another one fails. Any other error, a 403 among them, is passed on. With `raw`, a successful answer comes
+ * back as its bytes (a downloaded file) instead of parsed JSON.
  */
 async function api(method, path, { query, body, form, raw } = {}) {
   const url = new URL(`${API_URL}/${path}`);
@@ -103,18 +236,13 @@ async function api(method, path, { query, body, form, raw } = {}) {
   }
 
   for (let attempt = 0; ; attempt++) {
-    if (!token) await (pendingLogin ??= login().finally(() => (pendingLogin = undefined)));
-    const used = token;
+    const used = await openSession();
     const res = await request(url, {
       method,
-      headers: { Authorization: `Bearer ${used}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      headers: { Authorization: `Bearer ${used.token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      space: requestSpace(),
       body: form ?? (body ? JSON.stringify(body) : undefined),
     });
-    if (res.status === 401 && attempt === 0) {
-      // Another call may have logged in again meanwhile: only the token that was refused is dropped.
-      if (token === used) token = undefined;
-      continue;
-    }
     if (raw && res.ok) return Buffer.from(await res.arrayBuffer());
     const text = await res.text();
     let data = null;
@@ -124,11 +252,14 @@ async function api(method, path, { query, body, form, raw } = {}) {
       // Not JSON: a proxy in front of the API answers with a page when the API is down.
       if (res.ok) throw new Error(`El sistema de soporte respondió algo que no es JSON (HTTP ${res.status}).`);
     }
-    if (!res.ok) {
-      const message = Array.isArray(data?.message) ? data.message.join('. ') : data?.message;
-      throw Object.assign(new Error(message ?? `El sistema de soporte respondió HTTP ${res.status}`), { status: res.status });
+    if (res.ok) return data;
+    if (attempt === 0 && (res.status === 401 || data?.code === SPACE_REQUIRED)) {
+      // Another call may have logged in again meanwhile: only the session that was refused is dropped.
+      if (session === used) session = undefined;
+      continue;
     }
-    return data;
+    if (data?.code === SPACE_NOT_FOUND) throw spaceNotFound();
+    throw Object.assign(new Error(messageOf(data) ?? `El sistema de soporte respondió HTTP ${res.status}`), { status: res.status });
   }
 }
 
@@ -649,10 +780,13 @@ async function attachmentContent(t, wanted) {
 // ---------------------------------------------------------------------------
 
 const server = new McpServer(
-  { name: 'soporte', version: '1.0.0' },
+  { name: 'soporte', version: '2.0.0' },
   {
     instructions:
-      'Sistema de casos de soporte técnico del equipo interno. Antes de registrar, modificar o cerrar un caso, llama a `leer_guia` y sigue sus reglas: explican cómo redactar un caso desde una imagen o un texto, cómo elegir prioridad y módulo, y cómo escribir la respuesta para el cliente al cerrar.',
+      'Sistema de casos de soporte técnico del equipo interno. Antes de registrar, modificar o cerrar un caso, llama a `leer_guia` y sigue sus reglas: explican cómo redactar un caso desde una imagen o un texto, cómo elegir prioridad y módulo, y cómo escribir la respuesta para el cliente al cerrar.' +
+      (SPACE
+        ? ` Esta conexión trabaja solo en el espacio "${SPACE}", el de un equipo: un código como SOP-00012 es de un caso de ese espacio, y en otro espacio es de otro caso. No copies datos de un espacio a otro.`
+        : ''),
   },
 );
 
@@ -668,13 +802,15 @@ function tool(name, title, description, inputSchema, handler) {
   });
 }
 
-tool('leer_guia', 'Leer la guía de soporte', 'Devuelve las reglas del equipo para registrar, dar seguimiento y cerrar casos, y para redactar la respuesta al cliente. Incluye la guía de estilo del equipo para mensajes a clientes. Léela una vez antes de usar las demás herramientas.', {}, () => guide());
+tool('leer_guia', 'Leer la guía de soporte', 'Devuelve las reglas del equipo para registrar, dar seguimiento y cerrar casos, y para redactar la respuesta al cliente. Incluye la guía de estilo del equipo para mensajes a clientes. Léela una vez antes de usar las demás herramientas.', {}, guide);
 
 tool('listar_catalogos', 'Listar catálogos', 'Devuelve las empresas, los módulos, los responsables, los tipos de soporte, los estados y las prioridades vigentes. Úsalo antes de registrar o modificar un caso: los catálogos cambian. Si la persona nombra una empresa, un módulo, un responsable o un tipo de soporte que no está aquí, pregúntale qué hacer antes de crear nada.', {}, async () => {
   const [companies, modules, people, types] = await Promise.all([api('GET', 'companies'), api('GET', 'modules'), api('GET', 'assignees'), api('GET', 'support-types')]);
   // What a new case can use: an inactive entry keeps its cases and is not offered.
   const names = (entries) => entries.filter((entry) => entry.active).map((entry) => entry.name);
   return {
+    // Only where there are several: who works with one space never hears of them.
+    ...(namedSpace() && { espacio: place?.name }),
     empresas: names(companies),
     modulos: modules.map((m) => m.fullName),
     responsables: names(people),
@@ -997,7 +1133,7 @@ tool(
 
 // The guide is also a resource, for clients that prefer reading it that way.
 server.registerResource('guia', 'soporte://guia', { title: 'Guía de soporte', mimeType: 'text/markdown' }, async (uri) => ({
-  contents: [{ uri: uri.href, mimeType: 'text/markdown', text: guide() }],
+  contents: [{ uri: uri.href, mimeType: 'text/markdown', text: await guide() }],
 }));
 
 await server.connect(new StdioServerTransport());

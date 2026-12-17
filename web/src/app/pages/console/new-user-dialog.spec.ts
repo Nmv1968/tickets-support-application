@@ -40,7 +40,7 @@ describe('NewUserDialog', () => {
     fixture.componentInstance.created.subscribe(created);
     el = fixture.nativeElement as HTMLElement;
     render();
-    http.expectOne('/api/admin/spaces').flush([adminSpace('norte'), adminSpace('sur'), adminSpace('sur', { id: 13, name: 'Equipo viejo', deleting: true })]);
+    http.expectOne('/api/admin/spaces').flush([adminSpace('norte'), adminSpace('sur'), adminSpace('sur', { id: 13, name: 'Equipo viejo', deleting: true }), adminSpace('sur', { id: 14, name: 'Equipo a medias', status: 'IMPORTING' })]);
     render();
   }
 

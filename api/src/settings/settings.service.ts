@@ -30,6 +30,19 @@ const REMINDER_KEYS: readonly (readonly [keyof Reminders, string])[] = [
   ['promiseSoonDays', PROMISE_SOON_DAYS_KEY],
 ];
 
+/** The most each reminder may be: a year, and 60 days. */
+export const REMINDER_MAX: Readonly<Reminders> = { staleHours: 24 * 365, promiseSoonDays: 60 };
+
+/**
+ * Whether `value`, the text of a setting called `key` that another installation wrote, is one that this one could
+ * have saved: the queries of the cases count time with the reminders, and no date is as far as a wild number. The
+ * settings that are no reminder are not looked at.
+ */
+export function canBeSetting(key: string, value: string): boolean {
+  const [name] = REMINDER_KEYS.find(([, stored]) => stored === key) ?? [];
+  return !name || (/^\d{1,9}$/.test(value) && Number(value) <= REMINDER_MAX[name]);
+}
+
 /** What the ticket queries need to know about reminders. Read once per request. */
 export interface ReminderRules {
   /** Open cases whose last activity is before this moment are forgotten. Null when that reminder is off. */

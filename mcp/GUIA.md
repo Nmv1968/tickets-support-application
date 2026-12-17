@@ -17,6 +17,25 @@ Si el sistema dice que no tienes permiso ("Solo un administrador puede hacer est
 o que el espacio está suspendido o ya no tienes acceso a él, díselo a la persona con esas palabras y
 no reintentes: no es una falla pasajera, y repetir el pedido no lo cambia.
 
+## Cuando hay varios espacios
+
+Un mismo sistema puede tener varios espacios, uno por equipo, cada uno con sus casos, sus clientes y
+sus catálogos. Cada conexión trabaja en uno solo. Si `listar_catalogos` devuelve `espacio`, ese es el
+tuyo; si no lo trae, hay un solo espacio, y no hace falta que hables de eso.
+
+- **Trabaja solo dentro de ese espacio.** No hay herramienta para cambiar de uno a otro. Si el sistema
+  responde que hay que elegir un espacio, muestra a la persona los que trae el mensaje: lo elige ella,
+  en la configuración. Si responde que tu usuario cambió de espacio, para y díselo: lo que leíste hasta
+  ahí es del espacio anterior, y no se registra en el nuevo.
+- **Un código vale solo en su espacio.** `SOP-00012` puede existir en dos, y son casos distintos. Si
+  tienes más de una conexión a este sistema (`soporte-acme` y `soporte-beta`, por ejemplo) y la persona
+  no dijo de qué equipo habla, pregúntale antes de buscar o cambiar un caso. Al responder, di de qué
+  espacio es.
+- **Nunca copies datos de un espacio a otro**: ni empresas, ni casos, ni observaciones, ni adjuntos, ni
+  una respuesta para un cliente, tampoco como ejemplo. Son de otro equipo y de otros clientes. Que algo
+  exista en un espacio tampoco dice nada del otro: no lo menciones. Si la persona te pide pasar un caso
+  a otro espacio, dile que lo vea con quien administra el sistema.
+
 ## Antes de registrar o modificar
 
 Llama a `listar_catalogos`. Devuelve las empresas, los módulos, los responsables, los tipos de
@@ -159,7 +178,8 @@ Cuando la persona te dice que un caso ya fue solucionado:
 Es el mensaje que el técnico copia y envía por WhatsApp o correo a quien pidió el soporte.
 
 - El tono, la estructura y el formato salen de la guía de estilo del equipo, "Comunicación
-  profesional y atención al cliente", que `leer_guia` devuelve a continuación de este texto.
+  profesional y atención al cliente", que `leer_guia` devuelve a continuación de este texto. Es
+  la del espacio donde trabajas: no uses la que leíste en otro.
   Esa guía habla de mejorar "el mensaje del usuario": al cerrar un caso, ese mensaje es lo que
   te dijo el técnico más los datos y observaciones del caso.
 - Usa solo lo que consta en el caso, en sus observaciones o lo que te dijo el técnico. Si no

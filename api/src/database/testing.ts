@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
-import type { SpawnSyncReturns } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams, SpawnSyncReturns } from 'node:child_process';
+import { createReadStream, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { ensureDbRoles } from '../db-roles';
+import { PgRestore } from '../spaces/import/pg-restore';
 
 // What the specs that run against a real PostgreSQL share: the `*.db-spec.ts` files, which only
 // `npm run test:db` runs. Plain `npm test` needs no database and never runs them (its testRegex
@@ -398,6 +399,20 @@ export function pgDump(database: TestDatabase, image: string): Buffer {
   if (run.status !== 0) throw new Error(`pg_dump falló (código de salida ${run.status}):\n${run.stderr?.toString()}${run.error?.message ?? ''}`);
   return run.stdout;
 }
+
+/** The `pg_restore` that the image of the API has, taken from the one of the database for the reason of `pgTool`: the dump goes in by stdin. */
+class ContainerPgRestore extends PgRestore {
+  protected override start(args: readonly string[], path: string): ChildProcessWithoutNullStreams {
+    const child = spawn('docker', ['run', '--rm', '--interactive', 'postgres:17-alpine', 'pg_restore', ...args], { windowsHide: true });
+    // It may end before it read all of it.
+    child.stdin.on('error', () => undefined);
+    createReadStream(path).pipe(child.stdin);
+    return child;
+  }
+}
+
+/** Reads a backup of v1 as the API does (`V1Source`), on a machine without `pg_restore`. */
+export const containerPgRestore = (): PgRestore => new ContainerPgRestore();
 
 /**
  * Restores a dump of pg_dump in custom format (the file, or what `pgDump` answered) into `database`, with `pg_restore --no-owner

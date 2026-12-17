@@ -197,10 +197,17 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: e2e/package-lock.json
+          cache-dependency-path: |
+            e2e/package-lock.json
+            mcp/package-lock.json
       - run: npm ci
       - run: npx tsc --noEmit -p tsconfig.json
       - run: npx playwright install --with-deps chromium
+      # The MCP server, which the suites main and fresh run as an assistant does (support/mcp.ts).
+      - name: Modules of the MCP server
+        if: matrix.suite != 'upgrade'
+        working-directory: mcp
+        run: npm ci
 
       # main: the application, every test with data of its own. Builds db, api and web from this
       # checkout, with random secrets, and waits until GET /api/health says the API and its database

@@ -8,6 +8,7 @@ import { violatesUnique } from '../common/prisma-exception.filter';
 import { END_SESSIONS } from '../common/session-token';
 import type { TokenPayload } from '../common/session-token';
 import { EventsService } from '../events/events.service';
+import { OPEN_SPACE } from '../spaces/access';
 import { readDefaultSpaceId } from '../spaces/default-space';
 import { lockEdit } from '../spaces/edit-lock';
 import { allSpaces, withSpace } from '../spaces/space-context';
@@ -53,10 +54,10 @@ export class AdminAssistantsService {
     private readonly passwords: PasswordLimit,
   ) {}
 
-  /** Every space that is not deleted, in the order they were made, each with its assistant or none. */
+  /** Every open space, in the order they were made, each with its assistant or none. */
   async list(): Promise<AdminAssistantDto[]> {
     const [spaces, defaultId] = await Promise.all([
-      this.prisma.space.findMany({ where: { deletedAt: null }, select: { id: true, slug: true, name: true, status: true }, orderBy: { id: 'asc' } }),
+      this.prisma.space.findMany({ where: OPEN_SPACE, select: { id: true, slug: true, name: true, status: true }, orderBy: { id: 'asc' } }),
       readDefaultSpaceId(this.prisma),
     ]);
     const [members, likely] = await allSpaces(() =>

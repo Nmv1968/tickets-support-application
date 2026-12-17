@@ -103,8 +103,9 @@ link_v1_copies() {
 
 # The attachments: what the folder of each space has (its name is its id, only digits), with the
 # folders under it, and the files still at the root of the volume (those of v1 the API has not moved
-# yet: it moves them as it starts). Never the folder .incoming of the volume: it holds uploads still
-# arriving, which are no attachment yet and may never be one.
+# yet: it moves them as it starts). Never its folders that begin with a dot: .incoming holds uploads
+# still arriving, which are no attachment yet and may never be one; .exports and .imports, the packages
+# of spaces that the console makes and reads, which the API takes away by itself.
 copy_attachments() {
   mkdir -p "$DIR/adjuntos" || return 1
   link_v1_copies || return 1

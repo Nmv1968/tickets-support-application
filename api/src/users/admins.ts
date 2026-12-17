@@ -49,6 +49,11 @@ export async function lockAdmins(tx: ScopedTx, spaceId: number): Promise<void> {
  */
 export const SUPERADMINS_LOCK = 7314;
 
+/** The lock of the superadmins alone, for a change of the console that no session asks for: the command line of the server. */
+export async function holdConsole(tx: ScopedTx): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SUPERADMINS_LOCK}::bigint)`;
+}
+
 /**
  * Takes the lock of the superadmins until `tx` ends, for `session`, the one of the superadmin who asks. Before
  * any other lock (7314, 7310, 7313), and before anything is read. Then checks again what the guard did: while
@@ -56,7 +61,7 @@ export const SUPERADMINS_LOCK = 7314;
  * with an account somebody stole. 401 when that ended the session, and 403 when they are not one any more.
  */
 export async function lockSuperadmins(tx: ScopedTx, session: TokenPayload): Promise<void> {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SUPERADMINS_LOCK}::bigint)`;
+  await holdConsole(tx);
   const user = await tx.user.findUnique({ where: { id: session.sub }, select: { active: true, isSuperadmin: true, tokenVersion: true } });
   if (!sessionStands(user, session)) throw sessionOver();
   if (!user.isSuperadmin) throw new ForbiddenException(SUPERADMIN_ONLY_MESSAGE);

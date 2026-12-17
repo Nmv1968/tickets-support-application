@@ -1,5 +1,5 @@
 import { HttpErrorResponse } from '@angular/common/http';
-import { PRIORITY_OPTIONS, STATUS_OPTIONS, errorMessage, formatCaseDate, formatDay, formatHours, formatMinutes, formatMomentDay, imagesFrom, nameKey, pastedImages, promiseText, timeAgo, todayIso } from './ui';
+import { PRIORITY_OPTIONS, STATUS_OPTIONS, errorMessage, formatBytes, formatCaseDate, formatDay, formatHours, formatMinutes, formatMomentDay, imagesFrom, nameKey, pastedImages, promiseText, timeAgo, todayIso } from './ui';
 
 /**
  * Sets "now" from local date parts, so every expectation holds in any time zone. The cases
@@ -73,6 +73,12 @@ describe('ui', () => {
       expect(formatMomentDay(null)).toBe('');
       expect(formatMomentDay(undefined)).toBe('');
       expect(formatMomentDay('')).toBe('');
+    });
+  });
+
+  describe('formatBytes', () => {
+    it('says a size in the unit that fits it, up to the gigabytes of a package of a space', () => {
+      expect([900, 2048, 5 * 1024 ** 2, 1.5 * 1024 ** 3].map(formatBytes)).toEqual(['900 B', '2 KB', '5.0 MB', '1.5 GB']);
     });
   });
 

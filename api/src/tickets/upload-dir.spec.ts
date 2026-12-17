@@ -41,13 +41,18 @@ afterEach(async () => {
 const namesIn = async (folder: string): Promise<string[]> => (await readdir(folder)).sort();
 
 describe('the names of the stored files', () => {
-  // storedName() keeps the extension of the original when it is plain: lowercase letters and digits
-  // of any length, possibly only the dot, or none.
+  // storedName() keeps the extension of the original when it is plain: lowercase letters and digits,
+  // possibly only the dot, or none.
   it('accepts every name storedName() gives, and the dup- names of the migration of 2026-11-14', () => {
     const names = ['foto.PNG', 'sin extensión', 'termina en punto.', 'acta.tar.gz', 'raro.ÑÁ€', `largo.${'a'.repeat(300)}`, '.oculto', 'informe.PDF '].map(storedName);
     expect(names).toContain(`${names[4].slice(0, 36)}.`);
+    // A folder takes names of 255 bytes: an extension that long is left out.
+    expect(names[5]).toHaveLength(36);
+    expect(storedName(`medio.${'a'.repeat(49)}`)).toHaveLength(36 + 50);
 
     for (const name of names) expect(isStoredName(name)).toBe(true);
+    // Of before that limit.
+    expect(isStoredName(`${UUID}.${'a'.repeat(200)}`)).toBe(true);
     expect(isStoredName(`dup-12-${UUID}.png`)).toBe(true);
   });
 

@@ -6,6 +6,8 @@ import { FIRST_SPACE } from './accounts';
 import { Api } from './api';
 import type { RoleChoice, Space, TestUser } from './api';
 import { BASE_URL, TIME_ZONE } from './env';
+import { startMcp } from './mcp';
+import type { McpServer } from './mcp';
 import { adminToken, loggedIn } from './session';
 
 /** A space made for one test, with the API as the admin in it. */
@@ -38,6 +40,8 @@ interface Fixtures {
    * selector without it.
    */
   pageAs: (user: Pick<TestUser, 'username' | 'password'>, options?: BrowserContextOptions & { space?: string }) => Promise<Page>;
+  /** An MCP server of its own on this stack (support/mcp.ts), with that configuration and nothing else. */
+  mcp: (env: Record<string, string>) => Promise<McpServer>;
 }
 
 export const test = base.extend<Fixtures>({
@@ -103,6 +107,16 @@ export const test = base.extend<Fixtures>({
       return context.newPage();
     });
     await Promise.all(contexts.map((context) => context.close()));
+  },
+
+  mcp: async ({}, use) => {
+    const servers: McpServer[] = [];
+    await use(async (env) => {
+      const server = await startMcp(env);
+      servers.push(server);
+      return server;
+    });
+    await Promise.all(servers.map((server) => server.close()));
   },
 });
 

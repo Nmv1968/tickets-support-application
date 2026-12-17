@@ -1,5 +1,6 @@
-import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, Injector, computed, effect, inject, signal, untracked, viewChild } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, Injector, computed, inject, signal, untracked, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { RouterLink } from '@angular/router';
 import { AdminApi } from '../../core/admin-api';
 import type { AdminSpace } from '../../core/admin-api';
 import { Confirm } from '../../core/confirm';
@@ -7,37 +8,25 @@ import { focusAfterRender, focusProblem } from '../../core/focus';
 import { Icon } from '../../core/icon';
 import { liveResource } from '../../core/loading';
 import { SoftDisabled } from '../../core/soft-disabled';
-import { SpaceSession } from '../../core/space';
+import { CONSOLE_URL, SpaceSession } from '../../core/space';
 import { Toast } from '../../core/toast';
-import { errorMessage, formatMomentDay, nameKey } from '../../core/ui';
+import { errorMessage, formatMomentDay } from '../../core/ui';
 import { DeleteSpaceDialog } from './delete-space-dialog';
+import { ExportSpaceDialog } from './export-space-dialog';
 import { ListState } from './list-state';
+import { NewSpaceFields, SPACE_NAME_MAX, newSpace } from './new-space';
+import { rereadWhile } from './polling';
 import { consoleWrites, countOf, keepFocus, renameField } from './writes';
 
-/** How often the list is read again while a space is being deleted, in ms. */
+/** How often the list is read again while a space is being deleted or imported, in ms. */
 export const DELETING_POLL_MS = 3000;
-
-/** The longest slug and name the API stores. */
-const SLUG_MAX = 40;
-const NAME_MAX = 80;
-/** What a slug is made of: the rule of the API (api/src/admin/admin.dto.ts). */
-const SLUG = /^(?=.{2,40}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
-
-/** The slug to propose for the space `name`: "Equipo Ñandú (Sur)" is "equipo-nandu-sur". */
-export function slugOf(name: string): string {
-  return nameKey(name)
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-/, '')
-    .slice(0, SLUG_MAX)
-    .replace(/-$/, '');
-}
 
 const DEFAULT_STAYS = 'Es el espacio predeterminado: antes haz predeterminado a otro.';
 
-/** The spaces of the installation: making them, their names, which one is the default, closing them and deleting them. */
+/** The spaces of the installation: making them, their names, which one is the default, taking one out in a file, closing them and deleting them. */
 @Component({
   selector: 'app-console-spaces',
-  imports: [FormsModule, DeleteSpaceDialog, Icon, ListState, SoftDisabled],
+  imports: [FormsModule, RouterLink, DeleteSpaceDialog, ExportSpaceDialog, Icon, ListState, NewSpaceFields, SoftDisabled],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="mx-auto flex max-w-4xl flex-col gap-4 p-3 md:p-5">
@@ -46,48 +35,7 @@ const DEFAULT_STAYS = 'Es el espacio predeterminado: antes haz predeterminado a 
       <form class="card space-y-3 p-4" (ngSubmit)="create()">
         <!-- Aligned at the top: what is said under a field must not move the others. -->
         <div class="grid gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-start">
-          <div>
-            <label class="label" for="space-name">Nombre del espacio</label>
-            <input
-              id="space-name"
-              class="input aria-[invalid=true]:border-danger"
-              name="name"
-              placeholder="Equipo Norte"
-              autocomplete="off"
-              required
-              [attr.maxlength]="nameMax"
-              [(ngModel)]="name"
-              [attr.aria-invalid]="problems().name ? 'true' : null"
-              [attr.aria-describedby]="problems().name ? 'space-name-error' : null"
-            />
-            @if (problems().name; as problem) {
-              <p class="field-error" id="space-name-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
-            }
-          </div>
-          <div>
-            <label class="label" for="space-slug">Identificador</label>
-            <input
-              id="space-slug"
-              class="input aria-[invalid=true]:border-danger"
-              name="slug"
-              placeholder="equipo-norte"
-              autocomplete="off"
-              autocapitalize="none"
-              spellcheck="false"
-              required
-              [attr.maxlength]="slugMax"
-              [ngModel]="slug()"
-              (ngModelChange)="typedSlug.set($event.toLowerCase())"
-              [attr.aria-invalid]="problems().slug ? 'true' : null"
-              [attr.aria-describedby]="problems().slug ? 'space-slug-error space-slug-hint' : 'space-slug-hint'"
-            />
-            @if (problems().slug; as problem) {
-              <p class="field-error" id="space-slug-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
-            }
-            <p class="mt-1 text-xs text-muted" id="space-slug-hint">
-              Sus direcciones empezarán por <strong class="font-medium text-ink" data-address>/o/{{ slug() || 'equipo-norte' }}</strong>. No se puede cambiar después.
-            </p>
-          </div>
+          <app-new-space-fields [space]="fresh" />
           <!-- Never disabled for a field left wrong: pressed, it says which one. -->
           <button type="submit" class="btn btn-primary sm:mt-5" [appSoftDisabled]="creating()"><app-icon name="plus" /> Crear</button>
         </div>
@@ -96,6 +44,10 @@ const DEFAULT_STAYS = 'Es el espacio predeterminado: antes haz predeterminado a 
             Desde el segundo espacio, la dirección de cada pantalla dice en cuál estás. Los enlaces que ya tenga tu equipo siguen funcionando.
           </p>
         }
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-line pt-3">
+          <p class="min-w-56 flex-1 text-muted">¿El equipo ya usa Soporte en otra instalación? Su espacio llega con sus casos, sus adjuntos y sus usuarios.</p>
+          <a class="btn btn-soft" [routerLink]="importUrl"><app-icon name="database-import-outline" /> Importar instalación</a>
+        </div>
       </form>
 
       <app-list-state [ready]="!!spaces()" [loading]="list.loading()" [asked]="list.asked()" [error]="error()" (retry)="list.refresh()" />
@@ -109,6 +61,9 @@ const DEFAULT_STAYS = 'Es el espacio predeterminado: antes haz predeterminado a 
                   <!-- In the place the field would give it. -->
                   <span class="min-w-40 flex-1 border border-transparent px-1.5 py-1 font-medium text-muted">{{ space.name }}</span>
                   <span class="badge bg-elevated text-muted"><app-icon name="loading" /> Eliminando…</span>
+                } @else if (space.status === 'IMPORTING') {
+                  <span class="min-w-40 flex-1 border border-transparent px-1.5 py-1 font-medium">{{ space.name }}</span>
+                  <span class="badge bg-elevated text-muted"><app-icon name="loading" /> Importando…</span>
                 } @else {
                   <input
                     class="cell-control min-w-40 flex-1 cursor-text font-medium"
@@ -129,11 +84,15 @@ const DEFAULT_STAYS = 'Es el espacio predeterminado: antes haz predeterminado a 
                 <p class="min-w-40 flex-1 px-1.5 text-xs text-muted">
                   @if (space.deleting) {
                     Se están borrando sus datos. Su identificador, {{ space.slug }}, queda libre al terminar.
+                  } @else if (space.status === 'IMPORTING') {
+                    {{ space.slug }} · Se está llenando con lo de otra instalación. Nadie puede entrar hasta que termine.
                   } @else {
                     {{ space.slug }} · {{ countOf(space.members, 'miembro', 'miembros') }} · {{ countOf(space.cases, 'caso', 'casos') }} · creado el {{ day(space.createdAt) }}
                   }
                 </p>
-                @if (!space.deleting) {
+                @if (space.status === 'IMPORTING' && !space.deleting) {
+                  <a class="btn btn-soft px-2 py-1 text-xs" [routerLink]="importUrl">Ver la importación</a>
+                } @else if (!space.deleting) {
                   @let waiting = writes.busy() || entering() !== null;
                   <div class="flex flex-wrap items-center gap-1">
                     <button type="button" class="btn btn-soft px-2 py-1 text-xs" [appSoftDisabled]="waiting" [attr.aria-label]="'Entrar a ' + space.name" (click)="enter(space)">
@@ -144,6 +103,7 @@ const DEFAULT_STAYS = 'Es el espacio predeterminado: antes haz predeterminado a 
                         Hacer predeterminado
                       </button>
                     }
+                    <button type="button" class="btn btn-soft px-2 py-1 text-xs" [attr.aria-label]="'Exportar ' + space.name" (click)="exporting.set(space)">Exportar</button>
                     <button
                       type="button"
                       class="btn btn-soft px-2 py-1 text-xs"
@@ -186,6 +146,9 @@ const DEFAULT_STAYS = 'Es el espacio predeterminado: antes haz predeterminado a 
     @if (toDelete(); as space) {
       <app-delete-space-dialog [space]="space" (closed)="deleting.set(null)" (deleted)="onDeleted($event)" />
     }
+    @if (exporting(); as space) {
+      <app-export-space-dialog [space]="space" (closed)="exporting.set(null)" />
+    }
   `,
 })
 export class ConsoleSpacesPage {
@@ -212,28 +175,9 @@ export class ConsoleSpacesPage {
   protected readonly spaces = this.list.value;
   protected readonly writes = consoleWrites(() => this.list.reread());
 
-  protected readonly name = signal('');
-  /** The slug as the person typed it. Null until they do: the one of the name is proposed. */
-  protected readonly typedSlug = signal<string | null>(null);
-  protected readonly slug = computed(() => this.typedSlug() ?? slugOf(this.name()));
+  /** The one being made. */
+  protected readonly fresh = newSpace(this.spaces);
   protected readonly creating = signal(false);
-  /** "Crear" was pressed with a field wrong: from then on each one says so, until it is right. */
-  private readonly tried = signal(false);
-  protected readonly problems = computed((): { name?: string; slug?: string } => {
-    if (!this.tried()) return {};
-    const slug = this.slug();
-    const taken = this.spaces()?.some((space) => space.slug === slug);
-    // The name of one being deleted is free already, and its slug is not yet.
-    const named = this.spaces()?.some((space) => !space.deleting && nameKey(space.name) === nameKey(this.name()));
-    return {
-      name: !this.name().trim() ? 'Escribe el nombre del espacio.' : named ? 'Ya existe un espacio con ese nombre.' : undefined,
-      slug: !SLUG.test(slug)
-        ? 'De 2 a 40 caracteres: letras minúsculas sin tildes, números y guiones entre ellos.'
-        : taken
-          ? 'Ya existe un espacio con ese identificador.'
-          : undefined,
-    };
-  });
 
   /** The space being entered, by its id. It stays so while its document opens. */
   protected readonly entering = signal<number | null>(null);
@@ -241,19 +185,18 @@ export class ConsoleSpacesPage {
   protected readonly deleting = signal<number | null>(null);
   protected readonly toDelete = computed(() => this.spaces()?.find((space) => space.id === this.deleting() && !space.deleting));
 
-  protected readonly nameMax = NAME_MAX;
-  protected readonly slugMax = SLUG_MAX;
+  /** The space whose dialog of exports is open. */
+  protected readonly exporting = signal<AdminSpace | null>(null);
+
+  protected readonly importUrl = `${CONSOLE_URL}/espacios/importar`;
+  protected readonly nameMax = SPACE_NAME_MAX;
   protected readonly defaultStays = DEFAULT_STAYS;
   protected readonly countOf = countOf;
   protected readonly day = formatMomentDay;
 
   constructor() {
-    // A space is deleted in the background, and nothing says when it is done: the list is read until it is.
-    effect((onCleanup) => {
-      if (this.list.loading() || !this.spaces()?.some((space) => space.deleting)) return;
-      const timer = setTimeout(() => this.list.reread(), DELETING_POLL_MS);
-      onCleanup(() => clearTimeout(timer));
-    });
+    // Both go on in the background.
+    rereadWhile(this.list, () => !!this.spaces()?.some((space) => space.deleting || space.status === 'IMPORTING'), DELETING_POLL_MS);
   }
 
   /** Says which spaces, of the ones that were being deleted, are gone from the list that came. */
@@ -265,19 +208,11 @@ export class ConsoleSpacesPage {
 
   protected async create(): Promise<void> {
     if (this.creating()) return;
-    this.tried.set(true);
-    const problems = this.problems();
-    if (problems.name || problems.slug) {
-      const [field, message] = problems.name ? ['space-name', problems.name] : ['space-slug', problems.slug!];
-      return focusProblem(this.injector, () => this.host.querySelector(`#${field}`), message);
-    }
+    const wrong = this.fresh.check();
+    if (wrong) return focusProblem(this.injector, () => this.host.querySelector(`#${wrong.field}`), wrong.message);
     this.creating.set(true);
-    const name = this.name().trim();
-    if (await this.writes.run(() => this.api.createSpace({ slug: this.slug(), name }), `Espacio «${name}» creado`)) {
-      this.name.set('');
-      this.typedSlug.set(null);
-      this.tried.set(false);
-    }
+    const name = this.fresh.name().trim();
+    if (await this.writes.run(() => this.api.createSpace({ slug: this.fresh.slug(), name }), `Espacio «${name}» creado`)) this.fresh.clear();
     this.creating.set(false);
   }
 

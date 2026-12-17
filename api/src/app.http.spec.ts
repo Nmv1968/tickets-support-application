@@ -211,7 +211,7 @@ describe('the API as main.ts builds it, through HTTP', () => {
 
       const answer = await login('admin', 'clave-admin');
       expect(answer.status).toBe(200);
-      expect(answer.body).toEqual({ token: expect.any(String) as string, user: ADMIN_USER, space: ADMIN_USER.space, multiSpace: false });
+      expect(answer.body).toEqual({ token: expect.any(String) as string, user: ADMIN_USER, space: ADMIN_USER.space, multiSpace: false, defaultSpace: true });
       // The MCP server and the programs keep the token themselves.
       expect(answer.headers['set-cookie']).toBeUndefined();
     });
@@ -623,6 +623,21 @@ describe('the limits, as AppModule registers them', () => {
     expect((await http().get('/api/tickets')).status).toBe(429);
   });
 
+  // A file of 20 GB is 2,500 parts of 8 MB: a fast network sends more than a minute lets.
+  it('does not count the parts of the file of an import, and counts what begins it', async () => {
+    const db = fakeDatabase();
+    app = await start(db, { API_RATE_LIMIT: '2' });
+    const admin = await bearer(db, 'admin');
+    const part = () => request(app!.getHttpServer()).put('/api/admin/imports/uploads/no-esta/parts/1').set('Authorization', admin).set('Content-Type', 'application/octet-stream').send(Buffer.alloc(1));
+    const begin = () => request(app!.getHttpServer()).post('/api/admin/imports/uploads').set('Authorization', admin).send({ name: 'a.zip', size: 0 });
+
+    // Only for a superadmin, as always.
+    for (let i = 0; i < 5; i++) expect((await part()).status).not.toBe(429);
+    for (let i = 0; i < 2; i++) expect((await begin()).status).not.toBe(429);
+    expect((await begin()).status).toBe(429);
+    expect((await part()).status).not.toBe(429);
+  });
+
   // PostgreSQL cannot hold them, and the query of the user failed: a 500, with the login counted and never told to the audit.
   it.each([
     ['a NUL character', 'ana\0'],
@@ -766,7 +781,7 @@ describe('the session of a browser, as AppModule wires it', () => {
     const { exp, iat } = app.get(JwtService).decode<{ exp: number; iat: number }>(token);
     expect(exp - iat).toBe(8 * 3600);
     expect(attributes).toEqual([expect.stringMatching(/^Max-Age=(28800|2879\d)$/), 'Path=/api', 'HttpOnly', 'SameSite=Strict']);
-    expect(answer.body).toEqual({ user: AGENT_USER, space: AGENT_USER.space, multiSpace: false });
+    expect(answer.body).toEqual({ user: AGENT_USER, space: AGENT_USER.space, multiSpace: false, defaultSpace: true });
 
     const me = await http().get('/api/auth/me').set('Cookie', sessionCookie(token, env));
     expect(me.status).toBe(200);
@@ -817,7 +832,7 @@ describe('the session of a browser, as AppModule wires it', () => {
     const answer = await http().post('/api/auth/session').set({ Authorization: `Bearer ${before}`, 'X-Soporte-Client': 'web' });
 
     expect(answer.status).toBe(200);
-    expect(answer.body).toEqual({ user: AGENT_USER, space: AGENT_USER.space, multiSpace: false });
+    expect(answer.body).toEqual({ user: AGENT_USER, space: AGENT_USER.space, multiSpace: false, defaultSpace: true });
     const { token, attributes } = cookieOf(answer);
     expect(token).toBe(before);
     const left = Number(/^Max-Age=(\d+)$/.exec(attributes[0])?.[1]);
@@ -835,7 +850,7 @@ describe('the session of a browser, as AppModule wires it', () => {
       { ...spaceOf(1), status: 'ACTIVE', role: 'Administrador', enter: true },
       { ...spaceOf(2), status: 'ACTIVE', role: 'Agente', enter: true },
     ];
-    expect(answer.body).toEqual({ user: { ...AGENT_USER, ...NO_SPACE }, space: null, spaces: choice, multiSpace: true });
+    expect(answer.body).toEqual({ user: { ...AGENT_USER, ...NO_SPACE }, space: null, spaces: choice, multiSpace: true, defaultSpace: false });
     const { token } = cookieOf(answer);
     const cookie = sessionCookie(token, env);
     const get = (path: string) => http().get(path).set('Cookie', cookie);

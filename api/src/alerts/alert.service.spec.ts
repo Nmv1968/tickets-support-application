@@ -380,6 +380,22 @@ describe('AlertService', () => {
     expect(sent.map(({ kind }) => kind)).toEqual(['superadmin.granted', 'superadmin.revoked', 'superadmin.granted', 'space.suspended', 'space.deleted']);
   });
 
+  // Everything of a space in one file (docs/multi-tenant.md 10.9): for the superadmins, and for its administrators.
+  it('a whole copy of a space that goes out, and not one that comes in', async () => {
+    const { alerts, record } = setup();
+    const exported = { slug: 'norte', name: 'Norte', encrypted: true, passwords: true, cases: 12, attachments: 3, missingFiles: 0 };
+
+    await record({ action: 'space.exported', target: { type: 'space', id: 4 }, details: exported }, 4);
+    await record({ action: 'space.import_started', details: { slug: 'sur', name: 'Sur', source: 'v1', from: null, cases: 9, users: 8 } }, 5);
+    await record({ action: 'space.import_failed', details: { slug: 'sur', name: 'Sur', reason: 'cancelled' } }, 5);
+
+    const alert = { kind: 'space.exported', details: { slug: 'norte', name: 'Norte', cases: 12, passwords: true }, actorUserId: 2, actorUsername: 'ana' };
+    expect(alerts).toMatchObject([
+      { spaceId: null, ...alert },
+      { spaceId: 4, ...alert },
+    ]);
+  });
+
   it('who the start makes a superadmin, but the one that a new installation, or one just updated from the v1, has to have', async () => {
     const { alerts, record } = setup();
     const start = (username: string, how: 'created' | 'marked' | 'restored', more: { inUse?: true } = {}) =>

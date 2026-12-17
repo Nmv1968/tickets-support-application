@@ -1,15 +1,15 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Put } from '@nestjs/common';
 import { IsInt, IsOptional, Max, Min } from 'class-validator';
 import { Member, Permission } from '../common/auth';
-import { SettingsService } from './settings.service';
+import { REMINDER_MAX, SettingsService } from './settings.service';
 import type { Reminders } from './settings.service';
 
 /** Each field is optional: a screen saves only the reminder it edits. A null counts as not sent. */
 class RemindersDto {
   /** Forgotten cases. 0 turns the reminder off. Upper limit: one year. */
-  @IsOptional() @IsInt() @Min(0) @Max(24 * 365) staleHours?: number;
+  @IsOptional() @IsInt() @Min(0) @Max(REMINDER_MAX.staleHours) staleHours?: number;
   /** Advance notice before a promised delivery date, in days. 0 = no advance notice. */
-  @IsOptional() @IsInt() @Min(0) @Max(60) promiseSoonDays?: number;
+  @IsOptional() @IsInt() @Min(0) @Max(REMINDER_MAX.promiseSoonDays) promiseSoonDays?: number;
 }
 
 @Controller('settings')

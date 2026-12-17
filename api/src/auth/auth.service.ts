@@ -11,6 +11,7 @@ import type { RequestSession } from '../common/session-token';
 import { clientAddress, failedLoginLimit } from '../common/throttle';
 import { EventsService } from '../events/events.service';
 import { hasSeveralSpaces } from '../spaces/access';
+import { readDefaultSpaceId } from '../spaces/default-space';
 import { lockEdit } from '../spaces/edit-lock';
 import { allSpaces, fillStore, forUser } from '../spaces/space-context';
 import { SpaceNotFoundException } from '../spaces/space-errors';
@@ -217,7 +218,8 @@ export class AuthService implements OnApplicationShutdown {
   async opened(user: AuthUser, session: RequestSession): Promise<OpenSession> {
     const multiSpace = await hasSeveralSpaces(this.prisma);
     const choice = user.space ? {} : { spaces: await this.spaces(user) };
-    return { session, answer: { user, space: user.space, ...choice, multiSpace } };
+    const defaultSpace = user.space !== null && user.space.id === (await readDefaultSpaceId(this.prisma));
+    return { session, answer: { user, space: user.space, ...choice, multiSpace, defaultSpace } };
   }
 
   /** The user of the session, as the web asks for it to know what to show. */

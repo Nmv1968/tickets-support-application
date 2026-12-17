@@ -10,6 +10,7 @@
     "stack:psql": "node scripts/stack.mjs psql",
     "stack:backup-check": "node scripts/stack.mjs backup-check",
     "fixture:v1": "node scripts/fixture-v1.mjs",
+    "fixture:package": "node scripts/fixture-package.mjs",
     "test": "playwright test --project=chromium",
     "test:fresh": "playwright test --project=fresh",
     "test:upgrade": "playwright test --project=upgrade",

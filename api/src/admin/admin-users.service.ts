@@ -8,6 +8,7 @@ import { violatesUnique } from '../common/prisma-exception.filter';
 import { END_SESSIONS } from '../common/session-token';
 import type { TokenPayload } from '../common/session-token';
 import { EventsService } from '../events/events.service';
+import { OPEN_SPACE } from '../spaces/access';
 import { lockEdit } from '../spaces/edit-lock';
 import { allSpaces, asConsole, withSpace } from '../spaces/space-context';
 import { TenantPrisma } from '../spaces/tenant-prisma';
@@ -22,8 +23,8 @@ import { spaceOf } from './admin-spaces.service';
 import type { AdminUserDto, AdminUsersPage, CreateAdminUserDto, UpdateAdminUserDto } from './admin.dto';
 import { PasswordLimit } from './password-limit';
 
-/** A membership that counts: of a space that is not being deleted, which the user was not taken out of. */
-export const LIVING_MEMBERSHIP = { removedAt: null, space: { deletedAt: null } } satisfies Prisma.MembershipWhereInput;
+/** A membership that counts: of an open space, neither being deleted nor being imported, which the user was not taken out of. */
+export const LIVING_MEMBERSHIP = { removedAt: null, space: OPEN_SPACE } satisfies Prisma.MembershipWhereInput;
 
 const USER = {
   id: true,

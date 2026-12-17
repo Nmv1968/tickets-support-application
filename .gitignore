@@ -25,6 +25,8 @@ e2e/.auth-*/
 # (.backup-check-<project>/, one per project; .backup-check/ is where it went before).
 e2e/.upgrade-*.json
 e2e/.backup-check*/
+# The import folder of each stack (.importar-<project>/), in place of importar/.
+e2e/.importar*/
 # The APP_SECRET of a copy of a real installation (stack.mjs upgrade --app-secret-file): its place is
 # outside the repository; one left in here by mistake is never committed.
 .app-secret*

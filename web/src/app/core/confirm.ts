@@ -99,9 +99,9 @@ export class Confirm {
     <!-- A list of one: a question that was waiting gets a dialog of its own, with the focus where it starts. -->
     @for (question of shown(); track question.id) {
       <div class="modal-backdrop" (appBackdropClick)="answer($event, false)">
-        <!-- alertdialog: it interrupts to ask, and is read out with its message. -->
+        <!-- alertdialog: it interrupts to ask, and is read out with its message. It scrolls when the names in it are long and the screen is short. -->
         <div
-          class="card w-full max-w-md p-4"
+          class="card max-h-full w-full max-w-md overflow-y-auto p-4"
           role="alertdialog"
           aria-modal="true"
           aria-labelledby="confirm-title"
