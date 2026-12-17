@@ -416,6 +416,26 @@
 }
 
 /*
+ * A password field with its eye (PasswordReveal): its text ends before the eye, which is over its
+ * right end, as wide as the eye there. On a phone the eye is a target of 44 px a side (.btn-icon),
+ * and as high as the field: the field is 44 px high for it. Outside the layers, so that it also wins
+ * over a padding the field has as a class (`px-2 py-1`).
+ */
+app-password-reveal:has(> button) > input {
+  padding-right: 2.5rem;
+
+  @variant max-md {
+    min-height: 2.75rem;
+    padding-right: 2.75rem;
+  }
+}
+
+/* Edge draws an eye of its own in a password field: one is enough, the one that is the same everywhere. */
+app-password-reveal > input::-ms-reveal {
+  display: none;
+}
+
+/*
  * ng-select: every dropdown of the app. Themed here once so that it looks like `.input` in both
  * themes; components add no styles of their own to it.
  *

@@ -7,6 +7,7 @@ import { Catalogs } from '../../core/catalogs';
 import { Confirm } from '../../core/confirm';
 import { focusAfterRender, focusProblem } from '../../core/focus';
 import { Icon } from '../../core/icon';
+import { PasswordReveal } from '../../core/password-reveal';
 import { rolesResource, withinReach } from '../../core/roles';
 import { SELECT } from '../../core/select';
 import { SoftDisabled } from '../../core/soft-disabled';
@@ -19,7 +20,7 @@ const USERNAME_MIN = 3;
 /** The users of the space and their role in it. Only whoever manages the users has this tab (see SettingsPage). */
 @Component({
   selector: 'app-users-tab',
-  imports: [FormsModule, ...SELECT, Icon, SoftDisabled],
+  imports: [FormsModule, ...SELECT, Icon, PasswordReveal, SoftDisabled],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="space-y-4">
@@ -60,17 +61,19 @@ const USERNAME_MIN = 3;
         </div>
         <div>
           <label class="label" for="user-password">Contraseña (mínimo {{ passwordMin }})</label>
-          <input
-            id="user-password"
-            class="input aria-[invalid=true]:border-danger"
-            name="password"
-            type="password"
-            autocomplete="new-password"
-            required
-            [(ngModel)]="password"
-            [attr.aria-invalid]="problems().password ? 'true' : null"
-            [attr.aria-describedby]="problems().password ? 'user-password-error' : null"
-          />
+          <app-password-reveal>
+            <input
+              id="user-password"
+              class="input aria-[invalid=true]:border-danger"
+              name="password"
+              type="password"
+              autocomplete="new-password"
+              required
+              [(ngModel)]="password"
+              [attr.aria-invalid]="problems().password ? 'true' : null"
+              [attr.aria-describedby]="problems().password ? 'user-password-error' : null"
+            />
+          </app-password-reveal>
           @if (problems().password; as problem) {
             <p class="field-error" id="user-password-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
           }
@@ -162,16 +165,18 @@ const USERNAME_MIN = 3;
                     @if (!editable) {
                       <!-- Nothing: the API would refuse every one of them (see canEdit). -->
                     } @else if (passwordFor() === user.id) {
-                      <input
-                        class="input w-40 px-2 py-1"
-                        type="password"
-                        placeholder="Nueva contraseña"
-                        autocomplete="new-password"
-                        data-new-password
-                        [attr.aria-label]="'Nueva contraseña de ' + user.username"
-                        [(ngModel)]="newPassword"
-                        (keydown.enter)="setPassword(user)"
-                      />
+                      <app-password-reveal class="w-40">
+                        <input
+                          class="input px-2 py-1"
+                          type="password"
+                          placeholder="Nueva contraseña"
+                          autocomplete="new-password"
+                          data-new-password
+                          [attr.aria-label]="'Nueva contraseña de ' + user.username"
+                          [(ngModel)]="newPassword"
+                          (keydown.enter)="setPassword(user)"
+                        />
+                      </app-password-reveal>
                       <button type="button" class="btn btn-primary px-2 py-1" [appSoftDisabled]="newPassword().length < passwordMin" (click)="setPassword(user)">Guardar</button>
                       <button type="button" class="btn btn-ghost px-2 py-1" (click)="closePassword(user)">Cancelar</button>
                     } @else if (user.id === auth.user()?.id) {

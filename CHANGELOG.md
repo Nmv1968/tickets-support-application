@@ -62,6 +62,8 @@ Los pasos para pasar de la 1.0.0 están en el README, en
   cada uno (`SUPPORT_ENV_FILE`). El espacio también se puede poner a mano, con `SUPPORT_SPACE` en el servidor MCP o
   `MCP_SPACE` en ese archivo.
 - El enlace a un caso puede llevar su código: `/casos?caso=SOP-00012`. Los guardados con el id siguen sirviendo.
+- Cada campo de contraseña, de frase de paso o de API key tiene un ojo que muestra lo escrito y lo vuelve a
+  ocultar. Al enviar el formulario se oculta otra vez.
 - Variables nuevas, todas opcionales: `APP_DB_USER`, `APP_DB_PASSWORD`, `DB_CONNECTION_LIMIT`, `DB_POOL_TIMEOUT`,
   `EVENTS_MAX_STREAMS`, `NGINX_API_RATE_LIMIT`, `NGINX_LOGIN_RATE_LIMIT`, `NGINX_MAX_CONNECTIONS`,
   `AI_ALLOWED_HOSTS`, `ALERT_USER_FAILURES`, `ALERT_ADDRESS_FAILURES`, `ALERT_WINDOW_MINUTES`,

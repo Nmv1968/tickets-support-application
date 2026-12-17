@@ -13,7 +13,7 @@ import { announced, toast } from '../support/ui';
 /** The login screen, filled in by the person. */
 async function logIn(page: Page, user: Pick<TestUser, 'username' | 'password'>): Promise<void> {
   await page.getByLabel('Usuario').fill(user.username);
-  await page.getByLabel('Contraseña').fill(user.password);
+  await page.getByLabel('Contraseña', { exact: true }).fill(user.password);
   await page.getByRole('button', { name: 'Ingresar', exact: true }).click();
 }
 

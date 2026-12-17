@@ -5,6 +5,7 @@ import type { AdminSpace } from '../../core/admin-api';
 import { Say } from '../../core/announcer';
 import { focusProblem } from '../../core/focus';
 import { Icon } from '../../core/icon';
+import { PasswordReveal } from '../../core/password-reveal';
 import { liveResource } from '../../core/loading';
 import { SoftDisabled } from '../../core/soft-disabled';
 import type { ExportJob } from '../../core/space-transfer';
@@ -27,7 +28,7 @@ const PASSPHRASE_MAX = 200;
  */
 @Component({
   selector: 'app-export-space-dialog',
-  imports: [FormsModule, ConsoleDialog, Icon, ProgressBar, Say, SoftDisabled, Status],
+  imports: [FormsModule, ConsoleDialog, Icon, PasswordReveal, ProgressBar, Say, SoftDisabled, Status],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <app-console-dialog [title]="'Exportar «' + space().name + '»'" icon="file-export-outline" (closed)="closed.emit()">
@@ -53,36 +54,40 @@ const PASSPHRASE_MAX = 200;
               <div class="grid gap-3 xs:grid-cols-2">
                 <div>
                   <label class="label" for="export-passphrase">Frase de paso (mínimo {{ passphraseMin }} caracteres)</label>
-                  <input
-                    id="export-passphrase"
-                    class="input aria-[invalid=true]:border-danger"
-                    name="passphrase"
-                    type="password"
-                    autocomplete="new-password"
-                    required
-                    [attr.maxlength]="passphraseMax"
-                    [(ngModel)]="passphrase"
-                    [attr.aria-invalid]="problems().passphrase ? 'true' : null"
-                    [attr.aria-describedby]="problems().passphrase ? 'export-passphrase-error' : null"
-                  />
+                  <app-password-reveal what="frase de paso">
+                    <input
+                      id="export-passphrase"
+                      class="input aria-[invalid=true]:border-danger"
+                      name="passphrase"
+                      type="password"
+                      autocomplete="new-password"
+                      required
+                      [attr.maxlength]="passphraseMax"
+                      [(ngModel)]="passphrase"
+                      [attr.aria-invalid]="problems().passphrase ? 'true' : null"
+                      [attr.aria-describedby]="problems().passphrase ? 'export-passphrase-error' : null"
+                    />
+                  </app-password-reveal>
                   @if (problems().passphrase; as problem) {
                     <p class="field-error" id="export-passphrase-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
                   }
                 </div>
                 <div>
                   <label class="label" for="export-repeat">Repite la frase de paso</label>
-                  <input
-                    id="export-repeat"
-                    class="input aria-[invalid=true]:border-danger"
-                    name="repeat"
-                    type="password"
-                    autocomplete="new-password"
-                    required
-                    [attr.maxlength]="passphraseMax"
-                    [(ngModel)]="repeated"
-                    [attr.aria-invalid]="problems().repeat ? 'true' : null"
-                    [attr.aria-describedby]="problems().repeat ? 'export-repeat-error' : null"
-                  />
+                  <app-password-reveal what="frase de paso">
+                    <input
+                      id="export-repeat"
+                      class="input aria-[invalid=true]:border-danger"
+                      name="repeat"
+                      type="password"
+                      autocomplete="new-password"
+                      required
+                      [attr.maxlength]="passphraseMax"
+                      [(ngModel)]="repeated"
+                      [attr.aria-invalid]="problems().repeat ? 'true' : null"
+                      [attr.aria-describedby]="problems().repeat ? 'export-repeat-error' : null"
+                    />
+                  </app-password-reveal>
                   @if (problems().repeat; as problem) {
                     <p class="field-error" id="export-repeat-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem }}</p>
                   }

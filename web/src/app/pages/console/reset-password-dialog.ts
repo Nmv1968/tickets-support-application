@@ -5,6 +5,7 @@ import { AdminApi } from '../../core/admin-api';
 import type { AdminUser } from '../../core/admin-api';
 import { focusProblem } from '../../core/focus';
 import { Icon } from '../../core/icon';
+import { PasswordReveal } from '../../core/password-reveal';
 import { SoftDisabled } from '../../core/soft-disabled';
 import { Toast } from '../../core/toast';
 import { PASSWORD_MIN, errorMessage } from '../../core/ui';
@@ -13,7 +14,7 @@ import { ConsoleDialog } from './console-dialog';
 /** Gives a user another password, which they have to change as they log in. */
 @Component({
   selector: 'app-reset-password-dialog',
-  imports: [FormsModule, ConsoleDialog, Icon, Say, SoftDisabled],
+  imports: [FormsModule, ConsoleDialog, Icon, PasswordReveal, Say, SoftDisabled],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <app-console-dialog [title]="'Restablecer la contraseña de ' + user().name" icon="key-outline" (closed)="closed.emit()">
@@ -24,20 +25,22 @@ import { ConsoleDialog } from './console-dialog';
           </p>
           <div>
             <label class="label" for="reset-password">Contraseña temporal (mínimo {{ min }} caracteres)</label>
-            <input
-              #box
-              cdkFocusInitial
-              id="reset-password"
-              class="input aria-[invalid=true]:border-danger"
-              name="password"
-              type="password"
-              autocomplete="new-password"
-              maxlength="200"
-              required
-              [(ngModel)]="password"
-              [attr.aria-invalid]="problem() ? 'true' : null"
-              [attr.aria-describedby]="problem() ? 'reset-error' : 'reset-what'"
-            />
+            <app-password-reveal>
+              <input
+                #box
+                cdkFocusInitial
+                id="reset-password"
+                class="input aria-[invalid=true]:border-danger"
+                name="password"
+                type="password"
+                autocomplete="new-password"
+                maxlength="200"
+                required
+                [(ngModel)]="password"
+                [attr.aria-invalid]="problem() ? 'true' : null"
+                [attr.aria-describedby]="problem() ? 'reset-error' : 'reset-what'"
+              />
+            </app-password-reveal>
             @if (problem()) {
               <p class="field-error" id="reset-error"><app-icon name="alert-circle-outline" class="text-danger" /> {{ problem() }}</p>
             }

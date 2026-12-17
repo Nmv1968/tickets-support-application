@@ -6,6 +6,7 @@ import type { AiModel, AiProviderConfig } from '../../core/api';
 import { Catalogs } from '../../core/catalogs';
 import { Confirm } from '../../core/confirm';
 import { Icon } from '../../core/icon';
+import { PasswordReveal } from '../../core/password-reveal';
 import { SELECT } from '../../core/select';
 import { SoftDisabled } from '../../core/soft-disabled';
 import { Toast } from '../../core/toast';
@@ -18,7 +19,7 @@ import { errorMessage } from '../../core/ui';
  */
 @Component({
   selector: 'app-ai-tab',
-  imports: [FormsModule, ...SELECT, Icon, Say, SoftDisabled],
+  imports: [FormsModule, ...SELECT, Icon, PasswordReveal, Say, SoftDisabled],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="card max-w-2xl space-y-4 p-4">
@@ -63,14 +64,16 @@ import { errorMessage } from '../../core/ui';
 
           <div>
             <label class="label" for="ai-key">API key{{ p.keyOptional ? ' (opcional en servidores locales)' : '' }}</label>
-            <input
-              id="ai-key"
-              class="input"
-              type="password"
-              autocomplete="off"
-              [placeholder]="p.hasKey && !urlChanged() ? 'Guardada ' + p.keyHint + ' — escribe otra para reemplazarla' : 'Pega aquí la API key'"
-              [(ngModel)]="apiKey"
-            />
+            <app-password-reveal what="API key">
+              <input
+                id="ai-key"
+                class="input"
+                type="password"
+                autocomplete="off"
+                [placeholder]="p.hasKey && !urlChanged() ? 'Guardada ' + p.keyHint + ' — escribe otra para reemplazarla' : 'Pega aquí la API key'"
+                [(ngModel)]="apiKey"
+              />
+            </app-password-reveal>
             <!-- Said as it comes (see Say), as the result of a test below: a status that comes with its words may not be read. -->
             @if (urlChanged() && !apiKey().trim()) {
               <p class="mt-1 rounded-control bg-warning/10 px-3 py-2 text-xs" appSay>

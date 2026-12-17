@@ -367,7 +367,7 @@ test('un espacio se exporta cifrado desde la consola, y con lo que se descarga s
   await openImportPage(page);
   await fileField(page).setInputFiles(file);
   await expect(stage(page, 'El paquete está cifrado')).toBeVisible();
-  const box = page.getByLabel('Frase de paso');
+  const box = page.getByLabel('Frase de paso', { exact: true });
   await box.fill('una frase que no es');
   await page.getByRole('button', { name: 'Abrir' }).click();
   await expect(page.locator('#import-passphrase-error')).toContainText('La frase de paso no es la de este paquete');

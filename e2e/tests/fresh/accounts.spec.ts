@@ -47,7 +47,7 @@ test.describe('las cuentas de una instalación nueva', () => {
   test('con un solo equipo, la pantalla no nombra el espacio en el que se trabaja', async ({ page }) => {
     await page.goto('/');
     await page.getByLabel('Usuario').fill(ADMIN_USERNAME);
-    await page.getByLabel('Contraseña').fill(ADMIN_PASSWORD);
+    await page.getByLabel('Contraseña', { exact: true }).fill(ADMIN_PASSWORD);
     await page.getByRole('button', { name: 'Ingresar', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Casos de soporte' })).toBeVisible();
     await expect(page.getByText(STACK_ENV.ADMIN_NAME ?? 'Administrador', { exact: true })).toBeVisible();
