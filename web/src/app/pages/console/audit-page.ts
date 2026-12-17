@@ -21,7 +21,7 @@ import { liveResource } from '../../core/loading';
             Alertas de seguridad ({{ alerts.unread() }})
           </h2>
           <p class="mt-1 text-xs text-muted">Las de los últimos 30 días, de toda la instalación.</p>
-          <app-alert-list class="mt-2" [feed]="alerts" />
+          <app-alert-list class="mt-2" [feed]="alerts" describedBy="console-alerts-title" />
         </section>
       }
 

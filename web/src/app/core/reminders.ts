@@ -11,8 +11,9 @@ const REFRESH_MS = 120_000;
  * Cases that need attention, for the bell: delivery promises due, forgotten cases (no activity
  * for the time set in Configuración > Recordatorios) and cases past their SLA deadline.
  * A reminder goes away by itself when the case is attended or resolved; there is nothing to dismiss.
- * Everyone who may see the cases sees the same ones: a case belongs to a responsible, and the
- * responsibles are not users. Who may not see them has no reminders, and none are asked for.
+ * Everyone who may see the cases sees the same ones, also the person who is the user of a responsible
+ * (Configuración > Responsables): the cases somebody else assigned to them are in Notices, besides.
+ * Who may not see the cases has no reminders, and none are asked for.
  */
 @Injectable({ providedIn: 'root' })
 export class Reminders {

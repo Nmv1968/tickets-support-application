@@ -19,6 +19,7 @@ import { DashboardModule } from './dashboard/dashboard.module';
 import { ChangeEventsInterceptor } from './events/change-events.interceptor';
 import { EventsModule } from './events/events.module';
 import { HealthModule } from './health/health.module';
+import { NoticesModule } from './notices/notices.module';
 import { PreferencesModule } from './preferences/preferences.module';
 import { PrismaModule } from './prisma.module';
 import { SeedService } from './seed.service';
@@ -53,6 +54,7 @@ import { UsersModule } from './users/users.module';
     UsersModule,
     CatalogsModule,
     TicketsModule,
+    NoticesModule,
     AiModule,
     DashboardModule,
     TransferModule,

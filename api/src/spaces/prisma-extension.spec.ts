@@ -342,6 +342,25 @@ describe('scopedArgs, the filter of the space', () => {
       }
     }
   });
+
+  // Not kept as they were written, as the audit and the alerts: a person marks theirs read, and the unread one of a
+  // case they are no longer responsible for goes (src/notices/).
+  it('reads, marks read and deletes the notices of the bell, in the space of the context', () => {
+    const readAt = new Date('2026-12-17T10:00:00Z');
+
+    expect(APPEND_ONLY_MODELS.has('Notice')).toBe(false);
+    expect(scopedArgs('Notice', 'updateMany', { where: { userId: 2, id: { lte: 9 }, readAt: null }, data: { readAt } }, store)).toEqual({
+      where: { userId: 2, id: { lte: 9 }, readAt: null, AND: [{ spaceId: 4 }] },
+      data: { readAt },
+    });
+    expect(scopedArgs('Notice', 'deleteMany', { where: { ticketId: 7, userId: { in: [2] }, readAt: null } }, store)).toEqual({
+      where: { ticketId: 7, userId: { in: [2] }, readAt: null, AND: [{ spaceId: 4 }] },
+    });
+    expect(scopedArgs('Notice', 'createMany', { data: [{ userId: 2, ticketId: 7, actorId: 1 }] }, store)).toEqual({ data: [{ userId: 2, ticketId: 7, actorId: 1, spaceId: 4 }] });
+    // Who assigned the case and the case itself, as the bell shows it: from a tenant model, as the author of a case.
+    const read = { where: { userId: 2 }, include: { actor: { select: { name: true } }, ticket: { include: { createdBy: { select: { name: true } } } } } };
+    expect(scopedArgs('Notice', 'findMany', read, store)).toEqual({ ...read, where: { userId: 2, AND: [{ spaceId: 4 }] } });
+  });
 });
 
 // The filter goes on the model a query names, never on the rows a relation reaches from a global
@@ -358,6 +377,7 @@ describe('scopedArgs, the relations of the global models', () => {
     ['a filter of a relation', 'User', 'count', { where: { OR: [{ active: false }, { created: { some: { description: { contains: 'Dos' } } } }] } }, 'User.created hacia Ticket'],
     ['a filter under NOT', 'Space', 'findMany', { where: { NOT: { tickets: { none: {} } } } }, 'Space.tickets hacia Ticket'],
     ['a filter of a unique where', 'User', 'findUnique', { where: { id: 1, history: { some: { spaceId: 2 } } } }, 'User.history hacia TicketHistory'],
+    ['the notices of a user', 'User', 'findUnique', { where: { id: 1 }, include: { notices: true, noticesSent: true } }, 'User.notices hacia Notice'],
     ['an order by a count', 'User', 'findMany', { orderBy: [{ name: 'asc' }, { history: { _count: 'desc' } }] }, 'User.history hacia TicketHistory'],
     ['a nested create', 'User', 'update', { where: { id: 1 }, data: { preferences: { create: { spaceId: 2, key: 'k', value: '1' } } } }, 'User.preferences hacia UserPreference'],
     ['a nested deleteMany', 'User', 'update', { where: { id: 1 }, data: { name: 'Ana', preferences: { deleteMany: { spaceId: 2 } } } }, 'User.preferences hacia UserPreference'],

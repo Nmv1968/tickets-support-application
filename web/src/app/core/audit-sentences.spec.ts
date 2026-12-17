@@ -73,6 +73,23 @@ describe('The sentences of the audit', () => {
     expect(says('catalog.module.updated', { before: { parent: sales }, after: { parent: null } }, module)).toBe('Sacó el módulo «Cobros» de «Ventas»');
   });
 
+  // The user a responsible is linked to, by the name the details keep next to its id; by number in a row without it.
+  it('say which user a responsible was linked to, and that the link was undone', () => {
+    const ana = { target: { type: 'assignee', id: '5', name: 'Ana Torres' } };
+    expect(says('catalog.assignee.updated', { before: { userId: null, userName: null }, after: { userId: 7, userName: 'Ana' } }, ana)).toBe('Le puso el usuario Ana al responsable «Ana Torres»');
+    expect(says('catalog.assignee.updated', { before: { userId: 7, userName: 'Ana' }, after: { userId: null, userName: null } }, ana)).toBe('Le quitó el usuario Ana al responsable «Ana Torres»');
+    expect(says('catalog.assignee.updated', { before: { userId: 7, userName: 'Ana' }, after: { userId: 8, userName: 'Luis' } }, ana)).toBe('Cambió el usuario del responsable «Ana Torres» de Ana a Luis');
+    expect(says('catalog.assignee.updated', { before: { userId: null }, after: { userId: 7 } }, ana)).toBe('Le puso el usuario n.º 7 al responsable «Ana Torres»');
+
+    const renamedAndLinked = { before: { name: 'Ana', userId: null, userName: null }, after: { name: 'Ana Torres', userId: 7, userName: 'Ana' } };
+    expect(says('catalog.assignee.updated', renamedAndLinked)).toBe('Cambió el nombre del responsable de «Ana» a «Ana Torres», y otros datos');
+    expect(facts('catalog.assignee.updated', renamedAndLinked)).toEqual(['Nombre: de «Ana» a «Ana Torres»', 'Usuario: de ninguno a Ana']);
+
+    expect(facts('catalog.assignee.created', { name: 'Ana Torres', active: true, userId: 7, userName: 'Ana' })).toEqual(['Usuario: Ana']);
+    expect(facts('catalog.assignee.created', { name: 'Luis', active: true, userId: null, userName: null })).toEqual([]);
+    expect(facts('catalog.assignee.deleted', { name: 'Ana Torres', active: false, userId: 7, userName: 'Ana' })).toEqual(['Usuario: Ana']);
+  });
+
   it('say what went in and out in files, and with which filters', () => {
     const sheet = { file: 'casos.xlsx', rows: 12, created: 1, rejected: 2, duplicates: 9, newNames: { companies: ['Acme', 'Beta'], assignees: [], supportTypes: [] } };
     expect(says('import.completed', sheet)).toBe('Importó 1 caso del archivo «casos.xlsx»');

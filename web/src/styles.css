@@ -284,6 +284,11 @@
     outline-offset: 2px;
   }
 
+  /* A switch that cannot be used now keeps the focus (aria-disabled), and looks as a button does then. */
+  input[aria-disabled="true"] + .toggle {
+    @apply opacity-50;
+  }
+
   /* The label of a switch is what a finger presses: never lower than 24 px (WCAG 2.5.8), the switch is 20. */
   label:has(> .toggle) {
     @apply min-h-6;

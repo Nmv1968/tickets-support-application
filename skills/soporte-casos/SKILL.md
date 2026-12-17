@@ -1,6 +1,6 @@
 ---
 name: soporte-casos
-description: Registrar, consultar, dar seguimiento y cerrar casos de soporte técnico en el sistema de casos del equipo, y redactar mensajes para clientes. Úsala cuando la persona envía una captura, una foto o un mensaje de un cliente para registrarlo como caso; cuando dice que un caso ya fue solucionado ("el caso SOP-00020 ya está", "cierra el de Acme"); cuando pregunta por casos pendientes o vencidos; o cuando dicta una respuesta para un cliente y pide dejarla lista para enviar.
+description: Registrar, consultar, dar seguimiento y cerrar casos de soporte técnico en el sistema de casos del equipo, y redactar mensajes para clientes. Úsala cuando la persona envía una captura, una foto o un mensaje de un cliente para registrarlo como caso; cuando dice que un caso ya fue solucionado ("el caso SOP-00020 ya está", "cierra el de Acme"); cuando pregunta por casos pendientes o vencidos, también los suyos ("mis casos"); o cuando dicta una respuesta para un cliente y pide dejarla lista para enviar.
 ---
 
 # Casos de soporte
@@ -37,6 +37,9 @@ Recordatorios que la guía desarrolla:
 - Los tipos de soporte de un caso los decide la persona, entre los del catálogo.
 - Un caso puede tener varios responsables, o ninguno: en `crear_caso` y `actualizar_caso`,
   `responsables` es la lista completa, como `tipos_soporte`.
+- "Mis casos" son los de la persona que te habla: `buscar_casos` con `mios` ("mis casos
+  pendientes": con `estado: "Pendiente"`). Si el sistema no sabe qué responsable es, pregúntale y
+  usa `responsable`. Un responsable se enlaza con un usuario solo en la web, no con una herramienta.
 - Archivar guarda un caso sin eliminarlo (`actualizar_caso` con `archivar`), solo cuando la
   persona lo pide. `buscar_casos` deja fuera los archivados salvo que se los pidas.
 

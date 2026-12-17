@@ -93,7 +93,7 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
     await owner.aiProviderConfig.create({ data: { spaceId: SPACE, provider: 'gemini', model: 'modelo-a' } });
 
     const companies = new CompaniesService(prisma, audit);
-    const assignees = new AssigneesService(prisma, audit);
+    const assignees = new AssigneesService(prisma, audit, new EventsService());
     const types = new SupportTypesService(prisma, audit);
     const modules = new ModulesService(prisma, audit);
     const team = await owner.spaceRole.create({ data: { spaceId: SPACE, name: 'Mesa', nameKey: 'mesa', permissions: ['CASOS_VER', 'CASOS_EDITAR'] }, ...only });
@@ -278,7 +278,7 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
   // To move a pending case to "Sin resolver" is an edit; to do the same with one that somebody has just closed opens
   // it again, which is another permission.
   it('of a case ask for the permission of what they change by then, not of what there was when they began', async () => {
-    const tickets = new TicketsService(prisma, new SettingsService(prisma, audit, new EventsService()), audit);
+    const tickets = new TicketsService(prisma, new SettingsService(prisma, audit, new EventsService()), audit, new EventsService());
     const { id: companyId } = await owner.company.findFirstOrThrow({ where: { spaceId: SPACE } });
     const asked = { companyId, description: 'No imprime' };
     const { id } = await asMe(() => tickets.create(asked, me));
@@ -292,6 +292,29 @@ describeDatabase(__filename, 'two edits at the same moment, in the audit', () =>
     );
 
     expect(await owner.ticket.findUniqueOrThrow({ where: { id } })).toMatchObject({ status: 'RESOLVED', resolvedAt: expect.any(Date) as Date });
+  });
+
+  // Each one finds the user free when it looks; without the lock of the user, the second would end in the unique
+  // index, which under the policies says no more than "a name that is taken".
+  it('link one user to two responsibles, and the second is told which one has them', async () => {
+    const assignees = new AssigneesService(prisma, audit, new EventsService());
+    const { id: userId } = await owner.user.findUniqueOrThrow({ where: { username: 'ana' } });
+    const [first, second] = [
+      await owner.assignee.create({ data: { spaceId: SPACE, name: 'Carla', nameKey: 'carla' } }),
+      await owner.assignee.create({ data: { spaceId: SPACE, name: 'Dario', nameKey: 'dario' } }),
+    ];
+
+    await overlapped(
+      (tx) => tx.$queryRaw`SELECT 1 FROM "Assignee" WHERE "id" = ${first.id} FOR UPDATE`,
+      () => assignees.update(first.id, { userId }),
+      () => expect(assignees.update(second.id, { userId })).rejects.toMatchObject({ status: 409, message: 'Ese usuario ya es el responsable «Carla».' }),
+    );
+
+    const linked = await owner.assignee.findMany({ where: { id: { in: [first.id, second.id] } }, select: { name: true, userId: true }, orderBy: { id: 'asc' } });
+    expect(linked).toEqual([
+      { name: 'Carla', userId },
+      { name: 'Dario', userId: null },
+    ]);
   });
 
   // A logo that was never saved has no row to lock, and a delete finds nothing to wait for.

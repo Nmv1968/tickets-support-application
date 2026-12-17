@@ -53,6 +53,7 @@ const someCases: Step = async (tx, { spaceId, flatFiles }) => {
   await tx.attachment.deleteMany({ where });
   await tx.ticketAssignee.deleteMany({ where });
   await tx.ticketSupportType.deleteMany({ where });
+  await tx.notice.deleteMany({ where });
   await tx.ticket.deleteMany({ where: { spaceId, id: { in: ids } } });
   return cases.length;
 };

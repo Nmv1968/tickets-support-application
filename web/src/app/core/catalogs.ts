@@ -1,6 +1,7 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { Api } from './api';
 import type { Assignee, Company, SupportType, SystemModule, User, UserName } from './api';
+import { Auth } from './auth';
 import { Toast } from './toast';
 import { nameKey } from './ui';
 
@@ -14,10 +15,13 @@ export const NOBODY = { id: 'none', name: 'Sin asignar' } as const;
 @Injectable({ providedIn: 'root' })
 export class Catalogs {
   private readonly api = inject(Api);
+  private readonly auth = inject(Auth);
 
   /** The users of the space, by name. The server gives the rest of each one only to whoever manages them (see UsersTab). */
   readonly users = signal<(User | UserName)[]>([]);
-  /** Everyone a case can be assigned to, active or not. They are not the users of the app. */
+  /** Everyone who registered a case of the space, members or not (see `Api.creators`). */
+  readonly creators = signal<UserName[]>([]);
+  /** Everyone a case can be assigned to, active or not. Each may be linked to a user of the space (`userId`). */
   readonly assignees = signal<Assignee[]>([]);
   /** Every client company, active or not. */
   readonly companies = signal<Company[]>([]);
@@ -35,16 +39,38 @@ export class Catalogs {
   readonly activeModules = computed(() => this.modules().filter((module) => module.active));
   /** What a filter by responsible offers: everyone of the catalog, active or not (their cases are still theirs), and the cases nobody has. */
   readonly assigneeFilterOptions = computed<{ id: number | 'none'; name: string }[]>(() => [NOBODY, ...this.assignees()]);
+  /**
+   * The responsible linked to the user of the session: whose cases are "Mis casos". Null for who has
+   * none, and for a superadmin who is not a member of the space, whose link (from when they were
+   * one) no longer counts.
+   */
+  readonly mine = computed(() => {
+    const me = this.auth.user();
+    if (!me || me.viaSuperadmin) return null;
+    return this.assignees().find((person) => person.userId === me.id) ?? null;
+  });
+  /**
+   * What the filter "Registrado por" offers: the users of the space, and whoever else registered a
+   * case of it (a superadmin who is not a member, someone taken out of the space), each once, by name.
+   */
+  readonly creatorFilterOptions = computed<UserName[]>(() => {
+    const byId = new Map<number, UserName>();
+    for (const { id, name } of [...this.users(), ...this.creators()]) if (!byId.has(id)) byId.set(id, { id, name });
+    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name, 'es'));
+  });
 
   private loaded = false;
+  /** The read of who registered a case that is on its way (see refreshCreators). */
+  private creatorsRead: Promise<void> | null = null;
 
   async ensure(): Promise<void> {
     if (!this.loaded) await this.reload();
   }
 
   async reload(): Promise<void> {
-    const [users, assignees, companies, supportTypes, modules, ai] = await Promise.all([
+    const [users, creators, assignees, companies, supportTypes, modules, ai] = await Promise.all([
       this.api.users(),
+      this.api.creators(),
       this.api.assignees(),
       this.api.companies(),
       this.api.supportTypes(),
@@ -54,12 +80,34 @@ export class Catalogs {
       this.api.aiStatus(),
     ]);
     this.users.set(users);
+    this.creators.set(creators);
     this.assignees.set(assignees);
     this.companies.set(companies);
     this.supportTypes.set(supportTypes);
     this.modules.set(modules);
     this.aiReady.set(ai.ready);
     this.loaded = true;
+  }
+
+  /**
+   * Reads again who registered a case, for the filter "Registrado por" each time it is shown. A
+   * superadmin who is not a member registers a case and no catalog changes, so nothing else would
+   * read them again. Cheap: one list, alone, and one read at a time. Nothing while the catalogs were
+   * never read, as their first read brings them too. A read that fails keeps the ones there are, and
+   * says nothing: the filter still works with them.
+   */
+  refreshCreators(): Promise<void> {
+    if (!this.loaded) return Promise.resolve();
+    this.creatorsRead ??= this.api
+      .creators()
+      .then(
+        (creators) => this.creators.set(creators),
+        () => undefined,
+      )
+      .finally(() => {
+        this.creatorsRead = null;
+      });
+    return this.creatorsRead;
   }
 
   /**

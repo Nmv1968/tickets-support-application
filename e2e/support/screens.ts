@@ -17,7 +17,8 @@ export const PNG: FileUpload = {
  * What the accessibility and layout guards (tests/accessibility.spec.ts, tests/responsive.spec.ts)
  * look at, made by each test for itself: every kind of content a screen shows, at its longest.
  * Names with and without spaces, every status, priority and promise state, chips of extreme
- * colours, inactive entries in each catalog, notes, an attachment and a forgotten case. Whatever
+ * colours, inactive entries in each catalog, notes, an attachment and a forgotten case, and a
+ * responsible linked to the user who looks at it, with a case somebody else assigned them. Whatever
  * another test adds meanwhile is more of the same kinds, so a scan does not depend on it.
  */
 export interface Showcase {
@@ -26,6 +27,11 @@ export interface Showcase {
   day: string;
   companies: { long: Company; noSpaces: Company; short: Company; inactive: Company };
   assignee: Assignee;
+  /**
+   * `assignee` is the responsible of the user who looks at it (the `viewer` of makeShowcase): their list
+   * has "Mis casos" and their bell "Asignados a ti". Without one, neither is drawn for anybody.
+   */
+  linked: boolean;
   inactiveAssignee: Assignee;
   supportTypes: SupportType[];
   inactiveSupportType: SupportType;
@@ -70,8 +76,12 @@ const LONG_WORD = 'https://erp.ejemplo.test/ventas/facturacion/electronica/compr
 const REPLY =
   'Estimado cliente: el inconveniente reportado ya fue solucionado. El equipo de soporte corrigió la configuración de su empresa y verificó que los comprobantes se emiten con normalidad. Si vuelve a ocurrir, responda a este mensaje con una captura de pantalla y la hora aproximada del error.';
 
-/** Makes the data of a showcase through the API, in a few seconds. */
-export async function makeShowcase(api: Api, uid: string): Promise<Showcase> {
+/**
+ * Makes the data of a showcase through the API, in a few seconds. `viewer`, the user whose browser looks
+ * at it, is the user of the responsible with the long name: their list has "Mis casos", their bell the
+ * notice of the case with everything, and Configuración > Responsables a row with its user chosen.
+ */
+export async function makeShowcase(api: Api, uid: string, viewer?: Pick<TestUser, 'id'>): Promise<Showcase> {
   const day = await freeDay(api, uid);
   const [long, noSpaces, short, inactive] = await Promise.all([
     api.createCompany(`Comercializadora Demo de Productos Agroindustriales y Alimenticios del Litoral, la Sierra y la Amazonía, con Sucursales en Todo el País ${uid} S.A.`),
@@ -84,6 +94,8 @@ export async function makeShowcase(api: Api, uid: string): Promise<Showcase> {
     api.createAssignee(`Ñu Responsable Demo ${uid}`),
     api.createAssignee(`Trinidad Benítez Demo ${uid}`),
   ]);
+  // Before the cases: the one with everything, which the user of `api` makes, is a notice for the viewer.
+  if (viewer) await api.linkAssignee(assignee, viewer);
   // The extremes of a chip: white, black and a pale yellow, a strong colour, and a long name.
   const supportTypes = await Promise.all([
     api.createSupportType(`Blanco demo ${uid}`, '#ffffff'),
@@ -151,6 +163,7 @@ export async function makeShowcase(api: Api, uid: string): Promise<Showcase> {
     day,
     companies: { long, noSpaces, short, inactive },
     assignee,
+    linked: viewer !== undefined,
     inactiveAssignee,
     supportTypes,
     inactiveSupportType,
@@ -252,12 +265,16 @@ function shownCases(page: Page): Promise<number[]> {
   return page.locator('[data-case-id]').evaluateAll((elements) => elements.map((element) => Number(element.getAttribute('data-case-id'))).sort((a, b) => a - b));
 }
 
-/** The case list with the cases of the showcase only, as the screen draws it: the table, or a card each. */
+/**
+ * The case list with the cases of the showcase only, as the screen draws it: the table, or a card each.
+ * For the user of its responsible, with "Mis casos": a scan before that button is drawn would not look at it.
+ */
 export async function openList(page: Page, showcase: Showcase): Promise<void> {
   await page.goto('/casos');
   await expect(page.getByRole('heading', { name: 'Casos de soporte' })).toBeVisible();
   await search(page, showcase.uid);
   await expect.poll(() => shownCases(page)).toEqual(showcase.listed);
+  if (showcase.linked) await expect(page.getByRole('button', { name: 'Mis casos', exact: true })).toBeVisible();
   await settled(page);
 }
 
@@ -361,11 +378,16 @@ export async function openAiReview(page: Page): Promise<Locator> {
   return dialog;
 }
 
-/** The panel of the bell. */
-export async function openBell(page: Page): Promise<Locator> {
+/**
+ * The panel of the bell. With the showcase of the user who looks at it, with the case somebody else assigned
+ * them among "Asignados a ti": that section is drawn only while there is one, and a scan without it would
+ * not look at it.
+ */
+export async function openBell(page: Page, showcase?: Showcase): Promise<Locator> {
   await page.getByRole('button', { name: /^Avisos: / }).filter({ visible: true }).click();
   const bell = page.getByRole('dialog', { name: 'Avisos' });
   await expect(bell.getByRole('heading', { name: /^Casos olvidados/ })).toBeVisible();
+  if (showcase?.linked) await expect(bell.getByRole('heading', { name: /^Asignados a ti/ })).toBeVisible();
   await settled(page);
   return bell;
 }

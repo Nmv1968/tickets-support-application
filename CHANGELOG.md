@@ -61,6 +61,16 @@ Los pasos para pasar de la 1.0.0 están en el README, en
 - **Varios servidores MCP a la vez**, uno por espacio. La consola descarga el archivo con el usuario y el espacio de
   cada uno (`SUPPORT_ENV_FILE`). El espacio también se puede poner a mano, con `SUPPORT_SPACE` en el servidor MCP o
   `MCP_SPACE` en ese archivo.
+- **Mis casos.** Un responsable puede ser un usuario del espacio: en **Configuración > Responsables**, se activa
+  **Usuario del sistema** en su fila y se elige el usuario. Esa persona tiene el botón **Mis casos** en la lista, y
+  la campana le avisa, en **Asignados a ti**, cuando otra persona le asigna un caso. El aviso sin leer se va si la
+  quitan del caso o si deja de ser el usuario del responsable, y no se ve mientras el caso está archivado. El
+  usuario de cada responsable viaja al exportar el espacio; al importarlo, el que se elige como asistente no queda
+  como usuario de ningún responsable. Tampoco la cuenta de alguien del equipo que el arranque convierte en el
+  asistente (`MCP_USERNAME`): deja de ser el usuario de su responsable y pierde sus avisos sin leer.
+- En el servidor MCP, `buscar_casos` con `mios` da los casos de la persona que habla con el asistente: los del
+  responsable de su usuario, si el servidor ingresa con su cuenta, o los del que nombra `SUPPORT_RESPONSIBLE` en
+  la configuración de su servidor MCP.
 - El enlace a un caso puede llevar su código: `/casos?caso=SOP-00012`. Los guardados con el id siguen sirviendo.
 - Cada campo de contraseña, de frase de paso o de API key tiene un ojo que muestra lo escrito y lo vuelve a
   ocultar. Al enviar el formulario se oculta otra vez.
@@ -130,6 +140,11 @@ Para quien usa el API o modifica el código:
 - Quien está en varios espacios dice en cuál trabaja con la cabecera `X-Space`; sin ella recibe 409
   `SPACE_REQUIRED`. Las rutas de la consola están en `/api/admin`.
 - `POST` y `PATCH /api/users` reciben el rol en `roleId`, uno de los de `GET /api/roles`, y ya no en `role`.
+- `GET /api/assignees` dice el usuario de cada responsable (`userId` y `userName`), y `POST` y `PATCH` lo reciben
+  en `userId`, con `null` para quitarlo. `GET /api/notices` da los avisos de asignación de quien pregunta, sin los
+  de casos archivados, y `GET /api/events` le manda un evento `notices`, sin datos, cada vez que cambian, también
+  cuando marca alguno como leído.
+  `GET /api/users/creators` da a quienes registraron algún caso del espacio.
 - Si la base de datos está ocupada, el API responde 503 y no 500.
 - El desarrollo en local necesita Node.js 22.9 o posterior, y `api/.env`, las dos URLs de `api/.env.example`. Las
   convenciones y las suites de pruebas nuevas están en [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -138,6 +153,9 @@ Para quien usa el API o modifica el código:
 
 - En una tableta, el menú de **Exportar** podía quedar en parte detrás de la barra lateral, cuando su botón pasaba a
   otra línea.
+- El filtro **Registrado por** ofrece a todos los que registraron un caso del espacio, también a un
+  superadministrador que no es miembro y a quien ya salió del espacio. Con ese filtro, el encabezado del PDF de los
+  casos nombra al superadministrador, en lugar de decir que no existe.
 
 ### Seguridad
 

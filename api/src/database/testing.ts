@@ -238,13 +238,14 @@ export function urlWithContext(url: string, { spaceId, userId, allSpaces, consol
 
 // The rows of a space, for the db-specs that go over every table.
 
-/** The 16 tables of a space (docs/multi-tenant.md 2): the 14 of a team's data, its roles and its memberships. */
+/** The 17 tables of a space (docs/multi-tenant.md 2): the 15 of a team's data, its roles and its memberships. */
 export const SPACE_TABLES = [
   'AiProviderConfig',
   'Assignee',
   'Attachment',
   'Company',
   'Membership',
+  'Notice',
   'Setting',
   'SlaPolicy',
   'SpaceRole',
@@ -295,6 +296,7 @@ export const NEW_ROWS: Record<SpaceTable, NewRow> = {
     }),
   Company: (db) => db.company.create({ data: { name: 'Empresa Guc', sortKey: 'empresa guc' }, ...spaceOnly }),
   Membership: (db, rows) => db.membership.create({ data: { userId: rows.user, roleId: rows.role }, ...spaceOnly }),
+  Notice: (db, rows) => db.notice.create({ data: { userId: rows.user, ticketId: rows.ticket }, ...spaceOnly }),
   Setting: (db) => db.setting.create({ data: { key: 'guc', value: 'valor' }, ...spaceOnly }),
   SlaPolicy: (db) => db.slaPolicy.create({ data: { priority: 'LOW', hours: 72 }, ...spaceOnly }),
   SpaceRole: (db) => db.spaceRole.create({ data: { name: 'Rol Guc', nameKey: 'rol guc' }, ...spaceOnly }),

@@ -9,6 +9,7 @@ import { END_SESSIONS } from './common/session-token';
 import { EventsService } from './events/events.service';
 import { OPEN_SPACE } from './spaces/access';
 import { readDefaultSpaceId } from './spaces/default-space';
+import { lockEdit } from './spaces/edit-lock';
 import { asConsole, withSpace } from './spaces/space-context';
 import { SpaceProvisioner } from './spaces/space-provisioner';
 import { TenantPrisma } from './spaces/tenant-prisma';
@@ -185,10 +186,11 @@ export class SeedService implements OnApplicationBootstrap {
    * the app. When the password or the role had to be put back, the sessions open with the user end, as with
    * any change of password or role, and the audit keeps it. A user with that name who is also in another space belongs to
    * another team: it is left alone, unless it already was the assistant. Any other user of the team is
-   * adopted, and the log warns of what was theirs and is not any more: MCP_USERNAME may name the
-   * account of a person by mistake. With another MCP_USERNAME, whoever was the assistant before is an
-   * agent like any other again (`releaseAssistants`). An assistant made in the console stays the one of its
-   * space (`consoleAssistant`): nobody is put there in its place, and the log says what to do.
+   * adopted, and the log warns of what was theirs and is not any more, the responsible they were the user of
+   * included (`unlinkAdopted`): MCP_USERNAME may name the account of a person by mistake. With another
+   * MCP_USERNAME, whoever was the assistant before is an agent like any other again (`releaseAssistants`). An
+   * assistant made in the console stays the one of its space (`consoleAssistant`): nobody is put there in its
+   * place, and the log says what to do.
    */
   private async seedAssistantUser(tx: ScopedTx, spaceId: number): Promise<number | null> {
     const password = process.env.MCP_PASSWORD;
@@ -197,7 +199,7 @@ export class SeedService implements OnApplicationBootstrap {
     const agent = await this.roleId(tx, spaceId, SystemRole.AGENT);
     const user = await tx.user.findUnique({
       where: { username },
-      select: { id: true, passwordHash: true, isAssistant: true, isSuperadmin: true, mustChangePassword: true },
+      select: { id: true, name: true, passwordHash: true, isAssistant: true, isSuperadmin: true, mustChangePassword: true },
     });
     if (user && !user.isAssistant && (await otherSpacesOf(tx, user.id, spaceId)) > 0) {
       this.logger.error(
@@ -228,6 +230,7 @@ export class SeedService implements OnApplicationBootstrap {
       return null;
     }
     if (former !== user.id) await this.remember(tx, user.id);
+    const unlinked = user.isAssistant ? null : await this.unlinkAdopted(tx, spaceId, user);
 
     const samePassword = !!user.passwordHash && (await compare(password, user.passwordHash));
     if (!membership || membership.removedAt || membership.roleId !== agent) {
@@ -258,13 +261,48 @@ export class SeedService implements OnApplicationBootstrap {
       await this.audit.record(tx, { action: 'superadmin.revoked', actor: SYSTEM_ACTOR, target: { type: 'user', id: user.id }, details: { username } });
     }
     // The assistant of v1 is adopted too, on the first start after the update: nothing of it changes.
-    if (ends && !user.isAssistant) {
+    if (!user.isAssistant && (ends || unlinked !== null)) {
+      const lost = [
+        ...(ends ? ['quedó con la contraseña de MCP_PASSWORD, con el rol Agente y sin sus sesiones'] : []),
+        ...(unlinked === null ? [] : [`dejó de ser el usuario del responsable «${unlinked}»`]),
+      ];
+      const back = [...(ends ? ['su contraseña y su rol en Configuración > Usuarios'] : []), ...(unlinked === null ? [] : ['su responsable en Configuración > Responsables'])];
       this.logger.warn(
-        `El usuario "${username}" de MCP_USERNAME ya existía y ahora es el del asistente: quedó con la contraseña de MCP_PASSWORD, con el rol Agente y sin sus sesiones. ` +
-          'Si es la cuenta de una persona, pon en MCP_USERNAME un nombre que no use nadie y reinicia el API; después, devuélvele su contraseña y su rol en Configuración > Usuarios.',
+        `El usuario "${username}" de MCP_USERNAME ya existía y ahora es el del asistente: ${lost.join(', y ')}. ` +
+          `Si es la cuenta de una persona, pon en MCP_USERNAME un nombre que no use nadie y reinicia el API; después, devuélvele ${back.join(', y ')}.`,
       );
     }
     return ends ? user.id : null;
+  }
+
+  /**
+   * What an account of the team that becomes the assistant stops having: the responsible it is the user of, as the
+   * assistant attends no case and the API links none to it (`ASSISTANT_REFUSED`); else "Mis casos" and `mios` of
+   * the MCP server would be the cases of that responsible, and the bell would tell the assistant of the ones given
+   * to it. The audit keeps it as the edit of the responsible that takes its user away, by the API itself. Every
+   * notice of its bell that it had not read goes too, of any case: the bell of the assistant tells nothing
+   * (`mayBeTold`). The read ones stay, as when an edit takes a responsible from its user (`dropUnlinkedNotices`).
+   * All of it is of this space: who is in another one is never adopted. No stream is told: on a start none is open
+   * yet. In the order of the locks of every edit (`edit-lock.ts`): the responsible, then its user, whose lock keeps
+   * them from being linked again meanwhile (`linkable`); what to change is read again under them. Answers the name
+   * of the responsible, null for none.
+   */
+  private async unlinkAdopted(tx: ScopedTx, spaceId: number, user: { id: number; name: string }): Promise<string | null> {
+    const seen = await tx.assignee.findFirst({ where: { userId: user.id }, select: { id: true } });
+    if (seen) await lockEdit(tx, 'assignee', spaceId, seen.id);
+    await lockEdit(tx, 'user', user.id);
+    await tx.notice.deleteMany({ where: { userId: user.id, readAt: null } });
+    // One at most: a user is one responsible of the space.
+    const responsible = await tx.assignee.findFirst({ where: { userId: user.id }, select: { id: true, name: true } });
+    if (!responsible) return null;
+    await tx.assignee.update({ where: { id: responsible.id, spaceId }, data: { userId: null } });
+    await this.audit.record(tx, {
+      action: 'catalog.assignee.updated',
+      actor: SYSTEM_ACTOR,
+      target: { type: 'assignee', id: responsible.id },
+      details: { before: { userId: user.id, userName: user.name }, after: { userId: null, userName: null } },
+    });
+    return responsible.name;
   }
 
   /** Keeps who the assistant of the .env is (`ENV_ASSISTANT_SETTING`). */

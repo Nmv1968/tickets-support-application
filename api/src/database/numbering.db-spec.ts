@@ -3,6 +3,7 @@ import { AuditService } from '../audit/audit.service';
 import type { AuthUser } from '../common/auth';
 import { ticketCode } from '../common/labels';
 import { ADMIN_USER, inSpace as inSpaceAs } from '../common/testing';
+import { EventsService } from '../events/events.service';
 import type { SettingsService } from '../settings/settings.service';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
@@ -178,7 +179,7 @@ describeDatabase(__filename, 'the numbers of the cases (docs/multi-tenant.md 3.9
       staleHours: () => Promise.resolve(0),
       reminderRules: () => Promise.resolve({ staleBefore: null, promiseSoonDays: 0 }),
     };
-    tickets = new TicketsService(prisma, settings as SettingsService, audit);
+    tickets = new TicketsService(prisma, settings as SettingsService, audit, new EventsService());
   }, SLOW_MS);
 
   afterAll(async () => {

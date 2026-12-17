@@ -13,16 +13,70 @@ import type { AccountRow } from './users/testing';
 /** The default space of the installation: space 3, which is not the first one. */
 const DEFAULT_SPACE = 3;
 
+/** A responsible of the default space, and the user it is linked to. */
+interface Responsible {
+  id: number;
+  name: string;
+  userId: number | null;
+}
+
+/** A notice of the bell of `userId` in the default space, read or not. */
+interface HeldNotice {
+  id: number;
+  userId: number;
+  readAt: Date | null;
+}
+
 /**
  * The seed over the accounts `rows`, whose memberships are of the default space. `spaces` records what
- * it asks of the spaces, which have tests of their own (space-provisioner.spec.ts).
+ * it asks of the spaces, which have tests of their own (space-provisioner.spec.ts). The space has the
+ * responsibles and the notices a test puts in `responsibles` and `notices`, none unless it does; a step
+ * that fails puts them back as they were, and its writes go to `calls` too.
  */
 function setup(rows: AccountRow[], defaultSpace: number | null = DEFAULT_SPACE) {
   const accounts = fakeAccounts(rows, DEFAULT_SPACE);
   /** The settings of the installation. Read them after a start: what it keeps of the assistant is one. */
   const settings = new Map<string, number>(defaultSpace === null ? [] : [[DEFAULT_SPACE_SETTING, defaultSpace]]);
   const writes: string[] = [];
+  const responsibles: Responsible[] = [];
+  const notices: HeldNotice[] = [];
+  const say = (call: string): void => void accounts.calls.push(spaceContext.getStore()?.tx ? call : `${call} (outside a transaction)`);
+  const username = (id: number | null): string | undefined => accounts.stored().users.find((user) => user.id === id)?.username;
+  const run = accounts.db.tenantTransaction.getMockImplementation()!;
+  accounts.db.tenantTransaction.mockImplementation(async (work, options) => {
+    const before = { responsibles: responsibles.map((row) => ({ ...row })), notices: [...notices] };
+    try {
+      return await run(work, options);
+    } catch (error) {
+      responsibles.splice(0, responsibles.length, ...before.responsibles);
+      notices.splice(0, notices.length, ...before.notices);
+      throw error;
+    }
+  });
+  // The one of a user: one at most, as the index of the space keeps it.
+  const assignee = {
+    findFirst: jest.fn(({ where }: { where: { userId: number } }) => Promise.resolve(responsibles.find(({ userId }) => userId === where.userId) ?? null)),
+    update: jest.fn(({ where, data }: { where: { id: number; spaceId: number }; data: { userId: null } }) => {
+      const row = responsibles.find(({ id }) => id === where.id && where.spaceId === DEFAULT_SPACE);
+      if (!row) return Promise.reject(new Error(`No responsible ${where.id} in the space ${where.spaceId}`));
+      say(`unlink responsible ${row.name} from ${username(row.userId)}`);
+      Object.assign(row, data);
+      return Promise.resolve({ ...row });
+    }),
+  };
   const prisma = Object.assign(accounts.db.client, {
+    assignee,
+    // The unread ones of a user.
+    notice: {
+      deleteMany: jest.fn(({ where }: { where: { userId: number; readAt: null } }) => {
+        expect(where.readAt).toBeNull();
+        const kept = notices.filter(({ userId, readAt }) => userId !== where.userId || readAt !== null);
+        say(`delete the unread notices of ${username(where.userId)}`);
+        const count = notices.length - kept.length;
+        notices.splice(0, notices.length, ...kept);
+        return Promise.resolve({ count });
+      }),
+    },
     instanceSetting: {
       findUnique: ({ where: { key } }: { where: { key: string } }) => Promise.resolve(settings.has(key) ? { value: settings.get(key) } : null),
       upsert: ({ where: { key }, update }: { where: { key: string }; update: { value: number } }) => {
@@ -39,7 +93,7 @@ function setup(rows: AccountRow[], defaultSpace: number | null = DEFAULT_SPACE) 
   const spaces = { provisionAll: jest.fn().mockResolvedValue(undefined), provision: jest.fn().mockResolvedValue(undefined) };
   const audit = fakeAudit();
   const seed = new SeedService(prisma, accounts.events, spaces as unknown as SpaceProvisioner, audit.service);
-  return { ...accounts, spaces, audit, settings, writes, start: () => seed.onApplicationBootstrap() };
+  return { ...accounts, spaces, audit, settings, writes, responsibles, notices, assignee, start: () => seed.onApplicationBootstrap() };
 }
 
 const saved = { ...process.env };
@@ -498,6 +552,108 @@ describe('the assistant', () => {
     await start();
     expect(warn).not.toHaveBeenCalled();
     expect(audit.events).toHaveLength(1);
+  });
+
+  // The assistant attends no case, and the API never links a responsible to it (`ASSISTANT_REFUSED`): "Mis casos",
+  // `mios` of the MCP server and the bell would be of the responsible of that person.
+  it('takes from a user of the team it adopts the responsible they are, and their unread notices, as an edit of that responsible', async () => {
+    const { assignee, user, responsibles, notices, audit, calls, start } = setup([JEFA, { ...CLAUDE, name: 'Persona', isAssistant: false, role: 'ADMIN', passwordHash: 'la-suya' }]);
+    const [jefa, claude] = [user('jefa')!.id, user('claude')!.id];
+    responsibles.push({ id: 9, name: 'Soporte Persona', userId: claude }, { id: 4, name: 'Jefa', userId: jefa });
+    notices.push({ id: 1, userId: claude, readAt: null }, { id: 2, userId: claude, readAt: new Date(0) }, { id: 3, userId: jefa, readAt: null });
+
+    await start();
+
+    expect(responsibles).toEqual([
+      { id: 9, name: 'Soporte Persona', userId: null },
+      { id: 4, name: 'Jefa', userId: jefa },
+    ]);
+    // The read one stays, as when an edit takes a responsible from its user.
+    expect(notices.map(({ id }) => id)).toEqual([2, 3]);
+    // In the space, where its administrators read it; and even when nothing else of the account changes (below).
+    expect(audit.events).toEqual([
+      {
+        action: 'catalog.assignee.updated',
+        actor: { id: null, username: 'system' },
+        target: { type: 'assignee', id: 9 },
+        details: { before: { userId: claude, userName: 'Persona' }, after: { userId: null, userName: null } },
+        spaceId: DEFAULT_SPACE,
+      },
+      byTheSystem('seed.assistant_reset', claude, { username: 'claude', passwordReset: true, madeAgent: true, adopted: true }),
+    ]);
+    // In the transaction of the step, in the order of the locks of every edit: the responsible, then its user, whom
+    // nobody links again meanwhile.
+    expect(calls.slice(0, 5)).toEqual([
+      `lock ${ADMINS_LOCK} ${DEFAULT_SPACE}`,
+      `lock 7313 assignee:${DEFAULT_SPACE}:9`,
+      `lock 7313 user:${claude}`,
+      'delete the unread notices of claude',
+      'unlink responsible Soporte Persona from claude',
+    ]);
+    expect(warn.mock.calls).toEqual([
+      [
+        'El usuario "claude" de MCP_USERNAME ya existía y ahora es el del asistente: quedó con la contraseña de MCP_PASSWORD, con el rol Agente y sin sus sesiones, ' +
+          'y dejó de ser el usuario del responsable «Soporte Persona». Si es la cuenta de una persona, pon en MCP_USERNAME un nombre que no use nadie y reinicia el API; ' +
+          'después, devuélvele su contraseña y su rol en Configuración > Usuarios, y su responsable en Configuración > Responsables.',
+      ],
+    ]);
+
+    // Once it is the assistant, nobody looks for its responsible: the API links none to it.
+    assignee.findFirst.mockClear();
+    await start();
+    expect(assignee.findFirst).not.toHaveBeenCalled();
+    expect(audit.events).toHaveLength(2);
+  });
+
+  // As the assistant of v1, whose password and role were the ones of the .env: its sessions go on, and only the link goes.
+  it('takes the responsible from an account it adopts also when nothing else of it changes, and says only that', async () => {
+    const { user, responsibles, notices, ended, audit, start } = setup([JEFA, { ...CLAUDE, isAssistant: false }]);
+    const claude = user('claude')!.id;
+    responsibles.push({ id: 9, name: 'Claude', userId: claude });
+    notices.push({ id: 1, userId: claude, readAt: null });
+
+    await start();
+
+    expect(responsibles).toEqual([{ id: 9, name: 'Claude', userId: null }]);
+    expect(notices).toEqual([]);
+    expect(user('claude')).toMatchObject({ isAssistant: true, tokenVersion: 3 });
+    expect(ended).toEqual([]);
+    expect(audit.events).toMatchObject([{ action: 'catalog.assignee.updated', target: { type: 'assignee', id: 9 }, spaceId: DEFAULT_SPACE }]);
+    expect(warn.mock.calls).toEqual([
+      [
+        'El usuario "claude" de MCP_USERNAME ya existía y ahora es el del asistente: dejó de ser el usuario del responsable «Claude». ' +
+          'Si es la cuenta de una persona, pon en MCP_USERNAME un nombre que no use nadie y reinicia el API; después, devuélvele su responsable en Configuración > Responsables.',
+      ],
+    ]);
+  });
+
+  // Their unread notices go without a responsible too: the bell of the assistant tells nothing.
+  it('takes the unread notices from an account it adopts that is no responsible, and warns of nothing else', async () => {
+    const { responsibles, notices, audit, start } = setup([JEFA, { ...CLAUDE, isAssistant: false }]);
+    responsibles.push({ id: 4, name: 'Jefa', userId: 1 });
+    notices.push({ id: 1, userId: 2, readAt: null }, { id: 2, userId: 1, readAt: null });
+
+    await start();
+
+    expect(responsibles).toEqual([{ id: 4, name: 'Jefa', userId: 1 }]);
+    expect(notices.map(({ id }) => id)).toEqual([2]);
+    expect(audit.events).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('leaves the responsible its user and the notices their state when the step fails', async () => {
+    const { user, responsibles, notices, audit, start } = setup([JEFA, { ...CLAUDE, isAssistant: false, role: 'ADMIN' }]);
+    responsibles.push({ id: 9, name: 'Claude', userId: user('claude')!.id });
+    notices.push({ id: 1, userId: user('claude')!.id, readAt: null });
+    const before = { user: { ...user('claude') }, responsibles: responsibles.map((row) => ({ ...row })), notices: [...notices] };
+    audit.record.mockRejectedValueOnce(new Error('the database went away'));
+
+    await start();
+
+    expect({ user: user('claude'), responsibles, notices }).toEqual(before);
+    expect(audit.events).toEqual([]);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
   });
 
   // Otherwise nobody could give that person their role back: the API refuses another one to the assistant.

@@ -32,6 +32,7 @@ export const TENANT_MODELS: ReadonlySet<Prisma.ModelName> = new Set<Prisma.Model
   'Setting',
   'UserPreference',
   'AiProviderConfig',
+  'Notice',
   'SpaceRole',
   'Membership',
   'AuditLog',

@@ -299,6 +299,30 @@ describe('Api, the catalogs of companies and support types', () => {
     await removed;
   });
 
+  // The responsible is created by name; the user is chosen afterwards, in its row.
+  it('adds a responsible, links them to a user and unlinks them', async () => {
+    const ana = { id: 4, name: 'Ana Torres', userId: null, userName: null, active: true, tickets: 0 };
+
+    const added = api.createAssignee('Ana Torres');
+    const post = http.expectOne({ method: 'POST', url: '/api/assignees' });
+    expect(post.request.body).toEqual({ name: 'Ana Torres' });
+    post.flush(ana);
+    expect(await added).toEqual(ana);
+
+    const linked = api.updateAssignee(4, { userId: 7 });
+    const link = http.expectOne({ method: 'PATCH', url: '/api/assignees/4' });
+    expect(link.request.body).toEqual({ userId: 7 });
+    link.flush({ ...ana, userId: 7, userName: 'Ana' });
+    expect((await linked).userName).toBe('Ana');
+
+    // Null, and not left out: left out, the link would stay as it is.
+    const unlinked = api.updateAssignee(4, { userId: null });
+    const unlink = http.expectOne({ method: 'PATCH', url: '/api/assignees/4' });
+    expect(unlink.request.body).toEqual({ userId: null });
+    unlink.flush(ana);
+    expect((await unlinked).userId).toBeNull();
+  });
+
   it('adds, changes and deletes a support type', async () => {
     const failure = { id: 2, name: 'Falla del sistema', color: '#b91c1c', active: true, tickets: 0 };
 
@@ -358,6 +382,13 @@ describe('Api, the users and the roles of the space', () => {
     const removed = api.removeMembership(7);
     http.expectOne({ method: 'DELETE', url: '/api/users/7/membership' }).flush(null);
     await removed;
+  });
+
+  // For "Registrado por": who registered a case, also a superadmin who is not a member.
+  it('reads who registered the cases of the space', async () => {
+    const read = api.creators();
+    http.expectOne({ method: 'GET', url: '/api/users/creators' }).flush([{ id: 9, name: 'Bruno Vega' }]);
+    expect(await read).toEqual([{ id: 9, name: 'Bruno Vega' }]);
   });
 });
 

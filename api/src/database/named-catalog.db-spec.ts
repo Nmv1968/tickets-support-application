@@ -1,11 +1,12 @@
-import { ConflictException } from '@nestjs/common';
+import { ConflictException, HttpException } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import type { Prisma } from '@prisma/client';
-import { AssigneesService } from '../assignees/assignees.service';
+import { ASSISTANT_REFUSED, AssigneesService, NOT_A_MEMBER } from '../assignees/assignees.service';
 import { AuditService } from '../audit/audit.service';
 import { ModulesService } from '../catalog/modules.service';
 import { ADMIN_USER, inSpace } from '../common/testing';
 import { CompaniesService } from '../companies/companies.service';
+import { EventsService } from '../events/events.service';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { allocateTicketNumbers } from '../spaces/ticket-numbers';
@@ -19,8 +20,9 @@ import type { TestDatabase } from './testing';
 // answers it with the 409 of its catalog, never a 500 (src/common/named-catalog.ts). The unit tests
 // fake the error of the index; here PostgreSQL gives it, also from inside the transaction that renames
 // a company with cases (a tenantTransaction, which the refusal rolls back). So with the modules, and
-// with the row of the audit each change leaves in its transaction (docs/multi-tenant.md 5). The services
-// run as the API runs them, over TenantPrisma, each call in the space of a request. Run with
+// with the row of the audit each change leaves in its transaction (docs/multi-tenant.md 5), and with the
+// user a responsible is linked to, a member of its space (migration 20261217100000_assignee_user). The
+// services run as the API runs them, over TenantPrisma, each call in the space of a request. Run with
 // `npm run test:db` (see database/testing.ts).
 
 /** Creating the database and applying every migration can take a while. */
@@ -50,6 +52,8 @@ interface Catalog {
   caseOf: (id: number) => Partial<Prisma.TicketUncheckedCreateInput>;
   /** Whether a rename rewrites the search key of the cases of the entry: the name of a company starts it. */
   searched: boolean;
+  /** What the audit says of a new or deleted entry besides its name and its state, for one sent as `input` makes it. */
+  own: object;
 }
 
 const CATALOGS: Catalog[] = [
@@ -62,16 +66,18 @@ const CATALOGS: Catalog[] = [
     takenInactive: 'Ya existe una empresa con ese nombre, pero está inactiva. Actívala en Configuración > Empresas.',
     caseOf: (id) => ({ companyId: id }),
     searched: true,
+    own: {},
   },
   {
     name: 'a responsible',
     entity: 'assignee',
-    service: (db, audit) => new AssigneesService(db, audit),
+    service: (db, audit) => new AssigneesService(db, audit, new EventsService()),
     input: (name) => ({ name }),
     taken: 'Ya existe un responsable con ese nombre',
     takenInactive: 'Ya existe un responsable con ese nombre, pero está inactivo. Actívalo en Configuración > Responsables.',
     caseOf: (id) => ({ assignees: { create: { assigneeId: id } } }),
     searched: false,
+    own: { userId: null, userName: null },
   },
   {
     name: 'a support type',
@@ -82,6 +88,7 @@ const CATALOGS: Catalog[] = [
     takenInactive: 'Ya existe un tipo de soporte con ese nombre, pero está inactivo. Actívalo en Configuración > Tipos de soporte.',
     caseOf: (id) => ({ supportTypes: { create: { supportTypeId: id } } }),
     searched: false,
+    own: { color: '#336699' },
   },
 ];
 
@@ -133,7 +140,7 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
     return rows.map(({ action, targetType, targetId, details }) => ({ action, target: `${targetType} ${targetId}`, details }));
   }
 
-  describe.each(CATALOGS)('$name', ({ entity, service: make, input, taken, takenInactive, caseOf, searched }) => {
+  describe.each(CATALOGS)('$name', ({ entity, service: make, input, taken, takenInactive, caseOf, searched, own }) => {
     let service: ReturnType<Catalog['service']>;
     /** An active entry, an inactive one, and one with a case, which the tests try to rename. */
     let renamed: number;
@@ -205,7 +212,6 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
     });
 
     it('leaves a row of the audit for each change, and none for what was refused or changed nothing', async () => {
-      const own = input('').color === undefined ? {} : { color: '#336699' };
       let id = 0;
 
       const rows = await auditOf(async () => {
@@ -243,6 +249,104 @@ describeDatabase(__filename, 'the names of the catalogs on a real database', () 
       expect([await inSpace1(() => service.list(ADMIN_USER)), await searchTextOfCase()]).toEqual(before);
       const [{ details }] = (await auditOf(() => inSpace1(() => service.update(renamed, { name: 'Epsilon' })))) as { details: unknown }[];
       expect(details).toEqual({ before: { name: expect.any(String) as string }, after: { name: 'Epsilon' }, ...(searched ? { reindexedCases: 1 } : {}) });
+    });
+  });
+
+  // The API checks who can be one under the lock of that user; the key of the database goes to the membership, so
+  // no link leaves the space.
+  describe('a responsible linked to a user', () => {
+    let assignees: AssigneesService;
+    /** The users, by what each one is in space 1. */
+    const people: Record<string, number> = {};
+
+    /** What a write that is refused ends in: its status and its message. */
+    async function refusalOf(work: Promise<unknown>): Promise<string> {
+      const error = await work.then(
+        () => undefined,
+        (thrown: unknown) => thrown,
+      );
+      return error instanceof HttpException ? `${error.getStatus()} ${error.message}` : `no fue un rechazo: ${String(error)}`;
+    }
+
+    beforeAll(async () => {
+      assignees = new AssigneesService(prisma, audit, new EventsService());
+      const agent = await client.spaceRole.findUniqueOrThrow({ where: { spaceId_systemKey: { spaceId: 1, systemKey: 'AGENT' } } });
+      const elsewhere = await client.spaceRole.create({ data: { spaceId: 2, name: 'Agentes', nameKey: 'agentes' } });
+      const person = async (key: string, name: string, user: Partial<Prisma.UserCreateInput>, membership?: Partial<Prisma.MembershipUncheckedCreateInput>) => {
+        people[key] = (await client.user.create({ data: { username: `enlace-${key}`, name, ...user } })).id;
+        if (membership) await client.membership.create({ data: { userId: people[key], spaceId: 1, roleId: agent.id, ...membership } });
+      };
+      await person('lucia', 'Lucía Activa', {}, {});
+      await person('teo', 'Teo Activo', {}, {});
+      await person('quitado', 'Mario Quitado', {}, { removedAt: new Date('2026-12-01T00:00:00Z') });
+      await person('pausado', 'Nora Pausada', {}, { active: false });
+      await person('bloqueado', 'Óscar Bloqueado', { active: false }, {});
+      await person('asistente', 'Asistente', { isAssistant: true }, {});
+      await person('otro', 'Pía de Otro Espacio', {});
+      await client.membership.create({ data: { userId: people.otro, spaceId: 2, roleId: elsewhere.id } });
+    }, SLOW_MS);
+
+    it('links one to an active member of the space, refuses anybody else in Spanish, and unlinks it', async () => {
+      const linked = await inSpace1(() => assignees.create({ name: 'Enlace Uno', userId: people.lucia }));
+      expect(linked).toMatchObject({ name: 'Enlace Uno', userId: people.lucia, userName: 'Lucía Activa', active: true });
+      const other = await inSpace1(() => assignees.create({ name: 'Enlace Dos' }));
+      expect(other).toMatchObject({ userId: null, userName: null });
+
+      // Taken out, paused in the space, without access, a member of another space only, and nobody.
+      for (const key of ['quitado', 'pausado', 'bloqueado', 'otro']) {
+        expect([key, await refusalOf(inSpace1(() => assignees.update(other.id, { userId: people[key] })))]).toEqual([key, `400 ${NOT_A_MEMBER}`]);
+        expect([key, await refusalOf(inSpace1(() => assignees.create({ name: `Enlace ${key}`, userId: people[key] })))]).toEqual([key, `400 ${NOT_A_MEMBER}`]);
+      }
+      expect(await refusalOf(inSpace1(() => assignees.update(other.id, { userId: 2_000_000_000 })))).toBe(`400 ${NOT_A_MEMBER}`);
+      expect(await refusalOf(inSpace1(() => assignees.update(other.id, { userId: people.asistente })))).toBe(`400 ${ASSISTANT_REFUSED}`);
+      expect(ASSISTANT_REFUSED).toBe('El usuario asistente no puede ser responsable.');
+      expect(await refusalOf(inSpace1(() => assignees.update(other.id, { userId: people.lucia })))).toBe('409 Ese usuario ya es el responsable «Enlace Uno».');
+      expect(await refusalOf(inSpace1(() => assignees.create({ name: 'Enlace Tres', userId: people.lucia })))).toBe('409 Ese usuario ya es el responsable «Enlace Uno».');
+      const stored = () => client.assignee.findMany({ where: { name: { startsWith: 'Enlace' } }, select: { name: true, userId: true }, orderBy: { name: 'asc' } });
+      expect(await stored()).toEqual([
+        { name: 'Enlace Dos', userId: null },
+        { name: 'Enlace Uno', userId: people.lucia },
+      ]);
+
+      // A rename leaves the link as it is; the user goes from one to the other once the first one lets them go.
+      expect(await inSpace1(() => assignees.update(linked.id, { name: 'Enlace Uno A' }))).toMatchObject({ userId: people.lucia, userName: 'Lucía Activa' });
+      expect(await inSpace1(() => assignees.update(linked.id, { userId: people.teo }))).toMatchObject({ userId: people.teo, userName: 'Teo Activo' });
+      expect(await inSpace1(() => assignees.update(other.id, { userId: people.lucia }))).toMatchObject({ userId: people.lucia, userName: 'Lucía Activa' });
+      expect(await inSpace1(() => assignees.update(other.id, { userId: null }))).toMatchObject({ userId: null, userName: null });
+      expect(await stored()).toEqual([
+        { name: 'Enlace Dos', userId: null },
+        { name: 'Enlace Uno A', userId: people.teo },
+      ]);
+    });
+
+    it('leaves a row of the audit with the user of each link, and none for linking the same one again', async () => {
+      let id = 0;
+
+      const rows = await auditOf(async () => {
+        id = (await inSpace1(() => assignees.create({ name: 'Enlace Cuatro', userId: people.lucia }))).id;
+        await inSpace1(() => assignees.update(id, { userId: people.lucia }));
+        await inSpace1(() => assignees.update(id, { userId: null }));
+        await inSpace1(() => assignees.remove(id));
+      });
+
+      const lucia = { userId: people.lucia, userName: 'Lucía Activa' };
+      expect(rows).toEqual([
+        { action: 'catalog.assignee.created', target: `assignee ${id}`, details: { name: 'Enlace Cuatro', active: true, ...lucia } },
+        { action: 'catalog.assignee.updated', target: `assignee ${id}`, details: { before: lucia, after: { userId: null, userName: null } } },
+        { action: 'catalog.assignee.deleted', target: `assignee ${id}`, details: { name: 'Enlace Cuatro', active: true, userId: null, userName: null } },
+      ]);
+    });
+
+    // As the author of a case: the link stays, and who reads it says whether it counts. The database shows a space
+    // the users that are or were in it.
+    it('keeps the link, and the name, of a member taken out of the space, who cannot be linked again elsewhere', async () => {
+      const { id } = await inSpace1(() => assignees.create({ name: 'Enlace Cinco', userId: people.lucia }));
+      await client.membership.update({ where: { userId_spaceId: { userId: people.lucia, spaceId: 1 } }, data: { removedAt: new Date() } });
+
+      expect((await inSpace1(() => assignees.list(ADMIN_USER))).find((entry) => entry.id === id)).toMatchObject({ userId: people.lucia, userName: 'Lucía Activa' });
+      expect(await inSpace1(() => assignees.update(id, { name: 'Enlace Cinco', userId: people.lucia }))).toMatchObject({ userId: people.lucia, userName: 'Lucía Activa' });
+      expect(await refusalOf(inSpace1(() => assignees.update(id, { userId: people.quitado })))).toBe(`400 ${NOT_A_MEMBER}`);
+      await client.membership.update({ where: { userId_spaceId: { userId: people.lucia, spaceId: 1 } }, data: { removedAt: null } });
     });
   });
 

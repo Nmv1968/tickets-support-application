@@ -322,6 +322,10 @@ test('un espacio se exporta cifrado desde la consola, y con lo que se descarga s
   const role = await space.api.createRole(`Solo lectura ${uid}`, ['casos.ver']);
   const [admin, reader] = [await newUser('ADMIN', space), await newUser(role, space)];
   const company = await space.api.createCompany(`Óptica Demo ${uid}`);
+  // Responsibles with their users: the one of the admin, who is the same person in the copy, and the one of the reader, who is made again.
+  const [adminAssignee, readerAssignee] = [await space.api.createAssignee(`Responsable Demo ${uid}`), await space.api.createAssignee(`Lectora Demo ${uid}`)];
+  await space.api.linkAssignee(adminAssignee, admin);
+  await space.api.linkAssignee(readerAssignee, reader);
   const ticket = await space.api.createTicket({ companyId: company.id, description: `Caso que viaja ${uid}` });
   await space.api.addNote(ticket.id, `Observación que viaja ${uid}`);
   await space.api.attach(ticket.id, [PNG]);
@@ -390,8 +394,16 @@ test('un espacio se exporta cifrado desde la consola, y con lo que se descarga s
   await importButton(page).click();
   await expect(stage(page, `«${name}» ya está aquí`)).toBeVisible();
 
+  const madeAgain = (await login(again.username, again.password)).user;
+  expect(madeAgain).toMatchObject({ space: { slug, name }, spaceRole: { name: role.name, systemKey: null }, permissions: ['casos.ver'], superadmin: false });
   const copy = await Api.loggedIn(admin, slug);
   try {
+    // Each responsible is the one of the same person: the admin, in the same account, and the reader, in the new one.
+    const linked = (await copy.assignees()).map(({ name, userId, userName }) => ({ name, userId, userName }));
+    expect(linked.sort((a, b) => a.name.localeCompare(b.name))).toEqual([
+      { name: readerAssignee.name, userId: madeAgain.id, userName: reader.name },
+      { name: adminAssignee.name, userId: admin.id, userName: admin.name },
+    ]);
     const [found] = await copy.searchTickets(uid);
     expect(found).toMatchObject({ code: ticket.code, company: company.name, description: ticket.description });
     const { notes, attachments } = await copy.get<{ notes: { text: string }[]; attachments: { id: number; filename: string }[] }>(`/api/tickets/${found.id}`);
@@ -401,7 +413,6 @@ test('un espacio se exporta cifrado desde la consola, y con lo que se descarga s
   } finally {
     await copy.dispose();
   }
-  expect((await login(again.username, again.password)).user).toMatchObject({ space: { slug, name }, spaceRole: { name: role.name, systemKey: null }, permissions: ['casos.ver'], superadmin: false });
 });
 
 test('una parte de una subida no pasa de su tamaño', async () => {

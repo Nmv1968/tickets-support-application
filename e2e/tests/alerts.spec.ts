@@ -174,6 +174,8 @@ test('un superadmin que entra a un espacio que no es suyo avisa a quien lo admin
   await expect(drawer.getByRole('heading', { name: 'Alertas de seguridad (2)' })).toBeVisible();
   await expect(drawer.getByRole('list', { name: 'Alertas nuevas' }).getByRole('listitem')).toHaveCount(2);
   await expect(drawer.getByText(text)).toBeVisible();
+  // Described by the title of its section: the one of the cases assigned to the person is named almost the same («Marcar como leídos»).
+  await expect(drawer.getByRole('button', { name: 'Marcar como leídas' })).toHaveAccessibleDescription('Alertas de seguridad (2)');
   await drawer.getByRole('button', { name: 'Marcar como leídas' }).click();
   await expect(drawer.getByText('Ya leídas (2)')).toBeFocused();
 

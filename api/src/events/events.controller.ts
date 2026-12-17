@@ -33,6 +33,12 @@ const SESSION: MessageEvent = { type: 'session', data: '' };
 /** There is an alert more of the space: the browser asks for them again. It says nothing else. */
 const ALERTS: MessageEvent = { type: 'alerts', data: '' };
 
+/**
+ * The notices of the user of the stream changed (`EventsService.noticesChanged`): one more, fewer, or read. The
+ * browser asks for them again (`GET /api/notices`). It says nothing else either.
+ */
+const NOTICES: MessageEvent = { type: 'notices', data: '' };
+
 /** A change as a stream sends it: what the browsers read. Its space (`SpaceEvent`) is not in it: only the server uses it. */
 function changeMessage({ scope, ticketId, created, clientId }: ChangeEvent): MessageEvent {
   return { type: 'change', data: { scope, ticketId, created, clientId } };
@@ -100,7 +106,7 @@ export class EventsController {
    * lists when something arrives, so a case registered from another screen or by an assistant through
    * MCP shows up without reloading. Needs a session and a space like every other route of a team, and
    * passes on only what its user may see there (`sees`); who administers the space hears of its alerts
-   * too. The periodic `ping` keeps proxies from closing
+   * too, and who may see the cases, of the notices for them. The periodic `ping` keeps proxies from closing
    * an idle connection. One user has a number of them at most (`OpenStreams`): 429 to one more.
    *
    * JwtGuard looks at the token and the space only when the stream opens, so the stream itself ends
@@ -135,6 +141,10 @@ export class EventsController {
       filter(({ spaceId }) => viewer.administrator && spaceId === viewer.spaceId),
       map(() => ALERTS),
     );
+    const notices = this.events.notices$.pipe(
+      filter((notice) => itsOwn(notice) && viewer.permissions.includes('casos.ver')),
+      map(() => NOTICES),
+    );
     const another = merge(
       this.events.membershipChanged$.pipe(filter(itsOwn)),
       this.events.rolesChanged$.pipe(filter(({ roleId, spaceId }) => roleId === viewer.roleId && spaceId === viewer.spaceId)),
@@ -143,7 +153,7 @@ export class EventsController {
     // there was a stream to hear it, the database says. A check still waiting for the database when the
     // next one is due: that one is skipped.
     const heartbeat = timer(0, HEARTBEAT_MS).pipe(exhaustMap(() => this.check(token, user, viewer)));
-    const messages = merge(changes, alerts, another, heartbeat).pipe(
+    const messages = merge(changes, alerts, notices, another, heartbeat).pipe(
       takeWhile((message): message is MessageEvent => message !== null),
       takeWhile((message) => message !== SESSION, true),
       takeUntil(ended),

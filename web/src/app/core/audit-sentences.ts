@@ -71,41 +71,57 @@ const permissionsFact = (label: string, permissions: unknown): AuditFact[] =>
 
 /** How the value of a field is said. */
 type Shows = (value: unknown) => string;
+/** The same, for a field said with another one of its side of an edit (`before` or `after`), which `side` is. */
+type ShowsWith = (value: unknown, side: Details) => string;
 
 const before = (details: Details, field: string): unknown => detailsIn(details['before'])[field];
 const after = (details: Details, field: string): unknown => detailsIn(details['after'])[field];
 /** Whether the edit changed `field`: the details have only the ones it did. */
 const edited = (details: Details, field: string): boolean => Object.hasOwn(detailsIn(details['after']), field);
-const fromTo = (details: Details, field: string, shows: Shows): string => `de ${shows(before(details, field))} a ${shows(after(details, field))}`;
+const fromTo = (details: Details, field: string, shows: ShowsWith): string =>
+  `de ${shows(before(details, field), detailsIn(details['before']))} a ${shows(after(details, field), detailsIn(details['after']))}`;
 /** The fields the edit changed, as they were and as they are. */
-const changes = (details: Details, fields: Readonly<Record<string, { label: string; shows: Shows }>>): AuditFact[] =>
+const changes = (details: Details, fields: Readonly<Record<string, { label: string; shows: ShowsWith }>>): AuditFact[] =>
   Object.entries(fields)
     .filter(([field]) => edited(details, field))
     .map(([field, { label, shows }]) => ({ label, value: fromTo(details, field, shows) }));
 
 const activeText = (value: unknown): string => (value === true ? 'activo' : 'inactivo');
+/**
+ * The user a responsible is linked to: by the name the details have next to the id (`userName`),
+ * else by number. "ninguno" for none.
+ */
+const linkedUser = (userId: unknown, side: Details): string => {
+  if (userId === null) return 'ninguno';
+  const name = side['userName'];
+  return typeof name === 'string' ? name : `n.º ${text(userId)}`;
+};
+/** The user a responsible was created or deleted with, when there was one. */
+const linkFact = (details: Details): AuditFact[] => (details['userId'] === null || details['userId'] === undefined ? [] : fact('Usuario', linkedUser(details['userId'], details)));
 
 /** A kind of entry of a catalog, as a sentence names it. */
 interface Entry {
   the: string;
   of: string;
+  to: string;
 }
 
-const COMPANY: Entry = { the: 'la empresa', of: 'de la empresa' };
-const ASSIGNEE: Entry = { the: 'el responsable', of: 'del responsable' };
-const SUPPORT_TYPE: Entry = { the: 'el tipo de soporte', of: 'del tipo de soporte' };
-const MODULE: Entry = { the: 'el módulo', of: 'del módulo' };
+const COMPANY: Entry = { the: 'la empresa', of: 'de la empresa', to: 'a la empresa' };
+const ASSIGNEE: Entry = { the: 'el responsable', of: 'del responsable', to: 'al responsable' };
+const SUPPORT_TYPE: Entry = { the: 'el tipo de soporte', of: 'del tipo de soporte', to: 'al tipo de soporte' };
+const MODULE: Entry = { the: 'el módulo', of: 'del módulo', to: 'al módulo' };
 
-/** What may change in an entry of a catalog, what matters most first. */
+/** What may change in an entry of a catalog, what matters most first. `userId`: the user of the space a responsible is linked to. */
 const ENTRY_FIELDS = {
   name: { label: 'Nombre', shows: quoted },
   active: { label: 'Estado', shows: activeText },
+  userId: { label: 'Usuario', shows: linkedUser },
   parent: { label: 'Dentro de', shows: (parent: unknown) => (parent === null ? 'ninguno' : quoted(detailsIn(parent)['name'])) },
   color: { label: 'Color', shows: text },
 } as const;
 
 /** An edit of an entry says the first of the fields it changed; with more than one, they are all in its facts. */
-function entryEdited({ the, of }: Entry, details: Details, { target }: AuditRow): string {
+function entryEdited({ the, of, to }: Entry, details: Details, { target }: AuditRow): string {
   const changed = Object.keys(ENTRY_FIELDS).filter((field) => edited(details, field)) as (keyof typeof ENTRY_FIELDS)[];
   const more = changed.length > 1 ? ', y otros datos' : '';
   // The details say its name only when that is what changed.
@@ -115,6 +131,12 @@ function entryEdited({ the, of }: Entry, details: Details, { target }: AuditRow)
       return `Cambió el nombre ${of} ${fromTo(details, 'name', quoted)}${more}`;
     case 'active':
       return `${after(details, 'active') === true ? 'Activó' : 'Desactivó'} ${the} ${name}${more}`;
+    case 'userId': {
+      const user = (side: 'before' | 'after'): string => linkedUser(detailsIn(details[side])['userId'], detailsIn(details[side]));
+      if (before(details, 'userId') === null) return `Le puso el usuario ${user('after')} ${to} ${name}${more}`;
+      if (after(details, 'userId') === null) return `Le quitó el usuario ${user('before')} ${to} ${name}${more}`;
+      return `Cambió el usuario ${of} ${name} ${fromTo(details, 'userId', linkedUser)}${more}`;
+    }
     case 'parent':
       return `${after(details, 'parent') === null ? `Sacó ${the} ${name} de ${ENTRY_FIELDS.parent.shows(before(details, 'parent'))}` : `Puso ${the} ${name} dentro de ${ENTRY_FIELDS.parent.shows(after(details, 'parent'))}`}${more}`;
     case 'color':
@@ -354,9 +376,9 @@ const ACTIONS: Readonly<Record<string, ActionText>> = {
   'catalog.company.created': { group: 'catalogs', name: 'Empresa creada', says: (d) => `Creó la empresa ${quoted(d['name'])}` },
   'catalog.company.updated': { group: 'catalogs', name: 'Empresa editada', says: (d, row) => entryEdited(COMPANY, d, row), facts: entryFacts },
   'catalog.company.deleted': { group: 'catalogs', name: 'Empresa eliminada', says: (d) => `Eliminó la empresa ${quoted(d['name'])}` },
-  'catalog.assignee.created': { group: 'catalogs', name: 'Responsable creado', says: (d) => `Creó el responsable ${quoted(d['name'])}` },
+  'catalog.assignee.created': { group: 'catalogs', name: 'Responsable creado', says: (d) => `Creó el responsable ${quoted(d['name'])}`, facts: linkFact },
   'catalog.assignee.updated': { group: 'catalogs', name: 'Responsable editado', says: (d, row) => entryEdited(ASSIGNEE, d, row), facts: entryFacts },
-  'catalog.assignee.deleted': { group: 'catalogs', name: 'Responsable eliminado', says: (d) => `Eliminó el responsable ${quoted(d['name'])}` },
+  'catalog.assignee.deleted': { group: 'catalogs', name: 'Responsable eliminado', says: (d) => `Eliminó el responsable ${quoted(d['name'])}`, facts: linkFact },
   'catalog.supportType.created': { group: 'catalogs', name: 'Tipo de soporte creado', says: (d) => `Creó el tipo de soporte ${quoted(d['name'])}` },
   'catalog.supportType.updated': { group: 'catalogs', name: 'Tipo de soporte editado', says: (d, row) => entryEdited(SUPPORT_TYPE, d, row), facts: entryFacts },
   'catalog.supportType.deleted': { group: 'catalogs', name: 'Tipo de soporte eliminado', says: (d) => `Eliminó el tipo de soporte ${quoted(d['name'])}` },

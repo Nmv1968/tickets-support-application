@@ -27,7 +27,7 @@ import { INITIAL_SLA, SpaceProvisioner } from '../spaces/space-provisioner';
 import { createScopedPrisma, createTenantPrisma } from '../spaces/tenant-prisma';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
 import { NEW_ROWS, SCHEMA, SPACE_TABLES, baseRows, containerPgRestore, createTestDatabase, describeDatabase, prismaCli, setSpace } from './testing';
-import type { SpaceTable, TestDatabase } from './testing';
+import type { TestDatabase } from './testing';
 
 // The package of a space and the backup of v1, on a real PostgreSQL and as the role the API connects as
 // (docs/multi-tenant.md 6.2): what is imported is what was exported, column by column and file by file; what
@@ -239,7 +239,7 @@ describeDatabase(__filename, 'the export and the import of a space', () => {
       await owner.company.create({ data: { ...data, name: 'Empresa Dos', sortKey: 'empresa dos', active: false, createdAt: at(4) } }),
     ];
     const assignees = [
-      await owner.assignee.create({ data: { ...data, name: 'Responsable Uno', nameKey: 'responsable uno', createdAt: at(5) } }),
+      await owner.assignee.create({ data: { ...data, name: 'Responsable Uno', nameKey: 'responsable uno', userId: admin, createdAt: at(5) } }),
       await owner.assignee.create({ data: { ...data, name: 'Responsable Dos', nameKey: 'responsable dos', active: false, createdAt: at(6) } }),
     ];
     const types = [
@@ -367,7 +367,8 @@ describeDatabase(__filename, 'the export and the import of a space', () => {
       SELECT c.relname::text AS name FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'spaceId' AND NOT a.attisdropped
       WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')`;
     expect(tables.map(({ name }) => name).filter((name) => !(name in TABLES) && typeof NOT_IN_PACKAGE[name] !== 'string')).toEqual([]);
-    expect(SPACE_TABLES.filter((name) => !(name in TABLES))).toEqual([]);
+    // The one a package leaves out on purpose: the notices of the bell (`NOT_IN_PACKAGE`).
+    expect(SPACE_TABLES.filter((name) => !(name in TABLES))).toEqual(['Notice']);
   });
 
   it('gives a counter to the space that was the only one, as any second space does, and changes nothing else of it', async () => {
@@ -538,6 +539,14 @@ describeDatabase(__filename, 'the export and the import of a space', () => {
   it('links a user to an account, with what they wrote, and nothing of that account changes', async () => {
     const from = await filledSpace();
     const { path } = await exported(from.id);
+    const author = await owner.user.findUniqueOrThrow({ where: { username: `${from.slug}-autor` } });
+    // A package made by hand: a responsible of somebody who was never in the space, whose account is not put in it.
+    const handMade = (source: ImportSource): ImportSource =>
+      Object.assign(Object.create(source) as ImportSource, {
+        rows: async function* (asked: TableName) {
+          for await (const row of source.rows(asked)) yield asked === 'Assignee' && (row as RowOf<'Assignee'>).name === 'Responsable Dos' ? { ...row, userId: author.id } : row;
+        },
+      });
     const account = await owner.user.create({ data: { username: `ana-${made}`, name: 'Ana', passwordHash: 'x', tokenVersion: 4 } });
     const accounts = await owner.user.findMany({ where: { username: { startsWith: `${from.slug}-` } }, orderBy: { id: 'asc' } });
     const preview = await reading(path, ({ preview: shown }) => Promise.resolve(shown));
@@ -550,6 +559,7 @@ describeDatabase(__filename, 'the export and the import of a space', () => {
         [`${from.slug}-autor`]: { action: 'link', userId: eva },
         [`${from.slug}-lectora`]: { action: 'createInactive', username: `lectora-${made}` },
       },
+      broken: handMade,
     });
 
     expect(users).toMatchObject({ linked: 2 });
@@ -565,6 +575,35 @@ describeDatabase(__filename, 'the export and the import of a space', () => {
     // A superadmin who only wrote in it is not put in it: their name shows in every space.
     expect(memberships.map(({ userId, active, role }) => [userId, active, role.systemKey])).toEqual([[account.id, true, 'ADMIN']]);
     expect(await owner.auditLog.count({ where: { spaceId: space.id, action: 'memberships.added' } })).toBe(1);
+    // The responsible of the administrator is the one of the account; the other one, with nobody to be, loses the link.
+    const assignees = await owner.assignee.findMany({ where: { spaceId: space.id }, select: { name: true, userId: true }, orderBy: { name: 'asc' } });
+    expect(assignees).toEqual([
+      { name: 'Responsable Dos', userId: null },
+      { name: 'Responsable Uno', userId: account.id },
+    ]);
+  }, SLOW_MS);
+
+  // The API refuses that link (`ASSISTANT_REFUSED`), and the assistant is a member of the new space all the same.
+  it('links no responsible to the assistant of the new space, which a package made by hand may ask for', async () => {
+    const from = await filledSpace();
+    const { path } = await exported(from.id);
+    const helper = await owner.user.findUniqueOrThrow({ where: { username: `${from.slug}-asistente` } });
+    const handMade = (source: ImportSource): ImportSource =>
+      Object.assign(Object.create(source) as ImportSource, {
+        rows: async function* (asked: TableName) {
+          for await (const row of source.rows(asked)) yield asked === 'Assignee' && (row as RowOf<'Assignee'>).name === 'Responsable Dos' ? { ...row, userId: helper.id } : row;
+        },
+      });
+
+    const { space, assistant } = await imported(path, { broken: handMade });
+
+    expect(await owner.membership.count({ where: { spaceId: space.id, userId: assistant!.id, active: true, removedAt: null } })).toBe(1);
+    const { userId: admin } = await owner.membership.findFirstOrThrow({ where: { spaceId: space.id, role: { systemKey: 'ADMIN' } } });
+    const assignees = await owner.assignee.findMany({ where: { spaceId: space.id }, select: { name: true, userId: true }, orderBy: { name: 'asc' } });
+    expect(assignees).toEqual([
+      { name: 'Responsable Dos', userId: null },
+      { name: 'Responsable Uno', userId: admin },
+    ]);
   }, SLOW_MS);
 
   it('records the export and the import, in the space and in the installation', async () => {
@@ -763,7 +802,7 @@ describeDatabase(__filename, 'the export and the import of a space', () => {
     }, SLOW_MS);
 
     it('has as many rows of each table as the backup, and no other space changes', async () => {
-      const tables = Object.keys(fixture.counts).filter((name): name is SpaceTable => name in TABLES && name !== 'User');
+      const tables = Object.keys(fixture.counts).filter((name): name is Exclude<TableName, 'User'> => name in TABLES && name !== 'User');
       const counts = await Promise.all(tables.map(async (table) => [table, (await rowsHere(table)).length]));
       expect(Object.fromEntries(counts)).toEqual(Object.fromEntries(tables.map((table) => [table, fixture.counts[table]])));
       expect((await rowsHere('Membership')).length).toBe(fixture.counts.User);
