@@ -10,12 +10,18 @@ import type { ScopedClient } from './tenant-prisma';
 // `sessionUser` (common/auth.ts), so that the three always agree on who may come in, and where.
 
 /**
+ * A space somebody may be in: neither deleted nor still being imported (`SpaceStatus.IMPORTING`, phase 6),
+ * which is nobody's until its import ends. Its slug and its name are taken meanwhile.
+ */
+export const OPEN_SPACE = { deletedAt: null, status: { not: SpaceStatus.IMPORTING } } satisfies Prisma.SpaceWhereInput;
+
+/**
  * What says who a user is and where they may work, in one query: the user, and each of their
  * memberships with its role and its space. Read it under `forUser`: a query of a request may not follow
  * `User.memberships` (`ACCESS_RELATIONS` of prisma-extension.ts).
  *
- * Only the memberships that may let them in: neither the ones of a deleted space nor the ones they were
- * taken out of. Prisma reads each role in a statement of its own, after the memberships, and the purge of
+ * Only the memberships that may let them in: neither the ones of a space that is not open (`OPEN_SPACE`) nor
+ * the ones they were taken out of. Prisma reads each role in a statement of its own, after the memberships, and the purge of
  * a space, or who deletes a role, may take it away in between. The query would fail, in whatever space its
  * user works.
  */
@@ -28,7 +34,7 @@ export const SESSION_USER = {
   mustChangePassword: true,
   tokenVersion: true,
   memberships: {
-    where: { removedAt: null, space: { deletedAt: null } },
+    where: { removedAt: null, space: OPEN_SPACE },
     orderBy: { spaceId: 'asc' },
     select: {
       active: true,
@@ -76,8 +82,9 @@ export interface SpaceSummary {
 
 type Membership = Access['memberships'][number];
 
-/** Whether the user is in the space of a membership: active there, not taken out, and the space not deleted. */
-const belongs = ({ active, removedAt, space }: Membership): boolean => active && removedAt === null && space.deletedAt === null;
+/** Whether the user is in the space of a membership: active there, not taken out, and the space open (`OPEN_SPACE`). */
+const belongs = ({ active, removedAt, space }: Membership): boolean =>
+  active && removedAt === null && space.deletedAt === null && space.status !== SpaceStatus.IMPORTING;
 
 /** Whether a membership lets its user in: a suspended space is closed for its members, and not for a superadmin. */
 const letsIn = (membership: Membership, superadmin: boolean): boolean => belongs(membership) && (superadmin || membership.space.status === SpaceStatus.ACTIVE);
@@ -91,9 +98,9 @@ const throughMembership = ({ role, space }: Membership, superadmin: boolean): Sp
   viaSuperadmin: false,
 });
 
-/** Whether the installation has more than one space that is not deleted: from the second one on, the web writes the space in its addresses. */
+/** Whether the installation has more than one space (`OPEN_SPACE`): from the second one on, the web writes the space in its addresses. */
 export async function hasSeveralSpaces(db: Pick<ScopedClient, 'space'>): Promise<boolean> {
-  return (await db.space.count({ where: { deletedAt: null } })) > 1;
+  return (await db.space.count({ where: OPEN_SPACE })) > 1;
 }
 
 /**
@@ -101,7 +108,7 @@ export async function hasSeveralSpaces(db: Pick<ScopedClient, 'space'>): Promise
  * a superadmin needs a membership that lets them in.
  *
  * With `slug`, the space the request names (`X-Space`): through their membership or, for a superadmin,
- * through being one, in any space that is not deleted, suspended or not. Throws the 404 of a space that
+ * through being one, in any open space (`OPEN_SPACE`), suspended or not. Throws the 404 of a space that
  * is not there for them, the same whatever the reason (`SpaceNotFoundException`).
  *
  * Without it, the space that needs no choice: the only one their memberships let them in, as with one
@@ -117,7 +124,7 @@ export async function spaceAccess(db: Pick<ScopedClient, 'space'>, user: Access,
   if (slug !== undefined) {
     const membership = usable.find(({ space }) => space.slug === slug);
     if (membership) return throughMembership(membership, superadmin);
-    const space = superadmin ? await db.space.findFirst({ where: { slug, deletedAt: null }, select: { id: true, slug: true, name: true } }) : null;
+    const space = superadmin ? await db.space.findFirst({ where: { slug, ...OPEN_SPACE }, select: { id: true, slug: true, name: true } }) : null;
     if (!space) throw new SpaceNotFoundException();
     return { space, role: SystemRole.ADMIN, spaceRole: null, permissions: [...PERMISSION_KEYS], viaSuperadmin: true };
   }
@@ -126,11 +133,11 @@ export async function spaceAccess(db: Pick<ScopedClient, 'space'>, user: Access,
   return direct ? throughMembership(usable[0], superadmin) : { space: null, role: null, spaceRole: null, permissions: [], viaSuperadmin: false };
 }
 
-/** The spaces the user may choose from, by name: the ones they belong to, the suspended ones too, and all of them for a superadmin. Never a deleted one. */
+/** The spaces the user may choose from, by name: the ones they belong to, the suspended ones too, and all of them for a superadmin. Only open ones (`OPEN_SPACE`). */
 export async function spaceSummaries(db: Pick<ScopedClient, 'space'>, user: Access): Promise<SpaceSummary[]> {
   const memberships = user.memberships.filter(belongs);
   const spaces = user.isSuperadmin
-    ? await db.space.findMany({ where: { deletedAt: null }, select: { id: true, slug: true, name: true, status: true } })
+    ? await db.space.findMany({ where: OPEN_SPACE, select: { id: true, slug: true, name: true, status: true } })
     : memberships.map(({ space }) => space);
   return spaces
     .map(({ id, slug, name, status }) => ({

@@ -53,6 +53,17 @@ describe('the events of the audit', () => {
     expect(ofASpace).toEqual(['auth.space_entered']);
     // What is done to a space from the console is of the installation, and its administrators see it too.
     const both = Object.entries(AUDIT_SCOPES).filter(([, scope]) => scope === 'both');
-    expect(both.map(([action]) => action)).toEqual(['space.created', 'space.renamed', 'space.suspended', 'space.reactivated', 'space.default_changed', 'space.deleted']);
+    expect(both.map(([action]) => action)).toEqual([
+      'space.created',
+      'space.renamed',
+      'space.suspended',
+      'space.reactivated',
+      'space.default_changed',
+      'space.deleted',
+      'space.exported',
+      'space.import_started',
+      'space.import_completed',
+      'space.import_failed',
+    ]);
   });
 });

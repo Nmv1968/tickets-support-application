@@ -7,6 +7,7 @@ import type { AuditDetails } from './audit/actions';
 import { AuditService } from './audit/audit.service';
 import { END_SESSIONS } from './common/session-token';
 import { EventsService } from './events/events.service';
+import { OPEN_SPACE } from './spaces/access';
 import { readDefaultSpaceId } from './spaces/default-space';
 import { asConsole, withSpace } from './spaces/space-context';
 import { SpaceProvisioner } from './spaces/space-provisioner';
@@ -160,7 +161,7 @@ export class SeedService implements OnApplicationBootstrap {
   private async assistantSpace(defaultId: number): Promise<number> {
     if (!process.env.MCP_PASSWORD) return defaultId;
     const username = seededUsernames(process.env).assistant;
-    const others = await this.prisma.space.findMany({ where: { deletedAt: null, id: { not: defaultId } }, select: { id: true, name: true }, orderBy: { id: 'asc' } });
+    const others = await this.prisma.space.findMany({ where: { ...OPEN_SPACE, id: { not: defaultId } }, select: { id: true, name: true }, orderBy: { id: 'asc' } });
     if (others.length === 0) return defaultId;
     const isIn = (id: number, user: Prisma.UserWhereInput): Promise<boolean> =>
       withSpace(id, async () => (await this.prisma.membership.count({ where: { removedAt: null, user: { ...user, isAssistant: true } } })) > 0);

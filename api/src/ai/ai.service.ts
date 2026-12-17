@@ -22,6 +22,7 @@ import {
   todayDateOnly,
 } from '../common/labels';
 import { currentSpaceId } from '../spaces/current-space';
+import { readDefaultSpaceId } from '../spaces/default-space';
 import { lockEdit } from '../spaces/edit-lock';
 import { TenantPrisma } from '../spaces/tenant-prisma';
 import { TEXT_MAX } from '../tickets/ticket-input';
@@ -282,7 +283,7 @@ export class AiService {
 
     const answer = await ADAPTERS[provider].complete(cred, {
       model,
-      system: await buildReplyPrompt(),
+      system: buildReplyPrompt(await this.styleGuide()),
       text: `Datos del caso:\n"""\n${caseText}\n"""\n\nEscribe el mensaje para el cliente.`,
       images: [],
       json: false,
@@ -347,17 +348,24 @@ export class AiService {
 
     return { cred: { apiKey, baseUrl }, model: row?.model ?? null };
   }
+
+  /** Read on every call, so the team can edit the file without restarting the API. */
+  private async styleGuide(): Promise<string> {
+    const own = currentSpaceId() === (await readDefaultSpaceId(this.prisma));
+    return readStyleGuide(own ? [TEAM_STYLE_FILE, GENERAL_STYLE_FILE] : [GENERAL_STYLE_FILE]);
+  }
 }
 
 /**
  * The writing guide for client messages, also read by the MCP server. A team's own guide goes in
  * `estilo-respuestas.local.md`, next to the general one the project ships: that file is not under
- * version control and, when it exists, it is the one used.
+ * version control and, when it exists, it is the one used. Only in the default space: it is of the team
+ * that has the server, and the other ones get the general guide (docs/multi-tenant.md, Q11).
  */
-const REPLY_STYLE_FILES = ['estilo-respuestas.local.md', 'estilo-respuestas.md'].map((name) => resolve(process.cwd(), 'assets', name));
+const [TEAM_STYLE_FILE, GENERAL_STYLE_FILE] = ['estilo-respuestas.local.md', 'estilo-respuestas.md'].map((name) => resolve(process.cwd(), 'assets', name));
 
 /** The first guide that exists and has text, in the order given. Empty when there is none. */
-export async function readStyleGuide(files: string[] = REPLY_STYLE_FILES): Promise<string> {
+export async function readStyleGuide(files: string[]): Promise<string> {
   for (const file of files) {
     const text = await readFile(file, 'utf8').catch(() => '');
     if (text.trim()) return text;
@@ -365,13 +373,8 @@ export async function readStyleGuide(files: string[] = REPLY_STYLE_FILES): Promi
   return '';
 }
 
-/**
- * Prompt for the client reply. The style guide is read on every call, so the team can
- * edit the file without restarting the API. Without the file a short default applies.
- */
-async function buildReplyPrompt(): Promise<string> {
-  const style = await readStyleGuide();
-
+/** Prompt for the client reply, with the style guide to follow. Without one, a short default applies. */
+function buildReplyPrompt(style: string): string {
   return `Trabajas con el equipo interno de soporte técnico de un producto de software. Un técnico terminó de atender un caso y necesita el mensaje para avisarle al cliente. Lo va a copiar y enviar por WhatsApp o correo, así que escribe el mensaje tal como debe llegarle al cliente.
 
 El mensaje es para la persona de la empresa cliente que pidió el soporte. No conoces su nombre ni su género: usa un saludo que no dependa de ellos. Cuenta qué se reportó y qué se hizo para resolverlo, usando solo lo que consta en el caso y sus observaciones: si no dicen cómo se resolvió, di que quedó resuelto sin suponer la causa ni la solución. Si las observaciones mencionan algo que el cliente debe hacer o tener en cuenta, inclúyelo.

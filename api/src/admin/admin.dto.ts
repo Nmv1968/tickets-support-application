@@ -1,9 +1,11 @@
 import { SpaceStatus } from '@prisma/client';
 import type { SystemRole } from '@prisma/client';
 import { Type } from 'class-transformer';
-import { IsBoolean, IsEnum, IsInt, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength, ValidateNested } from 'class-validator';
+import { IsArray, IsBoolean, IsIn, IsInt, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength, ValidateIf, ValidateNested } from 'class-validator';
 import { MAX_ID } from '../common/id.pipe';
 import { STORABLE, notStorable } from '../common/validation';
+import { MAX_PASSPHRASE_LENGTH } from '../spaces/export/passphrase';
+import type { UserAction } from '../spaces/import/import-plan';
 import { MIN_PASSWORD_LENGTH, SHORT_PASSWORD } from '../users/passwords';
 import { NO_ROLE, USERNAME, USERNAME_RULE } from '../users/users.service';
 
@@ -16,15 +18,24 @@ const NAME_TEXT = notStorable('El nombre');
 // The spaces.
 
 /** What a slug is made of. It goes in the addresses of the web, in `X-Space` and in the .env of the MCP server. */
-const SLUG = /^(?=.{2,40}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const SLUG = /^(?=.{2,40}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+export const SLUG_RULE = {
+  message: 'El identificador del espacio debe tener de 2 a 40 caracteres: letras minúsculas sin tildes, números y guiones entre ellos, como «equipo-norte»',
+};
 
 const NO_SPACE = { message: 'El espacio no existe' };
+const NO_USER = { message: 'El usuario no existe' };
+
+/** What a space may be changed to from the console. The third status, `IMPORTING`, is only of the import that fills it. */
+const CHOSEN_STATUS = [SpaceStatus.ACTIVE, SpaceStatus.SUSPENDED];
 
 /** A space, for the superadmins: `GET /admin/spaces` has every one, and each change of one answers it. */
 export interface AdminSpaceDto {
   id: number;
   slug: string;
   name: string;
+  /** `IMPORTING` while an import fills it: it is in the list, and nothing of it can be changed until then. */
   status: SpaceStatus;
   createdAt: Date;
   suspendedAt: Date | null;
@@ -42,9 +53,7 @@ export interface AdminSpaceDto {
 export class CreateSpaceDto {
   /** Never changes once the space is made (docs/multi-tenant.md, Q7). */
   @IsString()
-  @Matches(SLUG, {
-    message: 'El identificador del espacio debe tener de 2 a 40 caracteres: letras minúsculas sin tildes, números y guiones entre ellos, como «equipo-norte»',
-  })
+  @Matches(SLUG, SLUG_RULE)
   slug!: string;
 
   @IsString() @MinLength(1) @MaxLength(80) @Matches(STORABLE, NAME_TEXT) name!: string;
@@ -55,7 +64,7 @@ export class UpdateSpaceDto {
   @IsOptional() @IsString() @MinLength(1) @MaxLength(80) @Matches(STORABLE, NAME_TEXT) name?: string;
 
   @IsOptional()
-  @IsEnum(SpaceStatus, { message: 'El estado del espacio debe ser ACTIVE (activo) o SUSPENDED (suspendido)' })
+  @IsIn(CHOSEN_STATUS, { message: 'El estado del espacio debe ser ACTIVE (activo) o SUSPENDED (suspendido)' })
   status?: SpaceStatus;
 }
 
@@ -183,4 +192,72 @@ export interface AssistantCredentialsDto {
     /** MCP_SPACE: the slug. */
     space: string;
   };
+}
+
+// The export and the import of a space (docs/multi-tenant.md 6.2). Their answers are where each thing is done:
+// `ExportJob` (spaces/export/space-exports.ts), `ImportJob` (spaces/import/space-imports.ts), `ImportUpload`
+// (spaces/import/import-uploads.ts) and `ServerFile` (spaces/import/import-folder.ts).
+
+/** `POST /admin/exports`. */
+export class StartExportDto {
+  @IsInt() @Min(1, NO_SPACE) @Max(MAX_ID, NO_SPACE) spaceId!: number;
+
+  /** Encrypts the package. With the rules of a new password (`refuseWeakPassphrase`). Left out, it goes in the clear. */
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(MAX_PASSPHRASE_LENGTH) passphrase?: string;
+
+  /** The hashes of the passwords of its users go too: only in an encrypted one. */
+  @IsOptional() @IsBoolean() passwords?: boolean;
+}
+
+/** `POST /admin/imports`: the file to read, one of the two. */
+export class OpenImportDto {
+  /** One that was uploaded whole (`ImportUpload`). */
+  @IsOptional() @IsString() @MaxLength(100) uploadId?: string;
+
+  /** The name of one of the folder of the server (`ServerFile`). */
+  @IsOptional() @IsString() @MaxLength(255) file?: string;
+
+  /** Of an encrypted package, when it is known beforehand: it is asked for otherwise (`PassphraseDto`). */
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(MAX_PASSPHRASE_LENGTH) passphrase?: string;
+}
+
+/** `POST /admin/imports/:id/passphrase`. */
+export class PassphraseDto {
+  @IsString() @MinLength(1) @MaxLength(MAX_PASSPHRASE_LENGTH) passphrase!: string;
+}
+
+/** `POST /admin/imports/uploads`. */
+export class NewUploadDto {
+  @IsString() @MinLength(1) @MaxLength(255) @Matches(STORABLE, notStorable('El nombre del archivo')) name!: string;
+
+  /** In bytes. */
+  @IsInt() @Min(1, { message: 'El archivo está vacío' }) @Max(Number.MAX_SAFE_INTEGER) size!: number;
+}
+
+const USER_ACTIONS: readonly UserAction[] = ['create', 'link', 'createInactive'];
+
+/** What is done with a user of the file (`UserAnswer`). */
+export class ImportUserDto {
+  @IsInt() sourceId!: number;
+
+  @IsIn(USER_ACTIONS, { message: 'Lo que se hace con un usuario debe ser create (crear), link (vincular) o createInactive (crear inactivo)' })
+  action!: UserAction;
+
+  /** Of an account that is made. Its rules are said with the name of who it is for (`ImportPlanner`). */
+  @IsOptional() @IsString() @MaxLength(100) username?: string | null;
+
+  /** The account of this installation, for `link`. */
+  @IsOptional() @IsInt() @Min(1, NO_USER) @Max(MAX_ID, NO_USER) userId?: number | null;
+}
+
+/** `POST /admin/imports/:id/start` (`ImportAnswers`). */
+export class StartImportDto {
+  @IsString() @Matches(SLUG, SLUG_RULE) slug!: string;
+  @IsString() @MinLength(1) @MaxLength(80) @Matches(STORABLE, NAME_TEXT) name!: string;
+
+  /** One for each user of the preview. As many as fit in the body, which is larger than the others (`configureApp`). */
+  @IsArray() @ValidateNested({ each: true }) @Type(() => ImportUserDto) users!: ImportUserDto[];
+
+  /** Null: the new space has no assistant. */
+  @ValidateIf((_, value) => value !== null) @IsInt() assistantSourceId!: number | null;
 }

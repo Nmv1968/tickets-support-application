@@ -56,6 +56,7 @@ export const routes: Routes = [
     children: [
       { path: '', pathMatch: 'full', redirectTo: 'espacios' },
       { path: 'espacios', title: 'Espacios · Consola · Soporte', loadComponent: () => import('./pages/console/spaces-page').then((m) => m.ConsoleSpacesPage) },
+      { path: 'espacios/importar', title: 'Importar instalación · Consola · Soporte', loadComponent: () => import('./pages/console/import-page').then((m) => m.ConsoleImportPage) },
       { path: 'usuarios', title: 'Usuarios · Consola · Soporte', loadComponent: () => import('./pages/console/users-page').then((m) => m.ConsoleUsersPage) },
       { path: 'asistentes', title: 'Asistentes · Consola · Soporte', loadComponent: () => import('./pages/console/assistants-page').then((m) => m.ConsoleAssistantsPage) },
       { path: 'auditoria', title: 'Auditoría · Consola · Soporte', loadComponent: () => import('./pages/console/audit-page').then((m) => m.ConsoleAuditPage) },

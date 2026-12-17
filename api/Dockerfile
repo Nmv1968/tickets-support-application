@@ -30,7 +30,10 @@ ENV NODE_ENV=production
 # Prisma's query engine needs OpenSSL. The package managers that come with the Node image (npm,
 # npx, corepack, yarn) are removed: nothing runs them here, and the packages npm brings inside
 # it get vulnerabilities that only a new base image fixes.
-RUN apk add --no-cache openssl \
+# pg_restore, of the client of PostgreSQL, reads the rows of a backup of v1 that somebody imports
+# (src/spaces/import/pg-restore.ts): of the same major version as the database of docker-compose.yml,
+# which is the one that made those backups.
+RUN apk add --no-cache openssl postgresql17-client \
  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
            /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
            /usr/local/bin/yarn /usr/local/bin/yarnpkg

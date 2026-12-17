@@ -1,3 +1,4 @@
+import { SpaceStatus } from '@prisma/client';
 import { spaceFolders } from '../tickets/upload-dir';
 import { OWN_ROLE_HINT, readDatabaseRole, skipsRowSecurity } from './database-role';
 import { purgedFolders } from './purged-folders';
@@ -16,7 +17,7 @@ export function bootProblems(prisma: TenantPrisma): Promise<string[]> {
   return asConsole(async () => {
     const problems: string[] = [];
     // The deleted ones too: a space whose files are not gone yet is still there.
-    const spaces = await prisma.space.findMany({ select: { id: true, deletedAt: true } });
+    const spaces = await prisma.space.findMany({ select: { id: true, status: true, deletedAt: true } });
 
     const known = new Set([...spaces.map(({ id }) => id), ...(await purgedFolders(prisma))]);
     const unknown = (await spaceFolders()).filter((id) => !known.has(id));
@@ -28,7 +29,8 @@ export function bootProblems(prisma: TenantPrisma): Promise<string[]> {
       );
     }
 
-    if (spaces.filter(({ deletedAt }) => deletedAt === null).length > 1) {
+    // Not one whose import was cut short: nobody works in it, and this start takes it away (`SpaceImports`).
+    if (spaces.filter(({ status, deletedAt }) => deletedAt === null && status !== SpaceStatus.IMPORTING).length > 1) {
       const role = await readDatabaseRole(prisma);
       if (skipsRowSecurity(role)) {
         problems.push(

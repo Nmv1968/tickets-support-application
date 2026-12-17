@@ -256,6 +256,12 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     2. en `STEPS` de `src/admin/space-purge.service.ts`, en su orden (más abajo). Con la fila de ejemplo y
        sin su paso, la misma prueba encuentra esa fila después de eliminar el espacio, o el borrado se
        detiene en la clave foránea que la apunta.
+
+    Y se decide si viaja en el paquete de un espacio: en `TABLES` de `src/spaces/package/package-format.ts`,
+    con sus columnas, o en `NOT_IN_PACKAGE`, con el motivo. Lo mismo vale para una columna nueva de una
+    tabla que ya está. `package-format.spec.ts` falla con cualquiera de las dos sin decidir, y también
+    con una migración posterior a `PACKAGE_MIGRATION`: se cambia por la nueva después de mirarlo. Qué más
+    hay que hacer está en **El paquete de un espacio**, en [API](#api-api).
   - **Una migración que cambia datos** de una de esas tablas corre como su dueño, y `FORCE` también lo
     alcanza a él si no es superusuario (una instalación con su propio PostgreSQL): no vería ninguna fila
     y terminaría bien sin cambiar nada. Antes de su `UPDATE` pone
@@ -456,6 +462,71 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   - Las rutas que ponen una contraseña desde la consola comparten un límite por superadministrador
     (`PasswordLimit`, en memoria: 20 por minuto, 429), que se descuenta justo antes del hash. Una prueba
     e2e que crea usuarios ahí usa su propio superadministrador (`newSuperadmin`).
+  - **El paquete de un espacio** (`src/spaces/package`, `export` e `import`; docs/multi-tenant.md, 6.2) está
+    descrito en `package-format.ts`: las tablas con el tipo de cada columna, el manifiesto, las versiones y
+    los límites. Es un `.zip` (ZIP64 si hace falta), o ese mismo `.zip` cifrado (`package-cipher.ts`), con:
+
+    ```
+    data/<Tabla>.jsonl          las filas de cada tabla de TABLES, un objeto JSON por línea
+    attachments/<storedName>    el archivo de cada adjunto, tal cual
+    attachments.jsonl           uno por línea, el nombre, el tamaño y el SHA-256 de cada uno de esos archivos
+    manifest.json               las versiones, el espacio, y las filas, el tamaño y el SHA-256 de cada .jsonl
+    ```
+
+    El manifiesto es lo único que se lee entero en memoria, y por eso su límite es de 1 MB: lo que crece con
+    los datos va en un `.jsonl`, que se lee por líneas.
+
+    Con una **tabla nueva** de un espacio, o una **columna nueva** de una que ya está:
+
+    1. Se pone en `TABLES` con su tipo, o en `NOT_IN_PACKAGE` con el motivo, y `PACKAGE_MIGRATION` pasa a
+       ser la migración que la agrega. Todo texto lleva su `max`, el de la base de datos o el del índice en el
+       que va, si lo tiene, y una clave única va en `unique`: así la vista previa dice la fila que no cabe o que
+       se repite, y no falla la importación a la mitad. Dos pruebas comparan las dos cosas con el esquema, y otra
+       falla con un texto sin límite: unos pocos cientos bastaban para agotar la memoria del API. De esos `max`
+       sale lo que puede pesar una línea de cada tabla (`rowBytes`). Un número con el que la aplicación sigue
+       sumando lleva también su `max`, más bajo que el de la columna.
+    2. Una columna lleva su `fallback`, lo que vale para un paquete hecho antes de que existiera, y con eso
+       se siguen leyendo. `PACKAGE_VERSION` solo sube cuando quien lee la versión anterior entendería mal el
+       paquete; entonces también se vuelve a hacer `e2e/fixtures/v2/espacio-1.zip` (`npm run fixture:package`).
+    3. Una columna que nombra otra fila dice de qué tabla es (`of`): `inspect` comprueba que esa fila esté, y
+       `RowMapper` le da su id nuevo.
+    4. Se lee en `SpaceExporter`, se escribe en `SpaceImporter` y, si la v1 la tenía, sale de `v1-source.ts`.
+       Si la aplicación solo acepta un rango (las horas del SLA, los recordatorios), el importador usa la misma
+       constante que el DTO, y deja el valor inicial en lugar de uno que no se podría guardar.
+       `space-package.db-spec.ts` compara cada columna antes y después, y `V1_TABLES` de
+       `e2e/tests/space-import.spec.ts` cuenta las filas que llegan de la v1.
+
+    `SpaceExporter` escribe el paquete en un archivo, en una sola transacción `REPEATABLE READ`, y la
+    descarga es aparte: una conexión lenta no la deja abierta. El importador (`SpaceImporter`) recibe un paquete y un
+    respaldo de la v1 como la misma `ImportSource`, un flujo de filas con la forma de las del paquete: lo
+    que es de la v1 termina en `v1-source.ts`. Nada del archivo se cree sin comprobarlo: `CheckedZip`
+    revisa nombres, tamaños, CRC y enlaces; `PackageSource`, las filas y los hashes, sin interpretar una línea
+    con más valores de los que tiene una fila (`isFlat`); e `inspect`, que cada fila que otra nombra esté, que
+    nada se repita, que no haya más filas de las que se pueden mostrar, y cuántos adjuntos no pesan lo que
+    dice su fila, que es lo único que se sabe de los archivos de una v1. Solo después
+    se pregunta, y solo entonces se escribe. `RowMapper` se niega a pasar un id del archivo que no tenga uno
+    nuevo, porque aquí ese número es una fila de otro espacio. Cada transacción lleva hasta 500 casos u
+    observaciones, o 2.000 filas de lo demás, y menos si sus textos son largos (`batches.ts`, 8 millones de
+    caracteres): Prisma ocupa unas diez veces eso para escribirlas. Un nombre que viene del archivo pasa por
+    `plainText` (`src/common/plain-text.ts`) antes de salir en un mensaje o en la terminal.
+    Lo que no llega al final lo deshace el propio importador, con `SpacePurge`, o `SpaceImporter.recover`, por
+    la nota `spaceImport:<id>` de `InstanceSetting`: la de la consola, en el arranque siguiente; la de la
+    terminal, cuando lleva 10 minutos sin señales (`SILENCE_MS`), antes de cada vista previa y de cada
+    importación, y cada 5 minutos en el API (`LOOK_MS`). Las exportaciones y las importaciones de la consola viven
+    en la memoria del API (`SpaceExports` y `SpaceImports`, de a una), y sus archivos en `.exports` y
+    en `.imports/work` de `UPLOAD_DIR`, que se vacían al arrancar. Lo que se sube llega por partes a
+    `.imports/uploads` (`ImportUploads`), y un reinicio también lo olvida. `ImportFolder` lista la carpeta
+    `importar/` (`IMPORT_DIR`), solo lo que está directamente en ella y no es un enlace. `src/cli.ts` hace lo
+    mismo desde la terminal, en otro proceso que se conecta con el usuario del API; lo que hace cada comando
+    está en `src/spaces/space-commands.ts`, sin base de datos en sus pruebas. Su carpeta de trabajo está en la
+    temporal (`work-folder.ts`), y la de uno que murió la borra el siguiente.
+    La contraseña de alguien viaja solo si está en el espacio y no es superadministrador, y se lee solo si el
+    manifiesto dice que las hay, que es solo en uno cifrado: lo comprueban el exportador, `PackageSource` y
+    `SpaceImporter`, cada uno por su cuenta.
+  - `pg_restore` lee los respaldos de la v1 y no toca ninguna base de datos: corre sin shell, sin nada del
+    entorno del API y con un límite de tiempo, de silencio y de salida (`pg-restore.ts`): con un byte dañado
+    en el respaldo puede quedarse releyendo lo mismo para siempre. La imagen del API lo trae, de la
+    misma versión mayor que la base de datos. Para desarrollar sin Docker hace falta en el `PATH`.
   - Lo que un servicio guarda en memoria de cada espacio (`SettingsService`, `BrandingService`) lo olvida
     cuando `EventsService.spaceClosed$` dice que se cerró. Una caché nueva por espacio hace lo mismo.
   - Un usuario que ya existe, en este espacio o en otro, recibe el mismo 409 al crearlo desde Usuarios. Es
@@ -798,10 +869,14 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   pantalla de ingreso. Lo que se guarda en disco va con `diskStorage` a una carpeta temporal en el
   mismo volumen y se mueve a su lugar con sus registros, como los adjuntos
   (`src/tickets/attachments.controller.ts` y `attachments.service.ts`). El nginx de la web no deja
-  pasar más de 1 MB salvo en las rutas que reciben archivos: una nueva se agrega a una de las dos
+  pasar más de 1 MB salvo en las rutas que reciben archivos: una nueva se agrega a una de las
   `location` de `web/nginx.conf` con su propio `client_max_body_size`, o responde 413 antes de
   llegar al API. Una lectura más pesada en memoria se mide contra el `mem_limit` del API en
   `docker-compose.yml`.
+- Un archivo demasiado grande para una sola petición llega por partes, como el que se importa a un espacio
+  (`PUT /api/admin/imports/uploads/<id>/parts/<n>`): cada parte son sus bytes, sin formulario, así que esa
+  ruta no usa `@Uploads`. Lee la petición ella misma, hasta `PART_BYTES`, y su `location` de nginx deja pasar
+  poco más. Se puede repetir una parte, y quien sube pregunta cuáles llegaron para seguir desde ahí.
 - Lo que el API pide a una dirección que escribió una persona va con `guardedFetch`
   (`src/ai/guarded-fetch.ts`), y hoy es solo la del proveedor de IA compatible: resuelve el nombre,
   rechaza las direcciones que no son de internet salvo las de `AI_ALLOWED_HOSTS`, se conecta a la
@@ -877,7 +952,12 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   la pantalla lee de ella (`audit-viewer`: cada espacio lo suyo, la consola todo, y las páginas de
   una tabla con 100 000 filas por el índice), las alertas (`alerts`: quién ve cada una, una sola por
   asunto y ventana, lo que cada quien ha leído, y que no queden si se deshace lo que las causó), las
-  filas de auditoría que deja un cambio de la configuración (`config-audit`), y las de dos ediciones
+  filas de auditoría que deja un cambio de la configuración (`config-audit`), el paquete de un espacio
+  (`space-package`: lo que se importa es lo que se exportó, columna por columna y archivo por archivo; el
+  respaldo de la v1 con los números de `fixture.json`; una importación que falla en cada tabla, que no
+  deja nada; y los demás espacios, iguales), sacar un espacio y hacer otro por las rutas de la consola, con
+  el API entero (`space-transfer`: cifrado, subido por partes, y lo que deja un arranque después de un
+  corte), las de dos ediciones
   de lo mismo a la vez (`concurrent-edits`), la lista y la campana recién importados miles de casos,
   sin estadísticas (`large-import`), y la seguridad por filas (`rls`: en cada tabla de un espacio,
   qué deja leer y escribir cada contexto, sin el filtro de `TenantPrisma`; los usuarios y sus
@@ -893,8 +973,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   etiqueta distinta por archivo, solo minúsculas y dígitos; las que ya se usan son `empty`, `v1`,
   las que empiezan por `roles`, `spaces`, `catalogs`, `numbering`, `attachments`, `branding`,
   `tenant`, `guc`, `memberships`, `accounts`, `adminspaces`, `adminaccounts`, `spacepurge`,
-  `aikeys`, `session`, `configaudit`, `edits`, `spaceroles`, `largeimport`, `audit`,
-  `auditrestored`, `auditviewer`, `alerts`, `rls`, `rlsrestored` y `rlsowned`; el rol de `apiUrl()`
+  `spacepackage`, `spacetransfer`, `aikeys`, `session`, `configaudit`, `edits`, `spaceroles`,
+  `largeimport`, `audit`, `auditrestored`, `auditviewer`, `alerts`, `rls`, `rlsrestored` y `rlsowned`; el rol de `apiUrl()`
   se llama como su base, con `app` al final de la etiqueta, y `auditother`, `rlsowner` y
   `rlsownedapp` son otros roles de PostgreSQL) y borra al terminar. Lo que comparten (el CLI de
   Prisma contra una base, `pg_dump`, `pg_restore`, un cliente que se cierra solo) está en
@@ -1105,7 +1185,14 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     después de un error. Lo que cierra un espacio, quita a alguien o cambia una contraseña pregunta antes
     y dice qué se pierde, con cuántos.
   - Una contraseña que se muestra una sola vez (`assistant-credentials-dialog.ts`) está solo en el diálogo:
-    ni en un servicio, ni en `localStorage`, ni en la dirección.
+    ni en un servicio, ni en `localStorage`, ni en la dirección. Una frase de paso, igual.
+  - La exportación (`export-space-dialog.ts`) y la importación (`import-page.ts`, en `/consola/espacios/importar`)
+    siguen en el servidor aunque se cierre la pantalla: lo que se ve es lo que el API dice que hay, con las
+    formas de `src/app/core/space-transfer.ts`, y se vuelve a preguntar mientras algo está en marcha
+    (`rereadWhile` de `polling.ts`). Cuánto va lo dibuja `<app-progress>`. `ImportUploads`
+    (`import-uploads.ts`) corta el archivo, envía sus partes y sigue una subida a medias, aunque se cambie de
+    pantalla; `import-answers.ts` tiene lo que se decide de cada usuario y qué falta. En las pruebas, los
+    ejemplos salen de `src/app/testing/transfers.ts`.
 - Lo que comparten un espacio y la consola recibe cuál de los dos es: `<app-audit-table scope="space">`
   (`src/app/core/audit-table.ts`) es la lista de la auditoría en Configuración y en la consola, y
   `<app-alert-list [feed]>` (`src/app/core/alerts.ts`), la de las alertas, con `Alerts` en la campana y
@@ -1274,6 +1361,16 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   con eso el ingreso no le daría el token. En `mcp/test/fake-api.mjs` el id y el número de cada caso
   son distintos (`SOP-00007` tiene el id 107), para que una prueba falle si el servidor los
   confunde.
+- El espacio sale solo de `SUPPORT_SPACE` o de `MCP_SPACE`: va como `space` en el ingreso y como `X-Space`
+  en cada petición. Ninguna herramienta lo cambia. Sin ellos, es el del primer ingreso (`place`) hasta que
+  el servidor termina, y cada petición lo nombra (`requestSpace`), también cuando es el único: sin nombrarlo,
+  el API iría a donde esté el usuario y, si lo pasan a otro espacio, el servidor cambiaría el caso del mismo
+  código de otro equipo. Si otro ingreso da uno distinto, nada se repite y todo responde que hay que
+  reiniciar. Las respuestas solo lo dicen (`namedSpace`) si está en la configuración o si el último ingreso
+  dijo que hay varios (`multiSpace`): con uno solo, ninguna habla de espacios. Un 403 y un 404
+  `SPACE_NOT_FOUND` llegan al asistente como son, sin reintentar. `mcp/test/spaces.test.mjs` prueba varios
+  espacios con el API simulado (`addSpace`, `addMember`, `removeMembership`, `suspendSpace`, `dataOf`), y
+  `e2e/tests/mcp-space.spec.ts`, con el de verdad.
 - `cd mcp && npm test` prueba sus herramientas con `node:test`, sin dependencias nuevas: el
   servidor se arranca como lo haría un asistente y habla con un API simulado
   (`mcp/test/fake-api.mjs`) que anota cada petición; `startMcpOn(api)` de `mcp/test/mcp-client.mjs`
@@ -1312,7 +1409,7 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     pila de `npm run stack:up`. Aquí va casi toda prueba nueva. `npm run test:ui` la muestra paso a
     paso, pero ese modo no corre `setup`: antes, un `npm test` sobre la misma pila guarda la sesión.
   - `fresh` (`npm run test:fresh`): una instalación en su primer arranque, que ninguna otra prueba
-    tocó, con el usuario del asistente del MCP (`npm run stack:up -- --mcp`). Solo lee, y nunca crea
+    tocó, con el usuario del asistente del MCP (`npm run stack:up -- --mcp`). No cambia nada, y nunca crea
     un espacio, como `upgrade`: las dos comprueban con `support/single-space.ts` que una instalación
     con un solo espacio tiene las direcciones, los textos y las paradas del tabulador de la v1.
   - `upgrade` (`npm run test:upgrade`): el respaldo de la v1.0.0 de `fixtures/v1`, restaurado y
@@ -1339,7 +1436,7 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   npm run stack:down
   npm run stack:up -- --mcp         # fresh
   npm run test:fresh
-  node scripts/stack.mjs entrypoint-check   # el arranque del api con cada juego de variables
+  node scripts/stack.mjs entrypoint-check   # el arranque del API con cada juego de variables
   npm run stack:down
   npm run stack:upgrade:v1          # upgrade
   npm run test:upgrade
@@ -1367,7 +1464,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   (`E2E_PROJECT=support-e2e-fresh E2E_PORT=4322 npm run stack:up -- --mcp`), y el mismo
   `E2E_PROJECT` en las pruebas y en `stack:down`: el puerto queda en su `.stack.<proyecto>.env`.
   Los archivos de cada proyecto (`.stack.<proyecto>.env`, `.auth-<proyecto>/`,
-  `.upgrade-<proyecto>.json`) no se versionan y `stack:down` los borra; `.backup-check-<proyecto>/`
+  `.upgrade-<proyecto>.json`, y `.importar-<proyecto>/`, que es su carpeta `importar/`) no se versionan y
+  `stack:down` los borra; `.backup-check-<proyecto>/`
   existe solo mientras corre `stack:backup-check`. Una pila creada antes de la etiqueta
   `soporte.e2e=true` se borra con `stack:down` mientras tenga su `.stack.<proyecto>.env`; sin él,
   hay que borrarla a mano con `docker`. `npm run stack:psql` abre `psql` en la base de la pila;
@@ -1431,6 +1529,12 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   PostgreSQL sin puerto (`<proyecto>-variants`), y no cambia el dump, los adjuntos ni el resto de
   `fixture.json`. Sirve para cambiar o agregar una variante sin datos nuevos. `FIXTURE_V1_PROJECT`
   cambia el nombre del proyecto (por defecto `support-fixture-v1`).
+- El paquete que importa `tests/space-import.spec.ts` (`fixtures/v2/espacio-1.zip`) es el espacio de ese
+  mismo respaldo de la v1 ya actualizado. Lo hace `npm run fixture:package` (`scripts/fixture-package.mjs`),
+  con una pila propia (`support-fixture-package`, en el puerto 4332; `FIXTURE_PACKAGE_PROJECT` y
+  `FIXTURE_PACKAGE_PORT` los cambian) que borra al terminar. Se vuelve a hacer cuando sube
+  `PACKAGE_VERSION`, no con cada columna nueva: el de antes comprueba que los paquetes ya hechos se siguen
+  leyendo.
 - La prueba de una actualización contra una copia de una base real, antes de pasar `develop` a
   `main` ([Ramas y versiones](#ramas-y-versiones)), se hace solo en la máquina de quien mantiene el
   proyecto, con la copia, sus adjuntos y su `APP_SECRET` fuera del repositorio (ver
@@ -1529,8 +1633,17 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   `api/`.
   `tablesWithRowsOf(espacio)` dice qué tablas tienen todavía una fila de un espacio: después de
   eliminarlo, solo `AuditLog`.
+- Exportar e importar un espacio se prueba en `tests/space-import.spec.ts`, con `support/imports.ts`: el
+  respaldo de la v1 desde la carpeta del servidor y en un `.zip` de más de 151 MB que se corta a la mitad,
+  el paquete, los archivos que se rechazan, y lo que se exporta cifrado, que se descarga y se vuelve a
+  importar. Sus pruebas van una tras otra, y ninguna otra empieza una importación: la instalación hace una a
+  la vez. `support/zip.ts` arma un `.zip` con cualquier cosa dentro, también un enlace o una ruta hacia
+  fuera. Lo que ven las guardas (`walkTransfers`, dentro de `walkConsole`) lo responde la prueba y no el API.
+- `tests/mcp-space.spec.ts` corre el servidor MCP del proyecto como lo hace un asistente: el fixture
+  `mcp({ … })` lo arranca contra la pila con esa configuración y lo cierra al terminar. Hace falta `npm ci`
+  en `mcp/`, también para `fresh`, que comprueba con él que una configuración de la v1 sigue igual.
 - La consola se prueba en `tests/superadmin-console.spec.ts`, con `support/console.ts`: `openConsole`
-  abre una de sus cuatro pantallas, `spaceRow`, `userRow` y `findUser` dan una fila, y `answer` responde
+  abre una de las cuatro de su menú, `spaceRow`, `userRow` y `findUser` dan una fila, y `answer` responde
   una pregunta. `walkConsole` recorre sus pantallas y sus diálogos con los datos de
   `makeConsoleShowcase`, y llama a una función en cada uno: por ahí pasan las guardas de accesibilidad,
   de pantallas, de pantallas bajas y de las cabeceras de seguridad. Un diálogo nuevo de la consola se
@@ -1591,8 +1704,9 @@ hasta que llegue ahí (ver la pregunta 19 de [docs/multi-tenant.md](docs/multi-t
 - **Servidor MCP**: sus pruebas.
 - **End-to-end**: un job por suite (`main`, que es el proyecto `chromium`, `fresh` y `upgrade`),
   cada uno con su pila (`support-e2e-<suite>`), que comprueba el rol con el que se conecta su API
-  al levantarla. El de `fresh`, después de sus pruebas, corre además
-  `node scripts/stack.mjs entrypoint-check`. El de `upgrade` hace cuatro pasadas, cada una en una
+  al levantarla. Los de `main` y `fresh` instalan también los paquetes de `mcp/`. El de `fresh`,
+  después de sus pruebas, corre además `node scripts/stack.mjs entrypoint-check`. El de `upgrade` hace
+  cuatro pasadas, cada una en una
   pila nueva: el respaldo tal cual (con `stack:backup-check`), `env-admin-inactive`, `no-active-admin`
   y `many-cases`; tiene 40 minutos, y los demás 30. Uno que falla no cancela los otros. Si falla,
   descarga el artefacto `playwright-report-<suite>` de la ejecución y ábrelo con
@@ -1623,6 +1737,13 @@ través de otro que todavía no pide la versión corregida, esa versión va a `o
 quita cuando ese paquete ya la pide por su cuenta. Hoy `api/` sube así `deepmerge-ts` y `effect`,
 que trae el CLI de Prisma (fijado en 6.19 hasta después de la versión 2), y `unzipper`, que trae
 exceljs.
+
+Una dependencia nueva se justifica: `yazl` y `yauzl`, de la
+misma familia y pequeñas, escriben y leen el paquete de un espacio. Los que ya venían con exceljs son de las
+versiones que pide ese paquete, y `unzipper` solo comprueba los nombres al extraer a una carpeta, y nunca lo
+que pesa cada archivo contra lo que dice el ZIP. `yazl` y `yauzl` hacen ZIP64 en las dos direcciones sin
+tener un archivo en memoria, y `yauzl` lee de cualquier origen, también de un paquete que se descifra
+mientras se lee.
 
 Dependabot (`.github/dependabot.yml`) propone cada semana, hacia `develop`, las actualizaciones de
 npm, de las imágenes de Docker y de las acciones de GitHub. GitHub lee ese archivo solo desde

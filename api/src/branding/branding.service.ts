@@ -4,6 +4,7 @@ import { SpaceStatus } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { AuditService } from '../audit/audit.service';
 import { EventsService } from '../events/events.service';
+import { OPEN_SPACE } from '../spaces/access';
 import { currentSpaceId } from '../spaces/current-space';
 import { lockEdit } from '../spaces/edit-lock';
 import { withSpace } from '../spaces/space-context';
@@ -13,7 +14,9 @@ import type { ScopedTx } from '../spaces/tenant-prisma';
 /** The logo is shown small (menu, login, browser tab); the web shrinks it before sending it. */
 export const LOGO_MAX_BYTES = 512 * 1024;
 
-const KEY = 'logo';
+/** The setting of the logo of a space. */
+export const LOGO_SETTING = 'logo';
+const KEY = LOGO_SETTING;
 
 /**
  * Image formats accepted for the logo, told by the first bytes of the file and not by the name or
@@ -89,7 +92,7 @@ export class BrandingService implements OnApplicationBootstrap {
     const cached = this.cached.get(spaceId);
     if (cached !== undefined) return cached;
     const row = await withSpace(spaceId, () => this.prisma.setting.findUnique({ where: { spaceId_key: { spaceId, key: KEY } } }));
-    const logo = row ? read(row.value) : null;
+    const logo = row ? readLogo(row.value) : null;
     this.cached.set(spaceId, logo);
     return logo;
   }
@@ -113,7 +116,7 @@ export class BrandingService implements OnApplicationBootstrap {
   async logoByHash(hash: unknown): Promise<Logo | null> {
     if (typeof hash === 'string' && LOGO_VERSION.test(hash)) {
       for (const logo of this.cached.values()) if (logo?.version === hash) return logo;
-      const space = await this.prisma.space.findFirst({ where: { logoHash: hash, deletedAt: null }, select: { id: true } });
+      const space = await this.prisma.space.findFirst({ where: { logoHash: hash, ...OPEN_SPACE }, select: { id: true } });
       const logo = space ? await this.logo(space.id) : null;
       if (logo?.version === hash) return logo;
     }
@@ -135,18 +138,18 @@ export class BrandingService implements OnApplicationBootstrap {
   }
 
   /**
-   * `Space.logoHash` of each space that is not deleted: the version of its logo, or null without one.
+   * `Space.logoHash` of each open space (`OPEN_SPACE`): the version of its logo, or null without one.
    * Writes only what changed. Space is a global table, read and written without a space; the logo of
    * each space is read in that space (`withSpace`).
    */
   private async fillLogoHashes(): Promise<void> {
-    const spaces = await this.prisma.space.findMany({ where: { deletedAt: null }, select: { id: true, logoHash: true }, orderBy: { id: 'asc' } });
+    const spaces = await this.prisma.space.findMany({ where: OPEN_SPACE, select: { id: true, logoHash: true }, orderBy: { id: 'asc' } });
     for (const space of spaces) {
       // One space at a time: a logo can weigh up to 512 KB, and none is kept in memory here.
       const row = await withSpace(space.id, () =>
         this.prisma.setting.findUnique({ where: { spaceId_key: { spaceId: space.id, key: KEY } }, select: { value: true } }),
       );
-      const hash = (row && read(row.value)?.version) ?? null;
+      const hash = (row && readLogo(row.value)?.version) ?? null;
       if (hash !== space.logoHash) await this.prisma.space.update({ where: { id: space.id }, data: { logoHash: hash } });
     }
   }
@@ -158,7 +161,7 @@ export class BrandingService implements OnApplicationBootstrap {
       throw new BadRequestException(`El logo no puede pesar más de ${LOGO_MAX_BYTES / 1024} KB. Usa una imagen más pequeña.`);
     }
     const spaceId = currentSpaceId();
-    const logo: Logo = { mime, data: file, version: createHash('sha256').update(file).digest('hex').slice(0, 16) };
+    const logo: Logo = { mime, data: file, version: versionOf(file) };
     const value = JSON.stringify({ mime, version: logo.version, data: file.toString('base64') } satisfies StoredLogo);
     // The logo and its hash on the space, in one transaction: the public address never finds a space
     // by a version it does not have.
@@ -193,8 +196,21 @@ async function swapHash(tx: ScopedTx, spaceId: number, logoHash: string | null):
   return space.logoHash;
 }
 
+/** See `Logo.version`. */
+const versionOf = (image: Buffer): string => createHash('sha256').update(image).digest('hex').slice(0, 16);
+
+/**
+ * The version of the logo in `value`, a setting that came from another installation (SpaceImporter), or null when
+ * it is not one `setLogo` would have kept: another kind of file, too big, or with the version of some other image.
+ */
+export function usableLogo(value: string): string | null {
+  const logo = readLogo(value);
+  const usable = logo && logo.data.length <= LOGO_MAX_BYTES && imageType(logo.data) === logo.mime && versionOf(logo.data) === logo.version;
+  return usable ? logo.version : null;
+}
+
 /** A stored value that cannot be read counts as no logo: the default icon shows instead of an error. */
-function read(value: string): Logo | null {
+function readLogo(value: string): Logo | null {
   try {
     const stored = JSON.parse(value) as Partial<StoredLogo>;
     if (typeof stored.mime !== 'string' || typeof stored.version !== 'string' || typeof stored.data !== 'string') return null;

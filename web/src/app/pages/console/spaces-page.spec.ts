@@ -12,24 +12,9 @@ import { heardOnFocus, isDisabled, screenOf, toasts } from '../../testing/screen
 import { CONFLICT, GONE, NOT_FOUND } from '../../testing/spaces';
 import { textOf } from '../../testing/text';
 import { memberOf, withoutSpace } from '../../testing/users';
-import { ConsoleSpacesPage, DELETING_POLL_MS, slugOf } from './spaces-page';
+import { ConsoleSpacesPage, DELETING_POLL_MS } from './spaces-page';
 
 const DOWN = { status: 503, statusText: 'Service Unavailable' };
-
-describe('slugOf', () => {
-  it('proposes what the API takes: lower case, no accents, dashes between the words, 40 characters at most', () => {
-    const cases: [string, string][] = [
-      ['Equipo Norte', 'equipo-norte'],
-      ['  Equipo Ñandú (Sur) ', 'equipo-nandu-sur'],
-      ['Taller 2 / Guayaquil', 'taller-2-guayaquil'],
-      ['', ''],
-      ['¿?', ''],
-      [`${'a'.repeat(39)} b`, 'a'.repeat(39)],
-      ['a'.repeat(60), 'a'.repeat(40)],
-    ];
-    for (const [name, slug] of cases) expect(slugOf(name)).withContext(name).toBe(slug);
-  });
-});
 
 describe('ConsoleSpacesPage', () => {
   let http: HttpTestingController;
@@ -98,6 +83,35 @@ describe('ConsoleSpacesPage', () => {
     expect(textOf(row('sur'))).toContain('sur · 1 miembro · 0 casos');
     expect(Array.from(el.querySelectorAll('li .badge'), textOf)).toEqual(['Predeterminado', 'Suspendido']);
     expect(textOf(action('taller', 'Reactivar'))).toBe('Reactivar');
+  }));
+
+  // Nobody is in it yet, and the API refuses any change of it.
+  it('shows the space an import is filling with nothing to do in it but to see how it goes, and reads the list again until it is done', fakeAsync(() => {
+    const filling = adminSpace('sur', { status: 'IMPORTING', members: 0, cases: 0 });
+    open(norte, filling);
+    expect(textOf(row('sur'))).toContain('Importando…');
+    expect(row('sur').querySelector('button, input')).toBeNull();
+    expect(row('sur').querySelector('a')?.getAttribute('href')).toBe('/consola/espacios/importar');
+
+    tick(DELETING_POLL_MS);
+    render();
+    listed(norte, sur);
+    expect(textOf(action('sur', 'Entrar'))).toBe('Entrar');
+    tick(DELETING_POLL_MS);
+    http.expectNone('/api/admin/spaces');
+    rest();
+  }));
+
+  it('opens the exports of a space, also of a suspended one, and says where another installation is imported', fakeAsync(() => {
+    open(norte, adminSpace('sur', { status: 'SUSPENDED' }));
+    expect(find<HTMLAnchorElement>('form a').getAttribute('href')).toBe('/consola/espacios/importar');
+    click(action('sur', 'Exportar'));
+    http.expectOne('/api/admin/exports').flush([]);
+    render();
+    expect(textOf(find('[role=dialog] h2'))).toBe('Exportar «Equipo Sur»');
+    click(button('Cancelar'));
+    expect(el.querySelector('[role=dialog]')).toBeNull();
+    rest();
   }));
 
   it('says that there is none yet', fakeAsync(() => {

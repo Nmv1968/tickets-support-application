@@ -67,10 +67,12 @@ enum SystemRole {
   AGENT
 }
 
-/// ACTIVE: its members work in it. SUSPENDED: kept, but nobody works in it (phase 3).
+/// ACTIVE: its members work in it. SUSPENDED: kept, but nobody works in it (phase 3). IMPORTING: it is being
+/// filled from a package or from a backup of v1, and nobody is in it until that ends (phase 6).
 enum SpaceStatus {
   ACTIVE
   SUSPENDED
+  IMPORTING
 }
 
 /// A space: one team's cases, catalogs and settings, apart from those of any other ("Espacio"). Users
@@ -117,7 +119,10 @@ model Space {
 /// Settings of the whole installation, not of a space, one row per key. `defaultSpaceId` (a number) is
 /// the default space, the one the seed works in (src/spaces/default-space.ts). `purgedSpaceFolder:<id>`,
 /// with the slug it had, is a space that is gone, until a start makes sure that its folder of attachments
-/// is too (src/spaces/purged-folders.ts).
+/// is too (src/spaces/purged-folders.ts). `envAssistantId` is the user who is the assistant of the .env, and
+/// `inUse`, that the installation already had who runs it at some start (src/seed.service.ts).
+/// `spaceImport:<id>` is what to undo of an import that did not end: the space and the accounts it made
+/// (src/spaces/import/space-importer.ts).
 model InstanceSetting {
   key   String @id
   value Json

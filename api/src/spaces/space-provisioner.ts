@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Priority, SystemRole } from '@prisma/client';
 import { searchKey } from '../common/labels';
+import { OPEN_SPACE } from './access';
 import { withSpace } from './space-context';
 import { TenantPrisma } from './tenant-prisma';
 
@@ -89,12 +90,12 @@ export class SpaceProvisioner {
   }
 
   /**
-   * On every start: gives each space that exists, suspended ones too, the system roles and the hours of
+   * On every start: gives each space that is open, suspended ones too, the system roles and the hours of
    * the SLA it lacks, whatever its id. Never its modules. With no space, it does nothing. Space is a
    * global table: read without a space.
    */
   async provisionAll(): Promise<void> {
-    const spaces = await this.prisma.space.findMany({ where: { deletedAt: null }, select: { id: true }, orderBy: { id: 'asc' } });
+    const spaces = await this.prisma.space.findMany({ where: OPEN_SPACE, select: { id: true }, orderBy: { id: 'asc' } });
     for (const { id } of spaces) await this.provision(id);
   }
 }

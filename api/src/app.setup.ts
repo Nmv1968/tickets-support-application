@@ -1,3 +1,4 @@
+import type { IncomingMessage } from 'node:http';
 import type { INestApplication } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { NextFunction, Request, Response } from 'express';
@@ -15,6 +16,12 @@ function keepNothing(_req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
+/**
+ * The answers to the preview of an import (docs/multi-tenant.md 6.2) name every user of the file: they get what
+ * nginx lets through, 1 MB, and not the 100 KB of the rest.
+ */
+const IMPORT_ANSWERS = { limit: '1mb', type: (req: IncomingMessage) => /^\/api\/admin\/imports\/[^/]+\/start$/.test(req.url ?? '') };
+
 /** What main.ts sets on the application besides its module, apart so that tests set the same. */
 export function configureApp(app: NestExpressApplication, env: NodeJS.ProcessEnv = process.env): void {
   // nginx appends the address it sees to X-Forwarded-For: req.ip is that one, the address the
@@ -27,6 +34,7 @@ export function configureApp(app: NestExpressApplication, env: NodeJS.ProcessEnv
   // Nest's own parsers of a JSON body and of a form, with the options it would give them when it
   // starts (it adds neither once there is one), registered here so that their error handler can
   // follow them.
+  app.useBodyParser('json', IMPORT_ANSWERS);
   app.useBodyParser('json');
   app.useBodyParser('urlencoded', { extended: true });
   app.use(bodyErrorsInSpanish);

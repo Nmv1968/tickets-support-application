@@ -67,6 +67,9 @@ interface SpaceRow {
 }
 
 /** The row of the space `id`, in use and without a logo unless `overrides` says. */
+type StatusFilter = SpaceStatus | { not: SpaceStatus };
+const hasStatus = (row: SpaceRow, filter: StatusFilter): boolean => (typeof filter === 'object' ? row.status !== filter.not : row.status === filter);
+
 const spaceRow = (id: number, overrides: Partial<SpaceRow> = {}): SpaceRow => ({ id, status: SpaceStatus.ACTIVE, logoHash: null, deletedAt: null, ...overrides });
 
 /** The space a query of the settings runs in, as TenantPrisma takes it from the context: without one, it throws. */
@@ -118,14 +121,14 @@ function database(): {
     },
   };
   const space = {
-    findMany: ({ where, take }: { where: { status?: SpaceStatus; deletedAt: null }; take?: number }) => {
+    findMany: ({ where, take }: { where: { status: StatusFilter; deletedAt: null }; take?: number }) => {
       expect(where).toHaveProperty('deletedAt', null);
-      const found = [...spaces.values()].filter((row) => row.deletedAt === null && (where.status === undefined || row.status === where.status));
+      const found = [...spaces.values()].filter((row) => row.deletedAt === null && hasStatus(row, where.status));
       return Promise.resolve(found.slice(0, take).map(({ id, logoHash }) => ({ id, logoHash })));
     },
-    findFirst: ({ where }: { where: { logoHash: string; deletedAt: null } }) => {
+    findFirst: ({ where }: { where: { logoHash: string; deletedAt: null; status: StatusFilter } }) => {
       spaceReads++;
-      const found = [...spaces.values()].find((row) => row.logoHash === where.logoHash && row.deletedAt === where.deletedAt);
+      const found = [...spaces.values()].find((row) => row.logoHash === where.logoHash && row.deletedAt === where.deletedAt && hasStatus(row, where.status));
       return Promise.resolve(found ? { id: found.id } : null);
     },
     findUniqueOrThrow: ({ where }: { where: { id: number } }) => {
@@ -445,12 +448,13 @@ describe('BrandingService, the hash of the logo', () => {
   it('fills in the hash of each space as the API starts, from the logo it has, and writes only what changed', async () => {
     const { prisma, rows, spaces } = database();
     const saved = await inRequests(prisma).setLogo(PNG);
-    // As the migration leaves them: no hash. Space 2 with a logo it cannot read, space 3 deleted.
+    // As the migration leaves them: no hash. Space 2 with a logo it cannot read, space 3 deleted, space 4 of an import cut short.
     for (const row of spaces.values()) row.logoHash = null;
     rows.set('2/logo', 'esto no es JSON');
     spaces.set(2, spaceRow(2, { logoHash: 'aaaaaaaaaaaaaaaa' }));
     spaces.set(3, spaceRow(3, { deletedAt: new Date() }));
-    rows.set('3/logo', rows.get('1/logo') ?? '');
+    spaces.set(4, spaceRow(4, { status: SpaceStatus.IMPORTING }));
+    for (const id of [3, 4]) rows.set(`${id}/logo`, rows.get('1/logo') ?? '');
     // As the API starts: outside any request, with no context.
     const service = serviceOn(prisma);
     const update = (prisma.space.update as unknown as jest.Mock).mockClear();
@@ -461,6 +465,7 @@ describe('BrandingService, the hash of the logo', () => {
       { id: 1, logoHash: saved.version },
       { id: 2, logoHash: null },
       { id: 3, logoHash: null },
+      { id: 4, logoHash: null },
     ]);
     expect(update).toHaveBeenCalledTimes(2);
 

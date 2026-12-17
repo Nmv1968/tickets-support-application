@@ -17,14 +17,36 @@ export function incomingDir(): string {
   return join(uploadDir(), '.incoming');
 }
 
+/**
+ * Folder of the packages that the console exports (`SpaceExports`), each in a folder of its own until somebody
+ * downloads it. Next to the attachments for the same reasons as `incomingDir()`: that disk is the one with room
+ * for a copy of them, and the API may write there. Like any folder of it whose name is not a number, it is of no
+ * space (`spaceFolders`), and the backups leave it out.
+ */
+export function exportsDir(): string {
+  return join(uploadDir(), '.exports');
+}
+
+/**
+ * Folder of the imports of the console (docs/multi-tenant.md 6.2), as `exportsDir()`: in `work`, what each one
+ * writes while it reads its source (`SpaceImports`), and in `uploads` the files that arrive by parts.
+ */
+export function importsDir(): string {
+  return join(uploadDir(), '.imports');
+}
+
 /** The name of the file as the computer that sent it had it. Multer decodes multipart file names as latin1; browsers send UTF-8. */
 export function originalName(file: Pick<Express.Multer.File, 'originalname'>): string {
   return Buffer.from(file.originalname, 'latin1').toString('utf8').slice(0, 200);
 }
 
-/** A name of its own for the stored file, with the extension of the original only if it is plain. */
+/** The longest extension a stored file keeps, its dot included. With one longer, the name would not fit in a folder: they take 255 bytes. */
+const EXTENSION_MAX = 50;
+
+/** A name of its own for the stored file, with the extension of the original only if it is plain, and short enough to be one. */
 export function storedName(filename: string): string {
-  return `${randomUUID()}${extname(filename).toLowerCase().replace(/[^.a-z0-9]/g, '')}`;
+  const extension = extname(filename).toLowerCase().replace(/[^.a-z0-9]/g, '');
+  return `${randomUUID()}${extension.length > EXTENSION_MAX ? '' : extension}`;
 }
 
 /**

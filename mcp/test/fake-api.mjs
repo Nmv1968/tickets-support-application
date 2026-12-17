@@ -2,10 +2,18 @@
 // server.mjs uses with data kept in memory, in the shapes of the real DTOs (api/src), and records
 // every request so a test can check what the MCP server sent. contract.test.mjs checks that the
 // shapes and the routes still match the API.
+//
+// It starts with one space, as an installation does, and the user of the tests is in it. `addSpace`
+// makes more, each with data of its own, `addMember` and `removeMembership` say who is in each, and
+// `suspendSpace` closes one. As in the API, a token says who the user is and never where: the space of a
+// request is the one of `X-Space`, or the only one its user can go in to.
+import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 
 export const TEST_USERNAME = 'asistente-pruebas';
 export const TEST_PASSWORD = 'clave-de-pruebas';
+/** The space the fake starts with: the one of an installation that never made another. */
+export const FIRST_SPACE = 'espacio-1';
 
 /** Lowercase without accents, as the API compares catalog names (`searchKey`). */
 function key(text) {
@@ -39,6 +47,10 @@ function parseTicketCode(text) {
 
 /** The 404 of the API for a path it has no route for (`NO_ROUTE_MESSAGE` of api/src/common/route-errors.filter.ts). */
 const NO_ROUTE_MESSAGE = 'La ruta no existe.';
+
+/** The answers of the API about the space of a request (api/src/spaces/space-errors.ts). */
+const SPACE_REQUIRED_MESSAGE = 'Elige un espacio para continuar.';
+const SPACE_NOT_FOUND_MESSAGE = 'Ese espacio no existe o no tienes acceso a él.';
 
 /**
  * The catalogs and cases every test starts from. Invented names only. The id of a case and its
@@ -124,6 +136,35 @@ export function seed() {
   return data;
 }
 
+/**
+ * What the space number `id` (from 2) has, with the names ending in its own: one company, one
+ * responsible and one case, `SOP-00007` like one of the first space. The ids are of the whole
+ * installation, so none of them is in another space.
+ */
+function seedOther(id, name) {
+  const first = id * 1000;
+  const data = {
+    companies: [{ id: first + 1, name: `Cliente de ${name}`, active: true, tickets: 1 }],
+    assignees: [{ id: first + 1, name: `Técnico de ${name}`, active: true, tickets: 0 }],
+    supportTypes: [],
+    modules: [{ id: first + 1, name: `Módulo de ${name}`, parentId: null, active: true, fullName: `Módulo de ${name}` }],
+    tickets: [],
+    nextId: first + 108,
+    nextNumber: 8,
+    files: new Map([[first + 1, { mime: 'text/plain', bytes: Buffer.from(`Adjunto de ${name}`) }]]),
+  };
+  data.tickets.push(
+    ticket(data, {
+      id: first + 107,
+      number: 7,
+      companyId: first + 1,
+      description: `Caso de ${name}.`,
+      attachments: [{ id: first + 1, filename: 'nota.txt', mime: 'text/plain', size: 30, createdAt: '2026-11-10T09:20:00.000Z' }],
+    }),
+  );
+  return data;
+}
+
 /** A case as the API answers it (detailDto of api/src/tickets/ticket-mappers.ts). */
 function ticket(data, fields) {
   const company = data.companies.find((c) => c.id === fields.companyId);
@@ -187,18 +228,22 @@ export function listItem(detail) {
 }
 
 /** The body of an error, as NestJS writes it. */
-function nestError(status, message) {
+function nestError(status, message, code) {
   const error = { 400: 'Bad Request', 401: 'Unauthorized', 404: 'Not Found', 409: 'Conflict' }[status];
-  return { message, ...(error ? { error } : {}), statusCode: status };
+  return { message, ...(error ? { error } : {}), statusCode: status, ...(code ? { code } : {}) };
 }
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code) {
     super(typeof message === 'string' ? message : 'error');
     this.status = status;
-    this.body = nestError(status, message);
+    this.body = nestError(status, message, code);
   }
 }
+
+const spaceNotFound = () => new HttpError(404, SPACE_NOT_FOUND_MESSAGE, 'SPACE_NOT_FOUND');
+/** The API's 401 for a token it no longer accepts, and for a user without a space to work in (api/src/common/auth.ts). */
+const sessionOver = () => new HttpError(401, 'La sesión terminó o no es válida. Vuelve a ingresar.');
 
 /**
  * The route of a path, written as api/src declares it ("tickets/:id/notes"), and its parameters:
@@ -234,23 +279,67 @@ async function parseBody(req, raw) {
 }
 
 export async function startFakeApi() {
-  let data = seed();
+  /** Slug → `{ id, slug, name, status, data }`. */
+  let spaces;
+  /** Username → its password and the slugs of the spaces it is in. */
+  let users;
+  const startAgain = () => {
+    spaces = new Map([[FIRST_SPACE, { id: 1, slug: FIRST_SPACE, name: 'Espacio 1', status: 'ACTIVE', data: seed() }]]);
+    users = new Map([[TEST_USERNAME, { password: TEST_PASSWORD, spaces: new Set([FIRST_SPACE]) }]]);
+  };
+  startAgain();
   const requests = [];
-  const tokens = new Set();
+  /** Token → its username. */
+  const tokens = new Map();
   let issued = 0;
   /** Answers set by a test for the next request to a route, before the route itself. */
   let overrides = [];
-  // `withoutCodeRoute`: an API from before spaces (v1.0.0), which has no route by code.
-  const state = { rejectLogin: false, withoutCodeRoute: false };
+  // `beforeSpaces`: an API of v1.0.0, which has no route by code and a login that knows of no spaces.
+  const state = { rejectLogin: false, beforeSpaces: false };
 
-  const findTicket = (id) => {
+  const spaceOf = (slug) => {
+    const space = spaces.get(slug);
+    assert.ok(space, `the fake has no space "${slug}"`);
+    return space;
+  };
+
+  /**
+   * The space `username` works in, as `spaceAccess` of api/src/spaces/access.ts for who is not a
+   * superadmin: the one named, or the only one they can go in to, or null when there is more than one.
+   * Undefined when they can go in to none, whether one is named or not.
+   */
+  const workingSpace = (username, named) => {
+    const usable = [...(users.get(username)?.spaces ?? [])].map(spaceOf).filter((space) => space.status === 'ACTIVE');
+    if (!usable.length) return undefined;
+    if (named === undefined) return usable.length === 1 ? usable[0] : null;
+    const space = usable.find(({ slug }) => slug === named);
+    if (!space) throw spaceNotFound();
+    return space;
+  };
+
+  /** The login, as `AuthController.login` answers it to who is not the web. */
+  const login = (body) => {
+    if (state.beforeSpaces && body?.space !== undefined) throw new HttpError(400, ['El campo «space» no se admite']);
+    const user = users.get(body?.username);
+    const space = !state.rejectLogin && user && user.password === body.password ? workingSpace(body.username, body.space) : undefined;
+    if (space === undefined) throw new HttpError(401, 'Usuario o contraseña incorrectos');
+    const token = `token-${++issued}`;
+    tokens.set(token, body.username);
+    const known = { id: 9, username: body.username, name: 'Asistente' };
+    if (state.beforeSpaces) return { token, user: known };
+    const given = space && { id: space.id, slug: space.slug, name: space.name };
+    const choice = space ? {} : { spaces: [...user.spaces].map(spaceOf).map(({ id, slug, name, status }) => ({ id, slug, name, status, role: 'Agente', enter: status === 'ACTIVE' })) };
+    return { token, user: { ...known, space: given }, space: given, ...choice, multiSpace: spaces.size > 1, defaultSpace: space?.slug === FIRST_SPACE };
+  };
+
+  const findTicket = (data, id) => {
     const found = data.tickets.find((t) => t.id === Number(id));
     if (!found) throw new HttpError(404, 'El caso no existe');
     return found;
   };
 
   /** The case of a code, by its number, as `TicketsService.getByCode`: 404 too for a text that is not a code. */
-  const findByCode = (code) => {
+  const findByCode = (data, code) => {
     const number = parseTicketCode(code);
     const found = number === null ? undefined : data.tickets.find((t) => t.number === number);
     if (!found) throw new HttpError(404, 'El caso no existe');
@@ -272,7 +361,7 @@ export async function startFakeApi() {
   const fieldsOf = (current) => ({ ...current, assigneeIds: current.assignees.map((person) => person.id), supportTypeIds: current.supportTypes.map((type) => type.id) });
 
   /** Applies a TicketInput to a stored case, as `TicketsService.update` reads its fields. */
-  const applyInput = (current, body) => {
+  const applyInput = (data, current, body) => {
     const fields = fieldsOf(current);
     for (const name of ['date', 'time', 'companyId', 'description', 'status', 'priority', 'estimatedMinutes', 'spentMinutes', 'moduleId', 'promisedDate']) {
       if (body[name] !== undefined) fields[name] = body[name];
@@ -285,23 +374,19 @@ export async function startFakeApi() {
     return ticket(data, fields);
   };
 
-  const replace = (updated) => {
+  const replace = (data, updated) => {
     data.tickets = data.tickets.map((t) => (t.id === updated.id ? updated : t));
     return updated;
   };
 
   async function route(method, path, query, body, req) {
-    if (method === 'POST' && path === 'auth/login') {
-      if (state.rejectLogin || body?.username !== TEST_USERNAME || body?.password !== TEST_PASSWORD) {
-        throw new HttpError(401, 'Usuario o contraseña incorrectos');
-      }
-      const token = `token-${++issued}`;
-      tokens.add(token);
-      return [200, { token, user: { id: 9, username: TEST_USERNAME, name: 'Asistente' } }];
-    }
+    if (method === 'POST' && path === 'auth/login') return [200, login(body)];
     const auth = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
-    // The API's 401 for a token it no longer accepts (api/src/common/auth.ts).
-    if (!auth || !tokens.has(auth[1])) throw new HttpError(401, 'La sesión terminó o no es válida. Vuelve a ingresar.');
+    if (!auth || !tokens.has(auth[1])) throw sessionOver();
+    const space = workingSpace(tokens.get(auth[1]), req.headers['x-space']);
+    if (space === undefined) throw sessionOver();
+    if (space === null) throw new HttpError(409, SPACE_REQUIRED_MESSAGE, 'SPACE_REQUIRED');
+    const { data } = space;
 
     const { route: shape, params } = routeOf(path);
     switch (`${method} ${shape}`) {
@@ -338,10 +423,10 @@ export async function startFakeApi() {
         return [200, { items: items.map(listItem), total: items.length, page: 1, pageSize: Number(query.pageSize) || 50 }];
       }
       case 'GET tickets/by-code/:code':
-        if (state.withoutCodeRoute) throw new HttpError(404, NO_ROUTE_MESSAGE);
-        return [200, findByCode(params.code)];
+        if (state.beforeSpaces) throw new HttpError(404, NO_ROUTE_MESSAGE);
+        return [200, findByCode(data, params.code)];
       case 'GET tickets/:id':
-        return [200, findTicket(params.id)];
+        return [200, findTicket(data, params.id)];
       case 'POST tickets': {
         if (!data.companies.some((c) => c.id === body.companyId)) throw new HttpError(400, 'La empresa no existe');
         const note = body.note?.trim();
@@ -357,18 +442,18 @@ export async function startFakeApi() {
         return [201, created];
       }
       case 'PATCH tickets/:id':
-        return [200, replace(applyInput(findTicket(params.id), body ?? {}))];
+        return [200, replace(data, applyInput(data, findTicket(data, params.id), body ?? {}))];
       case 'POST tickets/:id/notes': {
-        const current = findTicket(params.id);
+        const current = findTicket(data, params.id);
         const note = { id: 200 + current.notes.length, text: body.text, authorName: 'Asistente', createdAt: new Date().toISOString() };
-        return [201, replace(ticket(data, { ...fieldsOf(current), notes: [note, ...current.notes] }))];
+        return [201, replace(data, ticket(data, { ...fieldsOf(current), notes: [note, ...current.notes] }))];
       }
       case 'POST tickets/:id/attachments': {
-        const current = findTicket(params.id);
+        const current = findTicket(data, params.id);
         if (!body?.files?.length) throw new HttpError(400, 'No se recibió ningún archivo');
         const added = body.files.map((file, index) => ({ id: 300 + index, filename: file.name, mime: file.type, size: file.size, createdAt: new Date().toISOString() }));
         body.files.forEach((file, index) => data.files.set(300 + index, { mime: file.type, bytes: Buffer.from(file.text, 'utf8') }));
-        return [201, replace(ticket(data, { ...fieldsOf(current), attachments: [...current.attachments, ...added] }))];
+        return [201, replace(data, ticket(data, { ...fieldsOf(current), attachments: [...current.attachments, ...added] }))];
       }
       case 'GET attachments/:id': {
         // The file itself, with the type it was stored with (AttachmentsController.download).
@@ -392,7 +477,15 @@ export async function startFakeApi() {
     } catch {
       body = raw.toString('utf8');
     }
-    const record = { method: req.method, path, query: Object.fromEntries(url.searchParams), body, authorization: req.headers.authorization ?? null, client: req.headers['x-soporte-client'] ?? null };
+    const record = {
+      method: req.method,
+      path,
+      query: Object.fromEntries(url.searchParams),
+      body,
+      authorization: req.headers.authorization ?? null,
+      client: req.headers['x-soporte-client'] ?? null,
+      space: req.headers['x-space'] ?? null,
+    };
     requests.push(record);
 
     let status;
@@ -429,24 +522,46 @@ export async function startFakeApi() {
     url: `http://127.0.0.1:${port}/api`,
     requests,
     state,
+    /** The data of the first space. */
     get data() {
-      return data;
+      return spaceOf(FIRST_SPACE).data;
     },
-    /** Back to the seed data, with no requests recorded. Logins stay valid. */
+    /** The data of the space `slug`. */
+    dataOf: (slug) => spaceOf(slug).data,
+    /** Back to one space with the seed data, with no requests recorded. Logins stay valid. */
     reset() {
-      data = seed();
+      startAgain();
       requests.length = 0;
       overrides = [];
       state.rejectLogin = false;
-      state.withoutCodeRoute = false;
+      state.beforeSpaces = false;
     },
-    /** Adds to case `ticketId` an attachment with this content, as if someone had uploaded it from the web. */
+    /** One more space, with data of its own (`seedOther`) and nobody in it. From then on, the installation has several. */
+    addSpace(slug, name) {
+      const id = Math.max(...[...spaces.values()].map((space) => space.id)) + 1;
+      spaces.set(slug, { id, slug, name, status: 'ACTIVE', data: seedOther(id, name) });
+    },
+    /** Puts `username` in the space `slug`, with `password` when they are new. */
+    addMember(slug, username = TEST_USERNAME, password = TEST_PASSWORD) {
+      if (!users.has(username)) users.set(username, { password, spaces: new Set() });
+      users.get(username).spaces.add(spaceOf(slug).slug);
+    },
+    /** Takes `username` out of the space `slug`. Their session goes on. */
+    removeMembership(slug, username = TEST_USERNAME) {
+      users.get(username).spaces.delete(slug);
+    },
+    /** Closes the space `slug` to its members. */
+    suspendSpace(slug) {
+      spaceOf(slug).status = 'SUSPENDED';
+    },
+    /** Adds to case `ticketId` of the first space an attachment with this content, as if someone had uploaded it from the web. */
     addAttachment(ticketId, filename, mime, bytes) {
-      const current = findTicket(ticketId);
+      const { data } = spaceOf(FIRST_SPACE);
+      const current = findTicket(data, ticketId);
       const id = Math.max(0, ...data.files.keys()) + 1;
       data.files.set(id, { mime, bytes });
       const attachment = { id, filename, mime, size: bytes.length, createdAt: new Date().toISOString() };
-      replace(ticket(data, { ...fieldsOf(current), attachments: [...current.attachments, attachment] }));
+      replace(data, ticket(data, { ...fieldsOf(current), attachments: [...current.attachments, attachment] }));
     },
     /** Every token stops being valid, as when the API restarts with a new secret. */
     expireTokens() {

@@ -1,4 +1,5 @@
 import { searchKey } from '../common/labels';
+import { OPEN_SPACE } from './access';
 import { spaceContext } from './space-context';
 import { INITIAL_MODULES, INITIAL_SLA, SYSTEM_ROLE_NAMES, SpaceProvisioner } from './space-provisioner';
 import type { TenantPrisma } from './tenant-prisma';
@@ -97,14 +98,14 @@ describe('SpaceProvisioner', () => {
   });
 
   // On every start, whatever the ids of the spaces: the first one need not be 1.
-  it('completes the system roles and the SLA of every space that is not deleted, and never adds modules to them', async () => {
+  it('completes the system roles and the SLA of every open space, and never adds modules to them', async () => {
     const { db, contexts, provisioner } = setup([2, 5]);
 
     await provisioner.provisionAll();
 
     expect(contexts).toEqual([2, 2, 5, 5]);
 
-    expect(db.space.findMany).toHaveBeenCalledWith({ where: { deletedAt: null }, select: { id: true }, orderBy: { id: 'asc' } });
+    expect(db.space.findMany).toHaveBeenCalledWith({ where: OPEN_SPACE, select: { id: true }, orderBy: { id: 'asc' } });
     for (const table of [db.spaceRole, db.slaPolicy]) {
       expect(table.createMany.mock.calls.map(([{ data }]: [{ data: { spaceId: number }[] }]) => [...new Set(data.map((row) => row.spaceId))])).toEqual([[2], [5]]);
     }

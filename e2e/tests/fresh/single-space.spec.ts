@@ -1,16 +1,18 @@
 import { FIRST_SPACE } from '../../support/accounts';
 import { answer, consoleLink, spaceRow, userRow } from '../../support/console';
-import { ADMIN_PASSWORD, ADMIN_USERNAME, STACK_ENV } from '../../support/env';
+import { ADMIN_PASSWORD, ADMIN_USERNAME, STACK_ENV, STACK_ENV_FILE } from '../../support/env';
 import { expect, test } from '../../support/fixtures';
+import { openImportPage, stage, v1Entries } from '../../support/imports';
 import { SCREENS, expectLayout } from '../../support/layout';
 import { settled, trackApi } from '../../support/screens';
 import { SHORT_SCREENS, expectShortMenu } from '../../support/short-menu';
 import { expectSingleSpace } from '../../support/single-space';
 import { toast } from '../../support/ui';
+import { zipOf } from '../../support/zip';
 
 // The suite "fresh", what a new installation shows of its only space: nothing (docs/multi-tenant.md,
 // Q16), but the way of its superadmin to the console. The same is looked at in an updated one, in the
-// suite "upgrade". Only reads: what the console is asked to change here, it refuses.
+// suite "upgrade". Nothing it asks for changes the installation: it is refused, or discarded.
 
 /** The two users of a new installation: the superadmin, who is a member of the space, and an agent. */
 const PEOPLE = [
@@ -74,6 +76,29 @@ test.describe('con un solo espacio', () => {
     await page.getByRole('link', { name: 'Volver a los casos' }).click();
     await expect(page).toHaveURL('/casos');
     await expect(page.getByRole('heading', { name: 'Casos de soporte' })).toBeVisible();
+  });
+
+  test('un servidor MCP configurado como en la v1, con el .env de la instalación, trabaja sin que nadie nombre un espacio', async ({ mcp }) => {
+    const server = await mcp({ SUPPORT_ENV_FILE: STACK_ENV_FILE });
+    const catalogs = await server.call('listar_catalogos');
+    expect(catalogs).toMatchObject({ isError: false, text: expect.stringContaining('"empresas": []') });
+    expect((await server.call('buscar_casos')).json()).toEqual({ total: 0, casos: [] });
+    const missing = await server.call('ver_caso', { caso: 'SOP-00001' });
+    expect(missing.isError).toBe(true);
+    for (const { text } of [catalogs, missing]) expect(text).not.toMatch(/espacio/i);
+  });
+
+  test('antes de importar otra instalación, la consola dice lo que cambia con el segundo espacio, y descartarla no deja nada', async ({ pageAs }) => {
+    const page = await pageAs(SUPERADMIN);
+    await openImportPage(page);
+    await page.locator('input[type=file]').setInputFiles({ name: 'respaldo.zip', mimeType: 'application/zip', buffer: zipOf(v1Entries()) });
+    await expect(stage(page, 'Lo que trae el archivo')).toBeVisible();
+    await expect(page.locator('app-import-preview')).toContainText('Será el segundo espacio de la instalación');
+    await page.getByRole('button', { name: 'Descartar' }).click();
+    await answer(page, '¿Descartar esta importación?', 'Descartar');
+    await expect(page.getByRole('heading', { name: 'Subir un archivo' })).toBeVisible();
+    await page.getByRole('link', { name: 'Espacios' }).first().click();
+    await expect(page.getByText('Desde el segundo espacio, la dirección de cada pantalla dice en cuál estás.')).toBeVisible();
   });
 
   // The only suite that knows how many superadmins there are.

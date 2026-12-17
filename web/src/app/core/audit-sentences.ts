@@ -184,7 +184,8 @@ function remindersEdited(details: Details): string {
   return `Cambió ${joined([...stale, ...soon]) || 'los recordatorios'}`;
 }
 
-const AI_PROVIDERS: Readonly<Record<string, string>> = { anthropic: 'Anthropic', openai: 'OpenAI', gemini: 'Google Gemini', compatible: 'Compatible con OpenAI' };
+/** The providers of AI there may be, by what the API calls them. */
+export const AI_PROVIDERS: Readonly<Record<string, string>> = { anthropic: 'Anthropic', openai: 'OpenAI', gemini: 'Google Gemini', compatible: 'Compatible con OpenAI' };
 const AI_FIELDS = {
   model: { label: 'Modelo', shows: (model: unknown) => (model === null ? 'ninguno' : text(model)) },
   baseUrl: { label: 'Dirección', shows: (url: unknown) => (url === null ? 'la del proveedor' : text(url)) },
@@ -242,6 +243,20 @@ function periodText({ from, to }: { from?: unknown; to?: unknown }): string {
 
 const slugFact = (details: Details): AuditFact[] => fact('Código del espacio', text(details['slug']));
 
+/** How many attachments went without their file, or came with another size than it had. Nothing when none did. */
+const filesFact = (label: string, count: unknown): AuditFact[] => (count ? fact(label, text(count)) : []);
+
+/** What an import was made from, as the sentence names it. */
+const importSource = (details: Details): string => (details['source'] === 'v1' ? 'el respaldo de una instalación 1.0.0' : `el paquete de ${quoted(details['from'])}`);
+
+/** Why an import did not end (`ImportFailureReason` of the API). */
+const IMPORT_FAILURES: Readonly<Record<string, string>> = {
+  restart: 'la aplicación se reinició en medio de la importación',
+  cancelled: 'alguien la canceló',
+  invalid: 'el archivo no tenía lo que decía',
+  error: 'ocurrió un error, que está en el registro del servidor',
+};
+
 /** What the server does as it starts with the accounts its configuration names. */
 const SUPERADMIN_RESTORED: Readonly<Record<string, string>> = { created: 'Creó el superadmin', marked: 'Hizo superadmin a', restored: 'Volvió a activar al superadmin' };
 
@@ -298,6 +313,43 @@ const ACTIONS: Readonly<Record<string, ActionText>> = {
     facts: slugFact,
   },
   'space.purged': { group: 'spaces', name: 'Datos de un espacio borrados', installation: true, says: (d) => `Terminó de borrar los datos del espacio ${quoted(d['name'])}`, facts: slugFact },
+  'space.exported': {
+    group: 'spaces',
+    name: 'Espacio exportado',
+    says: (d) => `Exportó una copia completa de los datos de ${quoted(d['name'])}, con ${countOf(d['cases'], 'caso', 'casos')}`,
+    facts: (d) => [
+      ...slugFact(d),
+      ...fact('Adjuntos', text(d['attachments'])),
+      ...filesFact('Adjuntos sin su archivo', d['missingFiles']),
+      ...fact('Cifrado', d['encrypted'] === true ? 'Sí, con una frase de paso' : 'No'),
+      ...fact('Contraseñas de los usuarios', d['passwords'] === true ? 'Incluidas' : 'No incluidas'),
+    ],
+  },
+  'space.import_started': {
+    group: 'spaces',
+    name: 'Importación de una instalación',
+    says: (d) => `Empezó a importar ${importSource(d)} en el espacio nuevo ${quoted(d['name'])}`,
+    facts: (d) => [...slugFact(d), ...fact('Casos', text(d['cases'])), ...fact('Usuarios', text(d['users']))],
+  },
+  'space.import_completed': {
+    group: 'spaces',
+    name: 'Importación terminada',
+    says: (d) => `Terminó de importar ${importSource(d)} en el espacio ${quoted(d['name'])}, con ${countOf(d['cases'], 'caso', 'casos')}`,
+    facts: (d) => [
+      ...slugFact(d),
+      ...fact('Adjuntos', text(d['attachments'])),
+      ...filesFact('Adjuntos sin su archivo', d['missingFiles']),
+      ...filesFact('Adjuntos con el archivo incompleto o dañado', d['damagedFiles']),
+      ...fact('Usuarios creados', text(d['usersCreated'])),
+      ...fact('Usuarios vinculados', text(d['usersLinked'])),
+    ],
+  },
+  'space.import_failed': {
+    group: 'spaces',
+    name: 'Importación sin terminar',
+    says: (d) => `No se terminó de importar el espacio ${quoted(d['name'])}: ${IMPORT_FAILURES[String(d['reason'])] ?? 'falló'}`,
+    facts: slugFact,
+  },
 
   'catalog.company.created': { group: 'catalogs', name: 'Empresa creada', says: (d) => `Creó la empresa ${quoted(d['name'])}` },
   'catalog.company.updated': { group: 'catalogs', name: 'Empresa editada', says: (d, row) => entryEdited(COMPANY, d, row), facts: entryFacts },

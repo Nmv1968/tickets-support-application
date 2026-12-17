@@ -79,6 +79,7 @@ async function startApp(env: NodeJS.ProcessEnv): Promise<INestApplication<App>> 
             updateMany: () => Promise.resolve({ count: 0 }),
           },
           space: spaceTable(storedSpace()),
+          instanceSetting: { findUnique: () => Promise.resolve(null) },
         }).client,
       },
       { provide: JwtService, useValue: jwt },

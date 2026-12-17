@@ -1,4 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
+import * as fs from 'node:fs/promises';
+import { basename } from 'node:path';
 import { decryptSecret, encryptSecret } from '../common/crypto';
 import { ADMIN_USER, AGENT_USER, EDIT_LOCK, fakeAudit, inRequests, sqlText, testUser } from '../common/testing';
 import { runTenantTransaction } from '../spaces/tenant-prisma';
@@ -12,6 +14,9 @@ import type { ProviderId, Send } from './types';
 // These tests are about what goes to which URL: every request goes to their `fetch`. Which addresses
 // the API calls at all is of guarded-fetch.spec.ts and ai.http.spec.ts.
 jest.mock('./guarded-fetch', () => ({ guardedFetch: (): Send => (url, init) => fetch(url, init) }));
+
+// Which style guide is read: the folder may have the one of who runs the tests.
+jest.mock('node:fs/promises', () => ({ __esModule: true, ...jest.requireActual<typeof fs>('node:fs/promises') }));
 
 // The key that encrypts the stored API keys. A value for these tests only.
 process.env.APP_SECRET = 'solo-para-las-pruebas';
@@ -101,6 +106,10 @@ class FakePrisma {
     findUnique: (args: { where: { id: number; spaceId: number } }): Promise<StoredCase | null> =>
       Promise.resolve(this.cases.find((stored) => stored.id === args.where.id && stored.spaceId === args.where.spaceId) ?? null),
   };
+
+  /** The default space is the 1. */
+  readonly instanceSetting = { findUnique: (): Promise<{ value: number }> => Promise.resolve({ value: 1 }) };
+  readonly space = { findFirst: ({ where }: { where: { id: number } }): Promise<{ id: number }> => Promise.resolve({ id: where.id }) };
 
   readonly systemModule = {
     findMany: (args: { where: { spaceId: number } }): Promise<FakePrisma['modules']> => Promise.resolve(args.where.spaceId === 1 ? this.modules : []),
@@ -883,6 +892,20 @@ describe('drafting with the active provider', () => {
       await service.reply(7, AGENT_USER);
 
       expect(userText(sent[0])).toContain('Empresa: Corporación Ñandú\n');
+    });
+
+    // The file is of whoever has the server: another team does not write with their name on it (Q11).
+    it('follows the own guide of the team of the server in the default space, and the general one in the others', async () => {
+      jest.spyOn(fs, 'readFile').mockImplementation((path) => Promise.resolve(basename(path as string).includes('.local.') ? 'La guía de la casa' : 'La guía general'));
+      const { prisma, service } = setup(active, stored('compatible', { baseUrl: HOME, model: 'modelo-falso', active: true, spaceId: 2 }));
+      prisma.cases = [resolvedCase, { ...resolvedCase, spaceId: 2 }];
+      answer = () => chatAnswer('Buen día. El caso quedó resuelto.');
+
+      await service.reply(7, AGENT_USER);
+      requestSpace = 2;
+      await service.reply(7, AGENT_USER);
+
+      expect(sent.map(({ body }) => JSON.stringify(body).match(/La guía (?:de la casa|general)/g))).toEqual([['La guía de la casa'], ['La guía general']]);
     });
 
     it('saves the message through the tickets service, without the quotes a model may add', async () => {

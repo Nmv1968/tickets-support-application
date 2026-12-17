@@ -33,14 +33,18 @@ export function auditRows(where: string): Promise<AuditRow[]> {
   return queryJson<AuditRow[]>(`SELECT coalesce(json_agg(${row} ORDER BY id), '[]') FROM "AuditLog" WHERE ${where}`);
 }
 
-/** The tables that still have a row of this space, whatever tables there come to be: read past any filter. */
-export async function tablesWithRowsOf(spaceId: number): Promise<string[]> {
+/** How many rows of this space each table has, whatever tables there come to be: read past any filter. */
+export async function rowsOf(spaceId: number): Promise<Record<string, number>> {
   const tables = await queryJson<string[]>(
     `SELECT json_agg(c.relname ORDER BY c.relname) FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'spaceId' AND NOT a.attisdropped WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')`,
   );
   const counted = tables.map((name) => `'${name}', (SELECT count(*) FROM "${name}" WHERE "spaceId" = ${sqlInt(spaceId)})`);
-  const counts = await queryJson<Record<string, number>>(`SELECT json_build_object(${counted.join(', ')})`);
-  return tables.filter((name) => counts[name] > 0);
+  return queryJson<Record<string, number>>(`SELECT json_build_object(${counted.join(', ')})`);
+}
+
+/** The tables that still have a row of this space. */
+export async function tablesWithRowsOf(spaceId: number): Promise<string[]> {
+  return Object.entries(await rowsOf(spaceId)).flatMap(([name, rows]) => (rows > 0 ? [name] : []));
 }
 
 /** A table that row-level security has to hold: every one with a "spaceId", which the database itself lists, and the one of the users. */

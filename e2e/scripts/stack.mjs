@@ -29,7 +29,8 @@
 // Each project has files of its own in e2e/, all of them git-ignored: .stack.<project>.env (its
 // secrets and its port, written by `up` and `upgrade`), .auth-<project>/ (the session the tests start
 // with, written by the setup project of playwright.config.ts) and .upgrade-<project>.json (what the
-// database held before the upgrade, written by `upgrade`). `down` removes them with the stack.
+// database held before the upgrade, written by `upgrade`) and .importar-<project>/ (the import folder of
+// its API, where the tests put what a person would put in importar/). `down` removes them with the stack.
 // .backup-check-<project>/ holds the backup `backup-check` makes, and is gone when that command ends.
 //
 // `down` and `up` act only on a project this script made. Without its .stack.<project>.env, `down`
@@ -81,6 +82,8 @@ const snapshotFile = join(e2eDir, `.upgrade-${project}.json`);
  * one folder per project, so two runs of `backup-check` at once do not empty or mix each other's.
  */
 const BACKUP_CHECK_DIR = join(e2eDir, `.backup-check-${project}`);
+/** The import folder of the stack (E2E_IMPORT_DIR of docker-compose.e2e.yml), in place of IMPORT_DIR: the one of an installation holds real backups. */
+const importDir = join(e2eDir, `.importar-${project}`);
 
 class StackError extends Error {}
 
@@ -225,9 +228,10 @@ function existingStack() {
  */
 function composeEnv(fileValues) {
   const env = { ...process.env };
-  for (const key of [...Object.keys(fileValues), 'COMPOSE_PROJECT_NAME', 'COMPOSE_FILE', 'COMPOSE_PROFILES', 'BACKUP_DIR']) delete env[key];
-  // The folder of the backup service of this project, from the root of the repository as in docker-compose.e2e.yml.
+  for (const key of [...Object.keys(fileValues), 'COMPOSE_PROJECT_NAME', 'COMPOSE_FILE', 'COMPOSE_PROFILES', 'BACKUP_DIR', 'IMPORT_DIR']) delete env[key];
+  // The folders of this project, from the root of the repository as in docker-compose.e2e.yml.
   env.E2E_BACKUP_CHECK_DIR = `./e2e/${basename(BACKUP_CHECK_DIR)}`;
+  env.E2E_IMPORT_DIR = `./e2e/${basename(importDir)}`;
   return env;
 }
 
@@ -438,6 +442,7 @@ async function up(argv) {
   if (unlabelled().volumes.length) {
     log(`Los volúmenes de "${project}" son de antes de la etiqueta ${E2E_LABEL}: Docker Compose preguntará si rehacerlos; queda sin respuesta, así que se quedan como están, con sus datos.`);
   }
+  makeImportDir();
   log(`Construyendo y levantando ${SERVICES.join(', ')} del proyecto "${project}" en el puerto ${port}…`);
   // Compose starts the web once the healthcheck of the api service passes, and fails if it never does.
   const result = compose(['up', '-d', '--build', ...SERVICES], values, { input: '' });
@@ -451,6 +456,11 @@ async function up(argv) {
     fail('La pila de pruebas no quedó lista.');
   }
   await checkApiRole(values);
+}
+
+/** Before Compose: the folder Docker makes when it is missing is of root on Linux, and the tests could not write in it. */
+function makeImportDir() {
+  mkdirSync(importDir, { recursive: true });
 }
 
 function leftovers() {
@@ -515,6 +525,7 @@ function down() {
   rmSync(envFile, { force: true });
   rmSync(authDir, { recursive: true, force: true });
   rmSync(snapshotFile, { force: true });
+  rmSync(importDir, { recursive: true, force: true });
 
   const left = Object.entries(leftovers()).filter(([, names]) => names);
   if (left.length) fail(`Quedó algo del proyecto "${project}":\n${left.map(([kind, names]) => `  ${kind}: ${names.replace(/\n/g, ', ')}`).join('\n')}`);
@@ -768,6 +779,7 @@ async function upgrade(argv) {
 
   const values = upgradeEnv(port, appSecret, fixture, adminUsername);
   writeEnvFile(values);
+  makeImportDir();
   rmSync(snapshotFile, { force: true });
   rmSync(authDir, { recursive: true, force: true });
   const left = `La pila quedó a medias: "npm run stack:down" (con E2E_PROJECT=${project}) la borra.`;

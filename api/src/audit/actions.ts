@@ -62,6 +62,15 @@ export interface AiSettings {
   active: boolean;
 }
 
+/** What an import was made from: a package of this version, or a backup of v1 (docs/multi-tenant.md 6.2). */
+export type ImportSourceKind = 'package' | 'v1';
+
+/**
+ * Why an import did not end: the API stopped in the middle of it (`restart`), somebody cancelled it, what it
+ * read was not what the preview had checked (`invalid`), or anything else (`error`), which the log tells.
+ */
+export type ImportFailureReason = 'restart' | 'cancelled' | 'invalid' | 'error';
+
 /**
  * Each action with the shape of its details, null for one that needs none: who, where and when are in
  * the columns of every row, and what it was done to in `target`.
@@ -125,6 +134,26 @@ export interface AuditDetails extends NamedCatalogDetails {
   'space.deleted': { slug: string; name: string; members: number; cases: number };
   /** By the API itself, once the rows of the space are gone: there is no space to keep a copy. */
   'space.purged': { slug: string; name: string };
+  /** A whole copy of it went out in a file. `passwords`: with the hashes of the passwords of its users, only ever in an encrypted one. */
+  'space.exported': { slug: string; name: string; encrypted: boolean; passwords: boolean; cases: number; attachments: number; missingFiles: number };
+  /** `slug` and `name` are the ones of the new space. `from`: how the one in the package was called, null for v1, which had none. */
+  'space.import_started': { slug: string; name: string; source: ImportSourceKind; from: string | null; cases: number; users: number };
+  /** The accounts it made have their own `user.created`, and the ones it linked their `memberships.added`. */
+  'space.import_completed': {
+    slug: string;
+    name: string;
+    source: ImportSourceKind;
+    from: string | null;
+    cases: number;
+    attachments: number;
+    missingFiles: number;
+    /** The files that do not weigh what the row of their attachment said. */
+    damagedFiles: number;
+    usersCreated: number;
+    usersLinked: number;
+  };
+  /** What there was of the space goes: `space.purged` says when. */
+  'space.import_failed': { slug: string; name: string; reason: ImportFailureReason };
 
   // The catalogs: the ones of names, above, and the modules, which are never deleted.
   'catalog.module.created': ModuleEntry;
@@ -206,6 +235,10 @@ export const AUDIT_SCOPES: Readonly<Record<AuditAction, 'space' | 'global' | 'bo
   'space.default_changed': 'both',
   'space.deleted': 'both',
   'space.purged': 'global',
+  'space.exported': 'both',
+  'space.import_started': 'both',
+  'space.import_completed': 'both',
+  'space.import_failed': 'both',
   'catalog.company.created': 'space',
   'catalog.company.updated': 'space',
   'catalog.company.deleted': 'space',

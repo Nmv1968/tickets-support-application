@@ -7,8 +7,8 @@ import { copyText, downloadBlob } from '../../core/ui';
 import { ConsoleDialog } from './console-dialog';
 
 /**
- * The file an MCP server reads them from: the one SUPPORT_ENV_FILE of mcp/server.mjs names. It takes the first
- * two, which are enough while its user is in a single space; MCP_SPACE is for phase 7 (docs/multi-tenant.md).
+ * The file an MCP server reads them from: the one SUPPORT_ENV_FILE of mcp/server.mjs names. With MCP_SPACE it
+ * stays in this space, whatever others its user comes to be in.
  */
 export function envFile({ username, password, space }: AssistantCredentials): string {
   return `# Asistente MCP del espacio ${space} de Soporte. Es una contraseña: no compartas este archivo.\nMCP_USERNAME=${username}\nMCP_PASSWORD=${password}\nMCP_SPACE=${space}\n`;

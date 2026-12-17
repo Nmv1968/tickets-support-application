@@ -55,13 +55,14 @@ describe('The routes of the app', () => {
   });
 
   // Of no space: the same address in an installation with one and with several.
-  it('have the console at one address, with its four screens, all loaded with it and only for superadmins', () => {
+  it('have the console at one address, with its four screens and the one that imports a space, all loaded with it and only for superadmins', () => {
     const [found, ...more] = routes.filter((route) => route.path === 'consola');
     expect(more).toEqual([]);
     expect(found.canActivate).toEqual([superadminGuard]);
     expect(found.loadComponent).toBeDefined();
     expect(found.children?.filter((route) => route.loadComponent).map(({ path, title }) => [path, title])).toEqual([
       ['espacios', 'Espacios · Consola · Soporte'],
+      ['espacios/importar', 'Importar instalación · Consola · Soporte'],
       ['usuarios', 'Usuarios · Consola · Soporte'],
       ['asistentes', 'Asistentes · Consola · Soporte'],
       ['auditoria', 'Auditoría · Consola · Soporte'],

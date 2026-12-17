@@ -1,7 +1,10 @@
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpEventType } from '@angular/common/http';
+import type { HttpEvent, HttpResponse } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
+import { filter, map, tap } from 'rxjs';
 import { answer } from './api';
 import type { SpaceSummary, UserRole } from './api';
+import type { ExportJob, ImportAnswers, ImportJob, ImportUpload, NewExport, ServerFile } from './space-transfer';
 
 // The API of the console, for the superadmins. The same shapes as api/src/admin/admin.dto.ts, where each
 // one is explained: what changes there changes here.
@@ -9,7 +12,9 @@ import type { SpaceSummary, UserRole } from './api';
 type SpaceRef = Pick<SpaceSummary, 'id' | 'slug' | 'name' | 'status'>;
 
 /** A space of the installation. */
-export interface AdminSpace extends SpaceRef {
+export interface AdminSpace extends Omit<SpaceRef, 'status'> {
+  /** `IMPORTING` while an import fills it: nobody is in it yet, and the API changes nothing of it until that ends. */
+  status: SpaceRef['status'] | 'IMPORTING';
   createdAt: string;
   suspendedAt: string | null;
   /** It can be neither suspended nor deleted until another one is the default. */
@@ -19,6 +24,9 @@ export interface AdminSpace extends SpaceRef {
   members: number;
   cases: number;
 }
+
+/** Whether there is something to do in a space: not in one that is being deleted, nor while an import fills it. */
+export const isOpen = ({ deleting, status }: AdminSpace): boolean => !deleting && status !== 'IMPORTING';
 
 /** A space a user is in, and what they are there. */
 export interface AdminMembership {
@@ -110,7 +118,7 @@ export class AdminApi {
   createSpace(input: { slug: string; name: string }): Promise<AdminSpace> {
     return this.send('POST', 'spaces', input);
   }
-  updateSpace(id: number, input: { name?: string; status?: AdminSpace['status'] }): Promise<AdminSpace> {
+  updateSpace(id: number, input: { name?: string; status?: SpaceRef['status'] }): Promise<AdminSpace> {
     return this.send('PATCH', `spaces/${id}`, input);
   }
   setDefaultSpace(spaceId: number): Promise<AdminSpace> {
@@ -164,5 +172,80 @@ export class AdminApi {
   }
   removeAssistant(spaceId: number): Promise<AdminAssistant> {
     return this.send('DELETE', `spaces/${spaceId}/assistant`);
+  }
+
+  // Taking a whole space out in a file
+  /** The ones the server has, the last one first. */
+  exports(abort: AbortSignal): Promise<ExportJob[]> {
+    return this.get('exports', abort);
+  }
+  /** Begins to prepare a package: one at a time for the installation. */
+  startExport(input: NewExport): Promise<ExportJob> {
+    return this.send('POST', 'exports', input);
+  }
+  /** Cancels it, or deletes its package. */
+  removeExport(id: string): Promise<void> {
+    return this.send('DELETE', `exports/${id}`);
+  }
+  /** Where the browser downloads a package from by itself, with the cookie of the session: it can be several GB. */
+  exportFileUrl(id: string): string {
+    return `/api/admin/exports/${id}/file`;
+  }
+
+  // Making a space from a file
+  /** The import there is, also the last one that ended, until somebody removes it. */
+  currentImport(abort: AbortSignal): Promise<ImportJob | null> {
+    return this.get('imports', abort);
+  }
+  /** Begins to read a file: one that was uploaded, or one of the import folder of the server, by its name. */
+  openImport(source: { uploadId: string } | { file: string }): Promise<ImportJob> {
+    return this.send('POST', 'imports', source);
+  }
+  unlockImport(id: string, passphrase: string): Promise<ImportJob> {
+    return this.send('POST', `imports/${id}/passphrase`, { passphrase });
+  }
+  /** Makes the space. Refused, the import still waits for other answers. */
+  startImport(id: string, answers: ImportAnswers): Promise<ImportJob> {
+    return this.send('POST', `imports/${id}/start`, answers);
+  }
+  /** Cancels the import, or forgets it once it is over. An uploaded file goes with it. */
+  removeImport(id: string): Promise<void> {
+    return this.send('DELETE', `imports/${id}`);
+  }
+  /** What there is in the import folder of the server. */
+  importFiles(abort: AbortSignal): Promise<ServerFile[]> {
+    return this.get('imports/files', abort);
+  }
+
+  // The file of an import, in parts
+  createImportUpload(file: { name: string; size: number }): Promise<ImportUpload> {
+    return this.send('POST', 'imports/uploads', file);
+  }
+  importUpload(id: string): Promise<ImportUpload> {
+    return this.send('GET', `imports/uploads/${id}`);
+  }
+  removeImportUpload(id: string): Promise<void> {
+    return this.send('DELETE', `imports/uploads/${id}`);
+  }
+  /**
+   * Sends the part `number`, and says through `sent` how many of its bytes are gone so far. Unlike any other
+   * write it can be aborted: a part that got there all the same is one less to send.
+   */
+  sendImportPart(id: string, number: number, bytes: ArrayBuffer, abort: AbortSignal, sent: (bytes: number) => void): Promise<unknown> {
+    const part = this.http.put<unknown>(`/api/admin/imports/uploads/${id}/parts/${number}`, bytes, {
+      headers: { 'Content-Type': 'application/octet-stream' },
+      observe: 'events',
+      reportProgress: true,
+    });
+    return answer(
+      part.pipe(
+        tap((event) => {
+          if (event.type === HttpEventType.UploadProgress) sent(event.loaded);
+        }),
+        filter((event: HttpEvent<unknown>): event is HttpResponse<unknown> => event.type === HttpEventType.Response),
+        map(({ body }) => body),
+      ),
+      abort,
+    );
   }
 }

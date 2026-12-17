@@ -11,13 +11,13 @@ export const NO_ENV_FILE = join(tmpdir(), `soporte-mcp-pruebas-sin-env-${process
 
 /**
  * `env` is all the configuration the server gets, on top of the few variables the SDK passes on
- * (PATH and the like). A value left undefined is not set.
+ * (PATH and the like). A value left undefined is not set. `dir` is the folder of server.mjs, for a copy of it.
  */
-export async function startMcp(env) {
+export async function startMcp(env, dir = MCP_DIR) {
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [join(MCP_DIR, 'server.mjs')],
-    cwd: MCP_DIR,
+    args: [join(dir, 'server.mjs')],
+    cwd: dir,
     env: Object.fromEntries(Object.entries({ ...getDefaultEnvironment(), SUPPORT_ENV_FILE: NO_ENV_FILE, ...env }).filter(([, value]) => value !== undefined)),
     stderr: 'pipe',
   });
@@ -45,6 +45,6 @@ export async function startMcp(env) {
 }
 
 /** The server as the tests of the tools use it: over the fake API `api`, logging in as its test user, plus `env`. */
-export function startMcpOn(api, env = {}) {
-  return startMcp({ SUPPORT_API_URL: api.url, SUPPORT_USERNAME: TEST_USERNAME, SUPPORT_PASSWORD: TEST_PASSWORD, ...env });
+export function startMcpOn(api, env = {}, dir = undefined) {
+  return startMcp({ SUPPORT_API_URL: api.url, SUPPORT_USERNAME: TEST_USERNAME, SUPPORT_PASSWORD: TEST_PASSWORD, ...env }, dir);
 }

@@ -129,6 +129,27 @@ describe('the routes of the spaces, for a superadmin', () => {
     expect([told, audit.events]).toEqual([[], []]);
   });
 
+  // An import fills it: nobody is in it yet, and a change would meet a half-made space.
+  it('change nothing of a space that is being imported, nor let anybody make one look so', async () => {
+    const { http, db, told, audit } = await start({ status: 'IMPORTING' });
+
+    const answers = [
+      await http.patch('/api/admin/spaces/2').send({ name: 'Otro nombre' }),
+      await http.delete('/api/admin/spaces/2').send({ name: 'Equipo Norte' }),
+      await http.put('/api/admin/default-space').send({ spaceId: 2 }),
+      await http.get('/api/admin/spaces/2/roles'),
+      await http.put('/api/admin/spaces/2/members/5').send({ roleId: 4 }),
+      await http.delete('/api/admin/spaces/2/members/5'),
+    ];
+
+    const message = 'El espacio «Equipo Norte» se está importando. Espera a que termine, o cancela la importación.';
+    expect(answers.map((answer) => [answer.status, said(answer)])).toEqual(answers.map(() => [409, message]));
+    const asked = await http.patch('/api/admin/spaces/2').send({ status: 'IMPORTING' });
+    expect([asked.status, asked.body]).toMatchObject([400, { message: ['El estado del espacio debe ser ACTIVE (activo) o SUSPENDED (suspendido)'] }]);
+    for (const write of [db.space.update, db.instanceSetting.upsert, db.membership.update]) expect(write).not.toHaveBeenCalled();
+    expect([told, audit.events]).toEqual([[], []]);
+  });
+
   it('make a space with a plain identifier, and list them', async () => {
     const { http, db, provisioner } = await start();
 
