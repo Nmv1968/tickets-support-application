@@ -73,10 +73,9 @@ En `develop`, antes del pull request:
    `package-lock.json` (`npm version 2.1.0 --no-git-tag-version` en cada carpeta cambia los dos). Mayor, si
    quien actualiza tiene que hacer algo que antes no; menor, si solo hay algo nuevo; la tercera cifra, si solo
    se corrige. El paquete de un espacio lleva la de `api/`.
-2. **CHANGELOG.** "Sin publicar" pasa a ser la versión, con su fecha (la de 2.0.0 dice «fecha de
-   publicación» hasta ese día) y el enlace a su Release al final del archivo. Léela como quien administra una
-   instalación: qué hacer antes y después de actualizar, qué es nuevo, qué cambia y qué límites tiene. Lo que
-   solo importó mientras se desarrollaba se quita.
+2. **CHANGELOG.** "Sin publicar" pasa a ser la versión, con su fecha y el enlace a su Release al final del
+   archivo. Léela como quien administra una instalación: qué hacer antes y después de actualizar, qué es
+   nuevo, qué cambia y qué límites tiene. Lo que solo importó mientras se desarrollaba se quita.
 3. **README.** Los `git checkout v…` de **Actualizar** y de **Actualizar el servidor MCP** nombran la
    versión nueva, y hay una sección «Actualizar a la versión…» si quien actualiza tiene que saber algo más.
 4. **Capturas** de `docs/img`, si cambió alguna pantalla de las que muestran. En `e2e/`, sobre una pila
