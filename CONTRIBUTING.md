@@ -46,8 +46,10 @@ Sigue la sección [Desarrollo en local](README.md#desarrollo-en-local) del READM
    `node scripts/stack.mjs entrypoint-check` en `e2e/`.
 
 4. Actualiza la documentación que el cambio toca (`README.md`, `CONTRIBUTING.md`, `mcp/GUIA.md`,
-   `docs/`) y agrega su línea a [`CHANGELOG.md`](CHANGELOG.md), bajo "Sin publicar": van en el
-   mismo pull request que el cambio (paso 5).
+   `docs/`) y agrega su línea a [`CHANGELOG.md`](CHANGELOG.md), bajo "Sin publicar" (si la sección no
+   está, créala arriba de la última versión): van en el mismo pull request que el cambio (paso 5). Lo
+   que una instalación con un solo equipo nota al actualizar va además en el README, en la sección de
+   esa versión.
 5. Abre un pull request hacia `develop` que explique qué cambia y por qué. Si cambia algo que se
    ve, agrega una captura (con datos inventados).
 
@@ -57,11 +59,65 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
 
 - `develop` recibe el trabajo en curso. La integración continua corre en cada push y pull request.
 - `main` guarda solo lo validado: de ahí salen las versiones y las instalaciones en uso.
-- Para pasar `develop` a `main` hace falta la integración continua en verde, las migraciones nuevas
-  probadas contra una copia de una base real (fuera del repositorio; ver
-  [Pruebas de extremo a extremo](#pruebas-de-extremo-a-extremo-e2e)) y el visto bueno de quien
-  mantiene el proyecto. Cada versión se marca con una etiqueta (`v2.0.0`).
-- Una corrección urgente sale de `main`, vuelve a `main` y después se fusiona en `develop`.
+- `develop` pasa a `main` al [publicar una versión](#publicar-una-versión), con el visto bueno de quien
+  mantiene el proyecto. Cada versión se marca con una etiqueta (`v2.0.0`), que es lo que instala y
+  actualiza el README.
+- Una corrección urgente sale de `main`, vuelve a `main`, se publica como `v2.0.1`, `v2.0.2`… y después
+  se fusiona en `develop`.
+
+### Publicar una versión
+
+En `develop`, antes del pull request:
+
+1. **Versión.** El mismo número en `api/package.json`, `web/package.json` y `mcp/package.json`, y en sus
+   `package-lock.json` (`npm version 2.1.0 --no-git-tag-version` en cada carpeta cambia los dos). Mayor, si
+   quien actualiza tiene que hacer algo que antes no; menor, si solo hay algo nuevo; la tercera cifra, si solo
+   se corrige. El paquete de un espacio lleva la de `api/`.
+2. **CHANGELOG.** "Sin publicar" pasa a ser la versión, con su fecha (la de 2.0.0 dice «fecha de
+   publicación» hasta ese día) y el enlace a su Release al final del archivo. Léela como quien administra una
+   instalación: qué hacer antes y después de actualizar, qué es nuevo, qué cambia y qué límites tiene. Lo que
+   solo importó mientras se desarrollaba se quita.
+3. **README.** Los `git checkout v…` de **Actualizar** y de **Actualizar el servidor MCP** nombran la
+   versión nueva, y hay una sección «Actualizar a la versión…» si quien actualiza tiene que saber algo más.
+4. **Capturas** de `docs/img`, si cambió alguna pantalla de las que muestran. En `e2e/`, sobre una pila
+   recién hecha, que ninguna prueba usó:
+
+   ```bash
+   npm run stack:up
+   npm run screenshots
+   npm run stack:down
+   ```
+
+   Las hace `tests/screenshots/readme.spec.ts`, con datos inventados. Usa el Chromium completo de Playwright,
+   en español; con `E2E_CHANNEL=chrome`, el Chrome instalado. Míralas antes de guardarlas.
+5. **La actualización, seguida al pie de la letra** en un proyecto desechable: se instala la versión
+   anterior con su README, se cargan datos, se actualiza con el README nuevo y se vuelve atrás. Todos los
+   comandos, tal como están escritos, en bash y en PowerShell.
+6. **La copia de una instalación real**, si hay migraciones nuevas: `npm run stack:upgrade -- --dump <copia>
+   --uploads <carpeta> --app-secret-file <archivo> --admin-username <usuario>` y `npm run test:upgrade`. La
+   copia vive fuera del repositorio y se borra al terminar (ver [Datos de prueba](#datos-de-prueba)). Lo que
+   tarda tiene que caber con margen en el `start_period` del servicio `api`.
+7. **Integración continua en verde** en `develop`, sus siete jobs.
+
+Después, quien mantiene el proyecto:
+
+8. Escribe la fecha del CHANGELOG y abre el pull request de `develop` a `main`. Se fusiona con un **merge
+   commit**, sin squash, para que las correcciones urgentes se puedan fusionar después sin conflictos.
+9. Etiqueta ese commit de `main`, y solo ese, y publica la etiqueta. Una que ya se publicó no se mueve: lo
+   que falte va en la versión siguiente.
+
+   ```bash
+   git checkout main
+   git pull
+   git tag -a v2.0.0 -m "v2.0.0"
+   git push origin v2.0.0
+   ```
+
+10. Crea el Release de esa etiqueta en GitHub, con la sección del CHANGELOG y un enlace a la sección del
+    README que dice cómo actualizar.
+11. Fusiona `main` de vuelta en `develop`.
+12. Comprueba desde fuera: en una carpeta nueva, `git clone`, `git checkout v2.0.0` e instalar como dice el
+    README.
 
 ## Convenciones del código
 
@@ -205,7 +261,7 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   mientras la consulta suelta todavía espera. Su `timeout` es de 5 s, salvo que la llamada dé otro:
   las que solo agrupan lecturas de una solicitud dan `readTransaction(n)`, 30 s por cada una de sus
   `n` lecturas, lo que cada una tenía suelta (en la transacción corren una tras otra, por su única
-  conexión); la importación y `everyCase`, 120 s, y el renombre de una empresa con casos, 30 s.
+  conexión); la importación y `eachCasePage`, 120 s, y el renombre de una empresa con casos, 30 s.
   Cada sentencia de la transacción se corta en ese tiempo, o en los 30 s del rol si es menor: el
   primer `set_config` de `tenantTransaction` fija su `statement_timeout`. El `timeout` de Prisma
   solo no corta la sentencia que corre, que seguiría ocupando su conexión.
@@ -334,12 +390,43 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   columna queda sin índice. Las que no lo llevan a propósito están en su lista `UNINDEXED`, con el
   motivo: la prioridad, de cuatro valores, y el texto de la búsqueda, que se busca con `contains`.
 - Lo que necesita todos los casos de una selección, sin un límite de página (el dashboard, su reporte
-  y las exportaciones), los lee con `everyCase` (`src/tickets/every-case.ts`), de mil en mil y en una
-  sola transacción. Un `findMany` de todos a la vez, con sus responsables o sus observaciones, falla
-  desde unos 8.000 casos (SQLSTATE 54001): Prisma busca lo de cada caso por el par de su clave
-  foránea, `(id, spaceId)`, y PostgreSQL lee esa lista como una condición por caso. Por lo mismo, la
-  importación, que compara la hoja con todos los casos, lee de cada uno el id de su empresa y toma el
-  nombre del catálogo.
+  y las exportaciones), los lee de mil en mil y en una sola transacción, con `src/tickets/every-case.ts`.
+  `eachCasePage` da cada página a una función: es la que se usa para contar o para escribir sin guardar los
+  casos en memoria. `everyCase` los devuelve todos, solo para un archivo que los necesita juntos. Las dos
+  leen primero los ids, y aparte los catálogos y lo que cada caso tiene de ellos: una relación no va en su
+  `select`. Un `findMany` de todos a la vez, con sus responsables o sus observaciones, falla desde unos
+  8.000 casos (SQLSTATE 54001): Prisma busca lo de cada caso por el par de su clave foránea,
+  `(id, spaceId)`, y PostgreSQL lee esa lista como una condición por caso. Por lo mismo, la importación, que
+  compara la hoja con todos los casos, lee de cada uno el id de su empresa y toma el nombre del catálogo.
+  También los lee por páginas, y de cada uno guarda solo un hash (`caseKey`). En las pruebas, `caseTables` de
+  `src/common/testing.ts` simula las tablas que leen.
+- Lo que arma o lee un archivo entero en memoria (un Excel, un PDF, la hoja que se importa) corre
+  dentro de `files.run(…)` (`FileQueue`, `src/common/file-queue.ts`): uno a la vez en toda la instalación,
+  porque la memoria del API es la de todos los espacios. Cada espacio tiene `MAX_FILES` lugares, y el que pasa
+  recibe un 429 con `Retry-After`: su controlador lleva `@UseFilters(RetryAfterFilter)`. También lo recibe el que
+  esperó `FILE_WAIT_MS`: nginx corta a los 180 s, y el API haría el archivo para nadie. Como la espera puede
+  durar minutos, `files.run` recibe quién lo pide (`@Asking()`, de `src/common/auth.ts`) y, cuando le toca,
+  vuelve a comprobar su sesión, su espacio y lo que pide la ruta: el trabajo usa el usuario que `run` le da, no
+  el de la petición. Nada se carga en memoria mientras se espera: la hoja de una importación queda en
+  `.incoming`. Un archivo que puede crecer con lo que la gente escribe tiene además un tope de texto, que se
+  comprueba antes de leer los casos (`src/common/exports.ts`).
+- Lo que ocupa una conexión a la base de datos durante segundos no puede tomarlas todas: hay
+  `DB_CONNECTION_LIMIT`, diez, para todos los espacios. Las lecturas del dashboard pasan por `DashboardReadings`
+  (`src/dashboard/dashboard-readings.ts`): dos a la vez por espacio, y entre todas la mitad de las conexiones.
+  Quien pide lo mismo que otro ya espera recibe la misma lectura, porque el dashboard de cada persona se vuelve
+  a leer con cada cambio de un caso. Nunca una que ya había empezado: podría no tener ese cambio.
+- Lo que el API lee de una hoja (`src/transfer/`) tarda y ocupa en proporción a su tamaño, diga lo que diga: las
+  filas, las columnas y el texto de cada celda tienen un tope (`sheet-cells.ts`), ninguna expresión regular
+  recorre dos veces lo mismo, y cada mil filas se deja atender a los demás. ExcelJS no cumple eso (con una celda
+  combinada sobre la hoja entera, 2 KB le piden toda la memoria), así que corre en otro proceso,
+  `xlsx-process.ts`, con un tope de memoria y de tiempo (`inLimitedProcess`, `src/common/limited-process.ts`): un
+  hilo no siempre se deja detener. Ese proceso no recibe el entorno del API, y lo que se importa en él no puede
+  traer nada del resto de la aplicación.
+- Un PDF se dibuja igual, con `drawPdf` (`src/common/draw-pdf.ts`) y nunca en el proceso del API: pdfmake lo
+  compone de una vez, y mide cada línea con todo el texto que le queda al párrafo. Con palabras de 5.000 letras,
+  una exportación detenía a todos los espacios dos minutos. Lo que escribe una persona va con `pdfText`
+  (`src/common/pdf.ts`), que parte los párrafos y las palabras largas. El documento viaja a otro proceso, así que no
+  lleva funciones: los bordes y los márgenes de una tabla se nombran en `TABLE_LAYOUTS`.
 - Una lista de casos no cuenta lo de cada uno con `_count`: Prisma agrupa entonces las observaciones de
   todo el espacio y las une a los casos, y mientras PostgreSQL no tiene estadísticas (el primer minuto
   después de una importación grande) rehace los grupos por cada caso, más de 30 s con 20.000. Los cuenta
@@ -801,6 +888,10 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   caracteres, fuera de la lista de `assets/common-passwords.txt` (una por línea, en minúsculas) y
   distinta del nombre de usuario. `PASSWORD_COST` es el costo de bcrypt; si sube, cada contraseña se
   vuelve a guardar cuando su dueño ingresa, y `DUMMY_HASH` se calcula de nuevo con él.
+- bcrypt solo se llama dentro de `passwordWork` o con `hashPassword` (`src/users/credentials.ts`), que hacen una
+  contraseña a la vez: trabaja en el único hilo del API, en trozos de 100 ms, y veinte a la vez detenían cuatro
+  segundos a todos los espacios. Todo lo de un ingreso va en un solo turno, para que el tiempo de la respuesta no
+  diga qué usuarios hay. Uno que no encontró lugar (429) no cuenta como fallido: no se comparó nada.
 - Toda ruta dice quién puede usarla con un decorador de `src/common/auth.ts`, en el método o en el
   controlador (el del método gana):
 
@@ -871,8 +962,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   (`src/tickets/attachments.controller.ts` y `attachments.service.ts`). El nginx de la web no deja
   pasar más de 1 MB salvo en las rutas que reciben archivos: una nueva se agrega a una de las
   `location` de `web/nginx.conf` con su propio `client_max_body_size`, o responde 413 antes de
-  llegar al API. Una lectura más pesada en memoria se mide contra el `mem_limit` del API en
-  `docker-compose.yml`.
+  llegar al API. Solo el logo se recibe en memoria. Lo demás que hay que leer entero, como las
+  imágenes para la IA, va al disco, y se lee cuando ya tiene su lugar (`withImages` de `AiController`). Una lectura
+  más pesada en memoria se mide contra el `mem_limit` del API en `docker-compose.yml`.
 - Un archivo demasiado grande para una sola petición llega por partes, como el que se importa a un espacio
   (`PUT /api/admin/imports/uploads/<id>/parts/<n>`): cada parte son sus bytes, sin formulario, así que esa
   ruta no usa `@Uploads`. Lee la petición ella misma, hasta `PART_BYTES`, y su `location` de nginx deja pasar
@@ -884,10 +976,16 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   de Node, quien configura un espacio llegaría por el API a la base de datos, a los demás
   contenedores y a la red donde corre, y podría agotar su memoria con una respuesta sin fin. Por lo
   mismo, toda ruta que llama a la IA lo hace dentro de `run` de `AiController`, que no deja a un
-  espacio pasar de `MAX_CALLS` a la vez.
+  espacio pasar de `MAX_CALLS` a la vez. Las imágenes cuentan aparte, en bytes: ocupan unas seis veces su
+  tamaño hasta que la IA responde, y las de todos los espacios tienen que caber en la misma memoria
+  (`MAX_SPACE_IMAGE_BYTES` y `MAX_API_IMAGE_BYTES`).
 - Un tope a lo que alguien tiene en curso a la vez (los flujos en vivo de un usuario, las solicitudes a
   la IA de un espacio) se cuenta con `Slots` (`src/common/slots.ts`), y el 429 se lanza con
-  `TooManyAttemptsException`.
+  `TooManyAttemptsException`. Lo que puede esperar su turno en lugar de rechazarse (los archivos, el dashboard,
+  las contraseñas) usa `Turns` (`src/common/turns.ts`): cuántos van a la vez, cuántos lugares tiene cada dueño
+  (un espacio, un usuario o una dirección) y cuánto se espera. Los dueños se turnan, así que uno que pide sin
+  parar no hace esperar a los demás por todo lo que pidió, y lo que pidió alguien que ya cerró la conexión
+  (`Asker.left`) no se hace.
 - El flujo de `/api/events` es de un espacio: toma al abrirse el espacio, el usuario y los permisos,
   y solo recibe los cambios de ese espacio (`SpaceEvent.spaceId`, que no sale del API), así que el
   navegador no tiene nada que filtrar. Los casos llegan a quien tiene `casos.ver`. Cuando cambia lo
@@ -959,7 +1057,8 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   el API entero (`space-transfer`: cifrado, subido por partes, y lo que deja un arranque después de un
   corte), las de dos ediciones
   de lo mismo a la vez (`concurrent-edits`), la lista y la campana recién importados miles de casos,
-  sin estadísticas (`large-import`), y la seguridad por filas (`rls`: en cada tabla de un espacio,
+  sin estadísticas (`large-import`), las conexiones que muchas lecturas del dashboard dejan a los demás
+  espacios (`dashboard`), y la seguridad por filas (`rls`: en cada tabla de un espacio,
   qué deja leer y escribir cada contexto, sin el filtro de `TenantPrisma`; los usuarios y sus
   marcas; el índice que usa la lista de casos; un respaldo restaurado, y un dueño de las tablas que
   no es superusuario). Lo que hace el API se prueba con su rol de PostgreSQL, `apiUrl()` de la base
@@ -973,7 +1072,7 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   etiqueta distinta por archivo, solo minúsculas y dígitos; las que ya se usan son `empty`, `v1`,
   las que empiezan por `roles`, `spaces`, `catalogs`, `numbering`, `attachments`, `branding`,
   `tenant`, `guc`, `memberships`, `accounts`, `adminspaces`, `adminaccounts`, `spacepurge`,
-  `spacepackage`, `spacetransfer`, `aikeys`, `session`, `configaudit`, `edits`, `spaceroles`,
+  `spacepackage`, `spacetransfer`, `aikeys`, `session`, `configaudit`, `edits`, `spaceroles`, `dashboard`,
   `largeimport`, `audit`, `auditrestored`, `auditviewer`, `alerts`, `rls`, `rlsrestored` y `rlsowned`; el rol de `apiUrl()`
   se llama como su base, con `app` al final de la etiqueta, y `auditother`, `rlsowner` y
   `rlsownedapp` son otros roles de PostgreSQL) y borra al terminar. Lo que comparten (el CLI de
@@ -1247,9 +1346,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     palabras y deja fuera su "Ver la versión actual".
   - "Actualizando…" y la cuenta de la lista se dicen solo por una lectura que pidió la persona: la
     primera, un filtro, la búsqueda, una página, el orden, el periodo o el botón "Actualizar". La que
-    se hace porque otro cambió un caso se ve igual (el icono que gira, el texto de la lista, la cuenta
-    nueva) pero no se dice: en un `liveResource` es `reread()` y no `refresh()`, y lo que se dice va
-    por `asked`, no por `loading`. Lo que se ve queda `aria-hidden` y el `<app-status>` (`sr-only`)
+    se hace porque un caso cambió se ve igual (el icono que gira, el texto de la lista, la cuenta
+    nueva) pero no se dice: en un `liveResource` es `follow()` o `reread()` y no `refresh()`, y lo que se
+    dice va por `asked`, no por `loading`. Lo que se ve queda `aria-hidden` y el `<app-status>` (`sr-only`)
     dice la cuenta que dejó la última lectura pedida.
   - Los avisos (`Toast`, `src/app/core/toast.ts`) no son una región viva: su mensaje, sin el botón
     "Cerrar aviso", lo dice el `Announcer`, con cortesía si salió bien y de inmediato si es un error.
@@ -1330,7 +1429,10 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   de Angular. Una lectura que se pide paso a paso (la de un caso en su panel, la vista previa de una
   importación) lleva su turno con `latest()`, del mismo archivo. En los dos, solo cuenta la última
   respuesta y la lectura anterior se cancela: nada de contadores propios. Una escritura nunca se
-  cancela.
+  cancela. Un `liveResource` se vuelve a leer de tres formas: `refresh()`, cuando la persona lo pide;
+  `reread()`, por un cambio hecho en esta misma pestaña; y `follow()`, por uno que llegó de fuera. Esta
+  última no cancela la lectura en camino, sino que lee otra vez después: con `reread()`, un equipo que
+  guarda seguido no dejaría terminar ninguna.
 - Las preferencias de vista de cada persona se leen y se guardan con `Api.preference` y
   `Api.savePreference`, no en la configuración que comparten todos.
 - La web corre bajo la `Content-Security-Policy` de `web/security-headers.conf`: solo los scripts
@@ -1396,7 +1498,9 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   los usuarios, sus membresías, sus roles y la auditoría), que `adjuntos/<espacio>/` tenga cada
   archivo de la carpeta de ese espacio en el volumen, con sus bytes, que cada copia de la v1 siga
   ahí y aparezca en `adjuntos/1/` como enlace del mismo archivo, sin ocupar el doble, y que, al
-  arrancar, el servicio espere a que el API responda antes de su primer respaldo. Para ver que espera,
+  arrancar, el servicio espere a que el API responda antes de su primer respaldo. Después repite el
+  respaldo con una clave de age que crea en ese momento, cifra lo que ya había (`backup.sh encrypt`) y lo
+  descifra (`backup.sh decrypt`) en `e2e/.backup-check-<proyecto>-clear/`, que también borra. Para ver que espera,
   lo arranca con `BACKUP_API_HEALTH_URL` apuntando a una dirección que no responde: esa variable es
   solo para las pruebas, `docker-compose.yml` no se la pasa al servicio y el README no la ofrece.
 - Las pruebas se reparten en los proyectos de `playwright.config.ts`, y cada suite corre sola sobre
@@ -1405,13 +1509,15 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
     guarda la sesión en `.auth-<proyecto>/` (`support/admin.setup.ts`). Solo `chromium` depende de
     él: así toda esa suite corre con varios espacios, sin depender de qué prueba crea el suyo
     primero.
-  - `chromium` (`npm test`): la aplicación, todo `tests/` salvo `fresh/` y `upgrade/`, sobre una
+  - `chromium` (`npm test`): la aplicación, todo `tests/` salvo `fresh/`, `upgrade/` y `screenshots/`, sobre una
     pila de `npm run stack:up`. Aquí va casi toda prueba nueva. `npm run test:ui` la muestra paso a
     paso, pero ese modo no corre `setup`: antes, un `npm test` sobre la misma pila guarda la sesión.
   - `fresh` (`npm run test:fresh`): una instalación en su primer arranque, que ninguna otra prueba
     tocó, con el usuario del asistente del MCP (`npm run stack:up -- --mcp`). No cambia nada, y nunca crea
     un espacio, como `upgrade`: las dos comprueban con `support/single-space.ts` que una instalación
     con un solo espacio tiene las direcciones, los textos y las paradas del tabulador de la v1.
+  - `screenshots` (`npm run screenshots`) no es una suite: hace las imágenes del README (ver
+    [Publicar una versión](#publicar-una-versión)).
   - `upgrade` (`npm run test:upgrade`): el respaldo de la v1.0.0 de `fixtures/v1`, restaurado y
     actualizado por el API del checkout, como se actualiza una instalación
     (`npm run stack:upgrade:v1`). Compara la base y lo que responde el API con lo que había antes
@@ -1457,7 +1563,7 @@ Un pull request pequeño y con un solo propósito se revisa mucho más rápido q
   lo que le da el healthcheck del servicio `api` (lo lee del contenedor: `start_period` más
   `retries` × `interval`, unos 150 s con el `docker-compose.yml` de hoy). Si pasa de dos tercios,
   avisa que hay que subir `start_period`; si el API no queda healthy, falla y dice si se pasó de
-  ese tiempo. Con `many-cases`, la actualización tardó en local unos 9 s.
+  ese tiempo. La de una v1.0.0 con 100 000 casos tardó en local 4,3 s.
 
   `stack:upgrade` se niega si el proyecto ya existe: primero `npm run stack:down`. Para tener varias
   pilas a la vez, cada una lleva su `E2E_PROJECT` y su `E2E_PORT` al crearla
@@ -1699,7 +1805,9 @@ hasta que llegue ahí (ver la pregunta 19 de [docs/multi-tenant.md](docs/multi-t
   URLs de una instalación: `DIRECT_DATABASE_URL`, la de `support`, y `DATABASE_URL`, la de
   `support_app`, con el pool explícito (`connection_limit=10&pool_timeout=10`). `postgres-test`
   pide contraseña (SCRAM) y no confía en toda conexión, para que las pruebas del rol del API vean
-  rechazada una contraseña equivocada; las de la CI son inventadas y solo de ese job.
+  rechazada una contraseña equivocada; las de la CI son inventadas y solo de ese job. Cada prueba de
+  Jest tiene 30 s (`testTimeout` de `package.json`): en un runner, de 4 núcleos, las que arman miles de
+  filas pasan de los 5 s que da Jest.
 - **Web**: tipos, lint, Karma y compilación.
 - **Servidor MCP**: sus pruebas.
 - **End-to-end**: un job por suite (`main`, que es el proyecto `chromium`, `fresh` y `upgrade`),
@@ -1708,7 +1816,9 @@ hasta que llegue ahí (ver la pregunta 19 de [docs/multi-tenant.md](docs/multi-t
   después de sus pruebas, corre además `node scripts/stack.mjs entrypoint-check`. El de `upgrade` hace
   cuatro pasadas, cada una en una
   pila nueva: el respaldo tal cual (con `stack:backup-check`), `env-admin-inactive`, `no-active-admin`
-  y `many-cases`; tiene 40 minutos, y los demás 30. Uno que falla no cancela los otros. Si falla,
+  y `many-cases`; tiene 40 minutos, y los demás 30. Los runners son Linux y no tienen la letra de
+  Windows: con otros anchos, una fila de botones que aquí cabe allá puede seguir en otra línea, y
+  `responsive.spec.ts` lo mira en las dos. Uno que falla no cancela los otros. Si falla,
   descarga el artefacto `playwright-report-<suite>` de la ejecución y ábrelo con
   `npx playwright show-report` (las trazas, con `npx playwright show-trace`).
 - **Dependencias e imágenes**: `npm audit --audit-level=high --omit=dev` en `api/`, `web/` y
@@ -1721,17 +1831,22 @@ hasta que llegue ahí (ver la pregunta 19 de [docs/multi-tenant.md](docs/multi-t
   vulnerabilidad alta o crítica que ya tenga corrección. Se construyen como las construye
   **Actualizar** del README: con las imágenes base actuales y, en un runner nuevo, sin caché (un
   `docker compose up -d --build` a secas también baja las imágenes base, pero puede conservar
-  capas de `apk` de antes). La de `backup` es `postgres:17-alpine` con un script encima, así que
-  cubre también la imagen del servicio `db`, salvo `gosu`, que se salta (`skip-files`): la imagen
+  capas de `apk` de antes). La de `backup` es `postgres:17-alpine` con un script y el paquete `age` de
+  Alpine encima, así que cubre también la imagen del servicio `db`, salvo `gosu`, que se salta (`skip-files`): la imagen
   de postgres lo corre una vez al arrancar, solo para pasar de root al usuario postgres, y sus avisos
   son de la biblioteca estándar de Go con la que se compiló, código que gosu no usa; solo una imagen
   nueva de postgres trae uno recompilado. Cada revisión corre aunque otra haya fallado, para ver de
   una vez todo lo pendiente.
 
-Los checks obligatorios de `main` y `develop`, que se configuran en GitHub, son los del API, la
-web, el MCP y las tres suites de extremo a extremo. El de dependencias e imágenes no lo es: un aviso
-publicado hoy lo pone en rojo sin ningún cambio en el código. Cuando falla, se corrige en un pull
-request propio, actualizando la dependencia o la imagen base. Si el paquete vulnerable llega a
+Un paso que termina con el código 133 y «unreachable code» en el log es un fallo del propio Node 22 (el
+compilador de V8), no del proyecto: en Linux le pasa de vez en cuando a `tsc` y a ESLint. Vuelve a correr
+el job.
+
+Los siete jobs son checks obligatorios de `main` y `develop`, en las reglas de las ramas de GitHub: con
+otro nombre en `ci.yml`, un pull request los esperaría para siempre. Al de dependencias e imágenes lo
+puede poner en rojo un aviso publicado hoy, sin ningún cambio en el código, y entonces detiene también a
+los pull requests que no tienen que ver. Se corrige primero, en un pull request propio, actualizando la
+dependencia o la imagen base. Si el paquete vulnerable llega a
 través de otro que todavía no pide la versión corregida, esa versión va a `overrides` del
 `package.json`, después de revisar que lo que cambia no toca lo que usa el paquete que lo trae, y se
 quita cuando ese paquete ya la pide por su cuenta. Hoy `api/` sube así `deepmerge-ts` y `effect`,
@@ -1770,8 +1885,9 @@ una actualización vive fuera del repositorio y se borra al terminar; tampoco va
 pull request ni a un artefacto de la integración continua. Por si algo queda dentro por error,
 `npm run stack:upgrade` no usa una copia, sus adjuntos ni el archivo de su `APP_SECRET` si están
 dentro del repositorio en una ruta que `.gitignore` no excluye. `.gitignore` solo excluye los
-archivos `.app-secret*` y la carpeta `backups/` de una instalación: un dump o una carpeta de
-adjuntos que copies a cualquier otro lugar del checkout se podría versionar igual.
+archivos `.app-secret*` y las carpetas `backups/`, `importar/`, `descifrado/` y `paquete/` de una
+instalación: un dump o una carpeta de adjuntos que copies a cualquier otro lugar del checkout se podría
+versionar igual.
 
 ## Licencia
 

@@ -223,7 +223,7 @@ export class SeedService implements OnApplicationBootstrap {
 
     await this.releaseAssistants(tx, spaceId, username);
     if (!user) {
-      const account = { username, name: process.env.MCP_NAME ?? 'Claude', passwordHash: await hashPassword(password), isAssistant: true };
+      const account = { username, name: process.env.MCP_NAME ?? 'Claude', passwordHash: await hashPassword(password, 'seed'), isAssistant: true };
       await this.remember(tx, await createAccount(tx, spaceId, account, agent));
       return null;
     }
@@ -240,7 +240,7 @@ export class SeedService implements OnApplicationBootstrap {
     const ends = !samePassword || demoted;
     // Nothing is written when it already is as it has to be: the MCP server would log in again for nothing.
     if (ends || !user.isAssistant || user.mustChangePassword) {
-      const passwordHash = samePassword ? undefined : await hashPassword(password);
+      const passwordHash = samePassword ? undefined : await hashPassword(password, 'seed');
       // No person is there to change the password of the .env.
       const data = { isAssistant: true, isSuperadmin: false, mustChangePassword: false, passwordHash, ...(ends ? END_SESSIONS : {}) };
       await tx.user.update({ where: { id: user.id }, data });
@@ -347,7 +347,7 @@ export class SeedService implements OnApplicationBootstrap {
     }
 
     // What ADMIN_PASSWORD gives: only to who has no password yet.
-    const fromEnv = password && !user?.passwordHash ? { name: process.env.ADMIN_NAME ?? 'Administrador', passwordHash: await hashPassword(password) } : null;
+    const fromEnv = password && !user?.passwordHash ? { name: process.env.ADMIN_NAME ?? 'Administrador', passwordHash: await hashPassword(password, 'seed') } : null;
     if (!user && fromEnv) {
       const id = await createAccount(tx, spaceId, { username, ...fromEnv, isSuperadmin: true }, administrator);
       await this.recordSuperadmin(tx, id, { username, how: 'created', ...later });

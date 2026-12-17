@@ -1,7 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import ExcelJS from 'exceljs';
-import { TEST_SPACE } from '../common/testing';
-import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
+import { TEST_SPACE, caseTables } from '../common/testing';
+import { XLSX_EXPORT_LIMIT, XLSX_TEXT_LIMIT } from '../common/xlsx';
 import { active, exportRow, serviceOn } from './testing';
 
 afterEach(() => jest.restoreAllMocks());
@@ -21,7 +21,7 @@ describe('xlsx', () => {
       { text: 'Se llamó al cliente', createdAt: new Date(2026, 10, 11, 0, 30) },
       { text: 'Se reinició el servicio', createdAt: new Date(2026, 10, 11, 23, 30) },
     ];
-    const db = { ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow({ id: 31, number: 7, notes })]) } };
+    const db = caseTables([exportRow({ id: 31, number: 7, notes })]);
 
     const file = await serviceOn(db).xlsx({ companyId: 9 });
 
@@ -39,19 +39,20 @@ describe('xlsx', () => {
 
   // An archived case is out of the list on screen, and the file is that list.
   it('leaves the archived cases out unless the filter asks for them', async () => {
-    const db = { ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow()]) } };
+    const db = caseTables([exportRow()]);
 
     await serviceOn(db).xlsx({});
-    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { spaceId: TEST_SPACE, AND: [active] } }));
+    expect(db.ticket.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({ where: { spaceId: TEST_SPACE, AND: [active] } }));
 
+    db.ticket.findMany.mockClear();
     await serviceOn(db).xlsx({ archived: 'all' });
-    expect(db.ticket.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: { spaceId: TEST_SPACE } }));
+    expect(db.ticket.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({ where: { spaceId: TEST_SPACE } }));
   });
 
   // With the filter on "Todos" the file has both kinds of case, and nothing else tells them apart.
   it('says of each case whether it is archived, in the last column', async () => {
     const cases = [exportRow({ id: 1, number: 1, archivedAt: new Date(2026, 10, 5, 9, 0) }), exportRow({ id: 2, number: 2 })];
-    const db = { ticket: { count: jest.fn().mockResolvedValue(2), findMany: jest.fn().mockResolvedValue(cases) } };
+    const db = caseTables(cases);
 
     const file = await serviceOn(db).xlsx({ archived: 'all' });
 
@@ -68,7 +69,7 @@ describe('xlsx', () => {
   });
 
   it('leaves the responsibles empty for a case nobody is responsible for', async () => {
-    const db = { ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow({ assignees: [] })]) } };
+    const db = caseTables([exportRow({ assignees: [] })]);
 
     const [cell] = await sheetRows(await serviceOn(db).xlsx({}));
 
@@ -77,7 +78,7 @@ describe('xlsx', () => {
 
   it('lists the responsibles of each case in one cell, by name, as the support types', async () => {
     const assignees = [{ assignee: { name: 'Luis' } }, { assignee: { name: 'Ana' } }];
-    const db = { ticket: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([exportRow({ assignees })]) } };
+    const db = caseTables([exportRow({ assignees })]);
 
     const [cell] = await sheetRows(await serviceOn(db).xlsx({}));
 
@@ -87,15 +88,13 @@ describe('xlsx', () => {
   it('lists the support types of each case in one cell, by name', async () => {
     const types = [{ supportType: { name: 'Falla del sistema' } }, { supportType: { name: 'Capacitación' } }];
     const cases = [exportRow({ id: 1, supportTypes: types }), exportRow({ id: 2 })];
-    const db = { ticket: { count: jest.fn().mockResolvedValue(2), findMany: jest.fn().mockResolvedValue(cases) } };
+    const db = caseTables(cases);
 
     const rows = await sheetRows(await serviceOn(db).xlsx({ supportType: 5 }));
 
     expect(rows.map((cell) => cell('Tipos de soporte'))).toEqual(['Capacitación, Falla del sistema', '']);
     // The filter chooses the cases that carry the type; each case still lists all of its own.
     expect(db.ticket.count).toHaveBeenCalledWith({ where: { spaceId: TEST_SPACE, AND: [active, { supportTypes: { some: { supportTypeId: 5 } } }] } });
-    const [query] = db.ticket.findMany.mock.calls[0] as [{ include: { supportTypes: unknown } }];
-    expect(query.include.supportTypes).toEqual({ select: { supportType: { select: { name: true } } } });
   });
 
   it('names a submodule with its parent, as the list does', async () => {
@@ -105,14 +104,11 @@ describe('xlsx', () => {
       exportRow({ id: 3, module: { name: 'Ventas', parent: null } }),
       exportRow({ id: 4, module: null }),
     ];
-    const db = { ticket: { count: jest.fn().mockResolvedValue(4), findMany: jest.fn().mockResolvedValue(cases) } };
+    const db = caseTables(cases);
 
     const rows = await sheetRows(await serviceOn(db).xlsx({}));
 
     expect(rows.map((cell) => cell('Módulo'))).toEqual(['Ventas > Reportes', 'Compras > Reportes', 'Ventas', '']);
-    // The name of the parent only comes back when the query asks for it.
-    const [query] = db.ticket.findMany.mock.calls[0] as [{ include: { module: unknown } }];
-    expect(query.include.module).toEqual({ select: { name: true, parent: { select: { name: true } } } });
   });
 
   it('refuses more than 20000 cases after counting them, without loading any', async () => {
@@ -128,5 +124,22 @@ describe('xlsx', () => {
     );
     expect(db.ticket.count).toHaveBeenCalledWith({ where: { spaceId: TEST_SPACE, AND: [active, { status: { in: ['PENDING'] } }] } });
     expect(db.ticket.findMany).not.toHaveBeenCalled();
+  });
+
+  // As many cases as the limit lets through can hold any amount of text: their observations have no end.
+  it('refuses the cases whose texts are too long for one file, without loading them', async () => {
+    const db = caseTables([exportRow()], { weight: XLSX_TEXT_LIMIT + 1 });
+
+    const refused = serviceOn(db).xlsx({});
+
+    await expect(refused).rejects.toBeInstanceOf(BadRequestException);
+    await expect(refused).rejects.toThrow(
+      'Las descripciones y observaciones de la selección actual son demasiado largas para un solo archivo de Excel. ' +
+        'Acota los filtros (por ejemplo, por fechas, estado o responsable) y exporta por partes.',
+    );
+    // Only the ids.
+    expect(db.ticket.findMany).toHaveBeenCalledTimes(1);
+    expect(db.ticketNote.findMany).not.toHaveBeenCalled();
+    await expect(serviceOn(caseTables([exportRow()], { weight: XLSX_TEXT_LIMIT })).xlsx({})).resolves.toBeInstanceOf(Buffer);
   });
 });

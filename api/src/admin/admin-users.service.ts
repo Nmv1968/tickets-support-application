@@ -24,7 +24,7 @@ import type { AdminUserDto, AdminUsersPage, CreateAdminUserDto, UpdateAdminUserD
 import { PasswordLimit } from './password-limit';
 
 /** A membership that counts: of an open space, neither being deleted nor being imported, which the user was not taken out of. */
-export const LIVING_MEMBERSHIP = { removedAt: null, space: OPEN_SPACE } satisfies Prisma.MembershipWhereInput;
+const LIVING_MEMBERSHIP = { removedAt: null, space: OPEN_SPACE } satisfies Prisma.MembershipWhereInput;
 
 const USER = {
   id: true,
@@ -47,7 +47,7 @@ const USER = {
 } satisfies Prisma.UserSelect;
 type UserRow = Prisma.UserGetPayload<{ select: typeof USER }>;
 
-export const DEFAULT_USERS_PAGE = 50;
+const DEFAULT_USERS_PAGE = 50;
 const MAX_USERS_PAGE = 200;
 
 /** Which users a list shows, as `parseUsersQuery` reads it. */
@@ -115,7 +115,7 @@ export class AdminUsersService {
     refuseSeededUsername(username);
     this.passwords.take(session.sub);
     // Before the transaction, which would hold its connection meanwhile.
-    const passwordHash = await hashPassword(dto.password);
+    const passwordHash = await hashPassword(dto.password, session.sub);
     const isSuperadmin = dto.superadmin === true;
     const { membership } = dto;
 
@@ -185,7 +185,7 @@ export class AdminUsersService {
     if (id === session.sub) throw new BadRequestException('Tu propia contraseña se cambia en Configuración > Mi cuenta, con la contraseña actual.');
     refuseWeakPassword(password);
     this.passwords.take(session.sub);
-    const passwordHash = await hashPassword(password);
+    const passwordHash = await hashPassword(password, session.sub);
     // Before the transaction, which sees the memberships of no space.
     const copies = await this.spacesOf(id);
     await asConsole(() =>

@@ -60,7 +60,7 @@ export async function stillManages(tx: ScopedTx, spaceId: number, session: Token
 }
 
 /** The 403s of who would give, or take away, more than they have. */
-export const BEYOND_MESSAGES = {
+const BEYOND_MESSAGES = {
   give: 'No puedes dar a alguien un rol con permisos que tú no tienes.',
   user: 'No puedes cambiar a alguien cuyo rol tiene permisos que tú no tienes.',
   role: 'No puedes crear, cambiar ni eliminar un rol con permisos que tú no tienes.',

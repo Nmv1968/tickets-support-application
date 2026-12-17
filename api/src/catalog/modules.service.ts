@@ -44,7 +44,7 @@ const trimmed = (text: string): string => text.trim();
  * module, or among the main modules. `taken` is that module, with its parent; null if it could
  * not be read.
  */
-export function moduleNameTaken(taken: { active: boolean; parent: { name: string } | null } | null): string {
+function moduleNameTaken(taken: { active: boolean; parent: { name: string } | null } | null): string {
   if (!taken) return 'Ya existe un módulo con ese nombre en ese lugar';
   const where = taken.parent ? `Ya existe un módulo con ese nombre en ${taken.parent.name}` : 'Ya existe un módulo principal con ese nombre';
   // A deactivated module is in none of the lists that offer one: whoever looks for it finds nothing.

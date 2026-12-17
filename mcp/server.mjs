@@ -24,6 +24,8 @@ import { basename, delimiter, extname, isAbsolute, relative, resolve, sep } from
 import { z } from 'zod';
 
 const here = import.meta.dirname;
+/** The one of the release the files come from: what the assistant shows of this server. */
+const { version } = JSON.parse(readFileSync(resolve(here, 'package.json'), 'utf8'));
 const GUIDE_FILE = resolve(here, 'GUIA.md');
 // The writing guide for client messages. The API uses the same files for the replies it drafts: the
 // general one the project ships and, instead of it, the own one of the team that hosts the installation
@@ -780,7 +782,7 @@ async function attachmentContent(t, wanted) {
 // ---------------------------------------------------------------------------
 
 const server = new McpServer(
-  { name: 'soporte', version: '2.0.0' },
+  { name: 'soporte', version },
   {
     instructions:
       'Sistema de casos de soporte técnico del equipo interno. Antes de registrar, modificar o cerrar un caso, llama a `leer_guia` y sigue sus reglas: explican cómo redactar un caso desde una imagen o un texto, cómo elegir prioridad y módulo, y cómo escribir la respuesta para el cliente al cerrar.' +

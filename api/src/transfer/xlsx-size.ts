@@ -7,7 +7,7 @@ import { MB, megabytes } from '../common/uploads';
  * inflates every part of it into memory and builds the whole workbook before the import can count
  * its rows; a file of 20 MB can hold gigabytes. The heaviest sheet per byte is one of many small
  * cells: 50 MB of them (20,000 rows of a hundred numbers) need a JavaScript heap of some 640 MB,
- * and took the API container to 930 MB, which its memory is sized for (docker-compose.yml). Sheets
+ * and took the API container to 890 MB, which its memory is sized for (docker-compose.yml). Sheets
  * of text weigh much less per byte: 20,000 cases exported with descriptions and observations of
  * some 400 characters are about 30 MB; with 1,000 characters each, 47 MB.
  */

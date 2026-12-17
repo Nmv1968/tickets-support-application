@@ -189,7 +189,7 @@ export class UsersService {
     // made from a space, its administrators would know the password of the next superadmin.
     if (Object.values(seededUsernames(process.env)).includes(username)) throw this.usernameTaken(username, me);
     if (await this.prisma.user.findUnique({ where: { username }, select: { id: true } })) throw this.usernameTaken(username, me);
-    const account = { username, name: dto.name.trim(), passwordHash: await hashPassword(dto.password) };
+    const account = { username, name: dto.name.trim(), passwordHash: await hashPassword(dto.password, me.id) };
     try {
       return await this.prisma.tenantTransaction(async (tx) => {
         await holdEdits(tx, 'user', me.id);
@@ -243,7 +243,7 @@ export class UsersService {
     const name = dto.name?.trim();
     const active = dto.active ?? undefined;
     // Before the transaction, which would hold its connection meanwhile.
-    const passwordHash = dto.password ? await hashPassword(dto.password) : undefined;
+    const passwordHash = dto.password ? await hashPassword(dto.password, me.id) : undefined;
 
     const { member: before, newRole, user } = await this.prisma.tenantTransaction(async (tx) => {
       const asksRole = dto.roleId != null;

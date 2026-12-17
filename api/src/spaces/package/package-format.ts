@@ -43,7 +43,7 @@ export const PACKAGE_VERSION = 1;
  * (package-format.spec.ts compares it with the folder of the migrations, as the role the API connects with
  * cannot read the table of them). A package of a later migration is refused.
  */
-export const PACKAGE_MIGRATION = '20261216170000_space_importing';
+export const PACKAGE_MIGRATION = '20261216190000_space_created_at_utc';
 
 /** The last migration of v1.0.0, the only version of v1 whose backups are read. */
 export const V1_MIGRATION = '20261118090000_ticket_assignees';

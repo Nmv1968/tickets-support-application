@@ -9,6 +9,12 @@ import ExcelJS from 'exceljs';
  */
 export const XLSX_EXPORT_LIMIT = 20_000;
 
+/**
+ * The most characters the descriptions and observations of those cases may add up to (`textLimit`):
+ * 20,000 cases with 2,000 each, of two bytes, took the API to 790 MB.
+ */
+export const XLSX_TEXT_LIMIT = 40_000_000;
+
 /** How the cells of the spreadsheets of the app show a day, a time of day and a moment. */
 export const EXCEL_FORMAT = { day: 'dd/mm/yyyy', time: 'hh:mm', moment: 'dd/mm/yyyy hh:mm' } as const;
 

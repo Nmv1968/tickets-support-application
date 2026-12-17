@@ -1,6 +1,6 @@
 import ExcelJS from 'exceljs';
-import type { TDocumentDefinitions } from 'pdfmake/interfaces';
 import { renderPdf } from '../common/pdf';
+import type { PdfDocument } from '../common/pdf';
 import { day } from '../common/testing';
 import { toTimeOnly } from '../transfer/sheet-reading';
 import { DATA_TABLE, PDF_COMPANIES, bar, buildReportWorkbook, periodText, reportPdf, summarize } from './dashboard.report';
@@ -158,7 +158,12 @@ describe('summarize', () => {
   });
 
   it('counts every month by the date of the case, from the oldest', () => {
-    const rows = [ticket({ date: day('2026-11-30') }), ticket({ date: day('2026-11-01'), status: 'RESOLVED' }), ticket({ date: day('2025-01-15') }), ticket({ date: day('2026-02-01') })];
+    const rows = [
+      ticket({ date: day('2026-11-30') }),
+      ticket({ date: day('2026-11-01'), status: 'RESOLVED' }),
+      ticket({ date: day('2025-01-15') }),
+      ticket({ date: day('2026-02-01') }),
+    ];
 
     expect(summarize(rows, now).monthly).toEqual([
       { month: '2025-01', total: 1, resolved: 0, open: 1 },
@@ -305,7 +310,9 @@ describe('report spreadsheet', () => {
 
   // The screen draws the ten with most cases. The file is for analysis: nothing is cut off.
   it('lists every company with its cases by status, not only the ones with most cases', async () => {
-    const rows = Array.from({ length: 25 }, (_, index) => cases(index + 1, { company: { name: `Empresa ${String(index + 1).padStart(2, '0')}` }, status: index % 2 ? 'RESOLVED' : 'PENDING' })).flat();
+    const rows = Array.from({ length: 25 }, (_, index) =>
+      cases(index + 1, { company: { name: `Empresa ${String(index + 1).padStart(2, '0')}` }, status: index % 2 ? 'RESOLVED' : 'PENDING' }),
+    ).flat();
 
     const companies = table(await written(rows), 'Por empresa');
 
@@ -363,7 +370,17 @@ describe('report spreadsheet', () => {
       expect(cell(first, 'Mes')).toBe('2026-11');
       // Moments are shown on the clock of the server.
       expect(cell(first, 'Fecha de registro')).toEqual(new Date(Date.UTC(2026, 10, 2, 9, 0)));
-      expect(first.slice(5, 14)).toEqual(['ACME', 'No abre la factura', 'Resuelto', 'Ana Torres', 'Alta', 'Ventas > Facturas', 'Capacitación, Falla del sistema', 60, 45]);
+      expect(first.slice(5, 14)).toEqual([
+        'ACME',
+        'No abre la factura',
+        'Resuelto',
+        'Ana Torres',
+        'Alta',
+        'Ventas > Facturas',
+        'Capacitación, Falla del sistema',
+        60,
+        45,
+      ]);
       expect(cell(first, 'Fecha límite')).toEqual(new Date(Date.UTC(2026, 10, 2, 17, 0)));
       expect(cell(first, 'Vencido')).toBe('No');
       expect(cell(first, 'Promesa de entrega')).toEqual(day('2026-11-05'));
@@ -376,7 +393,17 @@ describe('report spreadsheet', () => {
       expect(cell(second, 'Vencido')).toBe('Sí');
       expect(cell(second, 'Archivado')).toBe('No');
       expect(cell(second, 'Empresa')).toBe('Corporación Ñandú');
-      for (const header of ['Hora', 'Responsables', 'Módulo', 'Minutos estimados', 'Minutos reales', 'Promesa de entrega', 'Resuelto el', 'Horas hasta resolver', 'Registrado por']) {
+      for (const header of [
+        'Hora',
+        'Responsables',
+        'Módulo',
+        'Minutos estimados',
+        'Minutos reales',
+        'Promesa de entrega',
+        'Resuelto el',
+        'Horas hasta resolver',
+        'Registrado por',
+      ]) {
         expect(cell(second, header)).toBeUndefined();
       }
       expect(third.slice(0, 1)).toEqual(['SOP-00003']);
@@ -424,10 +451,10 @@ describe('report PDF', () => {
     return [part.text, part.stack, part.columns, part.content, (part.table as Node | undefined)?.body].flatMap(texts);
   };
   /** The tables of a document, each as its rows. The first one holds the indicators. */
-  const tables = (document: TDocumentDefinitions): unknown[][][] =>
+  const tables = (document: PdfDocument): unknown[][][] =>
     (document.content as unknown as Node[]).flatMap((part) => (part.table ? [(part.table as { body: unknown[][] }).body] : []));
   /** The rows of the table of a breakdown, found by its title, under its two rows of header. */
-  const rowsOf = (document: TDocumentDefinitions, title: string): unknown[][] => {
+  const rowsOf = (document: PdfDocument, title: string): unknown[][] => {
     const body = tables(document).find((rows) => texts(rows[0])[0] === title);
     if (!body) throw new Error(`No breakdown titled "${title}"`);
     return body.slice(2);
@@ -438,12 +465,12 @@ describe('report PDF', () => {
   /** The stretches of the bar of a row: what is painted, without the line around the whole of it. */
   const stretches = (row: unknown[]): Rect[] => drawn(row).filter((rect) => rect.color !== undefined);
   /** The rows of the breakdown with this title: its cells as text, and the length of its bar. */
-  const breakdown = (document: TDocumentDefinitions, title: string): { cells: string[]; bar: number }[] =>
+  const breakdown = (document: PdfDocument, title: string): { cells: string[]; bar: number }[] =>
     rowsOf(document, title).map((row) => ({
       cells: texts(row),
       bar: stretches(row).reduce((sum, rect) => sum + rect.w, 0),
     }));
-  const document = (rows: ReportRow[], asked: ReportOptions = options): TDocumentDefinitions => reportPdf(summarize(rows, now), asked);
+  const document = (rows: ReportRow[], asked: ReportOptions = options): PdfDocument => reportPdf(summarize(rows, now), asked);
 
   it('is headed by what it covers, and by the indicators of the screen', () => {
     const createdAt = new Date(2026, 10, 2, 9, 0);
@@ -479,7 +506,13 @@ describe('report PDF', () => {
 
   it('gives each breakdown as a table, with the numbers of the summary', () => {
     const rows = [
-      ticket({ status: 'RESOLVED', assignees: [{ assignee: { name: 'Ana Torres' } }], module: { name: 'Facturas', parent: { name: 'Ventas' } }, priority: 'HIGH', supportTypes: [TRAINING, FAILURE] }),
+      ticket({
+        status: 'RESOLVED',
+        assignees: [{ assignee: { name: 'Ana Torres' } }],
+        module: { name: 'Facturas', parent: { name: 'Ventas' } },
+        priority: 'HIGH',
+        supportTypes: [TRAINING, FAILURE],
+      }),
       ticket({ date: day('2026-10-20'), company: { name: 'Corporación Ñandú' }, supportTypes: [TRAINING] }),
       ticket({ date: day('2026-10-21'), status: 'UNRESOLVED' }),
     ];
@@ -514,7 +547,11 @@ describe('report PDF', () => {
   });
 
   it('draws next to each row a bar as long as its cases are of the longest row', () => {
-    const rows = [...cases(8, { module: { name: 'Ventas', parent: null } }), ...cases(4, { module: { name: 'Compras', parent: null } }), ...cases(2, { module: { name: 'Bodega', parent: null } })];
+    const rows = [
+      ...cases(8, { module: { name: 'Ventas', parent: null } }),
+      ...cases(4, { module: { name: 'Compras', parent: null } }),
+      ...cases(2, { module: { name: 'Bodega', parent: null } }),
+    ];
 
     const [first, second, third] = breakdown(document(rows), 'Casos por módulo');
 
@@ -525,11 +562,7 @@ describe('report PDF', () => {
   });
 
   it('splits the bar of a company or a responsible by status, and paints a support type in its colour', () => {
-    const rows = [
-      ...cases(3, { status: 'RESOLVED', supportTypes: [FAILURE] }),
-      ...cases(1, { status: 'UNRESOLVED' }),
-      ...cases(2, { company: { name: 'Beta' } }),
-    ];
+    const rows = [...cases(3, { status: 'RESOLVED', supportTypes: [FAILURE] }), ...cases(1, { status: 'UNRESOLVED' }), ...cases(2, { company: { name: 'Beta' } })];
     const built = document(rows);
     const canvas = (title: string, row: number): Rect[] => stretches(rowsOf(built, title)[row]);
 
@@ -601,7 +634,12 @@ describe('report PDF', () => {
     // The longest names the catalogs take, without a space to break them at.
     const person = `${'jose.perez.administracion.sistemas'.padEnd(68, '.contabilidad')}@example.com`;
     const rows = [
-      ticket({ company: { name: 'x'.repeat(200) }, assignees: [{ assignee: { name: person } }], module: { name: 'm'.repeat(80), parent: { name: 'p'.repeat(80) } }, supportTypes: [{ supportType: { name: 't'.repeat(60), color: '#0c7beb' } }] }),
+      ticket({
+        company: { name: 'x'.repeat(200) },
+        assignees: [{ assignee: { name: person } }],
+        module: { name: 'm'.repeat(80), parent: { name: 'p'.repeat(80) } },
+        supportTypes: [{ supportType: { name: 't'.repeat(60), color: '#0c7beb' } }],
+      }),
       ticket({ assignees: [{ assignee: { name: 'Ana Torres' } }], supportTypes: [TRAINING] }),
     ];
     expect(person).toHaveLength(80);
@@ -610,7 +648,10 @@ describe('report PDF', () => {
     const file = (await renderPdf({ ...document(rows), compress: false })).toString('latin1');
 
     const [left, right] = [36, 595.28 - 36];
-    const rectangles = [...file.matchAll(/(-?[\d.]+) -?[\d.]+ (-?[\d.]+) -?[\d.]+ re\b/g)].map((found) => ({ from: Number(found[1]), to: Number(found[1]) + Number(found[2]) }));
+    const rectangles = [...file.matchAll(/(-?[\d.]+) -?[\d.]+ (-?[\d.]+) -?[\d.]+ re\b/g)].map((found) => ({
+      from: Number(found[1]),
+      to: Number(found[1]) + Number(found[2]),
+    }));
     const lines = [...file.matchAll(/1 0 0 1 (-?[\d.]+) -?[\d.]+ Tm/g)].map((found) => Number(found[1]));
     // The header cells, the bars and every line of text start and end between the two margins.
     expect(rectangles.length).toBeGreaterThan(20);
@@ -620,7 +661,9 @@ describe('report PDF', () => {
     expect(Math.max(...lines)).toBeLessThan(right);
     // The name is all there, cut into the lines its column has room for. Each line of text is
     // written in hexadecimal, in pieces with the spacing between them.
-    const written = [...file.matchAll(/\[([^\]]*)\] TJ/g)].map((found) => [...found[1].matchAll(/<([0-9a-f]*)>/g)].map(([, hex]) => Buffer.from(hex, 'hex').toString('latin1')).join(''));
+    const written = [...file.matchAll(/\[([^\]]*)\] TJ/g)].map((found) =>
+      [...found[1].matchAll(/<([0-9a-f]*)>/g)].map(([, hex]) => Buffer.from(hex, 'hex').toString('latin1')).join(''),
+    );
     const company = written.filter((line) => /^x+$/.test(line));
     expect(company.length).toBeGreaterThan(1);
     expect(company.join('')).toHaveLength(200);
@@ -666,7 +709,13 @@ describe('report PDF', () => {
 
   it('is drawn as a PDF, with names that Helvetica cannot write and more rows than fit in a page', async () => {
     const rows = [
-      ...Array.from({ length: 30 }, (_, index) => ticket({ date: day(`20${String(index + 10)}-01-15`), assignees: [{ assignee: { name: `Persona ${index + 1}` } }], module: { name: `Módulo ${index + 1}`, parent: null } })),
+      ...Array.from({ length: 30 }, (_, index) =>
+        ticket({
+          date: day(`20${String(index + 10)}-01-15`),
+          assignees: [{ assignee: { name: `Persona ${index + 1}` } }],
+          module: { name: `Módulo ${index + 1}`, parent: null },
+        }),
+      ),
       ticket({ company: { name: 'Café “El Ñandú” ✓ 東京' }, supportTypes: [{ supportType: { name: 'Consulta → rápida', color: '#64748b' } }] }),
     ];
 

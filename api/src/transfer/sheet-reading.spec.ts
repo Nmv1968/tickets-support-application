@@ -1,3 +1,4 @@
+import { MAX_CELL_TEXT, MAX_COLUMNS } from './sheet-cells';
 import { decodeCsv, parseCsv, toDateOnly, toStatus, toTimeOnly } from './sheet-reading';
 
 describe('spreadsheet import parsing', () => {
@@ -96,6 +97,20 @@ describe('spreadsheet import parsing', () => {
       expect(parseCsv('a\nb\nc', 3)).toEqual([['a'], ['b'], ['c']]);
       expect(parseCsv('a\nb\nc\nd', 3)).toEqual([['a'], ['b'], ['c']]);
       expect(parseCsv('a\nb\n', 3)).toEqual([['a'], ['b']]);
+    });
+
+    it('takes a quote in the middle of a cell, an empty cell and a lone return as it always did', () => {
+      expect(parseCsv('uno "dos, tres" cuatro,,"",a\rb\r\n"sin cerrar, y\nsigue')).toEqual([['uno dos, tres cuatro', '', '', 'ab'], ['sin cerrar, y\nsigue']]);
+    });
+
+    // What is left out is never kept: a file of 20 MB can be one cell, or ten million of them.
+    it('reads of a cell what Excel lets one have, and of a record the columns an import reads', () => {
+      const [[plain, quoted, next]] = parseCsv(`${'a'.repeat(MAX_CELL_TEXT + 5)},"${'""'.repeat(MAX_CELL_TEXT + 5)}",fin`);
+      expect([plain.length, quoted, next]).toEqual([MAX_CELL_TEXT, '"'.repeat(MAX_CELL_TEXT), 'fin']);
+
+      const [wide, after] = parseCsv(`${','.repeat(5_000_000)}\nEmpresa`);
+      expect(wide).toHaveLength(MAX_COLUMNS);
+      expect(after).toEqual(['Empresa']);
     });
   });
 });

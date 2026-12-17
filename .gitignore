@@ -7,6 +7,10 @@ devdb/.pgdata/
 api/uploads/
 *.log
 backups/
+# What `backup.sh decrypt` leaves (see README, "Si los respaldos están cifrados"): everything, in clear.
+/descifrado/
+# The packages of `space:export`, in the folder of its example.
+/paquete/
 # A team's own files that replace the ones the project ships (see README, "Personalizar").
 api/assets/*.local.md
 # Local set-up of AI coding tools (the skill for assistants is published in skills/).

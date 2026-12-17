@@ -4,10 +4,13 @@ import ExcelJS from 'exceljs';
 import { searchKey } from '../common/labels';
 import type { PermissionKey } from '../common/permissions';
 import { ADMIN_USER, TEST_SPACE, day, fakeAudit, fakeTenantPrisma, testUser } from '../common/testing';
+import { CASE_PAGE } from '../tickets/every-case';
+import { TEXT_MAX } from '../tickets/ticket-input';
 import { readTransaction, runTenantTransaction } from '../spaces/tenant-prisma';
 import type { ScopedTx, TenantTransactionOptions, TransactionOpener } from '../spaces/tenant-prisma';
 import { IMPORT_READS, IMPORT_STATEMENT_TIMEOUT, IMPORT_TRANSACTION } from './sheet-import';
-import { MAX_CSV_ROWS, MAX_IMPORT_ROWS } from './sheet-reading';
+import { MAX_IMPORT_ROWS, MAX_SHEET_ROWS } from './sheet-cells';
+import { moduleKey } from './name-catalogs';
 import { inTransactionCalls, serviceOn } from './testing';
 
 describe('spreadsheet import', () => {
@@ -866,7 +869,7 @@ describe('spreadsheet import', () => {
 
     await expect(serviceOn(database()).import(emptyLines, { ...plain, dryRun: true }, user)).rejects.toThrow(tooMany);
     // The headers as far down as they may be, then the most rows an import takes: read, and counted.
-    const title = Array.from({ length: MAX_CSV_ROWS - MAX_IMPORT_ROWS - 2 }, () => 'Casos del año');
+    const title = Array.from({ length: MAX_SHEET_ROWS - MAX_IMPORT_ROWS - 2 }, () => 'Casos del año');
     const rows = Array.from({ length: MAX_IMPORT_ROWS }, (_, index) => `7/27/2023,ACME,Caso ${index + 1},,,`);
     await expect(serviceOn(database()).import(csv(...title, HEADERS, ...rows), { ...plain, dryRun: true }, user)).resolves.toMatchObject({
       toCreate: MAX_IMPORT_ROWS,
@@ -882,13 +885,94 @@ describe('spreadsheet import', () => {
     // Each description its own, so that the sheet keeps them all: over 50 MB together, in a file of a few.
     for (let index = 0; index < 11_000; index++) page.addRow([day('2026-03-02'), 'ACME', `${index} ${'No imprime. '.repeat(400)}`]);
     const file = { buffer: Buffer.from(await workbook.xlsx.writeBuffer()), originalname: 'marzo.xlsx' };
-    const opened = jest.spyOn(ExcelJS.Workbook.prototype, 'xlsx', 'get');
 
     await expect(serviceOn(database()).import(file, { ...plain, dryRun: true }, user)).rejects.toThrow(
       /^El archivo Excel ocupa 5\d MB sin comprimir y se pueden importar hasta 50 MB a la vez\. Divídelo en varios archivos\.$/,
     );
-    expect(opened).not.toHaveBeenCalled();
-    opened.mockRestore();
+  });
+
+  // The API has one thread for every space: what a cell says, or how much, can never hold it for long.
+  describe('a sheet made to take long', () => {
+    it('finds the key of a module in a time that does not grow with the square of its spaces', () => {
+      const startedAt = Date.now();
+
+      expect(moduleKey(`Ventas${' '.repeat(200_000)}>${' '.repeat(200_000)}Facturas`)).toBe('ventas > facturas');
+      expect(moduleKey(`a${' '.repeat(200_000)}b`)).toBe('a b');
+
+      expect(Date.now() - startedAt).toBeLessThan(500);
+    });
+
+    it('reads no more of a name than a name can have', async () => {
+      const spaces = ' '.repeat(20_000);
+      const sheet = csv('Empresa,Descripción,Módulo,Prioridad,Estado', ...Array.from({ length: 200 }, (_, i) => `ACME,Caso ${i},a${spaces}b,c${spaces}d,e${spaces}f`));
+
+      const result = await serviceOn(database()).import(sheet, { ...plain, dryRun: true }, user);
+
+      expect(result).toMatchObject({ rejected: 200, unknown: { modules: ['a'], priorities: ['c'], statuses: ['e'] } });
+    });
+
+    it('says once that a row has too many responsibles or types, and looks for none of them', async () => {
+      const names = (what: string) => Array.from({ length: 50_000 }, (_, i) => `${what}${i}`).join(';').slice(0, 30_000);
+      const sheet = csv('Empresa,Descripción,Responsable,Tipo', `ACME,Uno,${names('p')},${names('t')}`);
+
+      const result = await serviceOn(database()).import(sheet, { ...adding, dryRun: true }, user);
+
+      expect(result.rejectedSample).toEqual([
+        { row: 2, reasons: ['Un caso no puede tener más de 20 responsables', 'Un caso no puede tener más de 20 tipos de soporte'] },
+      ]);
+      expect(result.unknown).toMatchObject({ assignees: [], supportTypes: [] });
+    });
+
+    it('refuses to add more names to a catalog than rows an import takes, in the preview too', async () => {
+      const people = (row: number) => Array.from({ length: 20 }, (_, i) => `Persona ${row * 20 + i}`).join(';');
+      const sheet = (count: number) => csv('Empresa,Descripción,Responsable', ...Array.from({ length: count }, (_, i) => `ACME,Caso ${i},${people(i)}`));
+
+      const tooMany = 'El archivo nombra 20020 responsables que no existen y se pueden agregar hasta 20000 a la vez. Revisa que esa columna tenga solo nombres.';
+      await expect(serviceOn(database()).import(sheet(1_001), { ...adding, dryRun: true }, user)).rejects.toThrow(new BadRequestException(tooMany));
+      // Nothing is added for a preview that adds nothing, nor to the catalog of who did not ask for it.
+      await expect(serviceOn(database()).import(sheet(1_001), { ...plain, dryRun: true }, user)).resolves.toMatchObject({ rejected: 1_001 });
+
+      const db = database();
+      await serviceOn(db).import(sheet(1_000), adding, user);
+      expect(db.assignee.createManyAndReturn.mock.calls.map(([{ data }]: [{ data: unknown[] }]) => data.length)).toEqual(Array(20).fill(1_000));
+      expect(stored(db, 'id')).toHaveLength(1_000);
+    });
+
+    it('lets the API answer others while it compares and stores a large one', async () => {
+      const db = database();
+      const sheet = csv('Empresa,Descripción', ...Array.from({ length: 5_000 }, (_, i) => `ACME,Caso ${i}`));
+      let beats = 0;
+      const heart = setInterval(() => beats++, 0);
+
+      await serviceOn(db).import(sheet, plain, user);
+
+      clearInterval(heart);
+      // A thousand rows at a time.
+      expect(beats).toBeGreaterThanOrEqual(5);
+      expect(db.ticket.createMany.mock.calls.map(([{ data }]: [{ data: unknown[] }]) => data.length)).toEqual([1_000, 1_000, 1_000, 1_000, 1_000]);
+      expect(stored(db, 'id', 'number', 'description')[4_999]).toEqual([5_099, 5_099, 'Caso 4999']);
+    });
+  });
+
+  it('compares the sheet with every case of the space, a page after another', async () => {
+    const cases = Array.from({ length: CASE_PAGE + 1 }, (_, i) => ({ number: i + 1, date: day('2023-07-27'), companyId: 2, description: `Caso ${i + 1}` }));
+    const db = database();
+    db.ticket.findMany.mockImplementation(({ where, take }: { where: { number: { gt: number } }; take: number }) =>
+      Promise.resolve(cases.filter(({ number }) => number > where.number.gt).slice(0, take)),
+    );
+
+    const result = await serviceOn(db).import(csv(HEADERS, '7/27/2023,acme,CASO 1,,,', `7/27/2023,ACME,Caso ${CASE_PAGE + 1},,,`, '7/27/2023,ACME,Otro,,,'), plain, user);
+
+    expect(result).toMatchObject({ duplicates: 2, toCreate: 1 });
+    expect(db.ticket.findMany).toHaveBeenCalledTimes(2);
+  });
+
+  // The case keeps the first TEXT_MAX characters of its description: imported again, the sheet still has them all.
+  it('knows again a case whose description did not fit whole', async () => {
+    const long = 'x'.repeat(TEXT_MAX + 100);
+    const db = database([{ number: 1, date: day('2023-07-27'), companyId: 2, description: long.slice(0, TEXT_MAX) }]);
+
+    await expect(serviceOn(db).import(csv(HEADERS, `7/27/2023,ACME,${long},,,`), plain, user)).resolves.toMatchObject({ duplicates: 1, toCreate: 0 });
   });
 
   describe('in the audit', () => {

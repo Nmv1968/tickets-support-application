@@ -1,9 +1,11 @@
 import { BadRequestException, StreamableFile } from '@nestjs/common';
 import type { Response } from 'express';
 import { formatDateOnly, todayDateOnly } from '../common/labels';
-import { ADMIN_USER } from '../common/testing';
+import { askerOf } from '../common/testing';
 import { TransferController } from './transfer.controller';
 import type { TransferService } from './transfer.service';
+
+const asker = askerOf();
 
 describe('export endpoints', () => {
   const formats = [
@@ -23,18 +25,18 @@ describe('export endpoints', () => {
 
     // A repeated parameter arrives as an array, and one the list does not know is left out: neither is an error.
     const query = { status: ['PENDING', 'RESOLVED'], moduleId: '4', from: '2026-02-01', to: '2026-02-28', other: 'x' };
-    await controller[format](query, res as unknown as Response);
+    await controller[format](query, res as unknown as Response, asker);
 
-    expect(exportFile).toHaveBeenCalledWith({ status: ['PENDING', 'RESOLVED'], moduleId: 4, from: '2026-02-01', to: '2026-02-28' });
+    expect(exportFile).toHaveBeenCalledWith({ status: ['PENDING', 'RESOLVED'], moduleId: 4, from: '2026-02-01', to: '2026-02-28' }, asker);
   });
 
   it.each(formats)('%s: takes the filters by company, support type, user and archive, like the list', async (format) => {
     const exportFile = jest.fn().mockResolvedValue(Buffer.from('file'));
     const { controller, res } = setup(exportFile);
 
-    await controller[format]({ companyId: '9', supportType: '5', createdBy: '3', archived: 'only', assignee: 'none' }, res as unknown as Response);
+    await controller[format]({ companyId: '9', supportType: '5', createdBy: '3', archived: 'only', assignee: 'none' }, res as unknown as Response, asker);
 
-    expect(exportFile).toHaveBeenCalledWith({ companyId: 9, supportType: 5, createdBy: 3, archived: 'only', assignee: 'none' });
+    expect(exportFile).toHaveBeenCalledWith({ companyId: 9, supportType: 5, createdBy: 3, archived: 'only', assignee: 'none' }, asker);
   });
 
   // Exported without that end of the range, the file would hold cases the person did not ask for.
@@ -43,7 +45,7 @@ describe('export endpoints', () => {
     const { controller, res } = setup(exportFile);
 
     for (const query of [{ from: '2026-02-30' }, { from: '2026-02-01', to: '2026-13-45' }, { to: 'ayer' }]) {
-      await expect(controller[format](query, res as unknown as Response)).rejects.toBeInstanceOf(BadRequestException);
+      await expect(controller[format](query, res as unknown as Response, asker)).rejects.toBeInstanceOf(BadRequestException);
     }
 
     expect(exportFile).not.toHaveBeenCalled();
@@ -53,7 +55,7 @@ describe('export endpoints', () => {
   it.each(formats)('%s: answers with the file and its headers', async (format, type) => {
     const { controller, res } = setup(jest.fn().mockResolvedValue(Buffer.from('file')));
 
-    expect(await controller[format]({}, res as unknown as Response)).toBeInstanceOf(StreamableFile);
+    expect(await controller[format]({}, res as unknown as Response, asker)).toBeInstanceOf(StreamableFile);
 
     expect(res.set).toHaveBeenCalledWith({
       'Content-Type': type,
@@ -65,15 +67,14 @@ describe('export endpoints', () => {
     const refusal = new BadRequestException('Acota los filtros');
     const { controller, res } = setup(jest.fn().mockRejectedValue(refusal));
 
-    await expect(controller[format]({}, res as unknown as Response)).rejects.toBe(refusal);
+    await expect(controller[format]({}, res as unknown as Response, asker)).rejects.toBe(refusal);
 
     expect(res.set).not.toHaveBeenCalled();
   });
 });
 
 describe('import endpoint', () => {
-  const user = ADMIN_USER;
-  const file = { buffer: Buffer.from('Empresa,Descripción'), originalname: 'casos.csv' } as Express.Multer.File;
+  const file = { path: '/data/uploads/.incoming/hoja.csv', originalname: 'casos.csv' } as Express.Multer.File;
   const setup = (): { controller: TransferController; run: jest.Mock } => {
     const run = jest.fn().mockResolvedValue({ toCreate: 0 });
     return { controller: new TransferController({ import: run } as unknown as TransferService), run };
@@ -90,15 +91,15 @@ describe('import endpoint', () => {
   ])('reads the options %j of the query string', async (query: Record<string, string>, options) => {
     const { controller, run } = setup();
 
-    await controller.import(file, user, query.dryRun, query.dateOrder, query.createMissing);
+    await controller.import(file, asker, query.dryRun, query.dateOrder, query.createMissing);
 
-    expect(run).toHaveBeenCalledWith(file, options, user);
+    expect(run).toHaveBeenCalledWith(file, options, asker);
   });
 
   it('refuses a request without a file, and imports nothing', () => {
     const { controller, run } = setup();
 
-    expect(() => controller.import(undefined, user)).toThrow('No se recibió ningún archivo');
+    expect(() => controller.import(undefined, asker)).toThrow('No se recibió ningún archivo');
 
     expect(run).not.toHaveBeenCalled();
   });

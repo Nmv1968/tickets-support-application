@@ -5,7 +5,7 @@ import type { ScopedTx } from './tenant-prisma';
  * (users/admins.ts); 7311, the role of the API (db-roles.ts); 7312, the numbers of the cases (ticket-numbers.ts);
  * 7314, the last superadmin (users/admins.ts).
  */
-export const EDITS_LOCK = 7313;
+const EDITS_LOCK = 7313;
 
 /**
  * What can be edited twice at once: an entry of a catalog, the settings of a space of one kind, a user, a role, the

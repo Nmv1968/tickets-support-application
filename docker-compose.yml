@@ -78,13 +78,19 @@ services:
       IMPORT_DIR: /importar
       PORT: 3000
       TZ: ${TZ:-America/Guayaquil}
-    # Memory of the API, and no swap beyond it. The heaviest work is an import of 20,000 rows:
-    # ExcelJS holds the whole sheet in memory. Measured on the end-to-end stack, from about 80 MB
-    # at rest: the heaviest sheet the API accepts (just under 50 MB uncompressed of small cells,
-    # see api/src/transfer/xlsx-size.ts) peaked at 930 MB; 20,000 cases with descriptions and
-    # observations of 1,000 characters each, imported, at 810 MB; 150 MB of attachments, at 250 MB.
-    # Node gives its heap half of this memory: with 1 GB, 524 MB, short of the 640 MB that sheet
-    # needs.
+    # Memory of the API, and no swap beyond it. The heaviest work is to open an .xlsx to import and to
+    # draw a PDF: ExcelJS and pdfmake hold the whole of it in memory, each in a process of its own whose
+    # heap may take 768 MB (api/src/transfer/xlsx-rows.ts, api/src/common/draw-pdf.ts). Measured in this
+    # container, from about 80 MB at rest: the heaviest sheet the API accepts (just under 50 MB
+    # uncompressed of small cells, see api/src/transfer/xlsx-size.ts) peaked at 890 MB; one made to use up
+    # that heap, at 930 MB, and at 1,190 MB after a dozen large imports; the heaviest PDF, at 1,010 MB;
+    # 20,000 cases with descriptions and observations of 1,000 characters each, imported, at 290 MB; the
+    # most text an export to Excel takes, at 790 MB; 150 MB of attachments, at 250 MB; the dashboard of
+    # 100,000 cases, at 210 MB. The files that take that much go one at a time
+    # (api/src/common/file-queue.ts). What may go with them is the AI: 30 analyses at once, of three
+    # spaces and with the largest images, peaked at 570 MB (MAX_API_IMAGE_BYTES in
+    # api/src/ai/ai.controller.ts), and at 1,390 MB with the heaviest PDF and an API that had just made
+    # several large files. Node gives the heap of the API half of this memory.
     mem_limit: 1536m
     memswap_limit: 1536m
     volumes:
@@ -94,7 +100,8 @@ services:
       - ${IMPORT_DIR:-./importar}:/importar:ro
     # Healthy while GET /api/health answers: the API is up and reaches its database. It starts by
     # applying the pending migrations, which an update can make take a while: the failures of the
-    # first two minutes do not count.
+    # first two minutes do not count. The update from v1.0.0 with 100,000 cases took 4.3 s from the
+    # start of the container to healthy, on a development machine: there is room for a disk 25 times as slow.
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
       interval: 5s
@@ -138,10 +145,16 @@ services:
       PGDATABASE: support
       BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
       BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-6}
+      # The public key of age the backups are encrypted to. Empty: they are in clear, and its log says so.
+      BACKUP_AGE_RECIPIENT: ${BACKUP_AGE_RECIPIENT:-}
       TZ: ${TZ:-America/Guayaquil}
     volumes:
       - uploads:/data/uploads:ro
       - ${BACKUP_DIR:-./backups}:/backups
+    # The image of PostgreSQL declares a volume here, which this service does not use: without this line,
+    # each `docker compose down` left an empty one behind.
+    tmpfs:
+      - /var/lib/postgresql/data
 
 volumes:
   pgdata:

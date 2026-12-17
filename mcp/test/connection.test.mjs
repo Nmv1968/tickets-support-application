@@ -1,7 +1,7 @@
 // How server.mjs finds the API and its credentials, each case with a server of its own.
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
@@ -30,6 +30,12 @@ async function mcpWith(env) {
   started.push(mcp);
   return mcp;
 }
+
+test('says the version of its package.json', async () => {
+  const mcp = await mcpWith({ SUPPORT_API_URL: api.url, SUPPORT_USERNAME: TEST_USERNAME, SUPPORT_PASSWORD: TEST_PASSWORD });
+  const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.deepEqual(mcp.client.getServerVersion(), { name: 'soporte', version });
+});
 
 test('the first call logs in once, even when it makes several requests at a time', async () => {
   const mcp = await mcpWith({ SUPPORT_API_URL: `${api.url}/`, SUPPORT_USERNAME: TEST_USERNAME, SUPPORT_PASSWORD: TEST_PASSWORD });

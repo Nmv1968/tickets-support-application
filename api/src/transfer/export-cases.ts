@@ -1,19 +1,29 @@
 import type { Prisma } from '@prisma/client';
+import { textLimit } from '../common/exports';
 import { formatMomentEs } from '../common/labels';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
-import { everyCase } from '../tickets/every-case';
+import { eachCasePage } from '../tickets/every-case';
+import type { CaseRow } from '../tickets/every-case';
 import { ticketOrder } from '../tickets/ticket-filters';
 import type { TicketFilters } from '../tickets/ticket-filters';
 
 // The cases an export loads, and what the two exports, to Excel and to PDF, write the same way.
 
-const exportInclude = {
-  company: { select: { name: true } },
-  assignees: { select: { assignee: { select: { name: true } } } },
-  module: { select: { name: true, parent: { select: { name: true } } } },
-  supportTypes: { select: { supportType: { select: { name: true } } } },
-  notes: { orderBy: { createdAt: 'asc' }, select: { text: true, createdAt: true } },
-} satisfies Prisma.TicketInclude;
+const exportSelect = {
+  number: true,
+  date: true,
+  time: true,
+  createdAt: true,
+  description: true,
+  status: true,
+  priority: true,
+  estimatedMinutes: true,
+  spentMinutes: true,
+  promisedDate: true,
+  dueAt: true,
+  resolvedAt: true,
+  archivedAt: true,
+} satisfies Prisma.TicketSelect;
 
 /** The file of an export, and how many cases are in it. */
 export interface ExportFile {
@@ -21,23 +31,35 @@ export interface ExportFile {
   count: number;
 }
 
-export type ExportRow = Prisma.TicketGetPayload<{ include: typeof exportInclude }>;
+/** A case of an export, with its observations from the oldest to the newest. */
+export type ExportRow = CaseRow<typeof exportSelect> & { notes: { text: string; createdAt: Date }[] };
 
 /**
- * Every case of the selection, page after page until the last (`everyCase`). Never a part of them: the
+ * Every case of the selection, page after page until the last (`eachCasePage`). Never a part of them: the
  * caller has just counted the selection against its limit, and a cut here would hand over an incomplete
- * file without notice. Of the space of the context.
+ * file without notice. Beyond `text.limit` between descriptions and observations (`textLimit`), a 400
+ * that says `text.refusal`. Of the space of the context.
  */
-export function exportRows(prisma: TenantPrisma, where: Prisma.TicketWhereInput, filters: TicketFilters): Promise<ExportRow[]> {
-  return everyCase(prisma, (tx, page) =>
-    tx.ticket.findMany({
-      where,
-      include: exportInclude,
-      // Same order as the list on screen.
-      orderBy: ticketOrder(filters),
-      ...page,
-    }),
-  );
+export async function exportRows(
+  prisma: TenantPrisma,
+  where: Prisma.TicketWhereInput,
+  filters: TicketFilters,
+  text: { limit: number; refusal: string; layout: boolean },
+): Promise<ExportRow[]> {
+  const rows: ExportRow[] = [];
+  // In the order of the list on screen.
+  const query = { where, orderBy: ticketOrder(filters), select: exportSelect, before: textLimit(text.limit, text.refusal, { notes: true, layout: text.layout }) };
+  await eachCasePage(prisma, query, async (page, tx) => {
+    const cases = new Map(page.map((row) => [row.id, { ...row, notes: [] as ExportRow['notes'] }]));
+    const notes = await tx.ticketNote.findMany({
+      where: { ticketId: { in: [...cases.keys()] } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: { ticketId: true, text: true, createdAt: true },
+    });
+    for (const { ticketId, ...note } of notes) cases.get(ticketId)?.notes.push(note);
+    rows.push(...cases.values());
+  });
+  return rows;
 }
 
 /** The "Observación" cell: one observation goes alone, several go one per line with the day each was written. */

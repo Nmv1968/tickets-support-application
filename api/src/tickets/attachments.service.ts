@@ -22,7 +22,7 @@ import {
 } from './upload-dir';
 
 /** The 404 of an attachment someone else removed meanwhile: the web shows it, and Nest's own text is English. */
-export const ATTACHMENT_NOT_FOUND = 'El adjunto no existe';
+const ATTACHMENT_NOT_FOUND = 'El adjunto no existe';
 
 /** How many names a line of the log lists before it only counts the rest. */
 const LOGGED_NAMES = 10;
@@ -103,7 +103,7 @@ export class AttachmentsService implements OnModuleInit {
   }
 
   /**
-   * The files arrive on disk, in the folder of uploads in progress (`attachmentStorage`). Only once
+   * The files arrive on disk, in the folder of uploads in progress (`incomingStorage`). Only once
    * the case is known to exist are they moved into the folder of the attachments of its space, and
    * their rows are written in one transaction with the activity of the case: all of them or none. If
    * anything fails on the way, the files of this request are removed, wherever they are by then; Nest

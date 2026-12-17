@@ -1,8 +1,10 @@
 import type { Prisma, TicketStatus } from '@prisma/client';
-import type { TDocumentDefinitions, TableCell } from 'pdfmake/interfaces';
+import type { TableCell } from 'pdfmake/interfaces';
+import { drawPdf } from '../common/draw-pdf';
 import { refuseOverLimit } from '../common/exports';
 import { STATUS_LABEL, formatDateEs, formatMomentEs, moduleFullName, namesText, ticketCode, todayDateOnly } from '../common/labels';
-import { PDF_COLOR, PDF_HEADER_CELL, PDF_STATUS_COLOR, pdfFrame, pdfSafe, renderPdf } from '../common/pdf';
+import { PDF_COLOR, PDF_HEADER_CELL, PDF_STATUS_COLOR, pdfFrame, pdfSafe, pdfText } from '../common/pdf';
+import type { PdfDocument, PdfTableLayout } from '../common/pdf';
 import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
 import { readTransaction } from '../spaces/tenant-prisma';
 import type { ScopedClient, TenantPrisma } from '../spaces/tenant-prisma';
@@ -13,11 +15,21 @@ import { describeSelection } from './filter-wording';
 import type { FilterNames } from './filter-wording';
 
 /**
- * pdfmake lays the whole document out in memory inside the only API process, and nothing else is
- * answered meanwhile. Measured with texts of ordinary length: under three seconds at this size,
- * over ten seconds and about 1 GB of memory at 20,000.
+ * pdfmake lays the whole document out in memory. Measured with texts of ordinary length: under three
+ * seconds at this size, over ten seconds and about 1 GB of memory at 20,000.
  */
 export const PDF_EXPORT_LIMIT = 5_000;
+
+/**
+ * The most its descriptions and observations may weigh, as `textLimit` weighs them for a layout: some
+ * ten seconds of it. 5,000 cases with 500 characters of Spanish each weigh 7 million. It refuses before
+ * they are loaded what `drawPdf` would stop.
+ */
+export const PDF_TEXT_LIMIT = 10_000_000;
+
+const TOO_MUCH_TEXT =
+  'Las descripciones y observaciones de la selección actual son demasiado largas para un solo PDF. ' +
+  'Acota los filtros (por ejemplo, por fechas, estado o responsable) o exporta a Excel.';
 
 /**
  * The cases of the list as a document to read or print, headed by the filters that chose them.
@@ -34,7 +46,7 @@ export async function pdfExport(prisma: TenantPrisma, filters: TicketFilters, wh
       // Excel is offered only while this selection fits in it.
       `Acota los filtros (por ejemplo, por fechas, estado o responsable)${total > XLSX_EXPORT_LIMIT ? '.' : ' o exporta a Excel.'}`,
   );
-  const rows = await exportRows(prisma, where, filters);
+  const rows = await exportRows(prisma, where, filters, { limit: PDF_TEXT_LIMIT, refusal: TOO_MUCH_TEXT, layout: true });
   const count = (status: TicketStatus): number => rows.filter((t) => t.status === status).length;
   const selection = describeSelection(filters, await filterNames(prisma, filters));
 
@@ -59,15 +71,15 @@ export async function pdfExport(prisma: TenantPrisma, filters: TicketFilters, wh
       t.time ? `${formatDateEs(t.date)} ${t.time}` : formatDateEs(t.date),
       formatMomentEs(t.createdAt),
       pdfSafe(t.company.name),
-      pdfSafe(t.description),
+      pdfText(t.description),
       { text: STATUS_LABEL[t.status], color: PDF_STATUS_COLOR[t.status], bold: true },
       pdfSafe(namesText(t.assignees.map((link) => link.assignee))),
       pdfSafe(namesText(t.supportTypes.map((link) => link.supportType))),
-      pdfSafe(notesText(t.notes)),
+      pdfText(notesText(t.notes)),
     ]),
   ];
 
-  const definition: TDocumentDefinitions = {
+  const document: PdfDocument = {
     pageSize: 'A4',
     pageOrientation: 'landscape',
     pageMargins: [sideMargin, 56, sideMargin, 36],
@@ -82,18 +94,12 @@ export async function pdfExport(prisma: TenantPrisma, filters: TicketFilters, wh
       },
       {
         table: { headerRows: 1, widths: [...before, descriptionWidth, ...after], body },
-        layout: {
-          hLineWidth: () => 0.5,
-          vLineWidth: () => 0,
-          hLineColor: () => PDF_COLOR.rule,
-          paddingTop: () => 4,
-          paddingBottom: () => 4,
-        },
+        layout: 'rows' satisfies PdfTableLayout,
       },
     ],
   };
 
-  return { file: await renderPdf(definition), count: rows.length };
+  return { file: await drawPdf(document, TOO_MUCH_TEXT), count: rows.length };
 }
 
 /**

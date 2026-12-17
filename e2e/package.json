@@ -15,6 +15,7 @@
     "test:fresh": "playwright test --project=fresh",
     "test:upgrade": "playwright test --project=upgrade",
     "test:ui": "playwright test --ui --project=chromium",
+    "screenshots": "playwright test --project=screenshots",
     "report": "playwright show-report",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },

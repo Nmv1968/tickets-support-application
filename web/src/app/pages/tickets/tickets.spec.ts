@@ -10,6 +10,7 @@ import type { Company, Permission, Ticket, TicketDetail, UserName } from '../../
 import { Auth } from '../../core/auth';
 import { Catalogs } from '../../core/catalogs';
 import { Confirm } from '../../core/confirm';
+import { FOLLOW_PAUSE_MS } from '../../core/loading';
 import { STATUS_DELAY_MS } from '../../core/status';
 import { TicketEvents } from '../../core/ticket-events';
 import { todayIso } from '../../core/ui';
@@ -808,6 +809,25 @@ describe('TicketsPage', () => {
       settle();
       expect(pager()).toBe('Página 3 de 3');
       expect(cell('Código').textContent).toContain('SOP-00008');
+    }));
+
+    it('shows its answer though someone else changes a case meanwhile, and the page is read once more after a pause', fakeAsync(() => {
+      open([ticket()]);
+      events.outdated(null);
+      render();
+      const onItsWay = listRead();
+      events.outdated(7);
+      render();
+      expect(onItsWay.cancelled).toBeFalse();
+
+      onItsWay.flush({ items: [OTHER], total: 1, page: 1, pageSize: 50 });
+      settle();
+      expect(cell('Código').textContent).toContain('SOP-00008');
+      tick(FOLLOW_PAUSE_MS);
+      render();
+      listRead().flush({ items: [ticket()], total: 1, page: 1, pageSize: 50 });
+      settle();
+      expect(cell('Código').textContent).toContain('SOP-00007');
     }));
 
     // The page is pressed, and the read of the page left is answered before the screen update

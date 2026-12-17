@@ -45,7 +45,7 @@ export function configureApp(app: NestExpressApplication, env: NodeJS.ProcessEnv
 }
 
 /** The signals that stop the API: `docker stop` sends SIGTERM, Ctrl+C in a terminal SIGINT. */
-export const STOP_SIGNALS = ['SIGTERM', 'SIGINT'];
+const STOP_SIGNALS = ['SIGTERM', 'SIGINT'];
 
 /**
  * On a stop signal the application closes before the process ends: the streams of events end

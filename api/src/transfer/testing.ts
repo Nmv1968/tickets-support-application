@@ -1,8 +1,16 @@
-import { TEST_SPACE, day, fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
-import type { FakeAudit } from '../common/testing';
+import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AuthUser } from '../common/auth';
+import { TEST_SPACE, askerOf, day, fakeAudit, fakeTenantPrisma, inSpace, openQueue } from '../common/testing';
+import type { FakeAudit, FakeCase } from '../common/testing';
 import type { SettingsService } from '../settings/settings.service';
 import { spaceContext } from '../spaces/space-context';
 import type { TenantPrisma } from '../spaces/tenant-prisma';
+import type { TicketFilters } from '../tickets/ticket-filters';
+import type { ImportOptions, ImportResult } from './sheet-import';
+import type { SheetFile } from './sheet-reading';
 import { TransferService } from './transfer.service';
 
 // What the tests of the transfers share. Only tests load this file: the build leaves it out
@@ -11,8 +19,20 @@ import { TransferService } from './transfer.service';
 /** What every list and export asks for unless the filter says otherwise: the cases that are not archived. */
 export const active = { archivedAt: null };
 
-/** What the controller calls of TransferService. */
-export type TransferCalls = Pick<TransferService, 'import' | 'template' | 'xlsx' | 'pdf'>;
+/** What the controller calls of TransferService, with the bytes of a sheet, and who asks only where the test is about them. */
+export interface TransferCalls {
+  import: (file: SheetFile, options: ImportOptions, user: AuthUser) => Promise<ImportResult>;
+  template: () => Promise<Buffer>;
+  xlsx: (filters: TicketFilters) => Promise<Buffer>;
+  pdf: (filters: TicketFilters) => Promise<Buffer>;
+}
+
+/** `file` on disk, as multer leaves the sheet of an import: what `TransferService.import` takes, and takes away. */
+export async function uploaded({ buffer, originalname }: SheetFile): Promise<{ path: string; originalname: string }> {
+  const path = join(tmpdir(), `soporte-hoja-${randomUUID()}`);
+  await writeFile(path, buffer);
+  return { path, originalname };
+}
 
 /**
  * A TransferService over a fake database: an object with only the Prisma calls the test expects,
@@ -26,12 +46,15 @@ export function serviceOn(db: object, spaceId: number = TEST_SPACE, audit: FakeA
     reminderRules: () => Promise.resolve({ staleBefore: null, promiseSoonDays: 0 }),
   };
   const client = 'tenantTransaction' in db ? (db as TenantPrisma) : fakeTenantPrisma(db).client;
-  const service = new TransferService(client, settings as SettingsService, audit.service);
+  const service = new TransferService(client, settings as SettingsService, audit.service, openQueue());
   return {
-    import: (file, options, user) => inSpace(spaceId, () => service.import(file, options, user)),
+    import: async (file, options, user) => {
+      const sheet = await uploaded(file);
+      return inSpace(spaceId, () => service.import(sheet, options, askerOf(user)));
+    },
     template: () => inSpace(spaceId, () => service.template()),
-    xlsx: (filters) => inSpace(spaceId, () => service.xlsx(filters)),
-    pdf: (filters) => inSpace(spaceId, () => service.pdf(filters)),
+    xlsx: (filters) => inSpace(spaceId, () => service.xlsx(filters, askerOf())),
+    pdf: (filters) => inSpace(spaceId, () => service.pdf(filters, askerOf())),
   };
 }
 
@@ -49,8 +72,8 @@ export function inTransactionCalls(mock: jest.Mock): boolean[] {
   return calls;
 }
 
-/** A case as the export query returns it. */
-export const exportRow = (changes: Record<string, unknown> = {}): Record<string, unknown> => ({
+/** A case as an export reads it, for `caseTables`. */
+export const exportRow = (changes: Partial<FakeCase> = {}): FakeCase => ({
   id: 7,
   date: day('2026-11-02'),
   company: { name: 'ACME' },

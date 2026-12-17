@@ -1,5 +1,5 @@
 /** The taken usernames an administrator may run into in `CONFLICT_WINDOW_MS`, before they create no user until it is over. */
-export const MAX_CREATE_CONFLICTS = 10;
+const MAX_CREATE_CONFLICTS = 10;
 export const CONFLICT_WINDOW_MS = 15 * 60_000;
 
 /**

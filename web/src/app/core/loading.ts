@@ -77,13 +77,23 @@ export interface LiveResource<T> {
    * it is cancelled and its answer is never shown.
    */
   refresh(): void;
-  /** The same, for a change the person did not ask to see (a case saved here or elsewhere): in silence (see `asked`). */
+  /** The same, for a change the person did not ask to see, made in this tab (a case they saved): in silence (see `asked`). */
   reread(): void;
+  /**
+   * Reads again, in silence, for a change made elsewhere. A read on its way is not cancelled: the
+   * next one comes after it, and after a pause (`FOLLOW_PAUSE_MS`), once for all the changes of
+   * meanwhile. With `reread()`, a team whose changes came closer together than a read takes would
+   * never let one end: the screen would go on "Actualizando…" with what it had.
+   */
+  follow(): void;
 }
 
+/** How long the screen rests between two reads of `follow()` when changes arrive without a stop. */
+export const FOLLOW_PAUSE_MS = 1_000;
+
 /**
- * A read driven by signals: made again whenever what `params` reads changes, and when `refresh()`
- * or `reread()` asks for it (a case changed here or elsewhere). Only the answer to the latest read
+ * A read driven by signals: made again whenever what `params` reads changes, and when `refresh()`,
+ * `reread()` or `follow()` asks for it (a case changed here or elsewhere). Only the answer to the latest read
  * counts: the one before is cancelled, through the signal `load` gives its request.
  *
  * Built on Angular's `resource()`, which is still experimental in Angular 20. It reads, cancels and
@@ -123,6 +133,22 @@ export function liveResource<T, P = null>(options: {
   /** A read the person asked for is on its way, or a read that took its place. The first one is theirs. */
   const asking = signal(true);
 
+  /** `follow()` was called since the last read started: another one comes after it. */
+  let behind = false;
+  /** The pause before that one, undefined when there is none. */
+  let pause: ReturnType<typeof setTimeout> | undefined;
+  const endPause = (): void => {
+    clearTimeout(pause);
+    pause = undefined;
+  };
+  inject(DestroyRef).onDestroy(endPause);
+  const reread = (): void => refreshes.update((count) => count + 1);
+  /** The last read was answered, or failed. */
+  const ended = (): void => {
+    asking.set(false);
+    if (behind) pause = setTimeout(reread, FOLLOW_PAUSE_MS);
+  };
+
   const read = resource({
     params: request,
     loader: async ({ params: asked, abortSignal }) => {
@@ -131,6 +157,9 @@ export function liveResource<T, P = null>(options: {
       last = asked;
       moved = undefined;
       refreshAsked = false;
+      // It sees every change there was until now.
+      behind = false;
+      endPause();
       // One the person asked for and cancelled for this one is answered by this one: still said.
       const voice = byPerson || untracked(asking);
       asking.set(voice);
@@ -152,13 +181,13 @@ export function liveResource<T, P = null>(options: {
         const answer = await options.load(asked.params, abortSignal, told);
         if (current()) {
           value.set(answer);
-          asking.set(false);
+          ended();
         }
         return answer;
       } catch (error) {
         if (!abortSignal.aborted) {
           options.failed(error, told);
-          if (current()) asking.set(false);
+          if (current()) ended();
         }
         throw error;
       }
@@ -170,8 +199,12 @@ export function liveResource<T, P = null>(options: {
     asked: computed(() => read.isLoading() && asking()),
     refresh: () => {
       refreshAsked = true;
-      refreshes.update((count) => count + 1);
+      reread();
     },
-    reread: () => refreshes.update((count) => count + 1),
+    reread,
+    follow: () => {
+      if (untracked(read.isLoading)) behind = true;
+      else if (pause === undefined) reread();
+    },
   };
 }

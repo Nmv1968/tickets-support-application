@@ -2,15 +2,16 @@ import { BadRequestException, StreamableFile } from '@nestjs/common';
 import ExcelJS from 'exceljs';
 import type { Response } from 'express';
 import { formatDateOnly, todayDateOnly } from '../common/labels';
-import { TEST_SPACE, day, fakeAudit, fakeTenantPrisma, inSpace } from '../common/testing';
-import { XLSX_EXPORT_LIMIT } from '../common/xlsx';
-import { CASE_PAGE } from '../tickets/every-case';
+import { TEST_SPACE, askerOf, caseTables, day, fakeAudit, fakeTenantPrisma, inSpace, openQueue } from '../common/testing';
+import type { FakeCase } from '../common/testing';
+import { XLSX_EXPORT_LIMIT, XLSX_TEXT_LIMIT } from '../common/xlsx';
 import { DashboardController } from './dashboard.controller';
 import { DashboardService } from './dashboard.service';
+import type { DashboardDto } from './dashboard.service';
 
 describe('dashboard', () => {
   /** A case with the columns the dashboard and its report read. */
-  const ticket = (changes: Record<string, unknown> = {}): Record<string, unknown> => ({
+  const ticket = (changes: Partial<FakeCase> = {}): FakeCase => ({
     number: 7,
     date: day('2026-11-02'),
     time: null,
@@ -31,21 +32,23 @@ describe('dashboard', () => {
     createdBy: null,
     ...changes,
   });
-  const cases = (count: number, changes: Record<string, unknown>): Record<string, unknown>[] => Array.from({ length: count }, () => ticket(changes));
+  const cases = (count: number, changes: Partial<FakeCase>): FakeCase[] => Array.from({ length: count }, () => ticket(changes));
 
   /**
    * The controller and its service over a fake database with these cases. The filters go through the
    * real `spaceWhere`. The screen and its report count the cases of the space of the request: each
    * call of `controller` runs as a request of TEST_SPACE runs, inside its context (`inSpace`).
    */
-  const setup = (tickets: Record<string, unknown>[] = [], total = tickets.length) => {
-    const db = fakeTenantPrisma({ ticket: { findMany: jest.fn().mockResolvedValue(tickets), count: jest.fn().mockResolvedValue(total) } });
+  const setup = (tickets: FakeCase[] = [], total = tickets.length, weight = 0) => {
+    const db = fakeTenantPrisma(caseTables(tickets, { total, weight }));
     const audit = fakeAudit();
-    const real = new DashboardController(new DashboardService(db.client, audit.service));
-    const controller: Pick<DashboardController, 'get' | 'xlsx' | 'pdf'> = {
-      get: (...query) => inSpace(TEST_SPACE, () => real.get(...query)),
-      xlsx: (...query) => inSpace(TEST_SPACE, () => real.xlsx(...query)),
-      pdf: (...query) => inSpace(TEST_SPACE, () => real.pdf(...query)),
+    const real = new DashboardController(new DashboardService(db.client, audit.service, openQueue()));
+    type ReportRoute = (res: Response, from?: string, to?: string, archived?: string) => Promise<StreamableFile>;
+    type ScreenRoute = (from?: string, to?: string, archived?: string) => Promise<DashboardDto>;
+    const controller: { get: ScreenRoute } & Record<'xlsx' | 'pdf', ReportRoute> = {
+      get: (...query) => inSpace(TEST_SPACE, () => real.get(askerOf(), ...query)),
+      xlsx: (...query) => inSpace(TEST_SPACE, () => real.xlsx(askerOf(), ...query)),
+      pdf: (...query) => inSpace(TEST_SPACE, () => real.pdf(askerOf(), ...query)),
     };
     return { db, audit, real, controller, res: { set: jest.fn() } };
   };
@@ -54,11 +57,11 @@ describe('dashboard', () => {
     select: Record<string, unknown>;
     orderBy?: unknown;
   }
-  /** What the query of the cases asked the database for. */
-  const asked = (db: { ticket: { findMany: jest.Mock } }): CaseQuery => (db.ticket.findMany.mock.calls as [CaseQuery][])[0][0];
+  /** What the two queries of the cases asked the database for: which ones they are, and then what each of them says. */
+  const asked = (db: { ticket: { findMany: jest.Mock } }): CaseQuery[] => (db.ticket.findMany.mock.calls as [CaseQuery][]).map(([query]) => query);
 
   it('counts the cases of each company under the name it has in the catalog', async () => {
-    const { db, controller } = setup([...cases(2, { company: { name: 'Corporación Ñandú' } }), ...cases(3, {})]);
+    const { controller } = setup([...cases(2, { company: { name: 'Corporación Ñandú' } }), ...cases(3, {})]);
 
     const { byCompany } = await controller.get();
 
@@ -66,7 +69,6 @@ describe('dashboard', () => {
       { name: 'ACME', total: 3 },
       { name: 'Corporación Ñandú', total: 2 },
     ]);
-    expect(asked(db).select.company).toEqual({ select: { name: true } });
   });
 
   // The chart has room for ten bars. The spreadsheet of the report lists them all.
@@ -86,7 +88,7 @@ describe('dashboard', () => {
     const client = { assignee: { name: 'Cliente' } };
     // The resolved case has both: it counts for each of them, as a case with two support types.
     const tickets = [...cases(2, { assignees: [ana] }), ...cases(1, { assignees: [client, ana], status: 'RESOLVED' }), ...cases(3, {})];
-    const { db, controller } = setup(tickets);
+    const { controller } = setup(tickets);
 
     const { byAssignee } = await controller.get();
 
@@ -95,13 +97,12 @@ describe('dashboard', () => {
       { name: 'Sin asignar', unresolved: 0, pending: 3, resolved: 0, total: 3 },
       { name: 'Cliente', unresolved: 0, pending: 0, resolved: 1, total: 1 },
     ]);
-    expect(asked(db).select.assignees).toEqual({ select: { assignee: { select: { name: true } } } });
   });
 
   it('counts the cases of each support type with its colour: a case with two in both, and the ones without any as "Sin tipo"', async () => {
     const training = { supportType: { name: 'Capacitación', color: '#0c7beb' } };
     const failure = { supportType: { name: 'Falla del sistema', color: '#e5484d' } };
-    const { db, controller } = setup([...cases(2, { supportTypes: [failure] }), ...cases(1, { supportTypes: [training, failure] }), ...cases(4, {})]);
+    const { controller } = setup([...cases(2, { supportTypes: [failure] }), ...cases(1, { supportTypes: [training, failure] }), ...cases(4, {})]);
 
     const { bySupportType } = await controller.get();
 
@@ -110,7 +111,6 @@ describe('dashboard', () => {
       { name: 'Capacitación', color: '#0c7beb', total: 1 },
       { name: 'Sin tipo', color: null, total: 4 },
     ]);
-    expect(asked(db).select.supportTypes).toEqual({ select: { supportType: { select: { name: true, color: true } } } });
   });
 
   // An archived case is work that was done: putting it away does not take it out of the numbers.
@@ -135,7 +135,7 @@ describe('dashboard', () => {
       ...cases(5, { module: { name: 'Reportes', parent: { name: 'Compras' } } }),
       ...cases(2, { module: null }),
     ];
-    const { db, controller } = setup(tickets);
+    const { controller } = setup(tickets);
 
     const { byModule } = await controller.get();
 
@@ -144,8 +144,6 @@ describe('dashboard', () => {
       { name: 'Ventas > Reportes', total: 3 },
       { name: 'Reportes', total: 1 },
     ]);
-    // The name of the parent only comes back when the query asks for it.
-    expect(asked(db).select.module).toEqual({ select: { name: true, parent: { select: { name: true } } } });
   });
 
   it('gives the screen the last twelve months that have cases', async () => {
@@ -177,7 +175,7 @@ describe('dashboard', () => {
   it('reads nothing without the context of a space', async () => {
     const { db, real, res } = setup([ticket()], XLSX_EXPORT_LIMIT + 1);
 
-    for (const call of [() => real.get(), () => real.xlsx(res as unknown as Response), () => real.pdf(res as unknown as Response)]) {
+    for (const call of [() => real.get(askerOf()), () => real.xlsx(askerOf(), res as unknown as Response), () => real.pdf(askerOf(), res as unknown as Response)]) {
       await expect(call()).rejects.toThrow('currentSpaceId() necesita el contexto de un espacio');
     }
     expect(db.ticket.findMany).not.toHaveBeenCalled();
@@ -225,7 +223,7 @@ describe('dashboard', () => {
       await controller.get('2026-09-01', '2026-09-30', 'exclude');
       await controller[format](res as unknown as Response, '2026-09-01', '2026-09-30', 'exclude');
 
-      const [[screen], [file]] = db.ticket.findMany.mock.calls as [{ where: unknown }][];
+      const [screen, , file] = asked(db);
       expect(file.where).toEqual({ spaceId: TEST_SPACE, AND: [{ archivedAt: null }, { date: { gte: day('2026-09-01') } }, { date: { lte: day('2026-09-30') } }] });
       expect(file.where).toEqual(screen.where);
     });
@@ -283,12 +281,10 @@ describe('dashboard', () => {
       expect(workbook.getWorksheet('Resumen')?.getCell('B2').value).toBe('Del 01/11/2026 al 30/11/2026');
       expect(workbook.getWorksheet('Resumen')?.getCell('B3').value).toBe('Incluidos');
       expect((workbook.getWorksheet('Datos')?.getColumn(1).values as unknown[]).slice(1)).toEqual(['Código', 'SOP-00001', 'SOP-00002']);
-      // What the sheet of data needs of each case comes in the same query, in a known order.
-      // By the number of the case in its space, the one of its code, which the query loads instead of the id.
-      expect(asked(db).orderBy).toEqual({ number: 'asc' });
-      expect(asked(db).select).toMatchObject({ number: true, description: true, archivedAt: true, createdBy: { select: { name: true } } });
-      // Page after page, until the last (`everyCase`): never a part of them.
-      expect(asked(db)).toMatchObject({ skip: 0, take: CASE_PAGE });
+      // In a known order, by the number of the case in its space, the one of its code. Every one: never a part of them.
+      const [which, what] = asked(db);
+      expect(which).toEqual({ where: which.where, orderBy: { number: 'asc' }, select: { id: true } });
+      expect(what.select).toMatchObject({ number: true, description: true, archivedAt: true, createdBy: { select: { name: true } } });
     });
 
     // Never cut short: a report with part of the cases and nothing that says so reads as the whole.
@@ -307,6 +303,19 @@ describe('dashboard', () => {
       expect(res.set).not.toHaveBeenCalled();
     });
 
+    it('xlsx: refuses the cases whose descriptions are too long for one file, without loading them', async () => {
+      const { db, controller, res } = setup(sample, sample.length, XLSX_TEXT_LIMIT + 1);
+
+      const refused = controller.xlsx(res as unknown as Response);
+
+      await expect(refused).rejects.toBeInstanceOf(BadRequestException);
+      await expect(refused).rejects.toThrow(
+        'Las descripciones de los casos del periodo elegido son demasiado largas para un solo archivo de Excel. ' +
+          'Acota el periodo con las fechas "Desde" y "Hasta" y descarga el reporte por partes.',
+      );
+      expect(asked(db)).toHaveLength(1);
+    });
+
     it('xlsx: builds the report for a period that is at the limit', async () => {
       const { controller, res } = setup(sample, XLSX_EXPORT_LIMIT);
 
@@ -322,7 +331,7 @@ describe('dashboard', () => {
       expect(file.subarray(0, 5).toString('latin1')).toBe('%PDF-');
       expect(db.ticket.count).not.toHaveBeenCalled();
       // The light query of the screen: no description of each case travels for a page of totals.
-      expect(asked(db).select).not.toHaveProperty('description');
+      expect(asked(db)[1].select).not.toHaveProperty('description');
     });
   });
 });

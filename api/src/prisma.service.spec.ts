@@ -1,4 +1,4 @@
-import { PrismaService, transactionMaxWait } from './prisma.service';
+import { PrismaService, connectionLimit, transactionMaxWait } from './prisma.service';
 
 // Closing the application, the server first answers the requests it had: only then do the
 // connections to the database close, instead of being cut when the process ends.
@@ -10,6 +10,17 @@ describe('the client of the database', () => {
     await prisma.onApplicationShutdown();
 
     expect(disconnect).toHaveBeenCalledTimes(1);
+  });
+});
+
+// What may hold connections for long takes part of them only (dashboard/dashboard-readings.ts).
+describe('the connections of the API', () => {
+  const url = (query: string): string => `postgresql://support_app:clave@db:5432/support?${query}`;
+
+  it('are the connection_limit of the URL, or the fewest Prisma would open without one', () => {
+    expect(connectionLimit(url('schema=public&connection_limit=10&pool_timeout=10'))).toBe(10);
+    expect(connectionLimit(url('connection_limit=10&connection_limit=4'))).toBe(4);
+    for (const given of ['', 'no es una url', url('schema=public'), url('connection_limit=diez')]) expect(connectionLimit(given)).toBe(3);
   });
 });
 

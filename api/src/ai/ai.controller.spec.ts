@@ -22,15 +22,13 @@ describe('AI endpoints', () => {
   });
 
   describe('analyze', () => {
-    it('refuses a text field that is not one text', () => {
+    it('refuses a text field that is not one text', async () => {
       const analyze = jest.fn();
       const controller = setup({ analyze });
 
       // A form field sent twice arrives as a list; a JSON body can carry anything.
       for (const text of [['uno', 'dos'], 5, { a: 1 }]) {
-        const attempt = (): unknown => controller.analyze(undefined, AGENT_USER, text);
-        expect(attempt).toThrow(BadRequestException);
-        expect(attempt).toThrow('El campo "text" no es válido. Debe ser un solo texto.');
+        await expect(controller.analyze(undefined, AGENT_USER, text)).rejects.toEqual(new BadRequestException('El campo "text" no es válido. Debe ser un solo texto.'));
       }
       expect(analyze).not.toHaveBeenCalled();
     });
@@ -44,11 +42,11 @@ describe('AI endpoints', () => {
       expect(analyze).toHaveBeenCalledWith('No abre el sistema', [], AGENT_USER);
     });
 
-    it('asks for an image or a text when neither comes', () => {
+    it('asks for an image or a text when neither comes', async () => {
       const controller = setup({ analyze: jest.fn() });
 
       for (const text of [undefined, '', '   ']) {
-        expect(() => controller.analyze([], AGENT_USER, text)).toThrow('Envía una imagen o un texto');
+        await expect(controller.analyze([], AGENT_USER, text)).rejects.toThrow('Envía una imagen o un texto');
       }
     });
   });

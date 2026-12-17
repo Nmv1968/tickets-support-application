@@ -16,7 +16,7 @@ import { lockEdit } from '../spaces/edit-lock';
 import { allSpaces, fillStore, forUser } from '../spaces/space-context';
 import { SpaceNotFoundException } from '../spaces/space-errors';
 import { TenantPrisma } from '../spaces/tenant-prisma';
-import { PASSWORD_COST, hasOldCost, hashPassword, loginName } from '../users/credentials';
+import { PASSWORD_COST, hasOldCost, hashPassword, loginName, passwordWork } from '../users/credentials';
 import { refuseWeakPassword } from '../users/passwords';
 import { AddressFailures } from './address-failures';
 import { LoginAudit } from './login-audit';
@@ -41,7 +41,7 @@ export const ADDRESS_LIMIT_MESSAGE = 'Demasiados intentos de ingreso desde este 
 export const LOCKED_MESSAGE = 'Demasiados intentos fallidos con este usuario. Espera un minuto y vuelve a intentarlo.';
 
 /** The 400 of who has to change the password the console gave them, and writes the same one again. */
-export const SAME_PASSWORD_MESSAGE = 'La contraseña nueva debe ser distinta de la que te dieron.';
+const SAME_PASSWORD_MESSAGE = 'La contraseña nueva debe ser distinta de la que te dieron.';
 
 /** The columns of a user the login looks at before it knows that the password is theirs. */
 const ACCOUNT = { id: true, active: true, passwordHash: true, tokenVersion: true };
@@ -131,7 +131,13 @@ export class AuthService implements OnApplicationShutdown {
     // above together and compare more passwords than the limits allow. A right one takes it back.
     const attempt = this.addresses.fail(address);
     const failure = this.failures.fail(username, address);
-    const { account, matches, user, noSuchSpace } = await this.identify(username, password, space).catch((error: unknown) => {
+    const { account, matches, user, noSuchSpace } = await this.identify(username, password, space, address).catch((error: unknown) => {
+      if (error instanceof TooManyAttemptsException) {
+        // Too many at once (`passwordWork`): no password was compared.
+        attempt.takeBack();
+        failure.undo();
+        throw error;
+      }
       // It stays counted as failed, as it was before it broke, and a limit it reached is told like any other.
       this.loginAudit.broken({ username, locked: failure.locked, blocked: attempt.failed() === 'blocked' });
       throw error;
@@ -161,18 +167,23 @@ export class AuthService implements OnApplicationShutdown {
     fillStore(requestSpace(user));
     this.audit.recordDetached({ action: 'auth.login_succeeded', actor: { id: user.id, username: user.username, asSuperadmin: user.viaSuperadmin } });
     if (inASpace(user)) this.audit.recordDetached(spaceEntered(user, opened.session));
-    await this.renewHash(account, password);
+    await this.renewHash(account, password, address);
     return opened;
   }
 
   /** Who has `username`, and whether `password` is theirs: with both right, the user of their session, in `space` if it is given, or the 404 of it. */
-  private async identify(username: string, password: string, space: string | undefined) {
+  private async identify(username: string, password: string, space: string | undefined, address: string) {
     // Until the password is the right one, the same work for every username: one SELECT of the account
     // and one bcrypt. Their memberships are read after it, never in that query: Prisma runs more SELECTs
     // for who has some than for who has none, and the time of the answer would tell which names exist.
     const account: Account | null = await allSpaces(() => this.prisma.user.findUnique({ where: { username }, select: ACCOUNT }));
     const usable = account?.active ? account.passwordHash : null;
-    const matches = await compare(password, usable ?? DUMMY_HASH);
+    // In one turn: a second one, only for a hash of a lower cost, would wait behind the other logins.
+    const matches = await passwordWork(address, async () => {
+      const same = await compare(password, usable ?? DUMMY_HASH);
+      if (!same && usable) await this.restOfTheWork(password, usable);
+      return same;
+    });
     let user: AuthUser | null = null;
     let noSuchSpace: SpaceNotFoundException | null = null;
     if (account && usable && matches) {
@@ -184,7 +195,8 @@ export class AuthService implements OnApplicationShutdown {
         noSuchSpace = error;
       }
     }
-    if (!user && usable) await this.restOfTheWork(password, usable);
+    // Without a place for it, the answer is the 401 all the same: a 429 would tell that the password is the right one.
+    if (matches && !user && usable) await passwordWork(address, () => this.restOfTheWork(password, usable)).catch(() => undefined);
     return { account, matches, user, noSuchSpace };
   }
 
@@ -202,10 +214,10 @@ export class AuthService implements OnApplicationShutdown {
    * Only if it is still the same one, and their sessions go on: the password is the same. When it cannot
    * be written, the one they have goes on working.
    */
-  private async renewHash({ id, passwordHash }: Account, password: string): Promise<void> {
+  private async renewHash({ id, passwordHash }: Account, password: string, address: string): Promise<void> {
     if (!passwordHash || !hasOldCost(passwordHash)) return;
     try {
-      const renewed = await hashPassword(password);
+      const renewed = await hashPassword(password, address);
       await this.prisma.user.updateMany({ where: { id, passwordHash }, data: { passwordHash: renewed } });
     } catch (error) {
       this.logger.warn(
@@ -265,7 +277,15 @@ export class AuthService implements OnApplicationShutdown {
     const failure = this.failures.fail(username, address);
 
     const row = await this.prisma.user.findUniqueOrThrow({ where: { id: user.id } });
-    if (!row.passwordHash || !(await compare(current, row.passwordHash))) {
+    const { passwordHash: kept } = row;
+    const right =
+      kept !== null &&
+      (await passwordWork(user.id, () => compare(current, kept)).catch((error: unknown) => {
+        // As in the login: none was compared.
+        if (error instanceof TooManyAttemptsException) failure.undo();
+        throw error;
+      }));
+    if (!right) {
       this.loginAudit.passwordChangeFailed({ id: user.id, username }, failure.locked);
       throw new BadRequestException('La contraseña actual no es correcta');
     }
@@ -273,7 +293,7 @@ export class AuthService implements OnApplicationShutdown {
     failure.takeBack();
     if (row.mustChangePassword && next === current) throw new BadRequestException(SAME_PASSWORD_MESSAGE);
     // Before the transaction, which would hold its connection meanwhile.
-    const passwordHash = await hashPassword(next);
+    const passwordHash = await hashPassword(next, user.id);
     const updated = await this.prisma.tenantTransaction(async (tx) => {
       // The lock that every other change of an account takes: what is read here is so until the commit.
       await lockEdit(tx, 'user', user.id);

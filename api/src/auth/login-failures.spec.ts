@@ -18,13 +18,13 @@ describe('LoginFailures', () => {
       const failures = new LoginFailures();
 
       failTimes(failures, 'ana', MAX_FAILURES - 1);
-      expect(failures.isLocked('ana', IP, T0)).toBe(false);
+      expect(failures.lockedFor('ana', IP, T0)).toBe(0);
 
       failures.fail('ana', IP, T0);
       expect(MAX_FAILURES).toBe(5);
-      expect(failures.isLocked('ana', IP, T0)).toBe(true);
+      expect(failures.lockedFor('ana', IP, T0)).toBeGreaterThan(0);
       // Only that username.
-      expect(failures.isLocked('luis', IP, T0)).toBe(false);
+      expect(failures.lockedFor('luis', IP, T0)).toBe(0);
     });
 
     // For the audit: `auth.username_locked`, once per lock.
@@ -41,14 +41,14 @@ describe('LoginFailures', () => {
       failTimes(failures, 'ana', MAX_FAILURES);
 
       expect(LOCK_MS).toBe(60_000);
-      expect(failures.isLocked('ana', IP, T0 + LOCK_MS - 1)).toBe(true);
-      expect(failures.isLocked('ana', IP, T0 + LOCK_MS)).toBe(false);
+      expect(failures.lockedFor('ana', IP, T0 + LOCK_MS - 1)).toBeGreaterThan(0);
+      expect(failures.lockedFor('ana', IP, T0 + LOCK_MS)).toBe(0);
 
       const after = T0 + LOCK_MS;
       failTimes(failures, 'ana', MAX_FAILURES - 1, after);
-      expect(failures.isLocked('ana', IP, after)).toBe(false);
+      expect(failures.lockedFor('ana', IP, after)).toBe(0);
       failures.fail('ana', IP, after);
-      expect(failures.isLocked('ana', IP, after)).toBe(true);
+      expect(failures.lockedFor('ana', IP, after)).toBeGreaterThan(0);
     });
 
     it('starts the count again after a successful login', () => {
@@ -56,10 +56,10 @@ describe('LoginFailures', () => {
       failTimes(failures, 'ana', MAX_FAILURES - 1);
 
       failures.fail('ana', IP, T0).takeBack();
-      expect(failures.isLocked('ana', IP, T0)).toBe(false);
+      expect(failures.lockedFor('ana', IP, T0)).toBe(0);
       failTimes(failures, 'ana', MAX_FAILURES - 1);
 
-      expect(failures.isLocked('ana', IP, T0)).toBe(false);
+      expect(failures.lockedFor('ana', IP, T0)).toBe(0);
       expect(failures.size).toBe(1);
     });
 
@@ -68,13 +68,13 @@ describe('LoginFailures', () => {
       failTimes(failures, 'ana', MAX_FAILURES - 1);
 
       failures.fail('ana', IP, T0 + FAILURE_WINDOW_MS);
-      expect(failures.isLocked('ana', IP, T0 + FAILURE_WINDOW_MS)).toBe(false);
+      expect(failures.lockedFor('ana', IP, T0 + FAILURE_WINDOW_MS)).toBe(0);
 
       // That one counts from there.
       failTimes(failures, 'ana', MAX_FAILURES - 2, T0 + FAILURE_WINDOW_MS + 1);
-      expect(failures.isLocked('ana', IP, T0 + FAILURE_WINDOW_MS + 1)).toBe(false);
+      expect(failures.lockedFor('ana', IP, T0 + FAILURE_WINDOW_MS + 1)).toBe(0);
       failures.fail('ana', IP, T0 + FAILURE_WINDOW_MS + 1);
-      expect(failures.isLocked('ana', IP, T0 + FAILURE_WINDOW_MS + 1)).toBe(true);
+      expect(failures.lockedFor('ana', IP, T0 + FAILURE_WINDOW_MS + 1)).toBeGreaterThan(0);
     });
 
     // Two attempts that both passed the check before the lock, the second failing after it.
@@ -84,9 +84,9 @@ describe('LoginFailures', () => {
 
       failures.fail('ana', IP, T0 + 1000);
 
-      expect(failures.isLocked('ana', IP, T0 + 1000)).toBe(true);
-      expect(failures.isLocked('ana', IP, T0 + LOCK_MS - 1)).toBe(true);
-      expect(failures.isLocked('ana', IP, T0 + LOCK_MS)).toBe(false);
+      expect(failures.lockedFor('ana', IP, T0 + 1000)).toBeGreaterThan(0);
+      expect(failures.lockedFor('ana', IP, T0 + LOCK_MS - 1)).toBeGreaterThan(0);
+      expect(failures.lockedFor('ana', IP, T0 + LOCK_MS)).toBe(0);
     });
   });
 
@@ -98,27 +98,27 @@ describe('LoginFailures', () => {
     it('is not locked by the failures of somebody else, nor are those forgotten when they log in', () => {
       const failures = new LoginFailures();
       failTimes(failures, 'ana', MAX_FAILURES);
-      expect(failures.isLocked('ana', OTHER, T0)).toBe(false);
+      expect(failures.lockedFor('ana', OTHER, T0)).toBe(0);
       expect(failures.lockedFor('ana', IP, T0)).toBe(LOCK_MS);
 
       failures.fail('ana', OTHER, T0).takeBack();
 
-      expect(failures.isLocked('ana', IP, T0)).toBe(true);
+      expect(failures.lockedFor('ana', IP, T0)).toBeGreaterThan(0);
       failTimes(failures, 'ana', MAX_FAILURES - 1, T0, OTHER);
-      expect(failures.isLocked('ana', OTHER, T0)).toBe(false);
+      expect(failures.lockedFor('ana', OTHER, T0)).toBe(0);
     });
 
     it('is locked too once the failures from every address are many, for a minute', () => {
       const failures = new LoginFailures();
       for (let i = 0; i < MAX_FAILURES_EVERYWHERE - 1; i++) expect(failures.fail('ana', address(i), T0).locked).toBeNull();
-      expect(failures.isLocked('ana', OTHER, T0)).toBe(false);
+      expect(failures.lockedFor('ana', OTHER, T0)).toBe(0);
 
       expect(MAX_FAILURES_EVERYWHERE).toBe(100);
       expect(failures.fail('ana', address(999), T0).locked).toBe(MAX_FAILURES_EVERYWHERE);
 
       expect(failures.lockedFor('ana', OTHER, T0)).toBe(LOCK_MS);
-      expect(failures.isLocked('luis', OTHER, T0)).toBe(false);
-      expect(failures.isLocked('ana', OTHER, T0 + LOCK_MS)).toBe(false);
+      expect(failures.lockedFor('luis', OTHER, T0)).toBe(0);
+      expect(failures.lockedFor('ana', OTHER, T0 + LOCK_MS)).toBe(0);
     });
 
     it('is let in when the right password was the one that reached that number, and the rest still count', () => {
@@ -129,7 +129,7 @@ describe('LoginFailures', () => {
       expect(right.locked).toBe(MAX_FAILURES_EVERYWHERE);
       right.takeBack();
 
-      expect(failures.isLocked('ana', OTHER, T0)).toBe(false);
+      expect(failures.lockedFor('ana', OTHER, T0)).toBe(0);
       expect(failures.fail('ana', address(999), T0).locked).toBe(MAX_FAILURES_EVERYWHERE);
     });
 
@@ -137,8 +137,8 @@ describe('LoginFailures', () => {
     it('is never locked by one address alone, however long it goes on', () => {
       const failures = new LoginFailures();
       for (let now = T0; now < T0 + 4 * FAILURE_WINDOW_MS; now += 1000) {
-        if (!failures.isLocked('ana', IP, now)) failures.fail('ana', IP, now);
-        expect(failures.isLocked('ana', OTHER, now)).toBe(false);
+        if (!failures.lockedFor('ana', IP, now)) failures.fail('ana', IP, now);
+        expect(failures.lockedFor('ana', OTHER, now)).toBe(0);
       }
     });
 
@@ -147,7 +147,7 @@ describe('LoginFailures', () => {
       for (let i = 0; i < MAX_FAILURES_EVERYWHERE - 1; i++) failures.fail('ana', address(i), T0 + i);
 
       expect(failures.fail('ana', address(999), T0 + FAILURE_WINDOW_MS).locked).toBeNull();
-      expect(failures.isLocked('ana', OTHER, T0 + FAILURE_WINDOW_MS)).toBe(false);
+      expect(failures.lockedFor('ana', OTHER, T0 + FAILURE_WINDOW_MS)).toBe(0);
     });
   });
 
@@ -178,7 +178,7 @@ describe('LoginFailures', () => {
       lockEverywhere(failures, 'ana');
 
       failTimes(failures, 'ana', MAX_FAILURES - 1, T0, OFFICE);
-      expect(failures.isLocked('ana', OFFICE, T0)).toBe(false);
+      expect(failures.lockedFor('ana', OFFICE, T0)).toBe(0);
       expect(failures.fail('ana', OFFICE, T0).locked).toBe(MAX_FAILURES);
       expect(failures.lockedFor('ana', OFFICE, T0)).toBe(LOCK_MS);
     });
@@ -188,7 +188,7 @@ describe('LoginFailures', () => {
       logIn(failures, 'luis', OFFICE);
       lockEverywhere(failures, 'ana');
 
-      expect(failures.isLocked('ana', OFFICE, T0)).toBe(true);
+      expect(failures.lockedFor('ana', OFFICE, T0)).toBeGreaterThan(0);
     });
 
     it('are the last addresses of each one, and nobody makes room in the ones of somebody else', () => {
@@ -201,7 +201,7 @@ describe('LoginFailures', () => {
       logIn(failures, 'ana', address(0));
       lockEverywhere(failures, 'ana');
 
-      const open = [OFFICE, ...Array.from({ length: MAX_KNOWN_ADDRESSES }, (_, i) => address(i))].filter((ip) => !failures.isLocked('ana', ip, T0));
+      const open = [OFFICE, ...Array.from({ length: MAX_KNOWN_ADDRESSES }, (_, i) => address(i))].filter((ip) => !failures.lockedFor('ana', ip, T0));
       expect(open).toHaveLength(MAX_KNOWN_ADDRESSES);
       expect(open).toContain(OFFICE);
       expect(open).not.toContain(address(1));
@@ -212,9 +212,9 @@ describe('LoginFailures', () => {
       for (const username of ['ana', 'luis', 'ana', 'eva']) logIn(failures, username, OFFICE);
 
       lockEverywhere(failures, 'ana');
-      expect(failures.isLocked('ana', OFFICE, T0)).toBe(false);
+      expect(failures.lockedFor('ana', OFFICE, T0)).toBe(0);
       lockEverywhere(failures, 'luis');
-      expect(failures.isLocked('luis', OFFICE, T0)).toBe(true);
+      expect(failures.lockedFor('luis', OFFICE, T0)).toBeGreaterThan(0);
     });
   });
 
@@ -232,8 +232,8 @@ describe('LoginFailures', () => {
       // The lock that is over made the room: a and b, older, keep their four failures.
       failures.fail('a', IP, later);
       failures.fail('b', IP, later);
-      expect(failures.isLocked('a', IP, later)).toBe(true);
-      expect(failures.isLocked('b', IP, later)).toBe(true);
+      expect(failures.lockedFor('a', IP, later)).toBeGreaterThan(0);
+      expect(failures.lockedFor('b', IP, later)).toBeGreaterThan(0);
     });
 
     it('then drops the ones that are not locked, the one that failed longest ago first', () => {
@@ -250,11 +250,11 @@ describe('LoginFailures', () => {
       // a and c kept their failures: they lock at the fifth.
       failures.fail('a', IP, T0 + 5);
       failTimes(failures, 'c', 2, T0 + 5);
-      expect(failures.isLocked('a', IP, T0 + 5)).toBe(true);
-      expect(failures.isLocked('c', IP, T0 + 5)).toBe(true);
+      expect(failures.lockedFor('a', IP, T0 + 5)).toBeGreaterThan(0);
+      expect(failures.lockedFor('c', IP, T0 + 5)).toBeGreaterThan(0);
       // b lost its three: two more do not lock it.
       failTimes(failures, 'b', 2, T0 + 6);
-      expect(failures.isLocked('b', IP, T0 + 6)).toBe(false);
+      expect(failures.lockedFor('b', IP, T0 + 6)).toBe(0);
     });
 
     it('never drops a locked username, even the oldest', () => {
@@ -265,7 +265,7 @@ describe('LoginFailures', () => {
 
       for (let i = 0; i < 50; i++) failures.fail(`made-up-${i}`, IP, T0 + 10 + i);
 
-      expect(failures.isLocked('ana', IP, T0 + 100)).toBe(true);
+      expect(failures.lockedFor('ana', IP, T0 + 100)).toBeGreaterThan(0);
       expect(failures.size).toBe(3);
     });
 
@@ -279,12 +279,35 @@ describe('LoginFailures', () => {
       failures.fail('third', IP, T0);
 
       expect(failures.size).toBe(3);
-      expect(failures.isLocked('ana', IP, T0)).toBe(true);
-      expect(failures.isLocked('luis', IP, T0)).toBe(true);
+      expect(failures.lockedFor('ana', IP, T0)).toBeGreaterThan(0);
+      expect(failures.lockedFor('luis', IP, T0)).toBeGreaterThan(0);
 
       // Once those locks are over, they are the first to go.
       failures.fail('fourth', IP, T0 + LOCK_MS);
       expect(failures.size).toBe(2);
+    });
+
+    // A login that was not compared (passwordWork) says nothing of who sent it.
+    it('uncounts one that was never compared, with the lock it made, and forgives nothing else', () => {
+      const failures = new LoginFailures();
+      failTimes(failures, 'ana', MAX_FAILURES - 1);
+
+      const last = failures.fail('ana', IP, T0);
+      expect(last.locked).toBe(MAX_FAILURES);
+      last.undo();
+      expect(failures.lockedFor('ana', IP, T0)).toBe(0);
+
+      // The four of before are still there.
+      expect(failures.fail('ana', IP, T0).locked).toBe(MAX_FAILURES);
+    });
+
+    it('does not take its address for one of the username', () => {
+      const failures = new LoginFailures();
+      failures.fail('ana', IP, T0).undo();
+
+      for (let i = 0; i < MAX_FAILURES_EVERYWHERE; i++) failures.fail('ana', `10.1.0.${i}`, T0);
+
+      expect(failures.lockedFor('ana', IP, T0)).toBeGreaterThan(0);
     });
 
     // What happened before: past 5000 usernames the whole map was emptied, the locks with it.
@@ -294,7 +317,7 @@ describe('LoginFailures', () => {
 
       for (let i = 0; i < MAX_TRACKED * 2; i++) failures.fail(`made-up-${i}`, IP, T0 + 1);
 
-      expect(failures.isLocked('admin', IP, T0 + 1)).toBe(true);
+      expect(failures.lockedFor('admin', IP, T0 + 1)).toBeGreaterThan(0);
       expect(failures.size).toBe(MAX_TRACKED);
     });
   });

@@ -153,7 +153,7 @@ export type TransactionOpener = <T>(store: SpaceStore, work: (tx: ScopedTx) => P
  * ends, up to those 30 s, and only then would Prisma roll back. A transaction that needs longer
  * statements raises it itself, as the import does (`IMPORT_STATEMENT_TIMEOUT`).
  */
-export function transactionsOn(scoped: ScopedPrisma): TransactionOpener {
+function transactionsOn(scoped: ScopedPrisma): TransactionOpener {
   return (store, work, options) => {
     const timeout = options.timeout ?? DEFAULT_TRANSACTION_TIMEOUT;
     return scoped.$transaction(
